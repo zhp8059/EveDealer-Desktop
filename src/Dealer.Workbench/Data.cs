@@ -62,7 +62,13 @@ internal static class Data
             if(json.Length+count>128L*1024*1024)throw new InvalidDataException("物品目录解压后超过 128 MiB");
             json.Write(chunk,0,count);
         }
-        var items=JsonSerializer.Deserialize<Item[]>(json.GetBuffer().AsSpan(0,(int)json.Length));
+        Item[]? items;
+        try { items=JsonSerializer.Deserialize<Item[]>(json.GetBuffer().AsSpan(0,(int)json.Length)); }
+        catch(NullReferenceException ex)
+        {
+            // A rare runtime reader fault must enter the bounded verification/rebuild path instead of aborting the import.
+            throw new InvalidDataException("物品目录 JSON 读取遇到解析器内部异常，请重建并复核临时库。",ex);
+        }
         // Official SDE includes the system placeholder with type ID 0.
         if(items==null || items.Length==0 || items.Any(x=>x==null || x.Id<0))
             throw new InvalidDataException("物品目录为空或包含无效记录。");
