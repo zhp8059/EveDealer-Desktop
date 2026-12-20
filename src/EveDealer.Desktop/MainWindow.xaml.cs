@@ -59,6 +59,8 @@ public partial class MainWindow : Window, IHostNavigator
     }
 
     private readonly Dictionary<string,Window> _floating = new();
+    private readonly Dictionary<string, Size> _floatingSizes = new();
+    private static string WindowKey(string route) => route == "refining" ? "appraisal" : route;
     private bool _closing;
     protected override void OnClosed(EventArgs e)
     {
@@ -71,30 +73,40 @@ public partial class MainWindow : Window, IHostNavigator
     {
         if (_currentRoute is not string route || PageHost.Content is not UserControl page) return;
         if (route == "home") { StatusText.Text = "先打开要拆出的业务页面"; return; }
-        if (!_loadedRoutes.Contains(route)) NavigateToImmediate(route);
-        var window = new Window { Title = $"EVE  ·  {route}", Width=960, Height=760, MinWidth=460, MinHeight=420,
-            Tag=this, Background=Background, ShowInTaskbar=ShowInTaskbar, Opacity=Opacity };
+        if (!_loadedRoutes.Contains(route) && page is not AppraisalView) NavigateToImmediate(route);
+        var key = WindowKey(route);
+        var size = _floatingSizes.GetValueOrDefault(key, new Size(960, 760));
+        var title = page is AppraisalView ? "精炼配矿与物资估价" : (NavTree.SelectedItem as TreeViewItem)?.Header as string ?? route;
+        var window = new Window { Title = $"EVE  ·  {title}", Width=size.Width, Height=size.Height, MinWidth=460, MinHeight=420,
+            Tag=this, ShowInTaskbar=ShowInTaskbar, Opacity=Opacity };
         var panel = new DockPanel();
         var back = new Button { Content="↙  合回主窗", HorizontalAlignment=HorizontalAlignment.Right, Margin=new Thickness(6) };
         DockPanel.SetDock(back,Dock.Top);
         panel.Children.Add(back);
         back.Click += (_,_) => window.Close();
+        window.SetResourceReference(BackgroundProperty, "AppBgBrush");
+        window.Closing += (_, _) =>
+        {
+            var bounds = window.RestoreBounds;
+            if (!_closing && !bounds.IsEmpty && bounds.Width >= window.MinWidth && bounds.Height >= window.MinHeight)
+                _floatingSizes[key] = bounds.Size;
+        };
         window.Closed += (_,_) => {
             panel.Children.Remove(page);
-            _floating.Remove(route);
+            _floating.Remove(key);
             if (_closing) return;
-            NavigateTo(route);
+            NavigateTo(page is AppraisalView tabs ? tabs.SelectedRoute : route);
             if (WindowState == WindowState.Minimized) WindowState=WindowState.Normal;
             Activate();
         };
-        _floating.Add(route,window);
+        _floating.Add(key,window);
         PageHost.Content=null;
         PageHost.UpdateLayout();
         panel.Children.Add(page);
         window.Content=panel;
-        window.PreviewKeyDown+=(_,key)=>{
-            if(key.Key==Key.D && Keyboard.Modifiers==(ModifierKeys.Control|ModifierKeys.Shift))
-            {key.Handled=true;window.Close();}
+        window.PreviewKeyDown+=(_,args)=>{
+            if(args.Key==Key.D && Keyboard.Modifiers==(ModifierKeys.Control|ModifierKeys.Shift))
+            {args.Handled=true;if (!args.IsRepeat) window.Close();}
         };
         window.Show();
         NavigateTo("home",false);
@@ -303,8 +315,10 @@ public partial class MainWindow : Window, IHostNavigator
 
     private void NavigateTo(string routeKey, bool recordHistory, bool selectTreeItem = true, bool immediate = false)
     {
-        if (_floating.TryGetValue(routeKey, out var floating))
+        if (_floating.TryGetValue(WindowKey(routeKey), out var floating))
         {
+            if (routeKey is "refining" or "appraisal" && _viewCache["appraisal"] is AppraisalView tabs)
+                tabs.SelectTab(routeKey == "refining" ? 0 : 1);
             if (floating.WindowState == WindowState.Minimized) floating.WindowState = WindowState.Normal;
             floating.Activate();
             SelectNavByTag(_currentRoute ?? "home");

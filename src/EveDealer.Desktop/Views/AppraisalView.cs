@@ -230,6 +230,8 @@ public sealed class AppraisalView : UserControl
         RefreshMix();
     }
 
+    internal string SelectedRoute => _tabs.SelectedIndex == 0 ? "refining" : "appraisal";
+
     public void SelectTab(int index)
     {
         if (index >= 0 && index < _tabs.Items.Count)

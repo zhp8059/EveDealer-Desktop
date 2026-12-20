@@ -123,6 +123,41 @@ public partial class App : Application
                 lines.Add($"OK route={r} ms={start.Elapsed.TotalMilliseconds:F2} content={main.PageHost.Content.GetType().Name}");
             }
 
+            main.NavigateToImmediate("refining");
+            var shared = (AppraisalView)main.PageHost.Content;
+            shared.SelectTab(1);
+            main.Detach(null, new RoutedEventArgs());
+            var first = Window.GetWindow(shared);
+            if (first == main || shared.SelectedRoute != "appraisal") throw new InvalidDataException("拆窗丢失估价页");
+            first.Width = 810;
+            first.Height = 610;
+            first.UpdateLayout();
+            main.NavigateToImmediate("overview");
+            var overview = (OverviewView)main.PageHost.Content;
+            main.Detach(null, new RoutedEventArgs());
+            var second = Window.GetWindow(overview);
+            if (first == second || second == main) throw new InvalidDataException("多个浮窗冲突");
+            first.WindowState = WindowState.Minimized;
+            main.NavigateTo("refining");
+            if (first.WindowState == WindowState.Minimized || shared.SelectedRoute != "refining" || Window.GetWindow(shared) != first ||
+                main.PageHost.Content == shared) throw new InvalidDataException("精炼页未在原浮窗切换");
+            main.NavigateTo("appraisal");
+            first.Close();
+            if (main.PageHost.Content != shared || shared.SelectedRoute != "appraisal")
+                throw new InvalidDataException("估价页合回失败");
+            main.Detach(null, new RoutedEventArgs());
+            var reopened = Window.GetWindow(shared);
+            if (Math.Abs(reopened.Width - 810) > 2 || Math.Abs(reopened.Height - 610) > 2)
+                throw new InvalidDataException($"浮窗尺寸丢失 {reopened.Width} x {reopened.Height}");
+            main.WindowState = WindowState.Minimized;
+            if (second.WindowState == WindowState.Minimized || !second.IsVisible)
+                throw new InvalidDataException("主窗最小化影响独立浮窗");
+            reopened.Close();
+            if (main.WindowState == WindowState.Minimized) throw new InvalidDataException("合回未恢复主窗");
+            second.Close();
+            if (main.PageHost.Content != overview) throw new InvalidDataException("总览合回失败");
+            lines.Add("PASS multi-window / shared tabs / remembered size");
+
             foreach(var r in routes.Take(5)){start.Restart();main.NavigateTo(r);main.UpdateLayout();lines.Add($"repeat {r} ms={start.Elapsed.TotalMilliseconds:F2}");} var bench = new Dealer.Shell { Owner = main, ShowInTaskbar = false, Opacity = 0 };
             bench.Show();
             bench.UpdateLayout();
