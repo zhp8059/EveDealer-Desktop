@@ -89,8 +89,10 @@ public partial class Shell : Window
 
     CancellationTokenSource? syncing;
     internal Func<Action<string>,CancellationToken,Sync>? CreateSyncForTests {get;set;}
+    internal Func<DateTimeOffset>? SyncClockForTests {get;set;}
     internal bool SyncInProgress=>syncing!=null;
     internal string SyncStatus=>SyncLabel.Text;
+    DateTimeOffset SyncNow()=>SyncClockForTests?.Invoke()??DateTimeOffset.UtcNow;
     static string SettingsFile => Path.Combine(Sync.Root,"route.txt");
     void SaveSettings(object? sender,RoutedEventArgs e)
     {
@@ -125,7 +127,7 @@ public partial class Shell : Window
         if(Auto.IsChecked==true)
         {
             string a=(string)Origin.SelectedItem,b=(string)Destination.SelectedItem;
-            if(File.Exists(Sync.Market) && SyncContinuity.TryReuse(a,b,DateTimeOffset.UtcNow,out var completed))
+            if(File.Exists(Sync.Market) && SyncContinuity.TryReuse(a,b,SyncNow(),out var completed))
                 SyncLabel.Text=$"同步完成   {completed.LocalDateTime:HH:mm} · 近期已同步，复用本地完整快照";
             else await Synchronize(true);
         }
@@ -212,7 +214,7 @@ public partial class Shell : Window
             else if(errors.Count==0 && !source.IsCancellationRequested)
             {
                 UsePublicCache();
-                if(archive==null)SyncContinuity.Record(a,b,DateTimeOffset.UtcNow);
+                if(archive==null)SyncContinuity.Record(a,b,SyncNow());
             }
             else if(path==null || path==Sync.Market) UsePublicCache();
             else SyncLabel.Text+=" · 保留旧库行情";

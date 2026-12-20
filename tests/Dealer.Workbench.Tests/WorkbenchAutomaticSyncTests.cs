@@ -15,6 +15,8 @@ public sealed class WorkbenchAutomaticSyncTests
     {
         readonly string pricesJson;
         int factories, typesCalls, pricesCalls, pages;
+        internal bool FailTypes {get;set;}
+        internal bool BlockTypes {get;set;}
         internal int Factories => Volatile.Read(ref factories);
         internal int TypeCalls => Volatile.Read(ref typesCalls);
         internal int PriceCalls => Volatile.Read(ref pricesCalls);
@@ -46,10 +48,12 @@ public sealed class WorkbenchAutomaticSyncTests
             return Task.FromResult((1, doc.RootElement.Clone()));
         }
 
-        Task<Item[]?> TypesAsync(CancellationToken stop)
+        async Task<Item[]?> TypesAsync(CancellationToken stop)
         {
             Interlocked.Increment(ref typesCalls);
-            return Task.FromResult<Item[]?>(null);
+            if (BlockTypes) await Task.Delay(Timeout.Infinite, stop);
+            if (FailTypes) throw new InvalidOperationException("synthetic SDE provider failure");
+            return null;
         }
 
         Task<(JsonElement data, DateTimeOffset? expires)> PricesAsync(CancellationToken stop)
@@ -110,6 +114,16 @@ public sealed class WorkbenchAutomaticSyncTests
         window.Title = title;
     }
 
+    static Dealer.Shell OpenShell(AppConfig config, OfflineSyncSource source, Func<DateTimeOffset> clock, string title)
+    {
+        var shell = Dealer.Shell.Create(config);
+        shell.CreateSyncForTests = source.Create;
+        shell.SyncClockForTests = clock;
+        Isolate(shell, title);
+        shell.Show();
+        return shell;
+    }
+
     [Fact]
     public Task Real_reopen_reuses_successful_sync_and_manual_refresh_still_calls_source()
     {
@@ -161,6 +175,145 @@ public sealed class WorkbenchAutomaticSyncTests
                 Assert.Equal(0, secondSource.PriceCalls);
                 Assert.Equal(2, secondSource.PageCalls);
                 Assert.StartsWith("同步完成", second.SyncStatus);
+            }
+            finally
+            {
+                second?.Close();
+                first?.Close();
+                SyncContinuity.ResetForTests();
+                scope.Dispose();
+                Directory.Delete(folder, true);
+            }
+        });
+    }
+
+    [Fact]
+    public Task Real_reopen_after_two_minutes_starts_new_sync_while_within_window_still_reuses()
+    {
+        return RunOnSta(async () =>
+        {
+            string folder = Directory.CreateTempSubdirectory("dealer-workbench-expiry-").FullName;
+            string cacheRoot = Path.Combine(folder, "cache");
+            var config = AppConfig.Load(Path.Combine(folder, "config.json"));
+            var start = new DateTimeOffset(2026, 12, 21, 4, 0, 0, TimeSpan.Zero);
+            var now = start;
+            SyncContinuity.ResetForTests();
+            using var scope = Sync.UseRootForTests(cacheRoot);
+            Dealer.Shell? first = null, second = null, third = null;
+            try
+            {
+                var source = new OfflineSyncSource();
+                first = OpenShell(config, source, () => now, "isolated expiry probe first");
+                await WaitUntil(() => source.Factories == 1 && !first.SyncInProgress && first.SyncStatus.StartsWith("同步完成"), "first success");
+                first.Close();
+                first = null;
+
+                now = start.AddSeconds(119.9);
+                var within = new OfflineSyncSource();
+                second = OpenShell(config, within, () => now, "isolated expiry probe within window");
+                await WaitUntil(() => !second.SyncInProgress && second.SyncStatus.Contains("近期已同步"), "within window reuse");
+                Assert.Equal(0, within.Factories);
+                second.Close();
+                second = null;
+
+                now = start.AddMinutes(2);
+                var expired = new OfflineSyncSource();
+                third = OpenShell(config, expired, () => now, "isolated expiry probe at boundary");
+                await WaitUntil(() => expired.Factories == 1 && !third.SyncInProgress && third.SyncStatus.StartsWith("同步完成"), "expired automatic sync");
+                Assert.Equal(1, expired.Factories);
+                Assert.Equal(1, expired.TypeCalls);
+                Assert.Equal(0, expired.PriceCalls);
+                Assert.Equal(0, expired.PageCalls);
+                Assert.DoesNotContain("近期已同步", third.SyncStatus);
+            }
+            finally
+            {
+                third?.Close();
+                second?.Close();
+                first?.Close();
+                SyncContinuity.ResetForTests();
+                scope.Dispose();
+                Directory.Delete(folder, true);
+            }
+        });
+    }
+
+    [Fact]
+    public Task Real_partial_failure_does_not_create_handoff_and_next_shell_runs_again()
+    {
+        return RunOnSta(async () =>
+        {
+            string folder = Directory.CreateTempSubdirectory("dealer-workbench-partial-").FullName;
+            string cacheRoot = Path.Combine(folder, "cache");
+            var config = AppConfig.Load(Path.Combine(folder, "config.json"));
+            var now = new DateTimeOffset(2026, 12, 21, 4, 0, 0, TimeSpan.Zero);
+            SyncContinuity.ResetForTests();
+            using var scope = Sync.UseRootForTests(cacheRoot);
+            Dealer.Shell? first = null, second = null;
+            try
+            {
+                var failed = new OfflineSyncSource { FailTypes = true };
+                first = OpenShell(config, failed, () => now, "isolated partial failure probe");
+                await WaitUntil(() => failed.Factories == 1 && failed.PageCalls == 2 && !first.SyncInProgress && first.SyncStatus.Contains("synthetic SDE provider failure"), "partial failure completion");
+                Assert.Equal(1, failed.TypeCalls);
+                Assert.Equal(1, failed.PriceCalls);
+                Assert.DoesNotContain("同步完成", first.SyncStatus);
+                first.Close();
+                first = null;
+
+                var next = new OfflineSyncSource();
+                second = OpenShell(config, next, () => now, "isolated partial failure retry probe");
+                await WaitUntil(() => next.Factories == 1 && !second.SyncInProgress && second.SyncStatus.StartsWith("同步完成"), "retry after partial failure");
+                Assert.Equal(1, next.TypeCalls);
+                Assert.Equal(0, next.PriceCalls);
+                Assert.Equal(0, next.PageCalls);
+                Assert.DoesNotContain("近期已同步", second.SyncStatus);
+            }
+            finally
+            {
+                second?.Close();
+                first?.Close();
+                SyncContinuity.ResetForTests();
+                scope.Dispose();
+                Directory.Delete(folder, true);
+            }
+        });
+    }
+
+    [Fact]
+    public Task Real_user_cancel_does_not_create_handoff_and_next_shell_fetches_fresh()
+    {
+        return RunOnSta(async () =>
+        {
+            string folder = Directory.CreateTempSubdirectory("dealer-workbench-cancel-").FullName;
+            string cacheRoot = Path.Combine(folder, "cache");
+            var config = AppConfig.Load(Path.Combine(folder, "config.json"));
+            var now = new DateTimeOffset(2026, 12, 21, 4, 0, 0, TimeSpan.Zero);
+            SyncContinuity.ResetForTests();
+            using var scope = Sync.UseRootForTests(cacheRoot);
+            Dealer.Shell? first = null, second = null;
+            try
+            {
+                var blocked = new OfflineSyncSource { BlockTypes = true };
+                first = OpenShell(config, blocked, () => now, "isolated cancellation probe");
+                await WaitUntil(() => blocked.TypeCalls == 1 && first.SyncInProgress, "blocked type source entered");
+                first.Abort.RaiseEvent(new System.Windows.RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+                await WaitUntil(() => !first.SyncInProgress && first.SyncStatus.Contains("同步已取消"), "abort completion");
+                Assert.Equal(1, blocked.Factories);
+                Assert.Equal(1, blocked.TypeCalls);
+                Assert.Equal(0, blocked.PriceCalls);
+                Assert.Equal(0, blocked.PageCalls);
+                Assert.False(File.Exists(Sync.Market));
+                first.Close();
+                first = null;
+
+                var next = new OfflineSyncSource();
+                second = OpenShell(config, next, () => now, "isolated cancellation retry probe");
+                await WaitUntil(() => next.Factories == 1 && !second.SyncInProgress && second.SyncStatus.StartsWith("同步完成"), "fresh sync after cancellation");
+                Assert.Equal(1, next.TypeCalls);
+                Assert.Equal(1, next.PriceCalls);
+                Assert.Equal(2, next.PageCalls);
+                Assert.DoesNotContain("近期已同步", second.SyncStatus);
             }
             finally
             {
