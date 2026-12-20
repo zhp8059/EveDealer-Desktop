@@ -72,6 +72,7 @@ public sealed class MaintenanceView : UserControl
         bar1.Children.Add(Btn("立即备份", CreateBackupAsync, primary: true));
         bar1.Children.Add(Btn("只读对账（与工作台个人库）", ShowReconciliationAsync));
         bar1.Children.Add(Btn("导入旧工作台公开行情", ImportLegacyPublicMarketAsync));
+        bar1.Children.Add(Btn("旧工作台（兼容维护）", () => { _host.OpenLegacyWorkbench(); return Task.CompletedTask; }));
         bar1.Children.Add(Btn("刷新列表", () => { RefreshList(); return Task.CompletedTask; }));
         bar1.Children.Add(Btn("打开目录", () =>
         {

@@ -700,8 +700,8 @@ public sealed class ItemsView : UserControl
 
         if (items.Count == 0)
         {
-            _titleLabel.Text = "暂无 SDE 物品数据：请到「数据中心 → 设置」下载并导入最新 SDE";
-            _countText.Text = "暂无数据（请到「数据中心 → 设置」导入 SDE）";
+            _titleLabel.Text = "暂无 SDE 物品数据：请到「设置与维护 → 设置」下载并导入最新 SDE";
+            _countText.Text = "暂无数据（请到「设置与维护 → 设置」导入 SDE）";
         }
         else
         {

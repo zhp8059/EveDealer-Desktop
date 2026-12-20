@@ -18,6 +18,7 @@ public interface IHostNavigator
     void NavigateTo(string routeKey);
     void PlanBlueprint(int typeId,string label,int me,int te);
     void UpdateRouteBadge(int originRegion, int destRegion);
+    void OpenLegacyWorkbench() { }
 }
 
 public partial class MainWindow : Window, IHostNavigator
@@ -134,6 +135,8 @@ public partial class MainWindow : Window, IHostNavigator
     }
 
     private Dealer.Shell? _workbench;
+
+    public void OpenLegacyWorkbench() => OnWorkbench(this, new RoutedEventArgs());
 
     private void OnWorkbench(object sender, RoutedEventArgs e)
     {
@@ -425,12 +428,12 @@ public partial class MainWindow : Window, IHostNavigator
             case "萨沙入侵":
             case "势力战争":
                 PageHost.Content = GetOrCreateView(routeKey, () => new CombatView(_services.Portal, this, routeKey));
-                StatusText.Text = $"星域情报 · {routeKey}   /   ESI + maosha.dpdns.org";
+                StatusText.Text = $"战况情报 · {routeKey}   /   ESI + maosha.dpdns.org";
                 break;
             case "方向扫描":
             case "星图与跳跃":
                 PageHost.Content = GetOrCreateView(routeKey, () => new PortalView(_services.Portal, this, routeKey));
-                StatusText.Text = $"星域情报 · {routeKey} · { _services.Portal.Http.BaseUri.Host }";
+                StatusText.Text = $"战况情报 · {routeKey} · { _services.Portal.Http.BaseUri.Host }";
                 break;
             case "home":
                 var dash = GetOrCreateView("home", () => new DashboardView(_services, this));
@@ -447,7 +450,7 @@ public partial class MainWindow : Window, IHostNavigator
             case "蓝图计算":
                 var bpCalc = GetOrCreateView("蓝图计算", () => new BlueprintCalcView(_services, this));
                 PageHost.Content = bpCalc;
-                StatusText.Text = "工业制造：蓝图计算";
+                StatusText.Text = "工业生产：蓝图计算";
                 Schedule(bpCalc.RefreshData);
                 break;
             case "blueprint-library":
@@ -465,13 +468,13 @@ public partial class MainWindow : Window, IHostNavigator
             case "研究模拟":
                 var research = GetOrCreateView("研究模拟", () => new ResearchView(_services, this));
                 PageHost.Content = research;
-                StatusText.Text = "工业制造：研究模拟";
+                StatusText.Text = "工业生产：研究模拟";
                 Schedule(research.RefreshData);
                 break;
             case "生产规划":
                 var planner = GetOrCreateView("生产规划", () => new PlannerView(_services, this));
                 PageHost.Content = planner;
-                StatusText.Text = "工业制造：生产规划";
+                StatusText.Text = "工业生产：生产规划";
                 Schedule(planner.RefreshData);
                 break;
             case "batch":
@@ -483,7 +486,7 @@ public partial class MainWindow : Window, IHostNavigator
             case "工业项目":
                 var jobs = GetOrCreateView("工业项目", () => new IndustryJobsView(_services, this));
                 PageHost.Content = jobs;
-                StatusText.Text = "工业制造：工业项目";
+                StatusText.Text = "工业生产：工业项目";
                 Schedule(jobs.RefreshData);
                 break;
             case "refining":
@@ -518,13 +521,13 @@ public partial class MainWindow : Window, IHostNavigator
             case "利润排行":
                 var profitRank = GetOrCreateView("利润排行", () => new ProfitRankView(_services, this));
                 PageHost.Content = profitRank;
-                StatusText.Text = "市场贸易：利润排行";
+                StatusText.Text = "市场交易：利润排行";
                 Schedule(profitRank.RefreshData);
                 break;
             case "价格对比":
                 var priceCmp = GetOrCreateView("价格对比", () => new PriceCompareView(_services, this));
                 PageHost.Content = priceCmp;
-                StatusText.Text = "市场贸易：价格对比";
+                StatusText.Text = "市场交易：价格对比";
                 Schedule(priceCmp.RefreshData);
                 break;
             case "contracts":

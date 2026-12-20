@@ -704,7 +704,7 @@ public sealed class BatchView : UserControl
 
                 if (!hasFreshStamp || !cost.HasValue || (rid == regionB && regionB != regionA && vol <= 0))
                 {
-                    lines.Add($"{label} · 成本、体积或有效报价不足（请先在「跨星域机会」同步枢纽盘口）");
+                    lines.Add($"{label} · 成本、体积或有效报价不足（请先在「市场交易 → 跨星域即时成交 / 挂单估算」同步枢纽盘口）");
                     continue;
                 }
 

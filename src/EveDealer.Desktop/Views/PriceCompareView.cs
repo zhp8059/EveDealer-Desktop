@@ -499,7 +499,7 @@ public sealed class PriceCompareView : UserControl
         _summaryTitle.Text = $"{row.Name}（Type ID: {row.TypeId}）";
         var spreadInfo = (row.BestSellPrice > 0 && row.BestBuyPrice > 0)
             ? $"最低卖站 {row.BestSellHub} ({FormatPrice(row.BestSellPrice)}) → 最高买站 {row.BestBuyHub} ({FormatPrice(row.BestBuyPrice)}) · 跨站差价 {row.SpreadText} ISK ({row.SpreadPctText})"
-            : "暂无足够五站买卖单数据（请到「市场同步」或「跨星域机会」同步各贸易中心盘口）";
+            : "暂无足够五站买卖单数据（请到「市场交易 → 跨星域即时成交 / 挂单估算」同步各贸易中心盘口）";
         _summaryDetail.Text = $"全服调整价：{row.AdjustedText} ISK   |   全服平均价：{row.AverageText} ISK   |   {spreadInfo}";
 
         // 显示本地缓存的近 30 天历史（如果有）

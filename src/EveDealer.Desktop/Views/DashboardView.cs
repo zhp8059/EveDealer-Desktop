@@ -246,7 +246,7 @@ public sealed class DashboardView : UserControl
             ("蓝图实物", "instances"),
             ("生产规划", "生产规划"),
             ("批量采购", "batch"),
-            ("跨星域机会", "routes"),
+            ("跨星域交易", "routes"),
             ("资产定位", "locations"), ("技能与槽位", "overview")
         ];
         foreach (var (text, routeKey) in quickLinks)
@@ -440,11 +440,11 @@ public sealed class DashboardView : UserControl
 
         var rawTodos = new List<TodoRow>();
         if (stats.SdeTypesCount == 0)
-            rawTodos.Add(new TodoRow("数据中心", "请先导入 SDE", "设置", "", "设置"));
+            rawTodos.Add(new TodoRow("设置与维护", "请先导入 SDE", "设置", "", "设置"));
         if (personalCount == 0)
             rawTodos.Add(new TodoRow("角色", "登录后刷新角色数据", "可先使用离线工具", "", "overview"));
         if (marketStaleOrMissing)
-            rawTodos.Add(new TodoRow("数据中心", "路线行情待刷新", "跨星域机会", "—", "routes"));
+            rawTodos.Add(new TodoRow("设置与维护", "路线行情待刷新", "跨星域交易", "—", "routes"));
         _rawTodos=rawTodos;
 
         // 首次进入先显示占位；后续刷新保留上次成功指标，直到新结果就绪。
