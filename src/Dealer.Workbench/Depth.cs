@@ -22,7 +22,17 @@ internal record Depth(Book Origin,Book Destination,string Risk)
     internal decimal? Outbound=>Destination.Bid-Origin.Ask;
     internal decimal? Return=>Origin.Bid-Destination.Ask;
 
-    internal static Depth Read(string? file,int type,string from,int a,string to,int b)
+    internal static Depth Read(string? file, int type, string from, int a, string to, int b)
+    {
+        try { return ReadCore(file, type, from, a, to, b); }
+        catch (Microsoft.Data.Sqlite.SqliteException ex) when (MarketCache.IsMissingMarketTable(ex, "hub_sync", "hub_orders"))
+        {
+            return new(new Book(from, "暂无完整快照", [], []), new Book(to, "暂无完整快照", [], []),
+                "所选行情库缺少公开行情表，无法读取盘口；原库未修改，请先同步当前路线或改用完整的旧库");
+        }
+    }
+
+    static Depth ReadCore(string? file,int type,string from,int a,string to,int b)
     {
         Book Empty(string label)=>new(label,"暂无完整快照",[],[]);
         if(file==null)return new(Empty(from),Empty(to),"请先同步当前路线");

@@ -21,8 +21,10 @@ public sealed class TradeView : UserControl
     private readonly DesktopServices _services;
     private readonly IHostNavigator _host;
 
-    private readonly RadioButton _instantRadio = new() { Content = "即时成交", IsChecked = true, GroupName = "TradeMode", Margin = new Thickness(0, 0, 10, 0) };
-    private readonly RadioButton _listingRadio = new() { Content = "挂单估算", GroupName = "TradeMode", Margin = new Thickness(0, 0, 10, 0) };
+    private readonly RadioButton _instantRadio = new() { Content = "即时成交", IsChecked = true, GroupName = "TradeMode", Margin = new Thickness(0, 0, 10, 0),
+        ToolTip = "本页读取主程序自己的行情快照，即时成交按逐档买卖盘撮合。独立工作台另行计价，两个页面的数值不可直接互认。" };
+    private readonly RadioButton _listingRadio = new() { Content = "挂单估算", GroupName = "TradeMode", Margin = new Thickness(0, 0, 10, 0),
+        ToolTip = "本页读取主程序自己的行情快照。挂单容量按最多30天估算；工作台默认计划7天并只取星域成交量的10%，两者默认结果可能不同。" };
     private readonly ComboBox _originCombo = new() { Width = 175 };
     private readonly ComboBox _destCombo = new() { Width = 175 };
     private readonly TextBox _queryBox = new() { Width = 140 };

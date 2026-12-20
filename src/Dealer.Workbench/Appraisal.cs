@@ -141,43 +141,51 @@ internal record Appraisal(List<Valuation> Rows,string Source,decimal? Refined=nu
             Dictionary<int,decimal> costs=[];
             stamp="无完整快照";
             if(file==null||basket.Count==0)return costs;
-            using var db=Data.Open(file);
-            using var tx=db.BeginTransaction(deferred:true);
-            using var cmd=db.CreateCommand();
-            cmd.Transaction=tx;
-            cmd.Parameters.AddWithValue("$region",region);
-            cmd.CommandText="SELECT stamp FROM hub_sync WHERE region=$region AND orders>0 AND orders=(SELECT count(*) FROM hub_orders WHERE region=$region)";
-            if(cmd.ExecuteScalar() is not long time)return costs;
-            long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            if(time<=0 || time>now){stamp="快照时间异常，请检查系统时钟并重新同步";return costs;}
-            var age=now-time;
-            stamp=DateTimeOffset.FromUnixTimeSeconds(time).ToLocalTime().ToString("yyyy-MM-dd HH:mm")+
-                (age>900?" 已过期":"");
-            cmd.CommandText=$"""
-                SELECT price,qty,minimum FROM hub_orders WHERE region=$region AND buy={(buy?1:0)} AND type_id=$id
-                ORDER BY price {(buy?"DESC":"ASC")},minimum
-                """;
-            var key=cmd.Parameters.Add("$id",Microsoft.Data.Sqlite.SqliteType.Integer);
-            foreach(var (id,requested) in basket)
+            try
             {
-                stop.ThrowIfCancellationRequested();
-                key.Value=id;
-                using var r=cmd.ExecuteReader();
-                decimal amount=0;
-                long left=requested;
-                while(left>0&&r.Read())
+                using var db=Data.Open(file);
+                using var tx=db.BeginTransaction(deferred:true);
+                using var cmd=db.CreateCommand();
+                cmd.Transaction=tx;
+                cmd.Parameters.AddWithValue("$region",region);
+                cmd.CommandText="SELECT stamp FROM hub_sync WHERE region=$region AND orders>0 AND orders=(SELECT count(*) FROM hub_orders WHERE region=$region)";
+                if(cmd.ExecuteScalar() is not long time)return costs;
+                long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                if(time<=0 || time>now){stamp="快照时间异常，请检查系统时钟并重新同步";return costs;}
+                var age=now-time;
+                stamp=DateTimeOffset.FromUnixTimeSeconds(time).ToLocalTime().ToString("yyyy-MM-dd HH:mm")+
+                    (age>900?" 已过期":"");
+                cmd.CommandText=$"""
+                    SELECT price,qty,minimum FROM hub_orders WHERE region=$region AND buy={(buy?1:0)} AND type_id=$id
+                    ORDER BY price {(buy?"DESC":"ASC")},minimum
+                    """;
+                var key=cmd.Parameters.Add("$id",Microsoft.Data.Sqlite.SqliteType.Integer);
+                foreach(var (id,requested) in basket)
                 {
-                    decimal price=(decimal)r.GetDouble(0);
-                    long available=r.GetInt64(1),minimum=r.GetInt64(2);
-                    if(price<=0||available<=0||minimum<=0)throw new InvalidOperationException("订单数据异常，请重新同步。");
-                    long take=Math.Min(left,available);
-                    if(take<Math.Min(available,minimum))continue;
-                    amount+=price*take;
-                    left-=take;
+                    stop.ThrowIfCancellationRequested();
+                    key.Value=id;
+                    using var r=cmd.ExecuteReader();
+                    decimal amount=0;
+                    long left=requested;
+                    while(left>0&&r.Read())
+                    {
+                        decimal price=(decimal)r.GetDouble(0);
+                        long available=r.GetInt64(1),minimum=r.GetInt64(2);
+                        if(price<=0||available<=0||minimum<=0)throw new InvalidOperationException("订单数据异常，请重新同步。");
+                        long take=Math.Min(left,available);
+                        if(take<Math.Min(available,minimum))continue;
+                        amount+=price*take;
+                        left-=take;
+                    }
+                    if(left==0)costs[id]=amount;
                 }
-                if(left==0)costs[id]=amount;
+                return costs;
             }
-            return costs;
+            catch(Microsoft.Data.Sqlite.SqliteException ex) when(MarketCache.IsMissingMarketTable(ex,"hub_sync","hub_orders"))
+            {
+                stamp="所选行情库缺少公开行情表，未取得报价";
+                return costs;
+            }
         }
         var asks=Quote(quantities,origin,false,out var a);
         var bids=Quote(quantities,destination,true,out var b);

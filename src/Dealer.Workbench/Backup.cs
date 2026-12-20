@@ -34,7 +34,18 @@ internal static class Backup
         string kind;
         if(tables.IsSupersetOf(["characters","types","groups","assets","blueprints"]))kind="旧版业务库";
         else if(tables.IsSupersetOf(["catalog","types","activity_materials","solar_systems","gates"]))kind="独立 SDE 库";
-        else if(tables.IsSupersetOf(["hub_orders","hub_sync","market_history"]))kind="公开行情库";
+        else if(tables.Overlaps(["hub_orders","hub_sync","market_history","history_sync"]))
+        {
+            MarketCacheInspection market;
+            try{market=MarketCache.Inspect(file,0,0);}
+            catch(InvalidDataException ex){throw new InvalidDataException("未识别的 EVE 数据库结构；行情缓存表结构不兼容或含未识别对象。",ex);}
+            kind=market.Kind switch
+            {
+                MarketCacheKind.Complete=>"公开行情库",
+                MarketCacheKind.Partial=>"公开行情缓存（兼容结构待补齐）",
+                _=>throw new InvalidDataException("未识别的 EVE 数据库结构。")
+            };
+        }
         else throw new InvalidDataException("未识别的 EVE 数据库结构。");
         long ReadSize(string pragma)
         {

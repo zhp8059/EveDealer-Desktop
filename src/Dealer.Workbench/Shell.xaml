@@ -117,9 +117,9 @@
      <StackPanel><TextBlock Text="中介费 %"/><TextBox x:Name="Broker" Width="95" Text="1"/></StackPanel>
      <StackPanel><TextBlock Text="计划天数"/><TextBox x:Name="Days" Width="95" Text="7"/></StackPanel>
      <StackPanel><TextBlock Text="预计占星域成交量 %"/><TextBox x:Name="Share" Width="160" Text="10"/></StackPanel>
-     <TextBlock Width="390" TextWrapping="Wrap" Foreground="{DynamicResource BF0B44C}" Text="按目的站最低卖价估算，无法保证售出。每行独立使用预算，份额为手动假设。"/>
+     <TextBlock Width="390" TextWrapping="Wrap" Foreground="{DynamicResource BF0B44C}" Text="按目的站最低卖价估算，无法保证售出。每行独立使用预算，份额为手动假设。默认计划7天、占星域成交10%，与主程序默认最多30天的挂单容量不同；以本页实际输入为准。"/>
     </WrapPanel>
-    <TextBlock x:Name="InstantHint" Text="单品机会独立计价。装货按排序共享预算，汇总包括搜索隐藏的商品。仅新鲜双站报价可装货。" TextWrapping="Wrap" Foreground="{DynamicResource B9CAFC5}"/>
+    <TextBlock x:Name="InstantHint" Text="单品机会独立计价。装货按排序共享预算，汇总包括搜索隐藏的商品。仅新鲜双站报价可装货。本页读取工作台公开缓存或旧库，与主程序「跨星域机会」的数据库、默认参数和装货策略独立，数值不可直接互认。" TextWrapping="Wrap" Foreground="{DynamicResource B9CAFC5}"/>
    </StackPanel></ScrollViewer>
   </Border>
   <DockPanel DockPanel.Dock="Top" Margin="0,8,0,10">

@@ -11,6 +11,7 @@
   <ItemGroup>
     <EmbeddedResource Include="Catalog.json.gz" LogicalName="catalog"/>
     <EmbeddedResource Include="../icons.pack" LogicalName="icons.pack"/>
+    <InternalsVisibleTo Include="Dealer.Workbench.Tests" />
     <ProjectReference Include="../EveDealer.Core/EveDealer.Core.csproj" />
   </ItemGroup>
 </Project>

@@ -69,6 +69,12 @@ internal sealed partial class Sync
 {
     internal static HistorySeries? CachedHistory(string file,int region,int type)
     {
+        try { return CachedHistoryCore(file,region,type); }
+        catch(SqliteException ex) when(MarketCache.IsMissingMarketTable(ex,"history_sync","market_history")) { return null; }
+    }
+
+    static HistorySeries? CachedHistoryCore(string file,int region,int type)
+    {
         if(!File.Exists(file))return null;
         using var db=Data.Open(file);
         using var tx=db.BeginTransaction(deferred:true);
@@ -96,54 +102,73 @@ internal sealed partial class Sync
 
     internal void SaveHistory(string file,int region,int type,JsonElement array,DateTimeOffset? expiry)
     {
-        using var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=file,Pooling=false,Mode=SqliteOpenMode.ReadWrite}.ToString());
-        db.Open();
-        using var tx=db.BeginTransaction();
-        using var cmd=db.CreateCommand();
-        cmd.Transaction=tx;
-        cmd.Parameters.AddWithValue("$r",region);
-        cmd.Parameters.AddWithValue("$t",type);
-        cmd.CommandText="""
-            CREATE TABLE IF NOT EXISTS history_sync(region INTEGER,type_id INTEGER,fetched INTEGER,expires INTEGER,PRIMARY KEY(region,type_id));
-            CREATE INDEX IF NOT EXISTS history_lookup ON market_history(region_id,type_id,date);
-            DELETE FROM market_history WHERE region_id=$r AND type_id=$t;
-            """;
-        cmd.ExecuteNonQuery();
-        cmd.CommandText="INSERT INTO market_history(region_id,type_id,date,volume,average) VALUES($r,$t,$date,$v,$a)";
-        var date=cmd.Parameters.Add("$date",SqliteType.Text);
-        var volume=cmd.Parameters.Add("$v",SqliteType.Integer);
-        var price=cmd.Parameters.Add("$a",SqliteType.Real);
-        HashSet<DateOnly> seen=[];
-        foreach(var row in array.EnumerateArray())
-        {
-            stop.ThrowIfCancellationRequested();
-            var day=DateOnly.ParseExact(row.GetProperty("date").GetString()!,"yyyy-MM-dd",CultureInfo.InvariantCulture);
-            var qty=row.GetProperty("volume").GetInt64();
-            var avg=row.GetProperty("average").GetDecimal();
-            if(!seen.Add(day)||qty<0||avg<=0||day>DateOnly.FromDateTime(DateTime.UtcNow))
-                throw new InvalidDataException("日期重复或成交数据异常");
-            date.Value=day.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture);
-            volume.Value=qty;
-            price.Value=(double)avg;
-            cmd.ExecuteNonQuery();
-        }
-        if(seen.Count==0)throw new InvalidDataException("该星域没有成交记录");
-        var now=DateTimeOffset.UtcNow;
-        var tomorrow=new DateTimeOffset(now.UtcDateTime.Date.AddDays(1));
-        cmd.Parameters.AddWithValue("$now",now.ToUnixTimeSeconds());
-        cmd.Parameters.AddWithValue("$expires",(expiry>tomorrow?expiry.Value:tomorrow).ToUnixTimeSeconds());
-        cmd.CommandText="INSERT OR REPLACE INTO history_sync VALUES($r,$t,$now,$expires)";
-        cmd.ExecuteNonQuery();
         stop.ThrowIfCancellationRequested();
-        tx.Commit();
+        MarketCache.PrepareForWrite(file);
+        try
+        {
+            using var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=file,Pooling=false,Mode=SqliteOpenMode.ReadWriteCreate,DefaultTimeout=3}.ToString());
+            db.Open();
+            using var tx=db.BeginTransaction();
+            MarketCache.VerifyOpen(db,tx,file);
+            stop.ThrowIfCancellationRequested();
+            using var cmd=db.CreateCommand();
+            cmd.Transaction=tx;
+            cmd.Parameters.AddWithValue("$r",region);
+            cmd.Parameters.AddWithValue("$t",type);
+            cmd.CommandText="""
+                CREATE TABLE IF NOT EXISTS history_sync(region INTEGER,type_id INTEGER,fetched INTEGER,expires INTEGER,PRIMARY KEY(region,type_id));
+                CREATE TABLE IF NOT EXISTS market_history(region_id INTEGER,type_id INTEGER,date TEXT,volume INTEGER,average REAL);
+                CREATE INDEX IF NOT EXISTS history_lookup ON market_history(region_id,type_id,date);
+                DELETE FROM market_history WHERE region_id=$r AND type_id=$t;
+                """;
+            cmd.ExecuteNonQuery();
+            cmd.CommandText="INSERT INTO market_history(region_id,type_id,date,volume,average) VALUES($r,$t,$date,$v,$a)";
+            var date=cmd.Parameters.Add("$date",SqliteType.Text);
+            var volume=cmd.Parameters.Add("$v",SqliteType.Integer);
+            var price=cmd.Parameters.Add("$a",SqliteType.Real);
+            HashSet<DateOnly> seen=[];
+            foreach(var row in array.EnumerateArray())
+            {
+                stop.ThrowIfCancellationRequested();
+                var day=DateOnly.ParseExact(row.GetProperty("date").GetString()!,"yyyy-MM-dd",CultureInfo.InvariantCulture);
+                var qty=row.GetProperty("volume").GetInt64();
+                var avg=row.GetProperty("average").GetDecimal();
+                if(!seen.Add(day)||qty<0||avg<=0||day>DateOnly.FromDateTime(DateTime.UtcNow))
+                    throw new InvalidDataException("日期重复或成交数据异常");
+                date.Value=day.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture);
+                volume.Value=qty;
+                price.Value=(double)avg;
+                cmd.ExecuteNonQuery();
+            }
+            if(seen.Count==0)throw new InvalidDataException("该星域没有成交记录");
+            var now=DateTimeOffset.UtcNow;
+            var tomorrow=new DateTimeOffset(now.UtcDateTime.Date.AddDays(1));
+            cmd.Parameters.AddWithValue("$now",now.ToUnixTimeSeconds());
+            cmd.Parameters.AddWithValue("$expires",(expiry>tomorrow?expiry.Value:tomorrow).ToUnixTimeSeconds());
+            cmd.CommandText="INSERT OR REPLACE INTO history_sync VALUES($r,$t,$now,$expires)";
+            cmd.ExecuteNonQuery();
+            stop.ThrowIfCancellationRequested();
+            tx.Commit();
+        }
+        catch(SqliteException ex) { throw MarketCache.Translate(file,ex,"写入历史到"); }
     }
 
-    internal async Task<HistorySeries> DownloadHistory(int region,int type)
+    internal Task<HistorySeries> DownloadHistory(int region,int type)=>DownloadHistory(Market,region,type);
+    internal async Task<HistorySeries> DownloadHistory(string file,int region,int type)
     {
+        stop.ThrowIfCancellationRequested();
+        MarketCache.PrepareForWrite(file);
+        if(historySource!=null)
+        {
+            var (data,expires)=await historySource(region,type,stop);
+            stop.ThrowIfCancellationRequested();
+            SaveHistory(file,region,type,data,expires);
+            return CachedHistory(file,region,type)??throw new InvalidDataException("历史成交已提交，但回读缓存失败；请检查行情缓存文件是否被其他程序改动。");
+        }
         using var response=await Get($"https://esi.evetech.net/markets/{region}/history/?type_id={type}");
         using var doc=await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(stop),cancellationToken:stop);
-        SaveHistory(Market,region,type,doc.RootElement,response.Content.Headers.Expires);
-        return CachedHistory(Market,region,type)!;
+        SaveHistory(file,region,type,doc.RootElement,response.Content.Headers.Expires);
+        return CachedHistory(file,region,type)??throw new InvalidDataException("历史成交已提交，但回读缓存失败；请检查行情缓存文件是否被其他程序改动。");
     }
 }
 

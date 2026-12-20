@@ -90,7 +90,16 @@ internal static class Data
         return items.ToArray();
     }
 
-    public static Snapshot Scan(string path, Item[] items, int a, int b, Limits limits, bool old, CancellationToken token,int strategy=0,ListingPlan? listing=null)
+    public static Snapshot Scan(string path, Item[] items, int a, int b, Limits limits, bool old, CancellationToken token, int strategy = 0, ListingPlan? listing = null)
+    {
+        try { return ScanCore(path, items, a, b, limits, old, token, strategy, listing); }
+        catch (SqliteException ex) when (MarketCache.IsMissingMarketTable(ex, "hub_sync", "hub_orders", "market_history"))
+        {
+            return new([], "所选行情库缺少公开行情表（hub_sync/hub_orders/market_history），没有可用快照；原库未修改，请先同步到工作台公开缓存或改用完整的旧库。");
+        }
+    }
+
+    static Snapshot ScanCore(string path, Item[] items, int a, int b, Limits limits, bool old, CancellationToken token,int strategy=0,ListingPlan? listing=null)
     {
         limits.Check();
         listing?.Check(limits);

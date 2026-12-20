@@ -6,7 +6,9 @@ using Microsoft.Data.Sqlite;
 
 namespace Dealer;
 
-internal sealed partial class Sync(Action<string> report, CancellationToken stop)
+internal sealed partial class Sync(Action<string> report, CancellationToken stop,
+    Func<int,CancellationToken,Task<(int count,JsonElement data)>>? pageSource = null,
+    Func<int,int,CancellationToken,Task<(JsonElement data,DateTimeOffset? expires)>>? historySource = null)
 {
     internal static readonly string Root = Path.Combine(AppContext.BaseDirectory,"data","csharp");
     internal static readonly string Market = Path.Combine(Root,"stations.db");
@@ -126,22 +128,14 @@ internal sealed partial class Sync(Action<string> report, CancellationToken stop
     }
 
     internal record Row(int Type,bool Buy,double Price,long Qty,long Min);
-    internal async Task Station(int region,string label,bool auto)
+    internal async Task Station(int region,string label,bool auto,string? cache=null,long? now=null)
     {
-        if(auto && File.Exists(Market))
-        {
-            using var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=Market,Mode=SqliteOpenMode.ReadOnly,Pooling=false}.ToString());
-            db.Open();
-            using var q=db.CreateCommand();
-            q.CommandText=$"""
-                SELECT stamp FROM hub_sync WHERE region={region}
-                AND orders=(SELECT count(*) FROM hub_orders WHERE region={region})
-                AND EXISTS(SELECT 1 FROM hub_orders WHERE region={region} AND buy=1 AND qty>0)
-                AND EXISTS(SELECT 1 FROM hub_orders WHERE region={region} AND buy=0 AND qty>0)
-                """;
-            if(q.ExecuteScalar() is long t && t>0 && DateTimeOffset.UtcNow.ToUnixTimeSeconds()-t is >=0 and <900) return;
-        }
-        long stamp=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        string file=cache??Market;
+        long current=now??DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var cached=MarketCache.Inspect(file,region,current);
+        if(auto && cached.Fresh) return;
+        if(cached.Kind!=MarketCacheKind.Missing) MarketCache.EnsureWritable(file);
+        long stamp=current;
         Dictionary<long,Row> rows=[];
         int pages=1,changes=0;
         HashSet<long> seen=[];
@@ -149,6 +143,7 @@ internal sealed partial class Sync(Action<string> report, CancellationToken stop
         {
             using var timeout=CancellationTokenSource.CreateLinkedTokenSource(stop);
             timeout.CancelAfter(TimeSpan.FromSeconds(90));
+            if(pageSource!=null) return await pageSource(page,timeout.Token);
             using var res=await Get($"https://esi.evetech.net/markets/{region}/orders/?order_type=all&page={page}");
             int count=int.Parse(res.Headers.GetValues("X-Pages").Single());
             var data=await JsonSerializer.DeserializeAsync<JsonElement>(await res.Content.ReadAsStreamAsync(timeout.Token),cancellationToken:timeout.Token);
@@ -185,48 +180,56 @@ internal sealed partial class Sync(Action<string> report, CancellationToken stop
                 page++;
             }
         }
-        Save(Market,region,stamp,pages,rows);
+        Save(file,region,stamp,pages,rows);
     }
 
     internal void Save(string file,int region,long stamp,int pages,Dictionary<long,Row> rows)
     {
-        using var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=file,Pooling=false}.ToString());
-        db.Open();
-        using var tx=db.BeginTransaction();
-        using var cmd=db.CreateCommand();
-        cmd.Transaction=tx;
-        cmd.CommandText=$"""
-            CREATE TABLE IF NOT EXISTS hub_orders(region INTEGER,type_id INTEGER,buy INTEGER,price REAL,qty INTEGER,minimum INTEGER,order_id INTEGER,PRIMARY KEY(region,order_id)) WITHOUT ROWID;
-            CREATE INDEX IF NOT EXISTS side ON hub_orders(region,buy,type_id,price);
-            CREATE TABLE IF NOT EXISTS hub_sync(region INTEGER PRIMARY KEY,stamp INTEGER,pages INTEGER,orders INTEGER);
-            CREATE TABLE IF NOT EXISTS market_history(region_id INTEGER,type_id INTEGER,date TEXT,volume INTEGER,average REAL);
-            SELECT stamp FROM hub_sync WHERE region={region};
-            """;
-        if(cmd.ExecuteScalar() is long prior && prior>stamp && prior<=DateTimeOffset.UtcNow.ToUnixTimeSeconds())
-            throw new InvalidDataException("已有更新的市场快照，已忽略较早启动的同步。");
-        if(Stations.ContainsKey(region) &&
-            (!rows.Values.Any(r=>r.Buy && r.Qty>0) || !rows.Values.Any(r=>!r.Buy && r.Qty>0)))
-            throw new InvalidDataException("贸易中心缺少有效买单或卖单，已停止写入。");
-        cmd.CommandText=$"DELETE FROM hub_orders WHERE region={region}";
-        cmd.ExecuteNonQuery();
-        cmd.CommandText=$"INSERT INTO hub_orders VALUES({region},$t,$b,$p,$q,$m,$id)";
-        foreach(var key in new[]{"$t","$b","$p","$q","$m","$id"}) cmd.Parameters.AddWithValue(key,0);
-        int total=0;
-        foreach(var (id,r) in rows)
-        {
-            stop.ThrowIfCancellationRequested();
-            if(r.Qty==0) continue;
-            var v=cmd.Parameters;
-            v[0].Value=r.Type; v[1].Value=r.Buy; v[2].Value=r.Price;
-            v[3].Value=r.Qty; v[4].Value=r.Min; v[5].Value=id;
-            cmd.ExecuteNonQuery();
-            total++;
-        }
-        if(total==0) throw new InvalidDataException("没有有效订单");
-        cmd.Parameters.Clear();
-        cmd.CommandText=$"INSERT OR REPLACE INTO hub_sync VALUES({region},{stamp},{pages},{total})";
-        cmd.ExecuteNonQuery();
         stop.ThrowIfCancellationRequested();
-        tx.Commit();
+        MarketCache.PrepareForWrite(file);
+        try
+        {
+            using var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=file,Mode=SqliteOpenMode.ReadWriteCreate,Pooling=false,DefaultTimeout=3}.ToString());
+            db.Open();
+            using var tx=db.BeginTransaction();
+            MarketCache.VerifyOpen(db,tx,file);
+            stop.ThrowIfCancellationRequested();
+            using var cmd=db.CreateCommand();
+            cmd.Transaction=tx;
+            cmd.CommandText=$"""
+                CREATE TABLE IF NOT EXISTS hub_orders(region INTEGER,type_id INTEGER,buy INTEGER,price REAL,qty INTEGER,minimum INTEGER,order_id INTEGER,PRIMARY KEY(region,order_id)) WITHOUT ROWID;
+                CREATE INDEX IF NOT EXISTS side ON hub_orders(region,buy,type_id,price);
+                CREATE TABLE IF NOT EXISTS hub_sync(region INTEGER PRIMARY KEY,stamp INTEGER,pages INTEGER,orders INTEGER);
+                CREATE TABLE IF NOT EXISTS market_history(region_id INTEGER,type_id INTEGER,date TEXT,volume INTEGER,average REAL);
+                SELECT stamp FROM hub_sync WHERE region={region};
+                """;
+            if(cmd.ExecuteScalar() is long prior && prior>stamp && prior<=DateTimeOffset.UtcNow.ToUnixTimeSeconds())
+                throw new InvalidDataException("已有更新的市场快照，已忽略较早启动的同步。");
+            if(Stations.ContainsKey(region) &&
+                (!rows.Values.Any(r=>r.Buy && r.Qty>0) || !rows.Values.Any(r=>!r.Buy && r.Qty>0)))
+                throw new InvalidDataException("贸易中心缺少有效买单或卖单，已停止写入。");
+            cmd.CommandText=$"DELETE FROM hub_orders WHERE region={region}";
+            cmd.ExecuteNonQuery();
+            cmd.CommandText=$"INSERT INTO hub_orders VALUES({region},$t,$b,$p,$q,$m,$id)";
+            foreach(var key in new[]{"$t","$b","$p","$q","$m","$id"}) cmd.Parameters.AddWithValue(key,0);
+            int total=0;
+            foreach(var (id,r) in rows)
+            {
+                stop.ThrowIfCancellationRequested();
+                if(r.Qty==0) continue;
+                var v=cmd.Parameters;
+                v[0].Value=r.Type; v[1].Value=r.Buy; v[2].Value=r.Price;
+                v[3].Value=r.Qty; v[4].Value=r.Min; v[5].Value=id;
+                cmd.ExecuteNonQuery();
+                total++;
+            }
+            if(total==0) throw new InvalidDataException("没有有效订单");
+            cmd.Parameters.Clear();
+            cmd.CommandText=$"INSERT OR REPLACE INTO hub_sync VALUES({region},{stamp},{pages},{total})";
+            cmd.ExecuteNonQuery();
+            stop.ThrowIfCancellationRequested();
+            tx.Commit();
+        }
+        catch(SqliteException ex) { throw MarketCache.Translate(file,ex,"写入"); }
     }
 }

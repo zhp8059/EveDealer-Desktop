@@ -1310,6 +1310,19 @@ internal static class Checks
                                 pilotChoices.Single().Slots==0,"ready job still occupies slot");
                         }
                         long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                        string legacyFixture=file;
+                        bool legacyProtected=false;
+                        string legacyReason="";
+                        try{svc.Save(legacyFixture,1,now,1,new(){[1]=new(34,false,1,5,1)});}
+                        catch(Exception ex){legacyProtected=ex is InvalidDataException && ex.Message.Contains("不是兼容的工作台公开行情缓存");legacyReason=$"{ex.GetType().Name}: {ex.Message}";}
+                        using(var legacyRead=Data.Open(legacyFixture))
+                        using(var legacySchema=legacyRead.CreateCommand())
+                        {
+                            legacySchema.CommandText="SELECT count(*) FROM sqlite_master WHERE name IN ('hub_sync','hub_orders','market_history','history_sync')";
+                            long added=(long)legacySchema.ExecuteScalar()!;
+                            Require(legacyProtected && added==0,$"legacy business database remains read-only; protected={legacyProtected}, addedTables={added}, reason={legacyReason}");
+                        }
+                        file=legacyFixture+".market";
                         svc.Save(file,1,now,1,new(){[1]=new(34,false,1,5,1)});
                         svc.Save(file,2,now,1,new(){[2]=new(34,true,5,5,1)});
                         try{new Sync(_=>{},new CancellationToken(true)).Save(file,2,now,1,new(){[2]=new(34,true,9,5,1)});}
@@ -1471,7 +1484,7 @@ internal static class Checks
                             Require(shipment.Deals.Single().Net==20 && shipment.Status.Contains("整单投入"),"fresh manifest");
                         }
                     }
-                    finally{System.IO.File.Delete(file);}
+                    finally{System.IO.File.Delete(file);if(file.EndsWith(".market",StringComparison.Ordinal))System.IO.File.Delete(file[..^".market".Length]);}
                 }
                 var skillPreview=w.SkillWindow(w,new(){["A · 1"]=new(){[3380]=5,[3387]=1},["B · 2"]=new(){[3380]=3}},"A · 1");
                 skillPreview.Opacity=0;
