@@ -90,6 +90,130 @@ public sealed class OverviewView : UserControl
 
     public sealed record TodoRow(string Owner, string Event, string Target, string TimeUtc);
 
+    private sealed record AssetDetail(string 物品, long 数量, string 估价状态, double? 单价, double? 估值, long 位置, string 分区, int 类型ID, long 物品ID);
+    private sealed record JobDetail(string 蓝图, string 活动, string 状态, int 流程, long 安装人, string 结束UTC, long 任务ID, int 蓝图类型ID);
+    private sealed record SkillDetail(string 技能, int 生效等级, int 训练等级, long 技能点, int 技能ID);
+
+    private sealed class DetailPanel : DockPanel
+    {
+        private readonly DataGrid _grid;
+        internal readonly TextBox Query = new() { MinWidth = 60 };
+        private readonly TextBlock _count = new() { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8,0,6,0) };
+
+        internal DetailPanel(DataGrid grid, string label)
+        {
+            _grid = grid;
+            var bar = new DockPanel { Margin = new Thickness(0,2,0,3) };
+            var clear = new Button { Content = "清空", Padding = new Thickness(7,1,7,1) };
+            clear.Click += (_, _) => { Query.Clear(); Query.Focus(); };
+            DockPanel.SetDock(clear, Dock.Right);
+            DockPanel.SetDock(_count, Dock.Right);
+            bar.Children.Add(clear);
+            bar.Children.Add(_count);
+            bar.Children.Add(new Label { Content = "筛选", Target = Query, VerticalAlignment = VerticalAlignment.Center });
+            Query.ToolTip = "按名称、ID 或状态查找，空格分隔多个条件。资产可输入「缺价」。Esc 清空";
+            System.Windows.Automation.AutomationProperties.SetName(Query, label + "筛选");
+            Query.KeyDown += (_, e) => { if (e.Key == System.Windows.Input.Key.Escape && Query.Text.Length > 0) { Query.Clear(); e.Handled = true; } };
+            Query.TextChanged += (_, _) => ApplyFilter();
+            bar.Children.Add(Query);
+            DockPanel.SetDock(bar, Dock.Top);
+            Children.Add(bar);
+            Children.Add(grid);
+            ApplyFilter();
+        }
+
+        private static string SearchText(object row) => row switch
+        {
+            AssetDetail a => $"{a.物品} {a.类型ID} {a.物品ID} {a.估价状态} {a.位置} {a.分区}",
+            JobDetail j => $"{j.蓝图} {j.蓝图类型ID} {j.任务ID} {j.活动} {j.状态} {j.安装人} {j.结束UTC}",
+            SkillDetail s => $"{s.技能} {s.技能ID} {s.生效等级} {s.训练等级} {s.技能点}",
+            TodoRow t => $"{t.Owner} {t.Event} {t.Target} {t.TimeUtc}",
+            _ => ""
+        };
+
+        private void ApplyFilter()
+        {
+            var terms = Query.Text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            _grid.Items.Filter = terms.Length == 0 ? null : row =>
+            {
+                var text = SearchText(row);
+                foreach (var term in terms)
+                    if (!text.Contains(term, StringComparison.OrdinalIgnoreCase)) return false;
+                return true;
+            };
+            var total = (_grid.ItemsSource as System.Collections.ICollection)?.Count ?? 0;
+            _count.Text = $"{_grid.Items.Count} / {total}";
+        }
+
+        private static object? Key(object? row) => row switch
+        {
+            AssetDetail a => a.物品ID, JobDetail j => j.任务ID, SkillDetail s => s.技能ID, _ => row
+        };
+
+        internal void Bind(System.Collections.IEnumerable? rows)
+        {
+            var selected = Key(_grid.SelectedItem);
+            BindSorted(_grid, rows);
+            ApplyFilter();
+            if (selected == null || rows == null) return;
+            _grid.SelectedItem = _grid.Items.Cast<object>().FirstOrDefault(x => Equals(Key(x), selected));
+            if (_grid.SelectedItem != null) _grid.ScrollIntoView(_grid.SelectedItem);
+        }
+    }
+
+    private readonly Dictionary<DataGrid, DetailPanel> _panels = new();
+
+    private static void BindSorted(DataGrid grid, System.Collections.IEnumerable? rows)
+    {
+        var sorts = grid.Items.SortDescriptions.ToArray();
+        grid.ItemsSource = rows;
+        if (rows == null || sorts.Length == 0) return;
+        using (grid.Items.DeferRefresh())
+        {
+            grid.Items.SortDescriptions.Clear();
+            foreach (var sort in sorts)
+            {
+                grid.Items.SortDescriptions.Add(sort);
+                var column = grid.Columns.FirstOrDefault(c => c.SortMemberPath == sort.PropertyName);
+                if (column != null) column.SortDirection = sort.Direction;
+            }
+        }
+    }
+
+    internal static void VerifyDetailFilters()
+    {
+        var grid = new DataGrid { IsReadOnly = true };
+        var panel = new DetailPanel(grid, "资产");
+        var a = new AssetDetail("Tritanium", 2, "缺价", null, null, 600, "Hangar", 34, 101);
+        var b = a with { 物品ID = 102, 数量 = 4 };
+        panel.Bind(new[] { a, b, a with { 物品ID = 103, 估价状态 = "有价" } });
+        panel.Query.Text = "TRIT  缺价 34";
+        grid.Items.SortDescriptions.Add(new(nameof(AssetDetail.数量), System.ComponentModel.ListSortDirection.Descending));
+        grid.SelectedItem = a;
+        if (grid.Items.Count != 2 || !Equals(grid.Items[0], b)) throw new System.IO.InvalidDataException("资产组合筛选失败");
+        panel.Bind(new[] { a with { 数量 = 7 }, b });
+        if (grid.SelectedItem is not AssetDetail { 数量: 7 } || grid.SelectedIndex != 0) throw new System.IO.InvalidDataException("明细排序或选中项丢失");
+        panel.Bind(null);
+        panel.Bind(new[] { a with { 估价状态 = "有价" } });
+        if (grid.Items.Count != 0 || grid.SelectedItem != null) throw new System.IO.InvalidDataException("换角筛选异常");
+        panel.Query.Clear();
+        if (grid.Items.Count != 1) throw new System.IO.InvalidDataException("清空筛选失败");
+
+        void Check(object row, string query)
+        {
+            var table = new DataGrid { IsReadOnly = true };
+            var tab = new DetailPanel(table, "测试");
+            tab.Bind(new[] { row });
+            tab.Query.Text = query;
+            if (table.Items.Count != 1) throw new System.IO.InvalidDataException("筛选未命中 " + query);
+            tab.Query.Text += " 不存在";
+            if (table.Items.Count != 0) throw new System.IO.InvalidDataException("筛选误命中 " + query);
+        }
+        Check(new JobDetail("蓝图", "制造", "active", 3, 101, "", 456, 789), "ACTIVE 制造 789");
+        Check(new SkillDetail("工业理论", 4, 5, 12000, 3380), "工业 3380");
+        Check(new TodoRow("A01", "待核对交付", "矿石", ""), "a01 矿石");
+    }
+
     public OverviewView(DesktopServices services, IHostNavigator host)
     {
         _services = services;
@@ -177,7 +301,11 @@ public sealed class OverviewView : UserControl
         _todoGrid.Columns.Add(new DataGridTextColumn { Header = "对象", Binding = new Binding(nameof(TodoRow.Target)), Width = 260 });
         _todoGrid.Columns.Add(new DataGridTextColumn { Header = "时间", Binding = new Binding(nameof(TodoRow.TimeUtc)), Width = 190 });
         foreach(var (label,grid) in new[]{("全部待办",_todoGrid),("资产",_assets),("工业任务",_jobs),("生效技能",_skills)})
-            _details.Items.Add(new TabItem{Header=label,Content=grid});
+        {
+            var panel = new DetailPanel(grid, label);
+            _panels.Add(grid, panel);
+            _details.Items.Add(new TabItem { Header = label, Content = panel });
+        }
         _details.SelectionChanged+=(_,e)=>{if(e.OriginalSource==_details)LoadDetails();};
         Grid.SetRow(_details,6);
         layout.Children.Add(_details);
@@ -192,12 +320,12 @@ public sealed class OverviewView : UserControl
         _statusLabel.SetBinding(ToolTipProperty, new Binding("Text") { Source = _statusLabel });
         layout.SizeChanged += (_, e) =>
         {
-            bool compact = e.NewSize.Height < 540;
+            bool compact = e.NewSize.Height < 620;
             chartBorder.Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
             hint.Visibility = todoTitle.Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
             _skillLabel.Visibility = e.NewSize.Height < 380 ? Visibility.Collapsed : Visibility.Visible;
             layout.RowDefinitions[2].MinHeight = compact ? 72 : 120;
-            layout.RowDefinitions[6].MinHeight = compact ? 94 : 100;
+            layout.RowDefinitions[6].MinHeight = compact ? 136 : 150;
             _statusLabel.Margin = compact ? new Thickness(0) : new Thickness(2, 6, 0, 0);
         };
         Content = layout;
@@ -239,8 +367,8 @@ public sealed class OverviewView : UserControl
         _bindingOwners = true;
         try
         {
-            _peopleGrid.ItemsSource = rows;
-            _todoGrid.ItemsSource = notes;
+            BindSorted(_peopleGrid, rows);
+            _panels[_todoGrid].Bind(notes);
             _peopleGrid.SelectedItem = rows.FirstOrDefault(r => r.Scope == prevScope)
                 ?? (_host.ActiveCharacterId == null ? rows.FirstOrDefault() : null);
         }
@@ -257,12 +385,12 @@ public sealed class OverviewView : UserControl
         var owner = _peopleGrid.SelectedItem as OverviewRow;
         if (_detailScope != owner?.Scope)
         {
-            _assets.ItemsSource = _jobs.ItemsSource = _skills.ItemsSource = null;
+            foreach (var detail in new[] { _assets, _jobs, _skills }) _panels[detail].Bind(null);
             _detailScope = owner?.Scope;
         }
         if (tab < 1 || owner == null)
         {
-            _statusLabel.Text = $"{_peopleGrid.Items.Count} 个对象 · {_todoGrid.Items.Count} 项待办";
+            _statusLabel.Text = $"{_peopleGrid.Items.Count} 个对象 · {(_todoGrid.ItemsSource as System.Collections.ICollection)?.Count ?? 0} 项待办";
             return;
         }
         var grid = tab == 1 ? _assets : tab == 2 ? _jobs : _skills;
@@ -303,16 +431,16 @@ public sealed class OverviewView : UserControl
                 string Name(int type)=>names.GetValueOrDefault(type) is {Length:>0} name?name:$"#{type}";
                 double? UnitPrice(int type) => prices.TryGetValue(type, out var price) ? price : null;
                 System.Collections.IList rows=tab switch{
-                    1=>assets.Select(x=>new{物品=Name(x.TypeId),数量=x.Quantity,估价状态=prices.ContainsKey(x.TypeId)?"有价":"缺价",单价=UnitPrice(x.TypeId),估值=UnitPrice(x.TypeId)*x.Quantity,位置=x.LocationId,分区=x.LocationFlag,类型ID=x.TypeId,物品ID=x.ItemId}).ToList(),
-                    2=>jobs.Select(x=>new{蓝图=Name(x.BlueprintTypeId),活动=GetActivityName(x.ActivityId),状态=x.Status,流程=x.Runs,安装人=x.InstallerId,结束UTC=x.EndDate,任务ID=x.JobId}).ToList(),
-                    _=>skills.Select(x=>new{技能=Name(x.SkillId),生效等级=x.ActiveLevel,训练等级=x.TrainedLevel,技能点=x.SkillPoints,技能ID=x.SkillId}).ToList()
+                    1=>assets.Select(x=>new AssetDetail(Name(x.TypeId),x.Quantity,prices.ContainsKey(x.TypeId)?"有价":"缺价",UnitPrice(x.TypeId),UnitPrice(x.TypeId)*x.Quantity,x.LocationId,x.LocationFlag,x.TypeId,x.ItemId)).ToList(),
+                    2=>jobs.Select(x=>new JobDetail(Name(x.BlueprintTypeId),GetActivityName(x.ActivityId),x.Status,x.Runs,x.InstallerId,x.EndDate,x.JobId,x.BlueprintTypeId)).ToList(),
+                    _=>skills.Select(x=>new SkillDetail(Name(x.SkillId),x.ActiveLevel,x.TrainedLevel,x.SkillPoints,x.SkillId)).ToList()
                 };
                 bool unchanged = previous != null && previous.Count == rows.Count &&
                     previous.Cast<object>().SequenceEqual(rows.Cast<object>());
                 return (rows,stamp,unchanged);
             });
             if(version!=_detailVersion)return;
-            if (!result.unchanged) grid.ItemsSource = result.rows;
+            if (!result.unchanged) _panels[grid].Bind(result.rows);
             var time=result.stamp>0?DateTimeOffset.FromUnixTimeSeconds(result.stamp).LocalDateTime.ToString("g"):
                 result.rows.Count==0?"未同步":"时间未知";
             _statusLabel.Text=$"{owner.ScopeLabel} · {owner.Name}  #{id}   |   {result.rows.Count} 条   |   {time}";

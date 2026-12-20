@@ -95,6 +95,8 @@ public partial class App : Application
                 main.NavigateToImmediate("home");
             }
             Step("inventory and partial snapshots");
+            OverviewView.VerifyDetailFilters();
+            lines.Add("PASS overview filter / sort / selection");
             PlannerView.VerifyShopping(main);
             lines.Add("PASS known zero / unknown / missing price");
             lines.Add("PASS inventory scope / location / depth / shortfall");
