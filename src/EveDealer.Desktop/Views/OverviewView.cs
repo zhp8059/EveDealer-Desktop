@@ -1,0 +1,675 @@
+using System.Globalization;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Data;
+using System.Windows.Media;
+using System.Windows.Shapes;
+using EveDealer.Core.Models;
+using EveDealer.Desktop.Services;
+using Microsoft.Data.Sqlite;
+
+namespace EveDealer.Desktop.Views;
+
+/// <summary>
+/// 1:1 复刻原版 desktop/dealer_ui/overview.py（角色与军团总览）与 app/dealer/overview.py：
+/// 顶部 4 按钮、说明文字、10 列角色与军团总览表（同一军团按军团 ID 去重仅汇总一次）、
+/// 90 天净值趋势折线图、所选对象技能摘要、4 列待办与 72 小时燃料预警表及底部状态提示。
+/// </summary>
+public sealed class OverviewView : UserControl
+{
+    private const int SkillIndustry = 3380;
+    private const int SkillMassProduction = 3387;
+    private const int SkillAdvancedMassProduction = 24625;
+
+    private readonly DesktopServices _services;
+    private readonly IHostNavigator _host;
+
+    private readonly DataGrid _peopleGrid = new();
+    private readonly Canvas _chartCanvas = new() { Height = 124, ClipToBounds = true };
+    private readonly TextBlock _skillLabel = new() { Margin = new Thickness(2, 2, 0, 2) };
+    private readonly DataGrid _todoGrid = new();
+    private readonly TextBlock _statusLabel = new() { Margin = new Thickness(2, 6, 0, 0) };
+
+    private IReadOnlyList<(string Date, double Value)> _chartPoints = [];
+    private int _loadVersion;
+
+    public sealed record OverviewRow(
+        string Scope,
+        long OwnerId,
+        bool IsCorporation,
+        string Name,
+        string ScopeLabel,
+        double TotalValue,
+        double Cash,
+        bool KnownCash,
+        double AssetsValue,
+        double OrdersEscrow,
+        double OrdersValue,
+        int RunningJobs,
+        int FreeBlueprints,
+        IReadOnlyDictionary<int, int> Skills)
+    {
+        public string TotalValueText => TotalValue.ToString("N0", CultureInfo.InvariantCulture);
+        public string CashText => KnownCash ? Cash.ToString("N0", CultureInfo.InvariantCulture) : "—";
+        public string OrdersValueText => OrdersValue.ToString("N0", CultureInfo.InvariantCulture);
+        public string RunningText => RunningJobs.ToString(CultureInfo.InvariantCulture);
+        public string FreeText => FreeBlueprints.ToString(CultureInfo.InvariantCulture);
+        public string IndustrySkillText => FormatSkill(SkillIndustry);
+        public string MassProductionSkillText => FormatSkill(SkillMassProduction);
+        public string AdvMassProductionSkillText => FormatSkill(SkillAdvancedMassProduction);
+
+        private string FormatSkill(int skillId) =>
+            Skills.TryGetValue(skillId, out var lv) ? lv.ToString(CultureInfo.InvariantCulture) : "—";
+    }
+
+    public sealed record TodoRow(string Owner, string Event, string Target, string TimeUtc);
+
+    public OverviewView(DesktopServices services, IHostNavigator host)
+    {
+        _services = services;
+        _host = host;
+
+        var layout = new Grid { Margin = new Thickness(4) };
+        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 顶部按钮栏
+        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 说明文字
+        layout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1.2, GridUnitType.Star), MinHeight = 120 }); // 角色与军团总览表
+        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 90 天趋势折线图
+        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 技能摘要
+        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 待办标题
+        layout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1.0, GridUnitType.Star), MinHeight = 100 }); // 待办表
+        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 页内状态提示
+
+        // Row 0: 顶部 4 按钮（顺序与文案 1:1 对齐 overview.py）
+        var bar = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
+        bar.Children.Add(MakeButton("重读缓存", () => RefreshData(), primary: true));
+        bar.Children.Add(MakeButton("记录所选对象今日快照", () => _ = SaveSelectedSnapshotAsync()));
+        bar.Children.Add(MakeButton("资产定位", () => _host.NavigateTo("locations")));
+        bar.Children.Add(MakeButton("军团明细", () => _host.NavigateTo("corp-director")));
+        Grid.SetRow(bar, 0);
+        layout.Children.Add(bar);
+
+        // Row 1: 说明文字
+        var hint = new TextBlock
+        {
+            Text = "按角色与军团分开估值 · 缺失钱包显示 — · 资产采用缓存均价及基础价，拷贝估值可能偏高",
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(2, 0, 0, 6)
+        };
+        hint.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+        Grid.SetRow(hint, 1);
+        layout.Children.Add(hint);
+
+        // Row 2: 角色与军团总览表（10 列，与 overview.py 严格一致）
+        ConfigureGrid(_peopleGrid);
+        var rightAlign = CreateRightAlignStyle();
+        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "对象", Binding = new Binding(nameof(OverviewRow.Name)), Width = 140 });
+        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "范围", Binding = new Binding(nameof(OverviewRow.ScopeLabel)), Width = 70 });
+        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "总估值", Binding = new Binding(nameof(OverviewRow.TotalValueText)), Width = 125, ElementStyle = rightAlign });
+        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "钱包", Binding = new Binding(nameof(OverviewRow.CashText)), Width = 115, ElementStyle = rightAlign });
+        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "卖单", Binding = new Binding(nameof(OverviewRow.OrdersValueText)), Width = 110, ElementStyle = rightAlign });
+        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "生产中", Binding = new Binding(nameof(OverviewRow.RunningText)), Width = 68, ElementStyle = rightAlign });
+        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "未见占用蓝图", Binding = new Binding(nameof(OverviewRow.FreeText)), Width = 106, ElementStyle = rightAlign });
+        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "工业理论", Binding = new Binding(nameof(OverviewRow.IndustrySkillText)), Width = 76, ElementStyle = rightAlign });
+        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "批量生产学", Binding = new Binding(nameof(OverviewRow.MassProductionSkillText)), Width = 85, ElementStyle = rightAlign });
+        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "高级量产", Binding = new Binding(nameof(OverviewRow.AdvMassProductionSkillText)), Width = 76, ElementStyle = rightAlign });
+        _peopleGrid.SelectionChanged += (_, _) => UpdateSelectionDetail();
+        Grid.SetRow(_peopleGrid, 2);
+        layout.Children.Add(_peopleGrid);
+
+        // Row 3: 90 天净值趋势折线图
+        var chartBorder = new Border
+        {
+            Margin = new Thickness(0, 6, 0, 4),
+            BorderThickness = new Thickness(1),
+            Child = _chartCanvas
+        };
+        chartBorder.SetResourceReference(Border.BackgroundProperty, "AppBgBrush");
+        chartBorder.SetResourceReference(Border.BorderBrushProperty, "BorderBrushMain");
+        _chartCanvas.SizeChanged += (_, _) => RedrawChart();
+        Grid.SetRow(chartBorder, 3);
+        layout.Children.Add(chartBorder);
+
+        // Row 4: 所选对象技能摘要
+        Grid.SetRow(_skillLabel, 4);
+        layout.Children.Add(_skillLabel);
+
+        // Row 5: 待办标题
+        var todoTitle = new TextBlock
+        {
+            Text = "待办 · 工业交付与 72 小时内燃料预警（缓存时间为 UTC）",
+            Margin = new Thickness(2, 6, 0, 4)
+        };
+        Grid.SetRow(todoTitle, 5);
+        layout.Children.Add(todoTitle);
+
+        // Row 6: 待办表格（4 列，与 overview.py 严格一致）
+        ConfigureGrid(_todoGrid);
+        _todoGrid.Columns.Add(new DataGridTextColumn { Header = "所属", Binding = new Binding(nameof(TodoRow.Owner)), Width = 148 });
+        _todoGrid.Columns.Add(new DataGridTextColumn { Header = "事项", Binding = new Binding(nameof(TodoRow.Event)), Width = 160 });
+        _todoGrid.Columns.Add(new DataGridTextColumn { Header = "对象", Binding = new Binding(nameof(TodoRow.Target)), Width = 260 });
+        _todoGrid.Columns.Add(new DataGridTextColumn { Header = "时间", Binding = new Binding(nameof(TodoRow.TimeUtc)), Width = 190 });
+        Grid.SetRow(_todoGrid, 6);
+        layout.Children.Add(_todoGrid);
+
+        // Row 7: 页内状态栏
+        _statusLabel.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+        Grid.SetRow(_statusLabel, 7);
+        layout.Children.Add(_statusLabel);
+
+        Content = layout;
+        RefreshData();
+    }
+
+    public void RefreshData()
+    {
+        var version = Interlocked.Increment(ref _loadVersion);
+        _statusLabel.Text = "正在汇总角色和军团...";
+
+        _ = Task.Run(BuildOverviewSnapshot).ContinueWith(t =>
+        {
+            Dispatcher.Invoke(() =>
+            {
+                if (version != _loadVersion) return;
+                if (t.IsFaulted)
+                {
+                    var msg = t.Exception?.GetBaseException().Message ?? "汇总失败";
+                    _statusLabel.Text = $"汇总失败：{msg}";
+                    return;
+                }
+
+                var (rows, notes) = t.Result;
+                Render(rows, notes);
+            });
+        });
+    }
+
+    private void Render(IReadOnlyList<OverviewRow> rows, IReadOnlyList<TodoRow> notes)
+    {
+        var prevScope = (_peopleGrid.SelectedItem as OverviewRow)?.Scope;
+
+        _peopleGrid.ItemsSource = rows;
+        _todoGrid.ItemsSource = notes;
+        _chartPoints = [];
+        RedrawChart();
+        _skillLabel.Text = "";
+
+        if (rows.Count > 0)
+        {
+            var match = prevScope is not null
+                ? rows.FirstOrDefault(r => r.Scope == prevScope)
+                : null;
+            _peopleGrid.SelectedItem = match ?? rows[0];
+            UpdateSelectionDetail();
+            _statusLabel.Text = $"{rows.Count} 个对象 · {notes.Count} 项待办";
+        }
+        else
+        {
+            _statusLabel.Text = "暂无账户数据，请登录并刷新角色数据";
+        }
+    }
+
+    private void UpdateSelectionDetail()
+    {
+        if (_peopleGrid.SelectedItem is not OverviewRow row)
+        {
+            _chartPoints = [];
+            RedrawChart();
+            _skillLabel.Text = "";
+            return;
+        }
+
+        var snapshotKey = GetSnapshotOwnerId(row);
+        var snaps = _services.Characters.GetWealthSnapshots(snapshotKey, days: 90);
+        _chartPoints = snaps
+            .Select(s => (s.DateUtc, s.TotalWealth))
+            .TakeLast(90)
+            .ToList();
+        RedrawChart();
+
+        if (!row.IsCorporation)
+        {
+            var parts = new[]
+            {
+                (SkillIndustry, "工业理论"),
+                (SkillMassProduction, "批量生产学"),
+                (SkillAdvancedMassProduction, "高级量产技术")
+            }.Select(item =>
+            {
+                var lv = row.Skills.TryGetValue(item.Item1, out var v)
+                    ? v.ToString(CultureInfo.InvariantCulture)
+                    : "—";
+                return $"{item.Item2} {lv}";
+            });
+            _skillLabel.Text = "个人档案与技能缓存    " + string.Join("    ", parts);
+        }
+        else
+        {
+            _skillLabel.Text = "军团 · 同一军团仅汇总一次";
+        }
+    }
+
+    private async Task SaveSelectedSnapshotAsync()
+    {
+        if (_peopleGrid.SelectedItem is not OverviewRow row)
+            return;
+
+        await _host.RunTaskAsync("记录快照", async (progress, ct) =>
+        {
+            progress.Report(($"正在记录 {row.Name} 今日净值快照...", 35));
+            await Task.Run(() =>
+            {
+                ct.ThrowIfCancellationRequested();
+                var snap = new WealthSnapshotRow(
+                    GetSnapshotOwnerId(row),
+                    DateTime.UtcNow.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                    row.KnownCash ? row.Cash : 0.0,
+                    row.AssetsValue,
+                    row.OrdersEscrow,
+                    row.OrdersValue,
+                    row.TotalValue);
+                _services.Characters.UpsertWealthSnapshot(snap);
+            }, ct);
+            progress.Report(($"已记录 {row.Name} 今日快照", 100));
+        });
+
+        UpdateSelectionDetail();
+    }
+
+    private (List<OverviewRow> Rows, List<TodoRow> Notes) BuildOverviewSnapshot()
+    {
+        var nowUtc = DateTimeOffset.UtcNow;
+
+        // 1. 收集所有角色与军团（同一军团按 corp:{id} 去重）
+        var owners = new Dictionary<string, (long OwnerId, bool IsCorp, string Name)>(StringComparer.Ordinal);
+        var charProfiles = new Dictionary<long, CharacterProfileRecord>();
+        var skillsByScope = new Dictionary<string, IReadOnlyDictionary<int, int>>(StringComparer.Ordinal);
+        var walletScopeByChar = new Dictionary<long, bool>();
+
+        foreach (var tok in _services.Db.GetStats().Tokens)
+        {
+            walletScopeByChar[tok.CharacterId] =
+                tok.Scopes.Contains("esi-wallet.read_character_wallet", StringComparison.OrdinalIgnoreCase);
+        }
+
+        foreach (var ch in _services.Characters.ListCharacters())
+        {
+            charProfiles[ch.CharacterId] = ch;
+            var charKey = $"char:{ch.CharacterId}";
+            owners[charKey] = (ch.CharacterId, false, string.IsNullOrWhiteSpace(ch.Name) ? charKey : ch.Name);
+
+            if (ch.CorporationId > 0)
+            {
+                var corpKey = $"corp:{ch.CorporationId}";
+                var corpName = string.IsNullOrWhiteSpace(ch.CorporationName) ? corpKey : ch.CorporationName;
+                if (!owners.TryGetValue(corpKey, out var existing) || existing.Name == corpKey)
+                    owners[corpKey] = (ch.CorporationId, true, corpName);
+            }
+
+            var skRows = _services.Characters.GetSkills(ch.CharacterId);
+            if (skRows.Count > 0)
+            {
+                var map = new Dictionary<int, int>(skRows.Count);
+                foreach (var s in skRows)
+                    map[s.SkillId] = s.ActiveLevel > 0 ? s.ActiveLevel : s.TrainedLevel;
+                skillsByScope[charKey] = map;
+            }
+        }
+
+        // 2. 读取资产、蓝图、工业任务、活跃订单与全服缓存价格
+        var allAssets = _services.Characters.GetAssets();
+        var allBlueprints = _services.Characters.GetBlueprints();
+        var allJobs = _services.Characters.GetIndustryJobs();
+        var activeOrders = _services.Characters.GetCharacterOrders(activeOnly: true);
+        var priceMap = LoadMarketPriceMap();
+
+        foreach (var a in allAssets)
+            EnsureOwner(owners, a.OwnerType, a.OwnerId);
+        foreach (var b in allBlueprints)
+            EnsureOwner(owners, b.OwnerType, b.OwnerId);
+        foreach (var j in allJobs)
+            EnsureOwner(owners, j.OwnerType, j.OwnerId);
+
+        // 3. 统计工业任务：待核对交付提醒、进行中数量、被占用蓝图 ID
+        var notices = new List<TodoRow>();
+        var runningCount = new Dictionary<string, int>(StringComparer.Ordinal);
+        var busyBlueprints = new Dictionary<string, HashSet<long>>(StringComparer.Ordinal);
+
+        foreach (var j in allJobs)
+        {
+            var status = (j.Status ?? "").Trim().ToLowerInvariant();
+            if (status is not ("active" or "ready" or "paused"))
+                continue;
+
+            var scope = NormalizeScope(j.OwnerType, j.OwnerId);
+            if (scope is null) continue;
+
+            if (!busyBlueprints.TryGetValue(scope, out var busySet))
+            {
+                busySet = [];
+                busyBlueprints[scope] = busySet;
+            }
+            busySet.Add(j.BlueprintId);
+
+            var hrs = HoursUntil(j.EndDate, nowUtc);
+            if (status == "ready" || (status == "active" && hrs.HasValue && hrs.Value <= 0))
+            {
+                var ownerName = owners.TryGetValue(scope, out var o) ? o.Name : scope;
+                var target = $"{GetActivityName(j.ActivityId)} #{j.JobId}";
+                var timeText = string.IsNullOrWhiteSpace(j.EndDate) ? "—" : j.EndDate;
+                notices.Add(new TodoRow(ownerName, "待核对交付", target, timeText));
+            }
+            else if (status == "active")
+            {
+                runningCount[scope] = runningCount.GetValueOrDefault(scope) + 1;
+            }
+        }
+
+        // 4. 军团建筑 72 小时内燃料预警（若数据库存在 corp_structures 表）
+        AppendCorpStructureFuelNotices(owners, notices, nowUtc);
+
+        // 5. 未见占用蓝图计数
+        var freeBlueprintCount = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var b in allBlueprints)
+        {
+            var scope = NormalizeScope(b.OwnerType, b.OwnerId);
+            if (scope is null) continue;
+
+            if (busyBlueprints.TryGetValue(scope, out var busySet) && busySet.Contains(b.ItemId))
+                continue;
+            freeBlueprintCount[scope] = freeBlueprintCount.GetValueOrDefault(scope) + 1;
+        }
+
+        // 6. 按 scope 汇总资产估值
+        var assetsValueByScope = new Dictionary<string, double>(StringComparer.Ordinal);
+        foreach (var a in allAssets)
+        {
+            if (a.Quantity <= 0) continue;
+            var scope = NormalizeScope(a.OwnerType, a.OwnerId);
+            if (scope is null) continue;
+
+            if (priceMap.TryGetValue(a.TypeId, out var unitPrice) && unitPrice > 0)
+                assetsValueByScope[scope] = assetsValueByScope.GetValueOrDefault(scope) + unitPrice * a.Quantity;
+        }
+
+        // 7. 按角色汇总卖单与买单托管估值
+        var sellOrdersByChar = new Dictionary<long, double>();
+        var buyEscrowByChar = new Dictionary<long, double>();
+        foreach (var o in activeOrders)
+        {
+            var val = o.Price * o.VolumeRemain;
+            if (o.IsBuyOrder)
+                buyEscrowByChar[o.CharacterId] = buyEscrowByChar.GetValueOrDefault(o.CharacterId) + val;
+            else
+                sellOrdersByChar[o.CharacterId] = sellOrdersByChar.GetValueOrDefault(o.CharacterId) + val;
+        }
+
+        // 8. 组装总览行（角色与军团分开估值，同一军团仅一行）
+        var rows = new List<OverviewRow>(owners.Count);
+        foreach (var (scope, meta) in owners)
+        {
+            var assetsVal = assetsValueByScope.GetValueOrDefault(scope);
+            double cash = 0;
+            bool knownCash = false;
+            double sellVal = 0;
+            double escrowVal = 0;
+
+            if (!meta.IsCorp)
+            {
+                if (charProfiles.TryGetValue(meta.OwnerId, out var prof))
+                {
+                    cash = prof.WalletBalance;
+                    var hasWalletScope = walletScopeByChar.GetValueOrDefault(meta.OwnerId);
+                    knownCash = cash > 0 || (hasWalletScope && prof.UpdatedAtUnix > 0);
+                }
+                sellVal = sellOrdersByChar.GetValueOrDefault(meta.OwnerId);
+                escrowVal = buyEscrowByChar.GetValueOrDefault(meta.OwnerId);
+            }
+
+            var totalVal = assetsVal + sellVal + (knownCash ? cash : 0.0);
+            var skills = skillsByScope.TryGetValue(scope, out var sk)
+                ? sk
+                : (IReadOnlyDictionary<int, int>)new Dictionary<int, int>();
+
+            rows.Add(new OverviewRow(
+                Scope: scope,
+                OwnerId: meta.OwnerId,
+                IsCorporation: meta.IsCorp,
+                Name: meta.Name,
+                ScopeLabel: meta.IsCorp ? "军团" : "角色",
+                TotalValue: totalVal,
+                Cash: cash,
+                KnownCash: knownCash,
+                AssetsValue: assetsVal,
+                OrdersEscrow: escrowVal,
+                OrdersValue: sellVal,
+                RunningJobs: runningCount.GetValueOrDefault(scope),
+                FreeBlueprints: freeBlueprintCount.GetValueOrDefault(scope),
+                Skills: skills));
+        }
+
+        return (rows, notices);
+    }
+
+    private Dictionary<int, double> LoadMarketPriceMap()
+    {
+        var map = new Dictionary<int, double>();
+        try
+        {
+            var cs = new SqliteConnectionStringBuilder
+            {
+                DataSource = _services.Db.DbPath,
+                Mode = SqliteOpenMode.ReadOnly
+            }.ToString();
+            using var conn = new SqliteConnection(cs);
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT type_id, COALESCE(average_price, adjusted_price, 0) FROM market_prices;";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+                map[r.GetInt32(0)] = r.GetDouble(1);
+        }
+        catch
+        {
+            // 价格表尚未初始化时按 0 估值
+        }
+        return map;
+    }
+
+    private void AppendCorpStructureFuelNotices(
+        Dictionary<string, (long OwnerId, bool IsCorp, string Name)> owners,
+        List<TodoRow> notices,
+        DateTimeOffset nowUtc)
+    {
+        try
+        {
+            var cs = new SqliteConnectionStringBuilder
+            {
+                DataSource = _services.Db.DbPath,
+                Mode = SqliteOpenMode.ReadOnly
+            }.ToString();
+            using var conn = new SqliteConnection(cs);
+            conn.Open();
+
+            using (var chk = conn.CreateCommand())
+            {
+                chk.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='corp_structures' LIMIT 1;";
+                if (chk.ExecuteScalar() is null) return;
+            }
+
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT corporation_id, name, structure_id, fuel_expires FROM corp_structures;";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                if (r.IsDBNull(0)) continue;
+                var corpId = r.GetInt64(0);
+                var name = r.IsDBNull(1) ? "" : r.GetString(1);
+                var structureId = r.IsDBNull(2) ? 0L : r.GetInt64(2);
+                var fuelExpires = r.IsDBNull(3) ? "" : r.GetString(3);
+
+                var corpKey = $"corp:{corpId}";
+                if (!owners.ContainsKey(corpKey))
+                    owners[corpKey] = (corpId, true, corpKey);
+
+                var h = HoursUntil(fuelExpires, nowUtc);
+                if (h.HasValue && h.Value <= 72.0)
+                {
+                    var label = h.Value <= 0 ? "燃料到期" : $"燃料剩余 {h.Value:F1} 小时";
+                    var target = string.IsNullOrWhiteSpace(name) ? structureId.ToString(CultureInfo.InvariantCulture) : name;
+                    notices.Add(new TodoRow(owners[corpKey].Name, label, target, fuelExpires));
+                }
+            }
+        }
+        catch
+        {
+            // 尚未建表或字段不匹配时静默跳过
+        }
+    }
+
+    private void RedrawChart()
+    {
+        _chartCanvas.Children.Clear();
+
+        var w = Math.Max(300.0, _chartCanvas.ActualWidth);
+        var h = Math.Max(90.0, _chartCanvas.ActualHeight > 0 ? _chartCanvas.ActualHeight : _chartCanvas.Height);
+
+        if (_chartPoints.Count == 0)
+        {
+            var empty = new TextBlock { Text = "当前周期暂无数据", FontSize = 12 };
+            empty.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+            Canvas.SetLeft(empty, 18);
+            Canvas.SetTop(empty, 30);
+            _chartCanvas.Children.Add(empty);
+            return;
+        }
+
+        var hi = _chartPoints.Max(p => p.Value);
+        var lo = _chartPoints.Min(p => p.Value);
+        var span = hi > lo ? hi - lo : 1.0;
+
+        var pts = new PointCollection(_chartPoints.Count);
+        for (var i = 0; i < _chartPoints.Count; i++)
+        {
+            var x = 18.0 + (w - 36.0) * i / Math.Max(1, _chartPoints.Count - 1);
+            var y = h - 28.0 - (h - 60.0) * (_chartPoints[i].Value - lo) / span;
+            pts.Add(new Point(x, y));
+        }
+
+        if (pts.Count > 1)
+        {
+            var line = new Polyline
+            {
+                Points = pts,
+                StrokeThickness = 2
+            };
+            line.SetResourceReference(Shape.StrokeProperty, "ProgressBrush");
+            _chartCanvas.Children.Add(line);
+        }
+
+        var lastPt = pts[^1];
+        var dot = new Ellipse { Width = 6, Height = 6 };
+        dot.SetResourceReference(Shape.FillProperty, "ProgressBrush");
+        Canvas.SetLeft(dot, lastPt.X - 3);
+        Canvas.SetTop(dot, lastPt.Y - 3);
+        _chartCanvas.Children.Add(dot);
+
+        var lastVal = _chartPoints[^1].Value;
+        var header = new TextBlock
+        {
+            Text = $"ISK    最新 {lastVal:N2}     最低 {lo:N2}     最高 {hi:N2}     {_chartPoints.Count} 个记录日",
+            FontSize = 12
+        };
+        header.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
+        Canvas.SetLeft(header, 18);
+        Canvas.SetTop(header, 6);
+        _chartCanvas.Children.Add(header);
+
+        var leftDate = new TextBlock { Text = _chartPoints[0].Date, FontSize = 11 };
+        leftDate.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+        Canvas.SetLeft(leftDate, 18);
+        Canvas.SetTop(leftDate, h - 20);
+        _chartCanvas.Children.Add(leftDate);
+
+        var rightDate = new TextBlock { Text = _chartPoints[^1].Date, FontSize = 11 };
+        rightDate.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+        rightDate.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        Canvas.SetLeft(rightDate, Math.Max(18, w - 18 - rightDate.DesiredSize.Width));
+        Canvas.SetTop(rightDate, h - 20);
+        _chartCanvas.Children.Add(rightDate);
+    }
+
+    private static long GetSnapshotOwnerId(OverviewRow row) =>
+        row.IsCorporation ? -Math.Abs(row.OwnerId) : row.OwnerId;
+
+    private static void EnsureOwner(
+        Dictionary<string, (long OwnerId, bool IsCorp, string Name)> owners,
+        string? ownerType,
+        long ownerId)
+    {
+        var scope = NormalizeScope(ownerType, ownerId);
+        if (scope is null || owners.ContainsKey(scope)) return;
+        var isCorp = scope.StartsWith("corp:", StringComparison.Ordinal);
+        owners[scope] = (ownerId, isCorp, scope);
+    }
+
+    private static string? NormalizeScope(string? ownerType, long ownerId)
+    {
+        if (ownerId <= 0) return null;
+        var t = (ownerType ?? "").Trim().ToLowerInvariant();
+        if (t is "character" or "char") return $"char:{ownerId}";
+        if (t is "corporation" or "corp") return $"corp:{ownerId}";
+        return null;
+    }
+
+    private static double? HoursUntil(string? isoUtc, DateTimeOffset nowUtc)
+    {
+        if (string.IsNullOrWhiteSpace(isoUtc)) return null;
+        if (DateTimeOffset.TryParse(
+                isoUtc,
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+                out var dt))
+        {
+            return (dt - nowUtc).TotalHours;
+        }
+        return null;
+    }
+
+    private static string GetActivityName(int activityId) => activityId switch
+    {
+        1 => "制造",
+        3 => "时间效率研究",
+        4 => "材料效率研究",
+        5 => "拷贝",
+        7 => "逆向工程",
+        8 => "发明",
+        9 or 11 => "反应",
+        _ => "工业"
+    };
+
+    private static void ConfigureGrid(DataGrid grid)
+    {
+        grid.IsReadOnly = true;
+        grid.AutoGenerateColumns = false;
+        grid.CanUserAddRows = false;
+        grid.CanUserDeleteRows = false;
+        grid.SelectionMode = DataGridSelectionMode.Single;
+        grid.SelectionUnit = DataGridSelectionUnit.FullRow;
+    }
+
+    private static Style CreateRightAlignStyle()
+    {
+        var style = new Style(typeof(TextBlock));
+        style.Setters.Add(new Setter(TextBlock.TextAlignmentProperty, TextAlignment.Right));
+        style.Setters.Add(new Setter(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Right));
+        return style;
+    }
+
+    private static Button MakeButton(string text, Action onClick, bool primary = false)
+    {
+        var b = new Button { Content = text, Margin = new Thickness(0, 0, 6, 4) };
+        if (primary) b.SetResourceReference(FrameworkElement.StyleProperty, "PrimaryButtonStyle");
+        b.Click += (_, _) => onClick();
+        return b;
+    }
+}

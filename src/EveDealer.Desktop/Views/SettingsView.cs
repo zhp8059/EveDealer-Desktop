@@ -1,0 +1,1108 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using System.Text.Json;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Data;
+using EveDealer.Core.Configuration;
+using EveDealer.Desktop.Services;
+using Microsoft.Win32;
+
+namespace EveDealer.Desktop.Views;
+
+/// <summary>
+/// 1:1 复刻原版 desktop/main.py 的「设置」页（L769–L1005）：
+/// 五大分页签：「数据与缓存」「市场」「工业与发明」「角色授权」「日志与关于」。
+/// </summary>
+public sealed class SettingsView : UserControl
+{
+    private const string AboutText =
+        "EVE工具集 · 欧服本地版\n\n" +
+        "本地桌面程序（.NET 9 + WPF），不再需要常驻的本地网页服务：\n" +
+        "计算、研究模拟、市场浏览全部在本进程内完成；首次登录仍需浏览器完成 EVE SSO。\n\n" +
+        "数据来源\n" +
+        "  · 静态数据（SDE）：CCP 官方 JSONL 导出，下载后单事务导入本地 SQLite\n" +
+        "  · 市场价格：EVE ESI（Tranquility / 欧服）\n" +
+        "  · 物品图标：images.evetech.net，离线图标包 icons.pack 与本地缓存（data/icons）\n\n" +
+        "声明\n" +
+        "  本项目是非官方第三方工具，与 CCP hf 无隶属关系。\n" +
+        "  EVE Online 是 CCP hf 的注册商标。计算过程与公式说明见项目 docs/ 目录。\n" +
+        "  本版本基于 MIT 许可的 eve-industry-calculator 内核重构，许可证见 LICENSE / NOTICE.md。\n\n" +
+        "隐私\n" +
+        "  登录使用 EVE 官方 SSO（PKCE，公开客户端）；令牌经 Windows DPAPI 加密保存在本机 data/ 目录，\n" +
+        "不上传到任何第三方服务器。除访问 CCP 官方接口外不发任何网络请求。";
+
+    private static readonly string[] ExtendedCorpScopes =
+    [
+        "esi-industry.read_corporation_mining.v1",
+        "esi-wallet.read_corporation_wallets.v1"
+    ];
+
+    private sealed record ChoiceItem(string Code, string Label)
+    {
+        public override string ToString() => Label;
+    }
+
+    private sealed record RegionItem(string Key, int RegionId, string Name)
+    {
+        public override string ToString() => Name;
+    }
+
+    private sealed record DecryptorItem(int TypeId, string Name)
+    {
+        public override string ToString() => Name;
+    }
+
+    private sealed class ExtendedSettings
+    {
+        public string RegionKey { get; set; } = "the_forge";
+        public int RegionId { get; set; } = 10000002;
+        public string PriceSource { get; set; } = "jita_sell";
+        public string MaterialPriceSource { get; set; } = "";
+        public string ProductPriceSource { get; set; } = "";
+        public string MarketScope { get; set; } = "products";
+        public double SalesTaxPercent { get; set; } = 1.5;
+        public double BrokerFeePercent { get; set; } = 1.0;
+        public bool AutoSyncOnStartup { get; set; }
+
+        public string SccSurcharge { get; set; } = "0.04";
+        public string JobTaxRate { get; set; } = "0.0025";
+        public string AlphaCloneTax { get; set; } = "0";
+        public string Rounding { get; set; } = "ceil";
+        public bool IncludeJobCost { get; set; } = true;
+        public bool IncludeJobTax { get; set; } = true;
+        public int InventionDecryptorTypeId { get; set; }
+
+        public string ScopeTier { get; set; } = "corporation";
+    }
+
+    public sealed record CharRow(
+        long CharacterId,
+        string CharacterName,
+        string Corp,
+        string LinkState,
+        string ScopeSummary,
+        string Encryption,
+        string MissingScopes,
+        string LastUsed);
+
+    private static readonly RegionItem[] RegionChoices =
+    [
+        new("the_forge", 10000002, "The Forge（吉他 Jita）"),
+        new("domain", 10000043, "Domain（艾玛 Amarr）"),
+        new("sinq_laison", 10000032, "Sinq Laison（多迪谢 Dodixie）"),
+        new("heimatar", 10000030, "Heimatar（伦斯 Rens）"),
+        new("metropolis", 10000042, "Metropolis（赫克 Hek）"),
+        new("vale_of_the_silent", 10000003, "Vale of the Silent（欧服工业带）"),
+        new("lonetrek", 10000016, "Lonetrek（欧服工业带）"),
+        new("the_citadel", 10000033, "The Citadel（欧服工业带）")
+    ];
+
+    private static readonly ChoiceItem[] PrimaryPriceSources =
+    [
+        new("adjusted", "调整价"),
+        new("jita_sell", "吉他卖单"),
+        new("jita_buy", "吉他买单"),
+        new("average", "平均价"),
+        new("custom", "自定义价格")
+    ];
+
+    private static readonly ChoiceItem[] OptionalPriceSources =
+    [
+        new("", "跟随采购价来源"),
+        new("adjusted", "调整价"),
+        new("jita_sell", "吉他卖单"),
+        new("jita_buy", "吉他买单"),
+        new("average", "平均价"),
+        new("custom", "自定义价格")
+    ];
+
+    private static readonly ChoiceItem[] MarketScopeChoices =
+    [
+        new("products", "仅成品"),
+        new("all", "全部物品")
+    ];
+
+    private static readonly ChoiceItem[] RoundingChoices =
+    [
+        new("ceil", "向上取整"),
+        new("floor", "向下取整"),
+        new("round", "四舍五入")
+    ];
+
+    private static readonly DecryptorItem[] DecryptorChoices =
+    [
+        new(0, "不使用"),
+        new(34201, "加速装置解码器"),
+        new(34202, "获取装置解码器"),
+        new(34203, "放大装置解码器"),
+        new(34204, "等价装置解码器"),
+        new(34205, "处理装置解码器"),
+        new(34206, "对称装置解码器"),
+        new(34207, "优化的获取装置解码器"),
+        new(34208, "优化的放大装置解码器")
+    ];
+
+    private static readonly ChoiceItem[] ScopeTierChoices =
+    [
+        new("character", "只授权个人数据（最小权限，8 项）"),
+        new("corporation", "授权个人 + 军团数据（推荐，13 项）"),
+        new("corporation_extended", "个人 + 军团 + 月矿/钱包（扩展 15 项，需要自定义 Client ID 支持）")
+    ];
+
+    private readonly DesktopServices _services;
+    private readonly IHostNavigator _host;
+    private readonly string _prefsPath;
+    private ExtendedSettings _prefs;
+    private bool _isLoadingPrefs;
+    private CancellationTokenSource? _sdeCts;
+
+    // Tab 1: 数据与缓存
+    private readonly TextBlock _dbInfo = new() { Margin = new Thickness(0, 2, 0, 6), TextWrapping = TextWrapping.Wrap };
+    private readonly TextBlock _sdeInfo = new() { Margin = new Thickness(0, 2, 0, 6), TextWrapping = TextWrapping.Wrap };
+    private readonly ProgressBar _sdeBar = new() { Width = 420, Height = 16, Minimum = 0, Maximum = 100, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 2, 0, 12) };
+    private readonly TextBlock _priceInfo = new() { Margin = new Thickness(0, 2, 0, 6), TextWrapping = TextWrapping.Wrap };
+    private readonly TextBlock _iconInfo = new() { Margin = new Thickness(0, 2, 0, 6), TextWrapping = TextWrapping.Wrap };
+
+    // Tab 2: 市场
+    private readonly ComboBox _regionBox = new() { Width = 230, Margin = new Thickness(0, 0, 12, 0) };
+    private readonly ComboBox _priceSourceBox = new() { Width = 120, Margin = new Thickness(0, 0, 12, 0) };
+    private readonly ComboBox _marketScopeBox = new() { Width = 105, Margin = new Thickness(0, 0, 12, 0) };
+    private readonly ComboBox _materialPriceSourceBox = new() { Width = 145, Margin = new Thickness(0, 0, 12, 0) };
+    private readonly ComboBox _productPriceSourceBox = new() { Width = 145, Margin = new Thickness(0, 0, 12, 0) };
+    private readonly TextBox _salesTaxBox = new() { Width = 70, Margin = new Thickness(0, 0, 12, 0) };
+    private readonly TextBox _brokerFeeBox = new() { Width = 70, Margin = new Thickness(0, 0, 12, 0) };
+    private readonly CheckBox _autoSyncCheck = new() { Content = "启动时自动同步行情", VerticalAlignment = VerticalAlignment.Center };
+    private readonly TextBlock _marketInfo = new() { Margin = new Thickness(0, 6, 0, 12), TextWrapping = TextWrapping.Wrap };
+
+    // Tab 3: 工业与发明
+    private readonly TextBox _sccBox = new() { Width = 90 };
+    private readonly TextBox _jobTaxBox = new() { Width = 90 };
+    private readonly TextBox _alphaTaxBox = new() { Width = 90 };
+    private readonly ComboBox _roundingBox = new() { Width = 115 };
+    private readonly CheckBox _includeJobCostCheck = new() { Content = "计入任务费用", VerticalAlignment = VerticalAlignment.Center };
+    private readonly CheckBox _includeJobTaxCheck = new() { Content = "计入 SCC / 税", VerticalAlignment = VerticalAlignment.Center };
+    private readonly TextBlock _paramInfo = new() { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0), TextWrapping = TextWrapping.Wrap };
+    private readonly ComboBox _decryptorBox = new() { Width = 220, Margin = new Thickness(6, 0, 8, 0) };
+    private readonly TextBlock _inventionInfo = new() { Margin = new Thickness(0, 4, 0, 0), TextWrapping = TextWrapping.Wrap };
+
+    // Tab 4: 角色授权
+    private readonly TextBlock _tokenInfo = new() { Margin = new Thickness(0, 2, 0, 6), TextWrapping = TextWrapping.Wrap };
+    private readonly TextBox _clientIdBox = new() { Width = 260, Margin = new Thickness(6, 0, 12, 0) };
+    private readonly TextBox _callbackUrlBox = new() { Width = 260, Margin = new Thickness(6, 0, 10, 0) };
+    private readonly ComboBox _scopeTierBox = new() { Width = 410, Margin = new Thickness(6, 0, 8, 0) };
+    private readonly DataGrid _charGrid = new() { Height = 155, Margin = new Thickness(0, 4, 0, 6) };
+    private readonly TextBlock _cacheInfo = new() { Margin = new Thickness(0, 2, 0, 8), TextWrapping = TextWrapping.Wrap };
+
+    // Tab 5: 日志与关于
+    private readonly TextBlock _logInfo = new() { Margin = new Thickness(0, 2, 0, 6), TextWrapping = TextWrapping.Wrap };
+
+    public SettingsView(DesktopServices services, IHostNavigator host)
+    {
+        _services = services;
+        _host = host;
+        _prefsPath = Path.Combine(_services.Config.DataDirectory, "settings-prefs.json");
+        _prefs = LoadExtendedSettings();
+
+        _marketInfo.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+        _paramInfo.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+        _inventionInfo.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+        _cacheInfo.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+
+        var tabs = new TabControl();
+        tabs.Items.Add(new TabItem { Header = "数据与缓存", Content = new ScrollViewer { Content = BuildDataAndCacheTab(), VerticalScrollBarVisibility = ScrollBarVisibility.Auto } });
+        tabs.Items.Add(new TabItem { Header = "市场", Content = new ScrollViewer { Content = BuildMarketTab(), VerticalScrollBarVisibility = ScrollBarVisibility.Auto } });
+        tabs.Items.Add(new TabItem { Header = "工业与发明", Content = new ScrollViewer { Content = BuildIndustryAndInventionTab(), VerticalScrollBarVisibility = ScrollBarVisibility.Auto } });
+        tabs.Items.Add(new TabItem { Header = "角色授权", Content = new ScrollViewer { Content = BuildAuthTab(), VerticalScrollBarVisibility = ScrollBarVisibility.Auto } });
+        tabs.Items.Add(new TabItem { Header = "日志与关于", Content = new ScrollViewer { Content = BuildLogAndAboutTab(), VerticalScrollBarVisibility = ScrollBarVisibility.Auto } });
+
+        Content = tabs;
+        ApplyPrefsToControls();
+        RefreshStats();
+    }
+
+    private UIElement BuildDataAndCacheTab()
+    {
+        var panel = new StackPanel { Margin = new Thickness(12) };
+
+        panel.Children.Add(SectionTitle("数据库"));
+        panel.Children.Add(_dbInfo);
+        var dbBtns = new WrapPanel { Margin = new Thickness(0, 0, 0, 12) };
+        dbBtns.Children.Add(Btn("重建数据库（数据可重新获取）", RebuildDatabaseAsync));
+        dbBtns.Children.Add(Btn("自动同步与行情详情", () => { ShowSyncDetails(); return Task.CompletedTask; }));
+        panel.Children.Add(dbBtns);
+
+        panel.Children.Add(SectionTitle("静态数据（SDE）"));
+        panel.Children.Add(_sdeInfo);
+        var sdeBtns = new WrapPanel { Margin = new Thickness(0, 2, 0, 4) };
+        sdeBtns.Children.Add(Btn("检查并更新 SDE", () => RunSdeWorkAsync(force: false), primary: true));
+        sdeBtns.Children.Add(Btn("强制重新导入", () => RunSdeWorkAsync(force: true)));
+        sdeBtns.Children.Add(Btn("从本地 SDE 包导入", ImportLocalSdeAsync));
+        sdeBtns.Children.Add(Btn("取消", () => { CancelSde(); return Task.CompletedTask; }));
+        panel.Children.Add(sdeBtns);
+        panel.Children.Add(_sdeBar);
+
+        panel.Children.Add(SectionTitle("物价"));
+        panel.Children.Add(_priceInfo);
+        var priceBtns = new WrapPanel { Margin = new Thickness(0, 2, 0, 12) };
+        priceBtns.Children.Add(Btn("刷新物价（基础范围）", async () =>
+        {
+            await _host.RunTaskAsync("刷新物价（基础范围）", async (p, ct) =>
+            {
+                p.Report(("拉取 /markets/prices/ ...", 25));
+                var cnt = await _services.MarketSync.SyncGlobalPricesAsync(ct);
+                p.Report(($"物价已刷新：{cnt:N0} 条", 100));
+            });
+            RefreshStats();
+        }));
+        panel.Children.Add(priceBtns);
+
+        panel.Children.Add(SectionTitle("图标缓存"));
+        panel.Children.Add(_iconInfo);
+        var iconBtns = new WrapPanel { Margin = new Thickness(0, 2, 0, 12) };
+        iconBtns.Children.Add(Btn("预取常用物品图标（后台）", PrefetchIconsAsync));
+        panel.Children.Add(iconBtns);
+
+        return panel;
+    }
+
+    private UIElement BuildMarketTab()
+    {
+        var panel = new StackPanel { Margin = new Thickness(12) };
+        panel.Children.Add(SectionTitle("市场与价源"));
+
+        foreach (var r in RegionChoices) _regionBox.Items.Add(r);
+        foreach (var p in PrimaryPriceSources) _priceSourceBox.Items.Add(p);
+        foreach (var s in MarketScopeChoices) _marketScopeBox.Items.Add(s);
+        foreach (var p in OptionalPriceSources)
+        {
+            _materialPriceSourceBox.Items.Add(p);
+            _productPriceSourceBox.Items.Add(p);
+        }
+
+        var row0 = new WrapPanel { Margin = new Thickness(0, 4, 0, 8), VerticalAlignment = VerticalAlignment.Center };
+        row0.Children.Add(FieldLabel("市场星域"));
+        row0.Children.Add(_regionBox);
+        row0.Children.Add(FieldLabel("采购价来源"));
+        row0.Children.Add(_priceSourceBox);
+        row0.Children.Add(FieldLabel("盘口查询范围"));
+        row0.Children.Add(_marketScopeBox);
+        row0.Children.Add(Btn("保存", () => { SaveMarketSettings(); return Task.CompletedTask; }, primary: true));
+        panel.Children.Add(row0);
+
+        var row1 = new WrapPanel { Margin = new Thickness(0, 0, 0, 8), VerticalAlignment = VerticalAlignment.Center };
+        row1.Children.Add(FieldLabel("材料价源"));
+        row1.Children.Add(_materialPriceSourceBox);
+        row1.Children.Add(FieldLabel("成品价源"));
+        row1.Children.Add(_productPriceSourceBox);
+        row1.Children.Add(MutedHint("留空=跟随采购价来源；自定义价格始终优先"));
+        panel.Children.Add(row1);
+
+        var row2 = new WrapPanel { Margin = new Thickness(0, 0, 0, 6), VerticalAlignment = VerticalAlignment.Center };
+        row2.Children.Add(FieldLabel("销售税 (%)"));
+        row2.Children.Add(_salesTaxBox);
+        row2.Children.Add(FieldLabel("中介费 (%)"));
+        row2.Children.Add(_brokerFeeBox);
+        row2.Children.Add(_autoSyncCheck);
+        panel.Children.Add(row2);
+
+        panel.Children.Add(_marketInfo);
+        return panel;
+    }
+
+    private UIElement BuildIndustryAndInventionTab()
+    {
+        var panel = new StackPanel { Margin = new Thickness(12) };
+        panel.Children.Add(SectionTitle("工业计算参数 · 可输入 4% 或 0.04"));
+
+        var paramGrid = new Grid { Margin = new Thickness(0, 4, 0, 12) };
+        for (var c = 0; c < 6; c++)
+            paramGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        for (var r = 0; r < 4; r++)
+            paramGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        AddParamCell(paramGrid, 0, "SCC 附加费", _sccBox, "现行 4%（2024-02-01 起）");
+        AddParamCell(paramGrid, 2, "设施税率", _jobTaxBox, "NPC 空间站 0.25%，玩家建筑上限 10%");
+        AddParamCell(paramGrid, 4, "Alpha 角色加成", _alphaTaxBox, "Alpha 额外 0.25%，Omega 填 0");
+
+        foreach (var r in RoundingChoices) _roundingBox.Items.Add(r);
+
+        var roundLbl = new TextBlock { Text = "材料取整", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 8, 6, 0) };
+        Grid.SetRow(roundLbl, 2);
+        Grid.SetColumn(roundLbl, 0);
+        paramGrid.Children.Add(roundLbl);
+
+        _roundingBox.Margin = new Thickness(0, 8, 14, 0);
+        Grid.SetRow(_roundingBox, 2);
+        Grid.SetColumn(_roundingBox, 1);
+        paramGrid.Children.Add(_roundingBox);
+
+        _includeJobCostCheck.Margin = new Thickness(0, 8, 14, 0);
+        Grid.SetRow(_includeJobCostCheck, 2);
+        Grid.SetColumn(_includeJobCostCheck, 2);
+        Grid.SetColumnSpan(_includeJobCostCheck, 2);
+        paramGrid.Children.Add(_includeJobCostCheck);
+
+        _includeJobTaxCheck.Margin = new Thickness(0, 8, 0, 0);
+        Grid.SetRow(_includeJobTaxCheck, 2);
+        Grid.SetColumn(_includeJobTaxCheck, 4);
+        Grid.SetColumnSpan(_includeJobTaxCheck, 2);
+        paramGrid.Children.Add(_includeJobTaxCheck);
+
+        var saveParamBtn = Btn("保存计算参数", () => { SaveIndustryParams(); return Task.CompletedTask; }, primary: true);
+        saveParamBtn.Margin = new Thickness(0, 10, 6, 0);
+        Grid.SetRow(saveParamBtn, 3);
+        Grid.SetColumn(saveParamBtn, 0);
+        Grid.SetColumnSpan(saveParamBtn, 2);
+        paramGrid.Children.Add(saveParamBtn);
+
+        _paramInfo.Margin = new Thickness(4, 10, 0, 0);
+        Grid.SetRow(_paramInfo, 3);
+        Grid.SetColumn(_paramInfo, 2);
+        Grid.SetColumnSpan(_paramInfo, 4);
+        paramGrid.Children.Add(_paramInfo);
+
+        panel.Children.Add(paramGrid);
+
+        panel.Children.Add(SectionTitle("发明"));
+        foreach (var d in DecryptorChoices) _decryptorBox.Items.Add(d);
+
+        var invRow = new WrapPanel { Margin = new Thickness(0, 4, 0, 4), VerticalAlignment = VerticalAlignment.Center };
+        invRow.Children.Add(FieldLabel("发明解码器"));
+        invRow.Children.Add(_decryptorBox);
+        invRow.Children.Add(Btn("保存发明设置", () => { SaveInventionSettings(); return Task.CompletedTask; }));
+        invRow.Children.Add(MutedHint("合同分析的发明成本会使用所选解码器；仍需自行考虑 T1 拷贝成本"));
+        panel.Children.Add(invRow);
+        panel.Children.Add(_inventionInfo);
+
+        return panel;
+    }
+
+    private UIElement BuildAuthTab()
+    {
+        var panel = new StackPanel { Margin = new Thickness(12) };
+
+        panel.Children.Add(SectionTitle("登录与令牌"));
+        panel.Children.Add(_tokenInfo);
+
+        var clientRow = new WrapPanel { Margin = new Thickness(0, 2, 0, 6), VerticalAlignment = VerticalAlignment.Center };
+        clientRow.Children.Add(FieldLabel("Client ID（留空用内置）"));
+        clientRow.Children.Add(_clientIdBox);
+        clientRow.Children.Add(FieldLabel("回调地址（留空用默认）"));
+        clientRow.Children.Add(_callbackUrlBox);
+        clientRow.Children.Add(Btn("保存授权配置", () => { SaveClientConfig(); return Task.CompletedTask; }));
+        panel.Children.Add(clientRow);
+        panel.Children.Add(MutedHint("EVE SSO · PKCE · 默认 https://localhost:8001/sso/callback/，仅支持 HTTPS 本机回调。"));
+
+        foreach (var tier in ScopeTierChoices) _scopeTierBox.Items.Add(tier);
+        _scopeTierBox.SelectionChanged += (_, _) =>
+        {
+            if (!_isLoadingPrefs) SaveScopeTier();
+        };
+
+        var scopeRow = new WrapPanel { Margin = new Thickness(0, 2, 0, 10), VerticalAlignment = VerticalAlignment.Center };
+        scopeRow.Children.Add(FieldLabel("登录授权档位"));
+        scopeRow.Children.Add(_scopeTierBox);
+        scopeRow.Children.Add(MutedHint("月矿/钱包档位需用自定义 Client ID 登记额外只读 scope"));
+        panel.Children.Add(scopeRow);
+
+        panel.Children.Add(SectionTitle("角色与缓存"));
+
+        _charGrid.Columns.Add(new DataGridTextColumn { Header = "角色", Binding = new Binding(nameof(CharRow.CharacterName)), Width = 165 });
+        _charGrid.Columns.Add(new DataGridTextColumn { Header = "军团", Binding = new Binding(nameof(CharRow.Corp)), Width = 135 });
+        _charGrid.Columns.Add(new DataGridTextColumn { Header = "关联状态", Binding = new Binding(nameof(CharRow.LinkState)), Width = 80 });
+        _charGrid.Columns.Add(new DataGridTextColumn { Header = "授权范围", Binding = new Binding(nameof(CharRow.ScopeSummary)), Width = 85 });
+        _charGrid.Columns.Add(new DataGridTextColumn { Header = "令牌加密", Binding = new Binding(nameof(CharRow.Encryption)), Width = 95 });
+        _charGrid.Columns.Add(new DataGridTextColumn { Header = "缺失 scope", Binding = new Binding(nameof(CharRow.MissingScopes)), Width = 90 });
+        _charGrid.Columns.Add(new DataGridTextColumn { Header = "上次使用", Binding = new Binding(nameof(CharRow.LastUsed)), Width = 135 });
+        panel.Children.Add(_charGrid);
+
+        var cbar1 = new WrapPanel { Margin = new Thickness(0, 4, 0, 4) };
+        cbar1.Children.Add(Btn("登录 EVE", LoginEveAsync, primary: true));
+        cbar1.Children.Add(Btn("刷新数据", CharRefreshDataAsync));
+        cbar1.Children.Add(Btn("职位检查", CharRolesAsync));
+        cbar1.Children.Add(Btn("技能", CharSkillsAsync));
+        cbar1.Children.Add(Btn("移除", () => { CharRemove(); return Task.CompletedTask; }));
+        panel.Children.Add(cbar1);
+
+        var cbar2 = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
+        cbar2.Children.Add(Btn("清空 ESI 响应缓存", () => { ClearEsiCache(); return Task.CompletedTask; }));
+        cbar2.Children.Add(Btn("刷新系统成本指数", RefreshCostIndicesAsync));
+        cbar2.Children.Add(Btn("查看环境自检", () => { ShowSelfTest(); return Task.CompletedTask; }));
+        panel.Children.Add(cbar2);
+
+        panel.Children.Add(_cacheInfo);
+        return panel;
+    }
+
+    private UIElement BuildLogAndAboutTab()
+    {
+        var panel = new StackPanel { Margin = new Thickness(12) };
+
+        panel.Children.Add(SectionTitle("日志 / 报错信息"));
+        panel.Children.Add(_logInfo);
+        var logBtns = new WrapPanel { Margin = new Thickness(0, 2, 0, 14) };
+        logBtns.Children.Add(Btn("打开日志文件夹（出问题请把这个目录发我）", () =>
+        {
+            var logDir = Path.Combine(_services.Config.DataDirectory, "logs");
+            Directory.CreateDirectory(logDir);
+            Process.Start(new ProcessStartInfo(logDir) { UseShellExecute = true });
+            return Task.CompletedTask;
+        }));
+        panel.Children.Add(logBtns);
+
+        panel.Children.Add(SectionTitle("关于"));
+        var aboutBox = new TextBox
+        {
+            Text = AboutText,
+            IsReadOnly = true,
+            TextWrapping = TextWrapping.Wrap,
+            AcceptsReturn = true,
+            VerticalContentAlignment = VerticalAlignment.Top,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Height = 250,
+            Padding = new Thickness(10, 8, 10, 8)
+        };
+        panel.Children.Add(aboutBox);
+
+        return panel;
+    }
+
+    public void RefreshStats()
+    {
+        var s = _services.Db.GetStats();
+        var dbSizeMb = File.Exists(s.DbPath) ? new FileInfo(s.DbPath).Length / 1048576.0 : 0.0;
+        _dbInfo.Text =
+            $"路径：{s.DbPath}（{dbSizeMb:F2} MB）   |   完整性：{s.QuickCheck}\n" +
+            $"物品 {s.SdeTypesCount:N0} · 分组 {s.SdeGroupsCount:N0} · 均价 {s.GlobalPricesCount:N0} · 订单 {s.HubOrdersCount:N0} · 历史 {s.MarketHistoryCount:N0}";
+
+        _sdeInfo.Text = $"当前构建号：{s.SdeBuild}   |   物品数：{s.SdeTypesCount:N0}   |   分组数：{s.SdeGroupsCount:N0}";
+        _priceInfo.Text = $"全服参考价缓存：{s.GlobalPricesCount:N0} 条（GET /markets/prices/）   |   站内订单快照：{s.HubOrdersCount:N0} 条";
+
+        var localIconsDir = Path.Combine(_services.Config.DataDirectory, "icons");
+        var localIconFiles = Directory.Exists(localIconsDir)
+            ? Directory.EnumerateFiles(localIconsDir, "*.png").Count()
+            : 0;
+        _iconInfo.Text = _services.Icons.IsLoaded
+            ? $"离线图标包已加载：{_services.Icons.IndexedCount:N0} 项（icons.pack）   |   本地散图缓存：{localIconFiles:N0} 张"
+            : $"未找到 icons.pack（将 icons.pack 放置于程序旁即可离线显示物品图标）   |   本地散图缓存：{localIconFiles:N0} 张";
+
+        var clientSource = string.IsNullOrWhiteSpace(_services.Config.ClientId) ? "内置" : "自定义";
+        var tierScopes = GetScopesForTier(_prefs.ScopeTier);
+        var auditClean = AppConfig.AuditScopes(tierScopes).Count == 0 ? "只读审计通过" : "存在写权限警告";
+        _tokenInfo.Text =
+            $"Client ID：{_services.Config.ResolveClientId()}（{clientSource}）   |   回调地址：{_services.Config.ResolveCallbackUrl()}\n" +
+            $"加密方式：Windows DPAPI   |   当前档位：{tierScopes.Count} 项只读 scope（{auditClean}）";
+
+        var logDir = Path.Combine(_services.Config.DataDirectory, "logs");
+        _logInfo.Text = $"数据库路径：{s.DbPath}\n日志目录：{logDir}\n完整性检查：{s.QuickCheck}";
+
+        var requiredScopes = GetScopesForTier(_prefs.ScopeTier);
+        _charGrid.ItemsSource = s.Tokens.Select(t =>
+        {
+            var granted = (t.Scopes ?? "")
+                .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var missingCount = requiredScopes.Count(req => !granted.Contains(req));
+            var lastUsed = DateTimeOffset.FromUnixTimeSeconds(t.ExpiresAtUnix).ToLocalTime().ToString("yyyy-MM-dd HH:mm");
+            return new CharRow(
+                t.CharacterId,
+                $"{t.CharacterName} ({t.CharacterId})",
+                "—",
+                t.NeedsRelogin ? "需重登" : "正常",
+                $"{granted.Count} 项",
+                "Windows DPAPI",
+                missingCount == 0 ? "无" : $"缺 {missingCount} 项",
+                lastUsed);
+        }).ToList();
+    }
+
+    private void ApplyPrefsToControls()
+    {
+        _isLoadingPrefs = true;
+        try
+        {
+            SelectRegion(_prefs.RegionId);
+            SelectChoice(_priceSourceBox, _prefs.PriceSource, "jita_sell");
+            SelectChoice(_marketScopeBox, _prefs.MarketScope, "products");
+            SelectChoice(_materialPriceSourceBox, _prefs.MaterialPriceSource, "");
+            SelectChoice(_productPriceSourceBox, _prefs.ProductPriceSource, "");
+            _salesTaxBox.Text = _prefs.SalesTaxPercent.ToString("G", CultureInfo.InvariantCulture);
+            _brokerFeeBox.Text = _prefs.BrokerFeePercent.ToString("G", CultureInfo.InvariantCulture);
+            _autoSyncCheck.IsChecked = _prefs.AutoSyncOnStartup;
+
+            _sccBox.Text = _prefs.SccSurcharge;
+            _jobTaxBox.Text = _prefs.JobTaxRate;
+            _alphaTaxBox.Text = _prefs.AlphaCloneTax;
+            SelectChoice(_roundingBox, _prefs.Rounding, "ceil");
+            _includeJobCostCheck.IsChecked = _prefs.IncludeJobCost;
+            _includeJobTaxCheck.IsChecked = _prefs.IncludeJobTax;
+            SelectDecryptor(_prefs.InventionDecryptorTypeId);
+
+            _clientIdBox.Text = _services.Config.ClientId;
+            _callbackUrlBox.Text = _services.Config.CallbackUrl;
+            SelectChoice(_scopeTierBox, _prefs.ScopeTier, "corporation");
+        }
+        finally
+        {
+            _isLoadingPrefs = false;
+        }
+    }
+
+    private async Task RunSdeWorkAsync(bool force)
+    {
+        _sdeCts?.Cancel();
+        _sdeCts?.Dispose();
+        _sdeCts = new CancellationTokenSource();
+        var localCts = _sdeCts;
+        _sdeBar.Value = 0;
+
+        try
+        {
+            await _host.RunTaskAsync(force ? "强制重新导入 SDE" : "检查并更新 SDE", async (p, hostCt) =>
+            {
+                using var linked = CancellationTokenSource.CreateLinkedTokenSource(hostCt, localCts.Token);
+                var progress = new Progress<(string Message, double Percent)>(update =>
+                {
+                    p.Report(update);
+                    Dispatcher.Invoke(() =>
+                    {
+                        _sdeBar.Value = Math.Clamp(update.Percent, 0, 100);
+                        _sdeInfo.Text = update.Message;
+                    });
+                });
+
+                var cache = Path.Combine(_services.Config.DataDirectory, "sde");
+                Directory.CreateDirectory(cache);
+
+                if (force)
+                {
+                    var cachedZip = new DirectoryInfo(cache)
+                        .GetFiles("sde-*.zip")
+                        .OrderByDescending(f => f.LastWriteTimeUtc)
+                        .FirstOrDefault();
+                    if (cachedZip is not null)
+                    {
+                        await _services.Sde.ImportFromZipAsync(cachedZip.FullName, null, progress, linked.Token);
+                    }
+                    else
+                    {
+                        await _services.Sde.DownloadAndImportLatestAsync(cache, progress, linked.Token);
+                    }
+                }
+                else
+                {
+                    await _services.Sde.DownloadAndImportLatestAsync(cache, progress, linked.Token);
+                }
+            });
+        }
+        finally
+        {
+            if (ReferenceEquals(_sdeCts, localCts))
+                _sdeCts = null;
+            localCts.Dispose();
+            RefreshStats();
+        }
+    }
+
+    private async Task ImportLocalSdeAsync()
+    {
+        var dlg = new OpenFileDialog { Filter = "CCP SDE JSONL ZIP (*.zip)|*.zip" };
+        if (dlg.ShowDialog() != true) return;
+
+        _sdeCts?.Cancel();
+        _sdeCts?.Dispose();
+        _sdeCts = new CancellationTokenSource();
+        var localCts = _sdeCts;
+        _sdeBar.Value = 0;
+
+        try
+        {
+            await _host.RunTaskAsync("从本地 SDE 包导入", async (p, hostCt) =>
+            {
+                using var linked = CancellationTokenSource.CreateLinkedTokenSource(hostCt, localCts.Token);
+                var progress = new Progress<(string Message, double Percent)>(update =>
+                {
+                    p.Report(update);
+                    Dispatcher.Invoke(() =>
+                    {
+                        _sdeBar.Value = Math.Clamp(update.Percent, 0, 100);
+                        _sdeInfo.Text = update.Message;
+                    });
+                });
+                await _services.Sde.ImportFromZipAsync(dlg.FileName, null, progress, linked.Token);
+            });
+        }
+        finally
+        {
+            if (ReferenceEquals(_sdeCts, localCts))
+                _sdeCts = null;
+            localCts.Dispose();
+            RefreshStats();
+        }
+    }
+
+    private void CancelSde()
+    {
+        if (_sdeCts is not null && !_sdeCts.IsCancellationRequested)
+        {
+            _sdeCts.Cancel();
+            _sdeInfo.Text = "已请求取消 SDE 任务...";
+        }
+    }
+
+    private async Task RebuildDatabaseAsync()
+    {
+        if (MessageBox.Show(
+                "重建前会先自动备份当前数据库，然后需要重启程序以完成重建。是否先创建安全备份？",
+                "重建数据库",
+                MessageBoxButton.YesNo) != MessageBoxResult.Yes)
+            return;
+
+        await _host.RunTaskAsync("备份当前数据库", async (p, ct) =>
+        {
+            p.Report(("正在创建重建前安全备份...", 30));
+            var backupDir = Path.Combine(_services.Config.DataDirectory, "backups");
+            var path = await Task.Run(() => _services.Db.BackupToDirectory(backupDir, "before-restore"), ct);
+            p.Report(($"已备份至 {Path.GetFileName(path)}，可前往「备份与维护」或关闭程序后删除 dealer.db 重建。", 100));
+        });
+        RefreshStats();
+    }
+
+    private void ShowSyncDetails()
+    {
+        var s = _services.Db.GetStats();
+        var sb = new StringBuilder();
+        sb.AppendLine($"数据库状态：{s.QuickCheck}");
+        sb.AppendLine($"启动时自动同步行情：{(_prefs.AutoSyncOnStartup ? "已开启" : "已关闭")}");
+        sb.AppendLine($"全服参考价：{s.GlobalPricesCount:N0} 条   |   历史记录：{s.MarketHistoryCount:N0} 条");
+        sb.AppendLine();
+        sb.AppendLine("各枢纽订单同步状态：");
+        if (s.HubSyncs.Count == 0)
+        {
+            sb.AppendLine("  （尚未同步任何枢纽订单）");
+        }
+        else
+        {
+            foreach (var h in s.HubSyncs)
+            {
+                var name = AppConfig.Hubs.TryGetValue(h.RegionId, out var hub) ? hub.Name : $"星域 {h.RegionId}";
+                var ts = DateTimeOffset.FromUnixTimeSeconds(h.StampUnix).ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
+                sb.AppendLine($"  · {name}：{h.OrderCount:N0} 条（{h.Pages} 页，更新于 {ts}）");
+            }
+        }
+        MessageBox.Show(sb.ToString(), "自动同步与行情详情");
+    }
+
+    private async Task PrefetchIconsAsync()
+    {
+        await _host.RunTaskAsync("预取常用物品图标", async (p, ct) =>
+        {
+            if (!_services.Icons.IsLoaded)
+            {
+                p.Report(("未检测到离线 icons.pack，请将 icons.pack 放置在程序目录旁。", 100));
+                return;
+            }
+            p.Report(("正在预热常用物品图标缓存...", 40));
+            int[] commonIds = [34, 35, 36, 37, 38, 39, 40, 11399, 44992, 587, 588, 589, 590, 24690, 24692, 24694, 24696];
+            var loaded = 0;
+            await Task.Run(() =>
+            {
+                foreach (var id in commonIds)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (_services.Icons.GetIconPngBytes(id) is not null) loaded++;
+                }
+            }, ct);
+            p.Report(($"图标索引已就绪（共 {_services.Icons.IndexedCount:N0} 项，预热命中 {loaded} 项）。", 100));
+        });
+        RefreshStats();
+    }
+
+    private void SaveMarketSettings()
+    {
+        var region = _regionBox.SelectedItem as RegionItem ?? RegionChoices[0];
+        var priceSrc = _priceSourceBox.SelectedItem as ChoiceItem ?? PrimaryPriceSources[1];
+        var scope = _marketScopeBox.SelectedItem as ChoiceItem ?? MarketScopeChoices[0];
+        var matSrc = _materialPriceSourceBox.SelectedItem as ChoiceItem ?? OptionalPriceSources[0];
+        var prodSrc = _productPriceSourceBox.SelectedItem as ChoiceItem ?? OptionalPriceSources[0];
+
+        if (!double.TryParse(_salesTaxBox.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var salesTax) || salesTax < 0 || salesTax > 50)
+        {
+            _marketInfo.Text = "销售税请输入 0~50 之间的有效数字。";
+            return;
+        }
+        if (!double.TryParse(_brokerFeeBox.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var brokerFee) || brokerFee < 0 || brokerFee > 50)
+        {
+            _marketInfo.Text = "中介费请输入 0~50 之间的有效数字。";
+            return;
+        }
+
+        _prefs.RegionKey = region.Key;
+        _prefs.RegionId = region.RegionId;
+        _prefs.PriceSource = priceSrc.Code;
+        _prefs.MarketScope = scope.Code;
+        _prefs.MaterialPriceSource = matSrc.Code;
+        _prefs.ProductPriceSource = prodSrc.Code;
+        _prefs.SalesTaxPercent = salesTax;
+        _prefs.BrokerFeePercent = brokerFee;
+        _prefs.AutoSyncOnStartup = _autoSyncCheck.IsChecked == true;
+        SaveExtendedSettings();
+
+        if (AppConfig.Hubs.ContainsKey(region.RegionId))
+        {
+            _services.Config.DefaultOriginRegion = region.RegionId;
+            _services.Config.Save(_services.ConfigPath);
+            _host.UpdateRouteBadge(_services.Config.DefaultOriginRegion, _services.Config.DefaultDestinationRegion);
+        }
+
+        _marketInfo.Text =
+            $"已保存　星域：{region.Name}　价源：{priceSrc.Label}　材料：{(string.IsNullOrEmpty(matSrc.Code) ? "跟随" : matSrc.Label)}　" +
+            $"成品：{(string.IsNullOrEmpty(prodSrc.Code) ? "跟随" : prodSrc.Label)}　范围：{scope.Label}　销售税 {salesTax:G}% / 中介费 {brokerFee:G}%";
+    }
+
+    private void SaveIndustryParams()
+    {
+        if (!TryParseRate(_sccBox.Text, out var scc) ||
+            !TryParseRate(_jobTaxBox.Text, out var jobTax) ||
+            !TryParseRate(_alphaTaxBox.Text, out var alphaTax))
+        {
+            _paramInfo.Text = "请输入有效费率（如 4% 或 0.04）。";
+            return;
+        }
+
+        _prefs.SccSurcharge = scc.ToString("G", CultureInfo.InvariantCulture);
+        _prefs.JobTaxRate = jobTax.ToString("G", CultureInfo.InvariantCulture);
+        _prefs.AlphaCloneTax = alphaTax.ToString("G", CultureInfo.InvariantCulture);
+        _prefs.Rounding = (_roundingBox.SelectedItem as ChoiceItem)?.Code ?? "ceil";
+        _prefs.IncludeJobCost = _includeJobCostCheck.IsChecked == true;
+        _prefs.IncludeJobTax = _includeJobTaxCheck.IsChecked == true;
+        SaveExtendedSettings();
+
+        _paramInfo.Text =
+            $"已保存：SCC {scc * 100:0.##}% · 设施税 {jobTax * 100:0.##}% · Alpha {alphaTax * 100:0.##}% · 取整 {(_roundingBox.SelectedItem as ChoiceItem)?.Label}";
+    }
+
+    private void SaveInventionSettings()
+    {
+        var dec = _decryptorBox.SelectedItem as DecryptorItem ?? DecryptorChoices[0];
+        _prefs.InventionDecryptorTypeId = dec.TypeId;
+        SaveExtendedSettings();
+        _inventionInfo.Text = $"发明解码器已保存：{dec.Name}（type_id {dec.TypeId}）";
+    }
+
+    private void SaveClientConfig()
+    {
+        _services.Config.ClientId = _clientIdBox.Text.Trim();
+        _services.Config.CallbackUrl = _callbackUrlBox.Text.Trim();
+        _services.Config.Save(_services.ConfigPath);
+        _cacheInfo.Text = "Client ID 与回调地址已保存，下次登录 EVE 时生效。";
+        RefreshStats();
+    }
+
+    private void SaveScopeTier()
+    {
+        if (_scopeTierBox.SelectedItem is not ChoiceItem selected) return;
+        if (selected.Code == _prefs.ScopeTier) return;
+
+        if (selected.Code == "corporation_extended" && string.IsNullOrWhiteSpace(_services.Config.ClientId))
+        {
+            if (MessageBox.Show(
+                    "月矿/钱包扩展 scope 需要自定义 Client ID 在 EVE 开发者门户登记。\n" +
+                    "当前仍在使用内置 Client ID，它不保证支持这些额外 scope。\n" +
+                    "切换后需要重新登录才会生效。是否继续？",
+                    "扩展授权档位",
+                    MessageBoxButton.YesNo) != MessageBoxResult.Yes)
+            {
+                _isLoadingPrefs = true;
+                SelectChoice(_scopeTierBox, _prefs.ScopeTier, "corporation");
+                _isLoadingPrefs = false;
+                return;
+            }
+        }
+
+        _prefs.ScopeTier = selected.Code;
+        SaveExtendedSettings();
+        _cacheInfo.Text = $"授权档位已保存：{selected.Label}（重新登录后生效）";
+        RefreshStats();
+    }
+
+    private async Task LoginEveAsync()
+    {
+        var scopes = GetScopesForTier(_prefs.ScopeTier);
+        await _host.RunTaskAsync("EVE SSO 登录", async (p, ct) =>
+        {
+            p.Report(($"正在打开系统浏览器等待 EVE SSO 授权（{scopes.Count} 项只读 scope）...", 30));
+            var rec = await _services.Sso.LoginInteractiveAsync(scopes, ct: ct);
+            p.Report(($"登录成功：{rec.CharacterName}", 100));
+        });
+        RefreshStats();
+    }
+
+    private async Task CharRefreshDataAsync()
+    {
+        if (_charGrid.SelectedItem is not CharRow row)
+        {
+            _cacheInfo.Text = "请先在上表选中一个角色";
+            return;
+        }
+        await _host.RunTaskAsync($"刷新角色 {row.CharacterName} 数据", async (p, ct) =>
+        {
+            p.Report(("正在校验令牌并刷新角色公开信息...", 35));
+            var token = await _services.Sso.GetValidAccessTokenAsync(row.CharacterId, ct);
+            var resp = await _services.Esi.GetAsync($"/characters/{row.CharacterId}/", bearerToken: token, ct: ct);
+            p.Report(($"角色 {row.CharacterName} 数据已刷新（HTTP {(int)resp.StatusCode}）", 100));
+            Dispatcher.Invoke(() => _cacheInfo.Text = $"角色 {row.CharacterName} 令牌与基本信息已刷新。");
+        });
+        RefreshStats();
+    }
+
+    private async Task CharRolesAsync()
+    {
+        if (_charGrid.SelectedItem is not CharRow row)
+        {
+            _cacheInfo.Text = "请先在上表选中一个角色";
+            return;
+        }
+        await _host.RunTaskAsync("职位检查", async (p, ct) =>
+        {
+            p.Report(("正在读取军团职位...", 40));
+            var token = await _services.Sso.GetValidAccessTokenAsync(row.CharacterId, ct);
+            var resp = await _services.Esi.GetAsync($"/characters/{row.CharacterId}/roles/", bearerToken: token, ct: ct);
+            var preview = resp.Body.Length > 220 ? resp.Body[..220] + "…" : resp.Body;
+            Dispatcher.Invoke(() => _cacheInfo.Text = $"职位检查（角色 {row.CharacterId}）：{preview}");
+            p.Report(("职位检查完成", 100));
+        });
+    }
+
+    private async Task CharSkillsAsync()
+    {
+        if (_charGrid.SelectedItem is not CharRow row)
+        {
+            _cacheInfo.Text = "请先在上表选中一个角色";
+            return;
+        }
+        await _host.RunTaskAsync("读取角色技能", async (p, ct) =>
+        {
+            p.Report(("正在读取技能信息...", 40));
+            var token = await _services.Sso.GetValidAccessTokenAsync(row.CharacterId, ct);
+            var resp = await _services.Esi.GetAsync($"/characters/{row.CharacterId}/skills/", bearerToken: token, ct: ct);
+            using var doc = JsonDocument.Parse(resp.Body);
+            var totalSp = doc.RootElement.TryGetProperty("total_sp", out var spEl) ? spEl.GetInt64() : 0;
+            var skillCount = doc.RootElement.TryGetProperty("skills", out var skEl) && skEl.ValueKind == JsonValueKind.Array
+                ? skEl.GetArrayLength()
+                : 0;
+            Dispatcher.Invoke(() => _cacheInfo.Text = $"技能（角色 {row.CharacterId}）：总技能点 {totalSp:N0} SP，已学技能 {skillCount} 项");
+            p.Report(("技能读取完成", 100));
+        });
+    }
+
+    private void CharRemove()
+    {
+        if (_charGrid.SelectedItem is not CharRow row)
+        {
+            _cacheInfo.Text = "请先在上表选中一个角色";
+            return;
+        }
+        if (MessageBox.Show(
+                $"从本机移除角色 {row.CharacterName}？\n（只是删掉本地令牌，游戏内授权需另行撤销）",
+                "移除角色",
+                MessageBoxButton.YesNo) != MessageBoxResult.Yes)
+            return;
+
+        _services.Db.DeleteToken(row.CharacterId);
+        _cacheInfo.Text = $"已移除角色 {row.CharacterName}";
+        RefreshStats();
+    }
+
+    private void ClearEsiCache()
+    {
+        var cacheDir = Path.Combine(_services.Config.DataDirectory, "cache");
+        var removed = 0;
+        if (Directory.Exists(cacheDir))
+        {
+            foreach (var f in new DirectoryInfo(cacheDir).GetFiles("*", SearchOption.AllDirectories))
+            {
+                try
+                {
+                    f.Delete();
+                    removed++;
+                }
+                catch
+                {
+                    // 忽略占用文件
+                }
+            }
+        }
+        _cacheInfo.Text = $"已清空 ESI 响应缓存：{removed} 条（下次请求会重新拉取）";
+    }
+
+    private async Task RefreshCostIndicesAsync()
+    {
+        _cacheInfo.Text = "正在刷新系统成本指数...";
+        await _host.RunTaskAsync("刷新系统成本指数", async (p, ct) =>
+        {
+            p.Report(("正在拉取 /industry/systems/ ...", 35));
+            var resp = await _services.Esi.GetAsync("/industry/systems/", ct: ct);
+            using var doc = JsonDocument.Parse(resp.Body);
+            var count = doc.RootElement.ValueKind == JsonValueKind.Array ? doc.RootElement.GetArrayLength() : 0;
+            var cacheDir = Path.Combine(_services.Config.DataDirectory, "cache");
+            Directory.CreateDirectory(cacheDir);
+            await File.WriteAllTextAsync(Path.Combine(cacheDir, "industry_systems.json"), resp.Body, ct);
+            Dispatcher.Invoke(() => _cacheInfo.Text = $"成本指数已刷新：共 {count:N0} 个星系（已缓存至本地）");
+            p.Report(($"系统成本指数已刷新：{count:N0} 个星系", 100));
+        });
+    }
+
+    private void ShowSelfTest()
+    {
+        var s = _services.Db.GetStats();
+        var scopes = GetScopesForTier(_prefs.ScopeTier);
+        var risky = AppConfig.AuditScopes(scopes);
+        var sb = new StringBuilder();
+        sb.AppendLine("EVE工具集 · 环境自检报告");
+        sb.AppendLine("----------------------------------------");
+        sb.AppendLine($"数据库路径：{s.DbPath}");
+        sb.AppendLine($"数据库完整性：{s.QuickCheck}");
+        sb.AppendLine($"SDE 构建号：{s.SdeBuild}（物品 {s.SdeTypesCount:N0} / 分组 {s.SdeGroupsCount:N0}）");
+        sb.AppendLine($"离线图标包：{(_services.Icons.IsLoaded ? $"已加载（{_services.Icons.IndexedCount:N0} 项）" : "未找到 icons.pack")}");
+        sb.AppendLine($"Client ID：{_services.Config.ResolveClientId()}（{(string.IsNullOrWhiteSpace(_services.Config.ClientId) ? "内置" : "自定义")}）");
+        sb.AppendLine($"回调地址：{_services.Config.ResolveCallbackUrl()}");
+        sb.AppendLine($"授权档位：{_prefs.ScopeTier}（{scopes.Count} 项 scope）");
+        sb.AppendLine($"只读 Scope 审计：{(risky.Count == 0 ? "通过（0 项写权限）" : "异常：" + string.Join(", ", risky))}");
+        sb.AppendLine($"已保存角色令牌：{s.Tokens.Count} 个（Windows DPAPI）");
+        MessageBox.Show(sb.ToString(), "环境自检");
+    }
+
+    private static IReadOnlyList<string> GetScopesForTier(string? tier) =>
+        (tier ?? "corporation").Trim().ToLowerInvariant() switch
+        {
+            "character" => AppConfig.CharacterScopes,
+            "corporation_extended" => [.. AppConfig.CharacterScopes, .. AppConfig.CorporationScopes, .. ExtendedCorpScopes],
+            _ => [.. AppConfig.CharacterScopes, .. AppConfig.CorporationScopes]
+        };
+
+    private static bool TryParseRate(string raw, out double value)
+    {
+        var text = raw.Trim();
+        var isPct = text.EndsWith('%');
+        if (isPct) text = text[..^1].Trim();
+        if (!double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value) || !double.IsFinite(value) || value < 0)
+            return false;
+        if (isPct) value /= 100.0;
+        return value <= 1.0;
+    }
+
+    private void SelectRegion(int regionId)
+    {
+        foreach (var item in _regionBox.Items)
+        {
+            if (item is RegionItem r && r.RegionId == regionId)
+            {
+                _regionBox.SelectedItem = item;
+                return;
+            }
+        }
+        if (_regionBox.Items.Count > 0) _regionBox.SelectedIndex = 0;
+    }
+
+    private static void SelectChoice(ComboBox box, string code, string fallbackCode)
+    {
+        foreach (var item in box.Items)
+        {
+            if (item is ChoiceItem c && c.Code.Equals(code, StringComparison.OrdinalIgnoreCase))
+            {
+                box.SelectedItem = item;
+                return;
+            }
+        }
+        foreach (var item in box.Items)
+        {
+            if (item is ChoiceItem c && c.Code.Equals(fallbackCode, StringComparison.OrdinalIgnoreCase))
+            {
+                box.SelectedItem = item;
+                return;
+            }
+        }
+        if (box.Items.Count > 0) box.SelectedIndex = 0;
+    }
+
+    private void SelectDecryptor(int typeId)
+    {
+        foreach (var item in _decryptorBox.Items)
+        {
+            if (item is DecryptorItem d && d.TypeId == typeId)
+            {
+                _decryptorBox.SelectedItem = item;
+                return;
+            }
+        }
+        if (_decryptorBox.Items.Count > 0) _decryptorBox.SelectedIndex = 0;
+    }
+
+    private ExtendedSettings LoadExtendedSettings()
+    {
+        try
+        {
+            if (File.Exists(_prefsPath))
+            {
+                var loaded = JsonSerializer.Deserialize<ExtendedSettings>(File.ReadAllText(_prefsPath));
+                if (loaded is not null) return loaded;
+            }
+        }
+        catch
+        {
+            // 损坏时回退默认值
+        }
+        return new ExtendedSettings { RegionId = _services.Config.DefaultOriginRegion };
+    }
+
+    private void SaveExtendedSettings()
+    {
+        Directory.CreateDirectory(_services.Config.DataDirectory);
+        File.WriteAllText(_prefsPath, JsonSerializer.Serialize(_prefs, new JsonSerializerOptions { WriteIndented = true }));
+    }
+
+    private static void AddParamCell(Grid grid, int startCol, string label, TextBox box, string hint)
+    {
+        var lbl = new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) };
+        Grid.SetRow(lbl, 0);
+        Grid.SetColumn(lbl, startCol);
+        grid.Children.Add(lbl);
+
+        box.Margin = new Thickness(0, 0, 14, 0);
+        Grid.SetRow(box, 0);
+        Grid.SetColumn(box, startCol + 1);
+        grid.Children.Add(box);
+
+        var hintBlock = new TextBlock { Text = hint, FontSize = 11, Margin = new Thickness(0, 2, 14, 4) };
+        hintBlock.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+        Grid.SetRow(hintBlock, 1);
+        Grid.SetColumn(hintBlock, startCol);
+        Grid.SetColumnSpan(hintBlock, 2);
+        grid.Children.Add(hintBlock);
+    }
+
+    private static TextBlock SectionTitle(string text) =>
+        new() { Text = text, FontSize = 14, FontWeight = FontWeights.Bold, Margin = new Thickness(0, 0, 0, 4) };
+
+    private static TextBlock FieldLabel(string text) =>
+        new() { Text = text, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) };
+
+    private static TextBlock MutedHint(string text)
+    {
+        var tb = new TextBlock { Text = text, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 0, 0), TextWrapping = TextWrapping.Wrap };
+        tb.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+        return tb;
+    }
+
+    private static Button Btn(string text, Func<Task> onClick, bool primary = false)
+    {
+        var b = new Button { Content = text, Margin = new Thickness(0, 0, 6, 4) };
+        if (primary) b.SetResourceReference(FrameworkElement.StyleProperty, "PrimaryButtonStyle");
+        b.Click += async (_, _) => await onClick();
+        return b;
+    }
+}

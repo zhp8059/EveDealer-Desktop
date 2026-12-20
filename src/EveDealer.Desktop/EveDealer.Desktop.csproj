@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>EveDealer.Desktop</RootNamespace>
+    <AssemblyName>EveDealer.Desktop</AssemblyName>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+    <Version>3.1.0-preview</Version>
+    <StartupObject>EveDealer.Desktop.Program</StartupObject>
+    <TieredCompilation>false</TieredCompilation>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="app.ico" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../EveDealer.Core/EveDealer.Core.csproj" />
+    <ProjectReference Include="../Dealer.Workbench/Dealer.csproj" />
+  </ItemGroup>
+</Project>

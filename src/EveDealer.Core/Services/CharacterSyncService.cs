@@ -1,0 +1,338 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using EveDealer.Core.Auth;
+using EveDealer.Core.Models;
+using EveDealer.Core.Networking;
+using EveDealer.Core.Storage;
+
+namespace EveDealer.Core.Services;
+
+/// <summary>
+/// 阶段 2 私有 ESI 角色数据同步服务（资产、蓝图、工业任务、个人挂单、技能、职位、位置与财富快照）。
+/// </summary>
+public sealed class CharacterSyncService
+{
+    private readonly IEsiClient _esi;
+    private readonly SsoAuthService _sso;
+    private readonly DealerDb _db;
+    private readonly CharacterStore _chars;
+
+    public CharacterSyncService(IEsiClient esi, SsoAuthService sso, DealerDb db, CharacterStore chars)
+    {
+        _esi = esi;
+        _sso = sso;
+        _db = db;
+        _chars = chars;
+    }
+
+    public async Task<CharacterSyncSummary> SyncCharacterAsync(
+        long characterId,
+        IProgress<(string Message, double Percent)>? progress = null,
+        CancellationToken ct = default)
+    {
+        var tokenRec = _db.GetToken(characterId)
+            ?? throw new InvalidOperationException($"角色 {characterId} 尚未登录。");
+
+        var accessToken = await _sso.GetValidAccessTokenAsync(characterId, ct);
+        var warnings = new List<string>();
+
+        // 1. 角色公开信息与军团名
+        progress?.Report(($"正在同步角色资料 ({tokenRec.CharacterName})...", 10));
+        long corpId = 0, allyId = 0;
+        var corpName = "";
+        try
+        {
+            var resp = await _esi.GetAsync($"/characters/{characterId}/", ct: ct);
+            var info = EsiClient.Deserialize<CharPublicDto>(resp.Body);
+            corpId = info.CorporationId;
+            allyId = info.AllianceId ?? 0;
+            if (corpId > 0)
+            {
+                try
+                {
+                    var cResp = await _esi.GetAsync($"/corporations/{corpId}/", ct: ct);
+                    var cInfo = EsiClient.Deserialize<CorpPublicDto>(cResp.Body);
+                    corpName = cInfo.Name ?? "";
+                }
+                catch { }
+            }
+        }
+        catch (Exception ex) { warnings.Add($"公开资料：{ex.Message}"); }
+
+        // 2. 位置与职位
+        long sysId = 0, staId = 0;
+        var rolesJson = "[]";
+        try
+        {
+            var locResp = await _esi.GetAsync($"/characters/{characterId}/location/", bearerToken: accessToken, ct: ct);
+            var loc = EsiClient.Deserialize<CharLocationDto>(locResp.Body);
+            sysId = loc.SolarSystemId;
+            staId = loc.StationId ?? loc.StructureId ?? 0;
+        }
+        catch (Exception ex) { warnings.Add($"位置：{ex.Message}"); }
+
+        try
+        {
+            var rResp = await _esi.GetAsync($"/characters/{characterId}/roles/", bearerToken: accessToken, ct: ct);
+            rolesJson = rResp.Body;
+        }
+        catch (Exception ex) { warnings.Add($"职位：{ex.Message}"); }
+
+        // 3. 技能
+        progress?.Report(("正在同步角色技能...", 25));
+        var skills = new List<CharacterSkillRow>();
+        try
+        {
+            var sResp = await _esi.GetAsync($"/characters/{characterId}/skills/", bearerToken: accessToken, ct: ct);
+            var sDto = EsiClient.Deserialize<CharSkillsRespDto>(sResp.Body);
+            foreach (var sk in sDto.Skills ?? [])
+                skills.Add(new CharacterSkillRow(characterId, sk.SkillId, sk.ActiveSkillLevel, sk.TrainedSkillLevel, sk.SkillpointsInSkill));
+            _chars.ReplaceSkills(characterId, skills);
+        }
+        catch (Exception ex) { warnings.Add($"技能：{ex.Message}"); }
+
+        // 4. 个人资产（支持多页）
+        progress?.Report(("正在同步个人资产...", 45));
+        var assets = new List<AssetRow>();
+        try
+        {
+            var first = await _esi.GetAsync($"/characters/{characterId}/assets/", new Dictionary<string, string> { ["page"] = "1" }, accessToken, ct: ct);
+            var totalPages = first.XPages ?? 1;
+            AppendAssets(assets, characterId, EsiClient.Deserialize<List<EsiAssetDto>>(first.Body));
+            for (var p = 2; p <= totalPages; p++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var resp = await _esi.GetAsync($"/characters/{characterId}/assets/", new Dictionary<string, string> { ["page"] = p.ToString() }, accessToken, ct: ct);
+                AppendAssets(assets, characterId, EsiClient.Deserialize<List<EsiAssetDto>>(resp.Body));
+            }
+            _chars.ReplaceAssets(characterId, "character", assets);
+        }
+        catch (Exception ex) { warnings.Add($"资产：{ex.Message}"); }
+
+        // 5. 个人蓝图（支持多页）
+        progress?.Report(("正在同步个人蓝图...", 65));
+        var blueprints = new List<BlueprintInstanceRow>();
+        try
+        {
+            var first = await _esi.GetAsync($"/characters/{characterId}/blueprints/", new Dictionary<string, string> { ["page"] = "1" }, accessToken, ct: ct);
+            var totalPages = first.XPages ?? 1;
+            AppendBlueprints(blueprints, characterId, EsiClient.Deserialize<List<EsiBlueprintDto>>(first.Body));
+            for (var p = 2; p <= totalPages; p++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var resp = await _esi.GetAsync($"/characters/{characterId}/blueprints/", new Dictionary<string, string> { ["page"] = p.ToString() }, accessToken, ct: ct);
+                AppendBlueprints(blueprints, characterId, EsiClient.Deserialize<List<EsiBlueprintDto>>(resp.Body));
+            }
+            _chars.ReplaceBlueprints(characterId, "character", blueprints);
+        }
+        catch (Exception ex) { warnings.Add($"蓝图：{ex.Message}"); }
+
+        // 6. 个人工业任务
+        progress?.Report(("正在同步工业任务...", 78));
+        var jobs = new List<IndustryJobRow>();
+        try
+        {
+            var jResp = await _esi.GetAsync($"/characters/{characterId}/industry/jobs/", new Dictionary<string, string> { ["include_completed"] = "true" }, accessToken, ct: ct);
+            var jDto = EsiClient.Deserialize<List<EsiJobDto>>(jResp.Body);
+            foreach (var j in jDto)
+            {
+                jobs.Add(new IndustryJobRow(
+                    characterId, "character", j.JobId, j.InstallerId, j.FacilityId, j.StationId,
+                    j.ActivityId, j.BlueprintId, j.BlueprintTypeId, j.ProductTypeId,
+                    j.Runs, j.Cost ?? 0, j.Status ?? "unknown", j.Duration, j.StartDate ?? "", j.EndDate ?? ""));
+            }
+            _chars.ReplaceIndustryJobs(characterId, "character", jobs);
+        }
+        catch (Exception ex) { warnings.Add($"工业任务：{ex.Message}"); }
+
+        // 7. 个人市场挂单（活跃 + 历史）
+        progress?.Report(("正在同步个人市场挂单...", 88));
+        var activeOrders = new List<CharacterOrderRow>();
+        try
+        {
+            var oResp = await _esi.GetAsync($"/characters/{characterId}/orders/", bearerToken: accessToken, ct: ct);
+            foreach (var o in EsiClient.Deserialize<List<EsiOrderDto>>(oResp.Body))
+                activeOrders.Add(NormalizeOrder(characterId, o, true));
+            _chars.ReplaceCharacterOrders(characterId, true, activeOrders);
+
+            var hResp = await _esi.GetAsync($"/characters/{characterId}/orders/history/", bearerToken: accessToken, ct: ct);
+            var histOrders = EsiClient.Deserialize<List<EsiOrderDto>>(hResp.Body).Select(o => NormalizeOrder(characterId, o, false)).ToList();
+            _chars.ReplaceCharacterOrders(characterId, false, histOrders);
+        }
+        catch (Exception ex) { warnings.Add($"个人挂单：{ex.Message}"); }
+
+        // 8. 钱包余额（可选，若 scope 未含 wallet 则静默忽略）
+        double wallet = 0;
+        try
+        {
+            var wResp = await _esi.GetAsync($"/characters/{characterId}/wallet/", bearerToken: accessToken, ct: ct);
+            if (double.TryParse(wResp.Body.Trim(), out var w)) wallet = w;
+        }
+        catch { /* 缺 wallet scope 时不报错 */ }
+
+        // 9. 保存角色资料与当日财富快照
+        _chars.UpsertCharacter(new CharacterProfileRecord(
+            characterId, tokenRec.CharacterName, corpId, corpName, allyId,
+            wallet, rolesJson, sysId, staId, DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
+
+        var assetsVal = EstimateAssetsValue(assets);
+        var sellVal = activeOrders.Where(o => !o.IsBuyOrder).Sum(o => o.Price * o.VolumeRemain);
+        var escrowVal = activeOrders.Where(o => o.IsBuyOrder).Sum(o => o.Price * o.VolumeRemain);
+        _chars.UpsertWealthSnapshot(new WealthSnapshotRow(
+            characterId,
+            DateTime.UtcNow.ToString("yyyy-MM-dd"),
+            wallet,
+            assetsVal,
+            escrowVal,
+            sellVal,
+            wallet + assetsVal + escrowVal + sellVal));
+
+        // 10. 尽力解析空间站/星系 int32 ID 名称
+        var int32Ids = assets.Select(a => a.LocationId)
+            .Concat(blueprints.Select(b => b.LocationId))
+            .Where(id => id > 0 && id <= int.MaxValue)
+            .Distinct()
+            .ToList();
+        if (int32Ids.Count > 0)
+        {
+            try
+            {
+                var existing = _chars.GetUniverseNames(int32Ids);
+                var missing = int32Ids.Where(id => !existing.ContainsKey(id)).Take(500).ToList();
+                if (missing.Count > 0)
+                {
+                    var nResp = await _esi.PostAsync("/universe/names/", missing, ct: ct);
+                    var resolved = EsiClient.Deserialize<List<UniverseNameDto>>(nResp.Body);
+                    _chars.UpsertUniverseNames(resolved.Select(x => (x.Id, x.Name ?? "", x.Category ?? "")).ToList());
+                }
+            }
+            catch { }
+        }
+
+        progress?.Report(($"角色 {tokenRec.CharacterName} 同步完成", 100));
+        return new CharacterSyncSummary(
+            characterId, tokenRec.CharacterName,
+            assets.Count, blueprints.Count, jobs.Count, activeOrders.Count, skills.Count, wallet, warnings);
+    }
+
+    private double EstimateAssetsValue(IReadOnlyList<AssetRow> assets)
+    {
+        if (assets.Count == 0) return 0;
+        using var conn = _db.OpenConnection();
+        var priceMap = new Dictionary<int, double>();
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT type_id, COALESCE(average_price, adjusted_price, 0) FROM market_prices;";
+            using var r = cmd.ExecuteReader();
+            while (r.Read()) priceMap[r.GetInt32(0)] = r.GetDouble(1);
+        }
+        return assets.Sum(a => priceMap.TryGetValue(a.TypeId, out var p) ? p * a.Quantity : 0);
+    }
+
+    private static void AppendAssets(List<AssetRow> target, long ownerId, List<EsiAssetDto> dtos)
+    {
+        foreach (var a in dtos)
+        {
+            target.Add(new AssetRow(
+                ownerId, "character", a.ItemId, a.TypeId, a.LocationId,
+                a.LocationType ?? "", a.LocationFlag ?? "", a.Quantity, a.IsSingleton, a.IsBlueprintCopy ?? false));
+        }
+    }
+
+    private static void AppendBlueprints(List<BlueprintInstanceRow> target, long ownerId, List<EsiBlueprintDto> dtos)
+    {
+        foreach (var b in dtos)
+        {
+            target.Add(new BlueprintInstanceRow(
+                ownerId, "character", b.ItemId, b.TypeId, b.LocationId,
+                b.LocationFlag ?? "", b.Quantity, b.TimeEfficiency, b.MaterialEfficiency, b.Runs));
+        }
+    }
+
+    private static CharacterOrderRow NormalizeOrder(long characterId, EsiOrderDto o, bool active) =>
+        new(characterId, o.OrderId, o.TypeId, o.RegionId, o.LocationId, o.IsBuyOrder, o.IsCorporation,
+            o.Price, o.VolumeTotal, o.VolumeRemain, Math.Max(1, o.MinVolume), o.Issued ?? "", o.Duration,
+            active ? "active" : (o.State ?? "unknown"));
+
+    private sealed class CharPublicDto
+    {
+        [JsonPropertyName("corporation_id")] public long CorporationId { get; set; }
+        [JsonPropertyName("alliance_id")] public long? AllianceId { get; set; }
+    }
+    private sealed class CorpPublicDto { [JsonPropertyName("name")] public string? Name { get; set; } }
+    private sealed class CharLocationDto
+    {
+        [JsonPropertyName("solar_system_id")] public long SolarSystemId { get; set; }
+        [JsonPropertyName("station_id")] public long? StationId { get; set; }
+        [JsonPropertyName("structure_id")] public long? StructureId { get; set; }
+    }
+    private sealed class CharSkillsRespDto { [JsonPropertyName("skills")] public List<EsiSkillDto>? Skills { get; set; } }
+    private sealed class EsiSkillDto
+    {
+        [JsonPropertyName("skill_id")] public int SkillId { get; set; }
+        [JsonPropertyName("active_skill_level")] public int ActiveSkillLevel { get; set; }
+        [JsonPropertyName("trained_skill_level")] public int TrainedSkillLevel { get; set; }
+        [JsonPropertyName("skillpoints_in_skill")] public long SkillpointsInSkill { get; set; }
+    }
+    private sealed class EsiAssetDto
+    {
+        [JsonPropertyName("item_id")] public long ItemId { get; set; }
+        [JsonPropertyName("type_id")] public int TypeId { get; set; }
+        [JsonPropertyName("location_id")] public long LocationId { get; set; }
+        [JsonPropertyName("location_type")] public string? LocationType { get; set; }
+        [JsonPropertyName("location_flag")] public string? LocationFlag { get; set; }
+        [JsonPropertyName("quantity")] public long Quantity { get; set; }
+        [JsonPropertyName("is_singleton")] public bool IsSingleton { get; set; }
+        [JsonPropertyName("is_blueprint_copy")] public bool? IsBlueprintCopy { get; set; }
+    }
+    private sealed class EsiBlueprintDto
+    {
+        [JsonPropertyName("item_id")] public long ItemId { get; set; }
+        [JsonPropertyName("type_id")] public int TypeId { get; set; }
+        [JsonPropertyName("location_id")] public long LocationId { get; set; }
+        [JsonPropertyName("location_flag")] public string? LocationFlag { get; set; }
+        [JsonPropertyName("quantity")] public int Quantity { get; set; }
+        [JsonPropertyName("time_efficiency")] public int TimeEfficiency { get; set; }
+        [JsonPropertyName("material_efficiency")] public int MaterialEfficiency { get; set; }
+        [JsonPropertyName("runs")] public int Runs { get; set; }
+    }
+    private sealed class EsiJobDto
+    {
+        [JsonPropertyName("job_id")] public long JobId { get; set; }
+        [JsonPropertyName("installer_id")] public long InstallerId { get; set; }
+        [JsonPropertyName("facility_id")] public long FacilityId { get; set; }
+        [JsonPropertyName("station_id")] public long StationId { get; set; }
+        [JsonPropertyName("activity_id")] public int ActivityId { get; set; }
+        [JsonPropertyName("blueprint_id")] public long BlueprintId { get; set; }
+        [JsonPropertyName("blueprint_type_id")] public int BlueprintTypeId { get; set; }
+        [JsonPropertyName("product_type_id")] public int? ProductTypeId { get; set; }
+        [JsonPropertyName("runs")] public int Runs { get; set; }
+        [JsonPropertyName("cost")] public double? Cost { get; set; }
+        [JsonPropertyName("status")] public string? Status { get; set; }
+        [JsonPropertyName("duration")] public int Duration { get; set; }
+        [JsonPropertyName("start_date")] public string? StartDate { get; set; }
+        [JsonPropertyName("end_date")] public string? EndDate { get; set; }
+    }
+    private sealed class EsiOrderDto
+    {
+        [JsonPropertyName("order_id")] public long OrderId { get; set; }
+        [JsonPropertyName("type_id")] public int TypeId { get; set; }
+        [JsonPropertyName("region_id")] public int RegionId { get; set; }
+        [JsonPropertyName("location_id")] public long LocationId { get; set; }
+        [JsonPropertyName("is_buy_order")] public bool IsBuyOrder { get; set; }
+        [JsonPropertyName("is_corporation")] public bool IsCorporation { get; set; }
+        [JsonPropertyName("price")] public double Price { get; set; }
+        [JsonPropertyName("volume_total")] public int VolumeTotal { get; set; }
+        [JsonPropertyName("volume_remain")] public int VolumeRemain { get; set; }
+        [JsonPropertyName("min_volume")] public int MinVolume { get; set; }
+        [JsonPropertyName("issued")] public string? Issued { get; set; }
+        [JsonPropertyName("duration")] public int Duration { get; set; }
+        [JsonPropertyName("state")] public string? State { get; set; }
+    }
+    private sealed class UniverseNameDto
+    {
+        [JsonPropertyName("id")] public long Id { get; set; }
+        [JsonPropertyName("name")] public string? Name { get; set; }
+        [JsonPropertyName("category")] public string? Category { get; set; }
+    }
+}

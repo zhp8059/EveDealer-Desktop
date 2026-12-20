@@ -1,0 +1,1020 @@
+using EveDealer.Core.Models;
+using Microsoft.Data.Sqlite;
+
+namespace EveDealer.Core.Storage;
+
+public sealed class DealerDb : IDisposable
+{
+    private readonly string _connectionString;
+    public string DbPath { get; }
+
+    public DealerDb(string dbPath)
+    {
+        DbPath = Path.GetFullPath(dbPath);
+        var dir = Path.GetDirectoryName(DbPath);
+        if (!string.IsNullOrEmpty(dir))
+            Directory.CreateDirectory(dir);
+
+        _connectionString = new SqliteConnectionStringBuilder
+        {
+            DataSource = DbPath,
+            Mode = SqliteOpenMode.ReadWriteCreate,
+            Cache = SqliteCacheMode.Default,
+            DefaultTimeout = 10
+        }.ToString();
+
+        InitializeSchema();
+    }
+
+    internal SqliteConnection OpenConnection()
+    {
+        var conn = new SqliteConnection(_connectionString);
+        conn.Open();
+        using var pragma = conn.CreateCommand();
+        pragma.CommandText = "PRAGMA busy_timeout=10000;";
+        pragma.ExecuteNonQuery();
+        return conn;
+    }
+
+    private void InitializeSchema()
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            PRAGMA journal_mode=WAL;
+            PRAGMA synchronous=NORMAL;
+            PRAGMA busy_timeout=10000;
+
+            CREATE TABLE IF NOT EXISTS sde_meta (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sde_categories (
+                category_id INTEGER PRIMARY KEY,
+                name_zh     TEXT    NOT NULL,
+                name_en     TEXT    NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sde_groups (
+                group_id    INTEGER PRIMARY KEY,
+                category_id INTEGER NOT NULL,
+                name_zh     TEXT    NOT NULL,
+                name_en     TEXT    NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sde_types (
+                type_id         INTEGER PRIMARY KEY,
+                group_id        INTEGER NOT NULL,
+                name_zh         TEXT    NOT NULL,
+                name_en         TEXT    NOT NULL,
+                volume          REAL    NOT NULL,
+                packaged_volume REAL    NOT NULL,
+                published       INTEGER NOT NULL,
+                market_group_id INTEGER,
+                portion_size    INTEGER NOT NULL DEFAULT 1,
+                base_price      REAL    NOT NULL DEFAULT 0,
+                meta_group_id   INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_sde_types_name_zh ON sde_types (name_zh);
+            CREATE INDEX IF NOT EXISTS idx_sde_types_name_en ON sde_types (name_en);
+
+            CREATE TABLE IF NOT EXISTS sde_solar_systems (
+                system_id INTEGER PRIMARY KEY,
+                region_id INTEGER NOT NULL,
+                name_zh   TEXT    NOT NULL,
+                name_en   TEXT    NOT NULL,
+                security  REAL    NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sde_stargates (
+                from_system_id INTEGER NOT NULL,
+                to_system_id   INTEGER NOT NULL,
+                PRIMARY KEY (from_system_id, to_system_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS market_prices (
+                type_id        INTEGER PRIMARY KEY,
+                adjusted_price REAL,
+                average_price  REAL,
+                updated_at     INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS hub_orders (
+                region_id  INTEGER NOT NULL,
+                order_id   INTEGER NOT NULL,
+                type_id    INTEGER NOT NULL,
+                is_buy     INTEGER NOT NULL,
+                price      REAL    NOT NULL,
+                qty        INTEGER NOT NULL,
+                min_volume INTEGER NOT NULL,
+                PRIMARY KEY (region_id, order_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_hub_orders_lookup
+                ON hub_orders (region_id, type_id, is_buy, price);
+
+            CREATE TABLE IF NOT EXISTS hub_sync (
+                region_id   INTEGER PRIMARY KEY,
+                stamp       INTEGER NOT NULL,
+                pages       INTEGER NOT NULL,
+                order_count INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS market_history (
+                region_id   INTEGER NOT NULL,
+                type_id     INTEGER NOT NULL,
+                date        TEXT    NOT NULL,
+                average     REAL    NOT NULL,
+                highest     REAL    NOT NULL,
+                lowest      REAL    NOT NULL,
+                order_count INTEGER NOT NULL,
+                volume      INTEGER NOT NULL,
+                PRIMARY KEY (region_id, type_id, date)
+            );
+
+            CREATE TABLE IF NOT EXISTS auth_tokens (
+                character_id            INTEGER PRIMARY KEY,
+                character_name          TEXT    NOT NULL,
+                scopes                  TEXT    NOT NULL,
+                protected_refresh_token TEXT    NOT NULL,
+                access_token            TEXT    NOT NULL,
+                expires_at              INTEGER NOT NULL,
+                needs_relogin           INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS macro_kv (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            """;
+        cmd.ExecuteNonQuery();
+
+        // 幂等升级既有库：若 sde_types 缺少 portion_size / base_price / meta_group_id 列则补充
+        var existingCols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using (var info = conn.CreateCommand())
+        {
+            info.CommandText = "PRAGMA table_info(sde_types);";
+            using var r = info.ExecuteReader();
+            while (r.Read())
+                existingCols.Add(r.GetString(1));
+        }
+        if (!existingCols.Contains("portion_size"))
+        {
+            using var alter = conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE sde_types ADD COLUMN portion_size INTEGER NOT NULL DEFAULT 1;";
+            alter.ExecuteNonQuery();
+        }
+        if (!existingCols.Contains("base_price"))
+        {
+            using var alter = conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE sde_types ADD COLUMN base_price REAL NOT NULL DEFAULT 0;";
+            alter.ExecuteNonQuery();
+        }
+        if (!existingCols.Contains("meta_group_id"))
+        {
+            using var alter = conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE sde_types ADD COLUMN meta_group_id INTEGER;";
+            alter.ExecuteNonQuery();
+        }
+    }
+
+    /// <summary>
+    /// 启动前检查并应用 backups/pending.txt 指定的数据库恢复（对应 maintenance.py「下次启动恢复」）。
+    /// 返回是否成功替换了数据库文件。
+    /// </summary>
+    public static bool ApplyPendingRestoreIfAny(string dataDir, string dbPath)
+    {
+        var backupDir = Path.Combine(dataDir, "backups");
+        var pendingPath = Path.Combine(backupDir, "pending.txt");
+        if (!File.Exists(pendingPath))
+            return false;
+
+        var fileName = File.ReadAllText(pendingPath).Trim();
+        var srcPath = Path.Combine(backupDir, fileName);
+        if (string.IsNullOrWhiteSpace(fileName) || !File.Exists(srcPath) ||
+            !Path.GetFullPath(srcPath).StartsWith(Path.GetFullPath(backupDir), StringComparison.OrdinalIgnoreCase))
+        {
+            File.Delete(pendingPath);
+            return false;
+        }
+
+        // 校验待恢复备份完整性
+        try
+        {
+            using var chkConn = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = srcPath,
+                Mode = SqliteOpenMode.ReadOnly,
+                Pooling = false
+            }.ToString());
+            chkConn.Open();
+            using var chkCmd = chkConn.CreateCommand();
+            chkCmd.CommandText = "PRAGMA quick_check;";
+            var ok = chkCmd.ExecuteScalar()?.ToString();
+            if (!string.Equals(ok, "ok", StringComparison.OrdinalIgnoreCase))
+            {
+                File.Delete(pendingPath);
+                return false;
+            }
+        }
+        catch
+        {
+            File.Delete(pendingPath);
+            return false;
+        }
+
+        var fullDbPath = Path.GetFullPath(dbPath);
+        var dbDir = Path.GetDirectoryName(fullDbPath);
+        if (!string.IsNullOrEmpty(dbDir))
+            Directory.CreateDirectory(dbDir);
+
+        // 若现有库存在，先做安全备份 before-restore.db
+        if (File.Exists(fullDbPath))
+        {
+            var safetyPath = Path.Combine(backupDir, $"dealer-{DateTime.Now:yyyyMMdd-HHmmss}-before-restore.db");
+            try
+            {
+                using var existing = new SqliteConnection(new SqliteConnectionStringBuilder
+                {
+                    DataSource = fullDbPath,
+                    Mode = SqliteOpenMode.ReadOnly,
+                    Pooling = false
+                }.ToString());
+                existing.Open();
+                using var safety = new SqliteConnection(new SqliteConnectionStringBuilder
+                {
+                    DataSource = safetyPath,
+                    Pooling = false
+                }.ToString());
+                safety.Open();
+                existing.BackupDatabase(safety);
+            }
+            catch
+            {
+                File.Copy(fullDbPath, safetyPath, overwrite: true);
+            }
+        }
+
+        SqliteConnection.ClearAllPools();
+        foreach (var suffix in new[] { "-wal", "-shm" })
+        {
+            var side = fullDbPath + suffix;
+            if (File.Exists(side)) File.Delete(side);
+        }
+
+        File.Copy(srcPath, fullDbPath, overwrite: true);
+        File.Delete(pendingPath);
+        return true;
+    }
+
+    public string QuickCheck()
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "PRAGMA quick_check;";
+        return cmd.ExecuteScalar()?.ToString() ?? "unknown";
+    }
+
+    public string GetSdeMeta(string key, string fallback = "")
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT value FROM sde_meta WHERE key = $k;";
+        cmd.Parameters.AddWithValue("$k", key);
+        return cmd.ExecuteScalar()?.ToString() ?? fallback;
+    }
+
+    public void ReplaceSdeData(
+        string buildNumber,
+        IReadOnlyList<SdeGroupRecord> groups,
+        IReadOnlyList<SdeTypeRecord> types,
+        IReadOnlyList<SdeSystemRecord> systems,
+        IReadOnlyList<SdeStargateRecord> gates,
+        IReadOnlyList<SdeCategoryRecord>? categories = null)
+    {
+        using var conn = OpenConnection();
+        using var tx = conn.BeginTransaction();
+
+        void Exec(string sql)
+        {
+            using var c = conn.CreateCommand();
+            c.Transaction = tx;
+            c.CommandText = sql;
+            c.ExecuteNonQuery();
+        }
+
+        Exec("DELETE FROM sde_categories;");
+        Exec("DELETE FROM sde_groups;");
+        Exec("DELETE FROM sde_types;");
+        Exec("DELETE FROM sde_solar_systems;");
+        Exec("DELETE FROM sde_stargates;");
+
+        if (categories is { Count: > 0 })
+        {
+            using var ins = conn.CreateCommand();
+            ins.Transaction = tx;
+            ins.CommandText = "INSERT INTO sde_categories (category_id, name_zh, name_en) VALUES ($id, $zh, $en);";
+            var pId = ins.Parameters.Add("$id", SqliteType.Integer);
+            var pZh = ins.Parameters.Add("$zh", SqliteType.Text);
+            var pEn = ins.Parameters.Add("$en", SqliteType.Text);
+            foreach (var c in categories)
+            {
+                pId.Value = c.CategoryId;
+                pZh.Value = c.NameZh;
+                pEn.Value = c.NameEn;
+                ins.ExecuteNonQuery();
+            }
+        }
+
+        using (var ins = conn.CreateCommand())
+        {
+            ins.Transaction = tx;
+            ins.CommandText = "INSERT INTO sde_groups (group_id, category_id, name_zh, name_en) VALUES ($id, $cat, $zh, $en);";
+            var pId = ins.Parameters.Add("$id", SqliteType.Integer);
+            var pCat = ins.Parameters.Add("$cat", SqliteType.Integer);
+            var pZh = ins.Parameters.Add("$zh", SqliteType.Text);
+            var pEn = ins.Parameters.Add("$en", SqliteType.Text);
+            foreach (var g in groups)
+            {
+                pId.Value = g.GroupId;
+                pCat.Value = g.CategoryId;
+                pZh.Value = g.NameZh;
+                pEn.Value = g.NameEn;
+                ins.ExecuteNonQuery();
+            }
+        }
+
+        using (var ins = conn.CreateCommand())
+        {
+            ins.Transaction = tx;
+            ins.CommandText = """
+                INSERT INTO sde_types (type_id, group_id, name_zh, name_en, volume, packaged_volume, published, market_group_id, portion_size, base_price, meta_group_id)
+                VALUES ($id, $gid, $zh, $en, $vol, $pvol, $pub, $mgid, $ps, $bp, $meta);
+                """;
+            var pId = ins.Parameters.Add("$id", SqliteType.Integer);
+            var pGid = ins.Parameters.Add("$gid", SqliteType.Integer);
+            var pZh = ins.Parameters.Add("$zh", SqliteType.Text);
+            var pEn = ins.Parameters.Add("$en", SqliteType.Text);
+            var pVol = ins.Parameters.Add("$vol", SqliteType.Real);
+            var pPvol = ins.Parameters.Add("$pvol", SqliteType.Real);
+            var pPub = ins.Parameters.Add("$pub", SqliteType.Integer);
+            var pMgid = ins.Parameters.Add("$mgid", SqliteType.Integer);
+            var pPs = ins.Parameters.Add("$ps", SqliteType.Integer);
+            var pBp = ins.Parameters.Add("$bp", SqliteType.Real);
+            var pMeta = ins.Parameters.Add("$meta", SqliteType.Integer);
+            foreach (var t in types)
+            {
+                pId.Value = t.TypeId;
+                pGid.Value = t.GroupId;
+                pZh.Value = t.NameZh;
+                pEn.Value = t.NameEn;
+                pVol.Value = t.Volume;
+                pPvol.Value = t.PackagedVolume;
+                pPub.Value = t.Published ? 1 : 0;
+                pMgid.Value = t.MarketGroupId.HasValue ? t.MarketGroupId.Value : DBNull.Value;
+                pPs.Value = Math.Max(1, t.PortionSize);
+                pBp.Value = t.BasePrice;
+                pMeta.Value = t.MetaGroupId.HasValue ? t.MetaGroupId.Value : DBNull.Value;
+                ins.ExecuteNonQuery();
+            }
+        }
+
+        using (var ins = conn.CreateCommand())
+        {
+            ins.Transaction = tx;
+            ins.CommandText = "INSERT INTO sde_solar_systems (system_id, region_id, name_zh, name_en, security) VALUES ($id, $reg, $zh, $en, $sec);";
+            var pId = ins.Parameters.Add("$id", SqliteType.Integer);
+            var pReg = ins.Parameters.Add("$reg", SqliteType.Integer);
+            var pZh = ins.Parameters.Add("$zh", SqliteType.Text);
+            var pEn = ins.Parameters.Add("$en", SqliteType.Text);
+            var pSec = ins.Parameters.Add("$sec", SqliteType.Real);
+            foreach (var s in systems)
+            {
+                pId.Value = s.SystemId;
+                pReg.Value = s.RegionId;
+                pZh.Value = s.NameZh;
+                pEn.Value = s.NameEn;
+                pSec.Value = s.Security;
+                ins.ExecuteNonQuery();
+            }
+        }
+
+        using (var ins = conn.CreateCommand())
+        {
+            ins.Transaction = tx;
+            ins.CommandText = "INSERT OR IGNORE INTO sde_stargates (from_system_id, to_system_id) VALUES ($f, $t);";
+            var pF = ins.Parameters.Add("$f", SqliteType.Integer);
+            var pT = ins.Parameters.Add("$t", SqliteType.Integer);
+            foreach (var g in gates)
+            {
+                pF.Value = g.FromSystemId;
+                pT.Value = g.ToSystemId;
+                ins.ExecuteNonQuery();
+            }
+        }
+
+        using (var meta = conn.CreateCommand())
+        {
+            meta.Transaction = tx;
+            meta.CommandText = """
+                INSERT INTO sde_meta (key, value) VALUES ('build_number', $b)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+                """;
+            meta.Parameters.AddWithValue("$b", buildNumber);
+            meta.ExecuteNonQuery();
+        }
+
+        tx.Commit();
+    }
+
+    public IReadOnlyList<ItemCatalogRow> SearchItems(string query, int limit = 300)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        var trimmed = (query ?? "").Trim();
+
+        if (string.IsNullOrEmpty(trimmed))
+        {
+            cmd.CommandText = """
+                SELECT t.type_id, t.name_zh, t.name_en, COALESCE(g.name_zh, g.name_en, ''),
+                       CASE WHEN t.packaged_volume > 0 THEN t.packaged_volume ELSE t.volume END,
+                       p.average_price, p.adjusted_price
+                FROM sde_types t
+                LEFT JOIN sde_groups g ON g.group_id = t.group_id
+                LEFT JOIN market_prices p ON p.type_id = t.type_id
+                WHERE t.published = 1
+                ORDER BY t.type_id
+                LIMIT $lim;
+                """;
+            cmd.Parameters.AddWithValue("$lim", limit);
+        }
+        else if (int.TryParse(trimmed, out var exactId))
+        {
+            cmd.CommandText = """
+                SELECT t.type_id, t.name_zh, t.name_en, COALESCE(g.name_zh, g.name_en, ''),
+                       CASE WHEN t.packaged_volume > 0 THEN t.packaged_volume ELSE t.volume END,
+                       p.average_price, p.adjusted_price
+                FROM sde_types t
+                LEFT JOIN sde_groups g ON g.group_id = t.group_id
+                LEFT JOIN market_prices p ON p.type_id = t.type_id
+                WHERE t.type_id = $id OR t.name_zh LIKE $like OR t.name_en LIKE $like
+                ORDER BY CASE WHEN t.type_id = $id THEN 0 ELSE 1 END, t.type_id
+                LIMIT $lim;
+                """;
+            cmd.Parameters.AddWithValue("$id", exactId);
+            cmd.Parameters.AddWithValue("$like", $"%{trimmed}%");
+            cmd.Parameters.AddWithValue("$lim", limit);
+        }
+        else
+        {
+            cmd.CommandText = """
+                SELECT t.type_id, t.name_zh, t.name_en, COALESCE(g.name_zh, g.name_en, ''),
+                       CASE WHEN t.packaged_volume > 0 THEN t.packaged_volume ELSE t.volume END,
+                       p.average_price, p.adjusted_price
+                FROM sde_types t
+                LEFT JOIN sde_groups g ON g.group_id = t.group_id
+                LEFT JOIN market_prices p ON p.type_id = t.type_id
+                WHERE t.name_zh LIKE $like OR t.name_en LIKE $like OR g.name_zh LIKE $like OR g.name_en LIKE $like
+                ORDER BY t.published DESC, t.type_id
+                LIMIT $lim;
+                """;
+            cmd.Parameters.AddWithValue("$like", $"%{trimmed}%");
+            cmd.Parameters.AddWithValue("$lim", limit);
+        }
+
+        using var r = cmd.ExecuteReader();
+        var list = new List<ItemCatalogRow>();
+        while (r.Read())
+        {
+            list.Add(new ItemCatalogRow(
+                r.GetInt32(0),
+                r.GetString(1),
+                r.GetString(2),
+                r.GetString(3),
+                r.GetDouble(4),
+                r.IsDBNull(5) ? null : r.GetDouble(5),
+                r.IsDBNull(6) ? null : r.GetDouble(6)));
+        }
+        return list;
+    }
+
+    public ItemCatalogRow? FindItemByExactNameOrId(string token)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        if (int.TryParse(token.Trim(), out var id))
+        {
+            cmd.CommandText = """
+                SELECT t.type_id, t.name_zh, t.name_en, COALESCE(g.name_zh, g.name_en, ''),
+                       CASE WHEN t.packaged_volume > 0 THEN t.packaged_volume ELSE t.volume END,
+                       p.average_price, p.adjusted_price
+                FROM sde_types t
+                LEFT JOIN sde_groups g ON g.group_id = t.group_id
+                LEFT JOIN market_prices p ON p.type_id = t.type_id
+                WHERE t.type_id = $id LIMIT 1;
+                """;
+            cmd.Parameters.AddWithValue("$id", id);
+        }
+        else
+        {
+            cmd.CommandText = """
+                SELECT t.type_id, t.name_zh, t.name_en, COALESCE(g.name_zh, g.name_en, ''),
+                       CASE WHEN t.packaged_volume > 0 THEN t.packaged_volume ELSE t.volume END,
+                       p.average_price, p.adjusted_price
+                FROM sde_types t
+                LEFT JOIN sde_groups g ON g.group_id = t.group_id
+                LEFT JOIN market_prices p ON p.type_id = t.type_id
+                WHERE LOWER(t.name_zh) = LOWER($n) OR LOWER(t.name_en) = LOWER($n)
+                ORDER BY t.published DESC, t.type_id LIMIT 1;
+                """;
+            cmd.Parameters.AddWithValue("$n", token.Trim());
+        }
+
+        using var r = cmd.ExecuteReader();
+        if (!r.Read()) return null;
+        return new ItemCatalogRow(
+            r.GetInt32(0),
+            r.GetString(1),
+            r.GetString(2),
+            r.GetString(3),
+            r.GetDouble(4),
+            r.IsDBNull(5) ? null : r.GetDouble(5),
+            r.IsDBNull(6) ? null : r.GetDouble(6));
+    }
+
+    public void ReplaceGlobalPrices(IReadOnlyList<GlobalPriceRow> rows)
+    {
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        using var conn = OpenConnection();
+        using var tx = conn.BeginTransaction();
+
+        using (var del = conn.CreateCommand())
+        {
+            del.Transaction = tx;
+            del.CommandText = "DELETE FROM market_prices;";
+            del.ExecuteNonQuery();
+        }
+
+        using (var ins = conn.CreateCommand())
+        {
+            ins.Transaction = tx;
+            ins.CommandText = """
+                INSERT INTO market_prices (type_id, adjusted_price, average_price, updated_at)
+                VALUES ($id, $adj, $avg, $ts);
+                """;
+            var pId = ins.Parameters.Add("$id", SqliteType.Integer);
+            var pAdj = ins.Parameters.Add("$adj", SqliteType.Real);
+            var pAvg = ins.Parameters.Add("$avg", SqliteType.Real);
+            var pTs = ins.Parameters.Add("$ts", SqliteType.Integer);
+            pTs.Value = now;
+
+            foreach (var r in rows)
+            {
+                pId.Value = r.TypeId;
+                pAdj.Value = r.AdjustedPrice.HasValue ? r.AdjustedPrice.Value : DBNull.Value;
+                pAvg.Value = r.AveragePrice.HasValue ? r.AveragePrice.Value : DBNull.Value;
+                ins.ExecuteNonQuery();
+            }
+        }
+
+        tx.Commit();
+    }
+
+    public void ReplaceHubOrders(int regionId, int pages, IReadOnlyCollection<HubOrderRow> rows)
+    {
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        using var conn = OpenConnection();
+        using var tx = conn.BeginTransaction();
+
+        using (var del = conn.CreateCommand())
+        {
+            del.Transaction = tx;
+            del.CommandText = "DELETE FROM hub_orders WHERE region_id = $region;";
+            del.Parameters.AddWithValue("$region", regionId);
+            del.ExecuteNonQuery();
+        }
+
+        using (var ins = conn.CreateCommand())
+        {
+            ins.Transaction = tx;
+            ins.CommandText = """
+                INSERT INTO hub_orders (region_id, order_id, type_id, is_buy, price, qty, min_volume)
+                VALUES ($region, $oid, $tid, $buy, $price, $qty, $min);
+                """;
+            var pRegion = ins.Parameters.Add("$region", SqliteType.Integer);
+            var pOid = ins.Parameters.Add("$oid", SqliteType.Integer);
+            var pTid = ins.Parameters.Add("$tid", SqliteType.Integer);
+            var pBuy = ins.Parameters.Add("$buy", SqliteType.Integer);
+            var pPrice = ins.Parameters.Add("$price", SqliteType.Real);
+            var pQty = ins.Parameters.Add("$qty", SqliteType.Integer);
+            var pMin = ins.Parameters.Add("$min", SqliteType.Integer);
+
+            pRegion.Value = regionId;
+            foreach (var r in rows)
+            {
+                pOid.Value = r.OrderId;
+                pTid.Value = r.TypeId;
+                pBuy.Value = r.IsBuyOrder ? 1 : 0;
+                pPrice.Value = r.Price;
+                pQty.Value = r.VolumeRemain;
+                pMin.Value = r.MinVolume;
+                ins.ExecuteNonQuery();
+            }
+        }
+
+        using (var sync = conn.CreateCommand())
+        {
+            sync.Transaction = tx;
+            sync.CommandText = """
+                INSERT INTO hub_sync (region_id, stamp, pages, order_count)
+                VALUES ($region, $stamp, $pages, $cnt)
+                ON CONFLICT(region_id) DO UPDATE SET
+                    stamp = excluded.stamp,
+                    pages = excluded.pages,
+                    order_count = excluded.order_count;
+                """;
+            sync.Parameters.AddWithValue("$region", regionId);
+            sync.Parameters.AddWithValue("$stamp", now);
+            sync.Parameters.AddWithValue("$pages", pages);
+            sync.Parameters.AddWithValue("$cnt", rows.Count);
+            sync.ExecuteNonQuery();
+        }
+
+        tx.Commit();
+    }
+
+    public void UpsertMarketHistory(int regionId, int typeId, IReadOnlyList<MarketHistoryRow> rows)
+    {
+        using var conn = OpenConnection();
+        using var tx = conn.BeginTransaction();
+        using var ins = conn.CreateCommand();
+        ins.Transaction = tx;
+        ins.CommandText = """
+            INSERT INTO market_history (region_id, type_id, date, average, highest, lowest, order_count, volume)
+            VALUES ($region, $tid, $date, $avg, $hi, $lo, $cnt, $vol)
+            ON CONFLICT(region_id, type_id, date) DO UPDATE SET
+                average = excluded.average,
+                highest = excluded.highest,
+                lowest = excluded.lowest,
+                order_count = excluded.order_count,
+                volume = excluded.volume;
+            """;
+        var pRegion = ins.Parameters.Add("$region", SqliteType.Integer);
+        var pTid = ins.Parameters.Add("$tid", SqliteType.Integer);
+        var pDate = ins.Parameters.Add("$date", SqliteType.Text);
+        var pAvg = ins.Parameters.Add("$avg", SqliteType.Real);
+        var pHi = ins.Parameters.Add("$hi", SqliteType.Real);
+        var pLo = ins.Parameters.Add("$lo", SqliteType.Real);
+        var pCnt = ins.Parameters.Add("$cnt", SqliteType.Integer);
+        var pVol = ins.Parameters.Add("$vol", SqliteType.Integer);
+
+        pRegion.Value = regionId;
+        pTid.Value = typeId;
+        foreach (var r in rows)
+        {
+            pDate.Value = r.Date;
+            pAvg.Value = r.Average;
+            pHi.Value = r.Highest;
+            pLo.Value = r.Lowest;
+            pCnt.Value = r.OrderCount;
+            pVol.Value = r.Volume;
+            ins.ExecuteNonQuery();
+        }
+        tx.Commit();
+    }
+
+    public Dictionary<int, long> GetHubStamps()
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT region_id, stamp FROM hub_sync;";
+        using var r = cmd.ExecuteReader();
+        var map = new Dictionary<int, long>();
+        while (r.Read()) map[r.GetInt32(0)] = r.GetInt64(1);
+        return map;
+    }
+
+    public Dictionary<int, List<OrderLevel>> LoadOrderBookByType(int regionId, bool isBuy)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        var dir = isBuy ? "DESC" : "ASC";
+        cmd.CommandText = $"""
+            SELECT type_id, price, qty, min_volume
+            FROM hub_orders
+            WHERE region_id = $reg AND is_buy = $buy
+            ORDER BY type_id, price {dir}, min_volume ASC;
+            """;
+        cmd.Parameters.AddWithValue("$reg", regionId);
+        cmd.Parameters.AddWithValue("$buy", isBuy ? 1 : 0);
+
+        using var r = cmd.ExecuteReader();
+        var map = new Dictionary<int, List<OrderLevel>>();
+        while (r.Read())
+        {
+            var tid = r.GetInt32(0);
+            if (!map.TryGetValue(tid, out var list))
+            {
+                list = [];
+                map[tid] = list;
+            }
+            list.Add(new OrderLevel(r.GetDouble(1), r.GetInt32(2), r.GetInt32(3)));
+        }
+        return map;
+    }
+
+    public IReadOnlyList<OrderLevel> GetTypeOrders(int regionId, int typeId, bool isBuy)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        var dir = isBuy ? "DESC" : "ASC";
+        cmd.CommandText = $"""
+            SELECT price, qty, min_volume
+            FROM hub_orders
+            WHERE region_id = $reg AND type_id = $tid AND is_buy = $buy
+            ORDER BY price {dir}, min_volume ASC;
+            """;
+        cmd.Parameters.AddWithValue("$reg", regionId);
+        cmd.Parameters.AddWithValue("$tid", typeId);
+        cmd.Parameters.AddWithValue("$buy", isBuy ? 1 : 0);
+
+        using var r = cmd.ExecuteReader();
+        var list = new List<OrderLevel>();
+        while (r.Read())
+            list.Add(new OrderLevel(r.GetDouble(0), r.GetInt32(1), r.GetInt32(2)));
+        return list;
+    }
+
+    public Dictionary<int, (double DailyVolume, double? WeightedAvg)> LoadRecent30DayHistory(int regionId)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT type_id,
+                   SUM(volume) / 30.0,
+                   SUM(volume * average) / NULLIF(SUM(volume), 0)
+            FROM market_history
+            WHERE region_id = $reg
+              AND date BETWEEN date('now', '-29 days') AND date('now')
+            GROUP BY type_id;
+            """;
+        cmd.Parameters.AddWithValue("$reg", regionId);
+        using var r = cmd.ExecuteReader();
+        var map = new Dictionary<int, (double, double?)>();
+        while (r.Read())
+        {
+            map[r.GetInt32(0)] = (r.GetDouble(1), r.IsDBNull(2) ? null : r.GetDouble(2));
+        }
+        return map;
+    }
+
+    public IReadOnlyList<MarketHistoryRow> GetTypeHistory(int regionId, int typeId)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT region_id, type_id, date, average, highest, lowest, order_count, volume
+            FROM market_history
+            WHERE region_id = $reg AND type_id = $tid
+            ORDER BY date DESC;
+            """;
+        cmd.Parameters.AddWithValue("$reg", regionId);
+        cmd.Parameters.AddWithValue("$tid", typeId);
+        using var r = cmd.ExecuteReader();
+        var list = new List<MarketHistoryRow>();
+        while (r.Read())
+        {
+            list.Add(new MarketHistoryRow(
+                r.GetInt32(0), r.GetInt32(1), r.GetString(2),
+                r.GetDouble(3), r.GetDouble(4), r.GetDouble(5),
+                r.GetInt64(6), r.GetInt64(7)));
+        }
+        return list;
+    }
+
+    public Dictionary<int, ItemCatalogRow> LoadActiveMarketItems(int regionA, int regionB)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT t.type_id, t.name_zh, t.name_en, COALESCE(g.name_zh, g.name_en, ''),
+                   CASE WHEN t.packaged_volume > 0 THEN t.packaged_volume ELSE t.volume END,
+                   p.average_price, p.adjusted_price
+            FROM sde_types t
+            LEFT JOIN sde_groups g ON g.group_id = t.group_id
+            LEFT JOIN market_prices p ON p.type_id = t.type_id
+            WHERE t.type_id IN (SELECT DISTINCT type_id FROM hub_orders WHERE region_id IN ($a, $b));
+            """;
+        cmd.Parameters.AddWithValue("$a", regionA);
+        cmd.Parameters.AddWithValue("$b", regionB);
+        using var r = cmd.ExecuteReader();
+        var map = new Dictionary<int, ItemCatalogRow>();
+        while (r.Read())
+        {
+            var row = new ItemCatalogRow(
+                r.GetInt32(0), r.GetString(1), r.GetString(2), r.GetString(3),
+                r.GetDouble(4), r.IsDBNull(5) ? null : r.GetDouble(5), r.IsDBNull(6) ? null : r.GetDouble(6));
+            map[row.TypeId] = row;
+        }
+        return map;
+    }
+
+    public void SaveToken(AuthTokenRecord record)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO auth_tokens (
+                character_id, character_name, scopes,
+                protected_refresh_token, access_token, expires_at, needs_relogin
+            ) VALUES (
+                $cid, $name, $scopes, $rt, $at, $exp, $relogin
+            )
+            ON CONFLICT(character_id) DO UPDATE SET
+                character_name = excluded.character_name,
+                scopes = excluded.scopes,
+                protected_refresh_token = excluded.protected_refresh_token,
+                access_token = excluded.access_token,
+                expires_at = excluded.expires_at,
+                needs_relogin = excluded.needs_relogin;
+            """;
+        cmd.Parameters.AddWithValue("$cid", record.CharacterId);
+        cmd.Parameters.AddWithValue("$name", record.CharacterName);
+        cmd.Parameters.AddWithValue("$scopes", record.Scopes);
+        cmd.Parameters.AddWithValue("$rt", record.ProtectedRefreshToken);
+        cmd.Parameters.AddWithValue("$at", record.AccessToken);
+        cmd.Parameters.AddWithValue("$exp", record.ExpiresAtUnix);
+        cmd.Parameters.AddWithValue("$relogin", record.NeedsRelogin ? 1 : 0);
+        cmd.ExecuteNonQuery();
+    }
+
+    public AuthTokenRecord? GetToken(long? characterId = null)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        if (characterId.HasValue)
+        {
+            cmd.CommandText = "SELECT character_id, character_name, scopes, protected_refresh_token, access_token, expires_at, needs_relogin FROM auth_tokens WHERE character_id = $cid;";
+            cmd.Parameters.AddWithValue("$cid", characterId.Value);
+        }
+        else
+        {
+            cmd.CommandText = "SELECT character_id, character_name, scopes, protected_refresh_token, access_token, expires_at, needs_relogin FROM auth_tokens ORDER BY expires_at DESC LIMIT 1;";
+        }
+
+        using var r = cmd.ExecuteReader();
+        if (!r.Read()) return null;
+        return new AuthTokenRecord(r.GetInt64(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetString(4), r.GetInt64(5), r.GetInt32(6) != 0);
+    }
+
+    public void MarkNeedsRelogin(long characterId)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE auth_tokens SET needs_relogin = 1 WHERE character_id = $cid;";
+        cmd.Parameters.AddWithValue("$cid", characterId);
+        cmd.ExecuteNonQuery();
+    }
+
+    public void DeleteToken(long characterId)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "DELETE FROM auth_tokens WHERE character_id = $cid;";
+        cmd.Parameters.AddWithValue("$cid", characterId);
+        cmd.ExecuteNonQuery();
+    }
+
+    public string BackupToDirectory(string backupDir, string reason = "manual")
+    {
+        Directory.CreateDirectory(backupDir);
+        var fileName = $"dealer-{DateTime.Now:yyyyMMdd-HHmmss}-{reason}.db";
+        var destPath = Path.Combine(backupDir, fileName);
+        using var src = OpenConnection();
+        using var dst = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = destPath }.ToString());
+        dst.Open();
+        src.BackupDatabase(dst);
+        using var chk = dst.CreateCommand();
+        chk.CommandText = "PRAGMA quick_check;";
+        var ok = chk.ExecuteScalar()?.ToString();
+        if (!string.Equals(ok, "ok", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException($"备份完整性校验失败：{ok}");
+        return destPath;
+    }
+
+    public IReadOnlyList<StargateHop> FindShortestStargateRoute(int fromSystemId, int toSystemId)
+    {
+        if (fromSystemId == toSystemId) return [];
+        using var conn = OpenConnection();
+
+        var adj = new Dictionary<int, List<int>>();
+        using (var gcmd = conn.CreateCommand())
+        {
+            gcmd.CommandText = "SELECT from_system_id, to_system_id FROM sde_stargates;";
+            using var r = gcmd.ExecuteReader();
+            while (r.Read())
+            {
+                var f = r.GetInt32(0);
+                var t = r.GetInt32(1);
+                if (!adj.TryGetValue(f, out var list))
+                {
+                    list = [];
+                    adj[f] = list;
+                }
+                list.Add(t);
+            }
+        }
+
+        if (!adj.ContainsKey(fromSystemId))
+            return [];
+
+        var prev = new Dictionary<int, int> { [fromSystemId] = -1 };
+        var queue = new Queue<int>();
+        queue.Enqueue(fromSystemId);
+        var found = false;
+
+        while (queue.Count > 0)
+        {
+            var cur = queue.Dequeue();
+            if (cur == toSystemId)
+            {
+                found = true;
+                break;
+            }
+            if (!adj.TryGetValue(cur, out var neighbors)) continue;
+            foreach (var next in neighbors)
+            {
+                if (prev.ContainsKey(next)) continue;
+                prev[next] = cur;
+                queue.Enqueue(next);
+            }
+        }
+
+        if (!found) return [];
+
+        var path = new List<int>();
+        for (var cur = toSystemId; cur != -1; cur = prev[cur])
+            path.Add(cur);
+        path.Reverse();
+
+        var sysMap = new Dictionary<int, StargateHop>();
+        using (var scmd = conn.CreateCommand())
+        {
+            scmd.CommandText = "SELECT system_id, region_id, name_zh, name_en, security FROM sde_solar_systems;";
+            using var r = scmd.ExecuteReader();
+            while (r.Read())
+            {
+                var sid = r.GetInt32(0);
+                var zh = r.GetString(2);
+                var en = r.GetString(3);
+                var name = !string.IsNullOrWhiteSpace(zh) ? zh : (!string.IsNullOrWhiteSpace(en) ? en : sid.ToString());
+                sysMap[sid] = new StargateHop(sid, r.GetInt32(1), name, r.GetDouble(4));
+            }
+        }
+
+        return path.Select(id => sysMap.TryGetValue(id, out var h) ? h : new StargateHop(id, 0, id.ToString(), 0)).ToList();
+    }
+
+    public DatabaseStats GetStats()
+    {
+        using var conn = OpenConnection();
+
+        long Count(string table)
+        {
+            using var c = conn.CreateCommand();
+            c.CommandText = $"SELECT COUNT(*) FROM {table};";
+            return Convert.ToInt64(c.ExecuteScalar());
+        }
+
+        var syncs = new List<HubSyncInfo>();
+        using (var c = conn.CreateCommand())
+        {
+            c.CommandText = "SELECT region_id, stamp, pages, order_count FROM hub_sync ORDER BY region_id;";
+            using var r = c.ExecuteReader();
+            while (r.Read()) syncs.Add(new HubSyncInfo(r.GetInt32(0), r.GetInt64(1), r.GetInt32(2), r.GetInt32(3)));
+        }
+
+        var tokens = new List<AuthTokenRecord>();
+        using (var c = conn.CreateCommand())
+        {
+            c.CommandText = "SELECT character_id, character_name, scopes, protected_refresh_token, access_token, expires_at, needs_relogin FROM auth_tokens ORDER BY character_id;";
+            using var r = c.ExecuteReader();
+            while (r.Read())
+                tokens.Add(new AuthTokenRecord(r.GetInt64(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetString(4), r.GetInt64(5), r.GetInt32(6) != 0));
+        }
+
+        return new DatabaseStats(
+            DbPath,
+            QuickCheck(),
+            GetSdeMeta("build_number", "未导入"),
+            Count("sde_types"),
+            Count("sde_groups"),
+            Count("market_prices"),
+            Count("hub_orders"),
+            Count("market_history"),
+            syncs,
+            tokens);
+    }
+
+    public void Dispose() => SqliteConnection.ClearAllPools();
+}

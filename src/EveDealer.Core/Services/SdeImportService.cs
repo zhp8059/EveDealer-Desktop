@@ -1,0 +1,507 @@
+using System.IO.Compression;
+using System.Text.Json;
+using EveDealer.Core.Configuration;
+using EveDealer.Core.Models;
+using EveDealer.Core.Networking;
+using EveDealer.Core.Storage;
+
+namespace EveDealer.Core.Services;
+
+public sealed record SdeImportResult(string BuildNumber, int GroupsCount, int TypesCount, int SystemsCount, int GatesCount);
+
+public sealed class SdeImportService
+{
+    private readonly DealerDb _db;
+    private readonly IEsiClient _esi;
+    private readonly IndustryStore? _industry;
+    private readonly ExtendedStore? _extended;
+
+    public SdeImportService(DealerDb db, IEsiClient esi, IndustryStore? industry = null, ExtendedStore? extended = null)
+    {
+        _db = db;
+        _esi = esi;
+        _industry = industry;
+        _extended = extended;
+    }
+
+    public async Task<string> FetchLatestBuildNumberAsync(CancellationToken ct = default)
+    {
+        using var resp = await _esi.RawHttpClient.GetAsync(AppConfig.SdeLatestUrl, ct);
+        resp.EnsureSuccessStatusCode();
+        var text = await resp.Content.ReadAsStringAsync(ct);
+        foreach (var line in text.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            using var doc = JsonDocument.Parse(line);
+            if (doc.RootElement.TryGetProperty("buildNumber", out var b))
+                return b.ToString();
+        }
+        return "unknown";
+    }
+
+    public async Task<SdeImportResult> DownloadAndImportLatestAsync(
+        string cacheDir,
+        IProgress<(string Message, double Percent)>? progress = null,
+        CancellationToken ct = default)
+    {
+        Directory.CreateDirectory(cacheDir);
+        progress?.Report(("正在检查 CCP 官方 SDE 最新版本...", 2));
+        var latestBuild = await FetchLatestBuildNumberAsync(ct);
+        var currentBuild = _db.GetSdeMeta("build_number", "");
+        if (!string.IsNullOrEmpty(currentBuild) && currentBuild == latestBuild)
+        {
+            var stats = _db.GetStats();
+            if (stats.SdeTypesCount > 1000)
+            {
+                progress?.Report(($"本地 SDE 已是最新版本 ({latestBuild})，跳过下载。", 100));
+                return new SdeImportResult(latestBuild, (int)stats.SdeGroupsCount, (int)stats.SdeTypesCount, 0, 0);
+            }
+        }
+
+        var zipPath = Path.Combine(cacheDir, $"sde-{latestBuild}.zip");
+        if (!File.Exists(zipPath))
+        {
+            var tmp = zipPath + ".part";
+            progress?.Report(($"正在下载 SDE JSONL 包 (Build {latestBuild})...", 5));
+            using var resp = await _esi.RawHttpClient.GetAsync(AppConfig.SdeZipUrl, HttpCompletionOption.ResponseHeadersRead, ct);
+            resp.EnsureSuccessStatusCode();
+            var total = resp.Content.Headers.ContentLength ?? -1L;
+            await using (var src = await resp.Content.ReadAsStreamAsync(ct))
+            await using (var dst = File.Create(tmp))
+            {
+                var buf = new byte[81920];
+                long readTotal = 0;
+                int n;
+                while ((n = await src.ReadAsync(buf, ct)) > 0)
+                {
+                    await dst.WriteAsync(buf.AsMemory(0, n), ct);
+                    readTotal += n;
+                    if (total > 0)
+                    {
+                        var pct = 5 + 45.0 * readTotal / total;
+                        progress?.Report(($"下载 SDE：{readTotal / (1024.0 * 1024.0):F1} / {total / (1024.0 * 1024.0):F1} MB", pct));
+                    }
+                }
+            }
+            File.Move(tmp, zipPath, overwrite: true);
+        }
+
+        return await ImportFromZipAsync(zipPath, latestBuild, progress, ct);
+    }
+
+    public Task<SdeImportResult> ImportFromZipAsync(
+        string zipPath,
+        string? explicitBuild = null,
+        IProgress<(string Message, double Percent)>? progress = null,
+        CancellationToken ct = default)
+    {
+        return Task.Run(() =>
+        {
+            if (!File.Exists(zipPath))
+                throw new FileNotFoundException("未找到 SDE ZIP 文件", zipPath);
+
+            using var zip = ZipFile.OpenRead(zipPath);
+            var build = explicitBuild ?? ReadBuildFromZip(zip) ?? Path.GetFileNameWithoutExtension(zipPath);
+
+            progress?.Report(("正在解析物品分类与分组...", 52));
+            var categories = ParseCategories(zip, ct);
+            var groups = ParseGroups(zip, ct);
+
+            progress?.Report(("正在解析物品目录 (types.jsonl)...", 62));
+            var types = ParseTypes(zip, ct);
+
+            progress?.Report(("正在解析星系与星门...", 74));
+            var systems = ParseSystems(zip, ct);
+            var gates = ParseGates(zip, ct);
+
+            progress?.Report(("正在解析蓝图与精炼配方...", 78));
+            var (bpActs, bpMats, bpProds, bpSkills) = ParseBlueprints(zip, ct);
+            var typeMats = ParseTypeMaterials(zip, ct);
+
+            progress?.Report(("正在解析行星配方、NPC 势力与军团...", 84));
+            var schematics = ParsePlanetSchematics(zip, ct);
+            var factions = ParseFactions(zip, ct);
+            var npcCorps = ParseNpcCorporations(zip, ct);
+
+            progress?.Report(("正在写入 SQLite（单事务原子提交）...", 88));
+            ct.ThrowIfCancellationRequested();
+            _db.ReplaceSdeData(build, groups, types, systems, gates, categories);
+            if (_industry is not null && (bpActs.Count > 0 || typeMats.Count > 0))
+            {
+                _industry.ReplaceSdeIndustryData(bpActs, bpMats, bpProds, bpSkills, typeMats);
+            }
+            if (_extended is not null && (schematics.Count > 0 || factions.Count > 0 || npcCorps.Count > 0))
+            {
+                _extended.ReplaceSdeExtendedData(schematics, factions, npcCorps);
+            }
+
+            var check = _db.QuickCheck();
+            if (!check.Equals("ok", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException($"SDE 写入后数据库校验失败：{check}");
+
+            progress?.Report(($"SDE 导入完成：{types.Count:N0} 物品，{groups.Count:N0} 分组 (Build {build})", 100));
+            return new SdeImportResult(build, groups.Count, types.Count, systems.Count, gates.Count);
+        }, ct);
+    }
+
+    private static ZipArchiveEntry? FindEntry(ZipArchive zip, string fileName) =>
+        zip.Entries.FirstOrDefault(e =>
+            e.Name.Equals(fileName, StringComparison.OrdinalIgnoreCase));
+
+    private static string? ReadBuildFromZip(ZipArchive zip)
+    {
+        var entry = FindEntry(zip, "_sde.jsonl");
+        if (entry is null) return null;
+        using var sr = new StreamReader(entry.Open());
+        while (sr.ReadLine() is { } line)
+        {
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            using var doc = JsonDocument.Parse(line);
+            if (doc.RootElement.TryGetProperty("buildNumber", out var b))
+                return b.ToString();
+        }
+        return null;
+    }
+
+    private static List<SdeCategoryRecord> ParseCategories(ZipArchive zip, CancellationToken ct)
+    {
+        var list = new List<SdeCategoryRecord>();
+        var entry = FindEntry(zip, "categories.jsonl");
+        if (entry is null) return list;
+
+        using var sr = new StreamReader(entry.Open());
+        while (sr.ReadLine() is { } line)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            using var doc = JsonDocument.Parse(line);
+            var root = doc.RootElement;
+            if (!TryGetInt(root, "_key", out var id) && !TryGetInt(root, "categoryID", out id))
+                continue;
+            var (zh, en) = ReadLocalized(root, "name");
+            list.Add(new SdeCategoryRecord(id, zh, en));
+        }
+        return list;
+    }
+
+    private static List<SdeGroupRecord> ParseGroups(ZipArchive zip, CancellationToken ct)
+    {
+        var list = new List<SdeGroupRecord>();
+        var entry = FindEntry(zip, "groups.jsonl");
+        if (entry is null) return list;
+
+        using var sr = new StreamReader(entry.Open());
+        while (sr.ReadLine() is { } line)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            using var doc = JsonDocument.Parse(line);
+            var root = doc.RootElement;
+            if (!TryGetInt(root, "_key", out var id) && !TryGetInt(root, "groupID", out id))
+                continue;
+            TryGetInt(root, "categoryID", out var catId);
+            var (zh, en) = ReadLocalized(root, "name");
+            list.Add(new SdeGroupRecord(id, catId, zh, en));
+        }
+        return list;
+    }
+
+    private static List<SdeTypeRecord> ParseTypes(ZipArchive zip, CancellationToken ct)
+    {
+        var list = new List<SdeTypeRecord>(55000);
+        var entry = FindEntry(zip, "types.jsonl");
+        if (entry is null)
+            throw new InvalidDataException("SDE ZIP 中缺少 types.jsonl");
+
+        using var sr = new StreamReader(entry.Open());
+        while (sr.ReadLine() is { } line)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            using var doc = JsonDocument.Parse(line);
+            var root = doc.RootElement;
+            if (!TryGetInt(root, "_key", out var id) && !TryGetInt(root, "typeID", out id))
+                continue;
+
+            TryGetInt(root, "groupID", out var gid);
+            var (zh, en) = ReadLocalized(root, "name");
+            var vol = TryGetDouble(root, "volume", out var v) ? v : 0;
+            var pvol = TryGetDouble(root, "packagedVolume", out var pv) ? pv : 0;
+            var pub = root.TryGetProperty("published", out var pubEl) && pubEl.ValueKind == JsonValueKind.True;
+            int? mgid = TryGetInt(root, "marketGroupID", out var mg) ? mg : null;
+            var portionSize = TryGetInt(root, "portionSize", out var ps) && ps > 0 ? ps : 1;
+            var basePrice = TryGetDouble(root, "basePrice", out var bp) ? bp : 0;
+            int? metaGroupId = TryGetInt(root, "metaGroupID", out var meta) ? meta : null;
+
+            list.Add(new SdeTypeRecord(id, gid, zh, en, vol, pvol, pub, mgid, portionSize, basePrice, metaGroupId));
+        }
+        return list;
+    }
+
+    private static List<SdeSystemRecord> ParseSystems(ZipArchive zip, CancellationToken ct)
+    {
+        var list = new List<SdeSystemRecord>();
+        var entry = FindEntry(zip, "mapSolarSystems.jsonl");
+        if (entry is null) return list;
+
+        using var sr = new StreamReader(entry.Open());
+        while (sr.ReadLine() is { } line)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            using var doc = JsonDocument.Parse(line);
+            var root = doc.RootElement;
+            if (!TryGetInt(root, "_key", out var id) && !TryGetInt(root, "solarSystemID", out id))
+                continue;
+            TryGetInt(root, "regionID", out var reg);
+            var (zh, en) = ReadLocalized(root, "name");
+            var sec = TryGetDouble(root, "securityStatus", out var s) ? s : 0;
+            list.Add(new SdeSystemRecord(id, reg, zh, en, sec));
+        }
+        return list;
+    }
+
+    private static List<SdeStargateRecord> ParseGates(ZipArchive zip, CancellationToken ct)
+    {
+        var list = new List<SdeStargateRecord>();
+        var entry = FindEntry(zip, "mapStargates.jsonl");
+        if (entry is null) return list;
+
+        using var sr = new StreamReader(entry.Open());
+        while (sr.ReadLine() is { } line)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            using var doc = JsonDocument.Parse(line);
+            var root = doc.RootElement;
+            if (!TryGetInt(root, "solarSystemID", out var from)) continue;
+            if (root.TryGetProperty("destination", out var dest) &&
+                dest.ValueKind == JsonValueKind.Object &&
+                TryGetInt(dest, "solarSystemID", out var to))
+            {
+                list.Add(new SdeStargateRecord(from, to));
+            }
+        }
+        return list;
+    }
+
+    private static (List<SdeBlueprintActivityRow>, List<SdeActivityMaterialRow>, List<SdeActivityProductRow>, List<SdeActivitySkillRow>) ParseBlueprints(ZipArchive zip, CancellationToken ct)
+    {
+        var acts = new List<SdeBlueprintActivityRow>();
+        var mats = new List<SdeActivityMaterialRow>();
+        var prods = new List<SdeActivityProductRow>();
+        var skills = new List<SdeActivitySkillRow>();
+        var entry = FindEntry(zip, "blueprints.jsonl");
+        if (entry is null) return (acts, mats, prods, skills);
+
+        using var sr = new StreamReader(entry.Open());
+        while (sr.ReadLine() is { } line)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            using var doc = JsonDocument.Parse(line);
+            var root = doc.RootElement;
+            if (!TryGetInt(root, "blueprintTypeID", out var bpId) && !TryGetInt(root, "_key", out bpId))
+                continue;
+            var maxLimit = TryGetInt(root, "maxProductionLimit", out var ml) ? ml : 1;
+
+            if (!root.TryGetProperty("activities", out var actObj) || actObj.ValueKind != JsonValueKind.Object)
+                continue;
+
+            foreach (var prop in actObj.EnumerateObject())
+            {
+                var actName = prop.Name;
+                var payload = prop.Value;
+                if (payload.ValueKind != JsonValueKind.Object) continue;
+                var time = TryGetInt(payload, "time", out var t) ? t : 0;
+                acts.Add(new SdeBlueprintActivityRow(bpId, actName, time, maxLimit));
+
+                if (payload.TryGetProperty("materials", out var mArr) && mArr.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var m in mArr.EnumerateArray())
+                    {
+                        if (TryGetInt(m, "typeID", out var tid) && TryGetInt(m, "quantity", out var qty))
+                            mats.Add(new SdeActivityMaterialRow(bpId, actName, tid, qty));
+                    }
+                }
+                if (payload.TryGetProperty("products", out var pArr) && pArr.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var p in pArr.EnumerateArray())
+                    {
+                        if (TryGetInt(p, "typeID", out var tid))
+                        {
+                            var qty = TryGetInt(p, "quantity", out var q) ? q : 1;
+                            double? prob = TryGetDouble(p, "probability", out var pr) ? pr : null;
+                            prods.Add(new SdeActivityProductRow(bpId, actName, tid, qty, prob));
+                        }
+                    }
+                }
+                if (payload.TryGetProperty("skills", out var sArr) && sArr.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var s in sArr.EnumerateArray())
+                    {
+                        if (TryGetInt(s, "typeID", out var tid))
+                        {
+                            var lv = TryGetInt(s, "level", out var l) ? l : 1;
+                            skills.Add(new SdeActivitySkillRow(bpId, actName, tid, lv));
+                        }
+                    }
+                }
+            }
+        }
+        return (acts, mats, prods, skills);
+    }
+
+    private static List<SdeTypeMaterialRow> ParseTypeMaterials(ZipArchive zip, CancellationToken ct)
+    {
+        var list = new List<SdeTypeMaterialRow>();
+        var entry = FindEntry(zip, "typeMaterials.jsonl");
+        if (entry is null) return list;
+
+        using var sr = new StreamReader(entry.Open());
+        while (sr.ReadLine() is { } line)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            using var doc = JsonDocument.Parse(line);
+            var root = doc.RootElement;
+            if (!TryGetInt(root, "_key", out var tid)) continue;
+            if (root.TryGetProperty("materials", out var mArr) && mArr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var m in mArr.EnumerateArray())
+                {
+                    if (TryGetInt(m, "materialTypeID", out var mid) && TryGetInt(m, "quantity", out var qty))
+                        list.Add(new SdeTypeMaterialRow(tid, mid, qty));
+                }
+            }
+        }
+        return list;
+    }
+
+    private static List<SdePlanetSchematicRow> ParsePlanetSchematics(ZipArchive zip, CancellationToken ct)
+    {
+        var list = new List<SdePlanetSchematicRow>();
+        var entry = FindEntry(zip, "planetSchematics.jsonl");
+        if (entry is null) return list;
+
+        using var sr = new StreamReader(entry.Open());
+        while (sr.ReadLine() is { } line)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            using var doc = JsonDocument.Parse(line);
+            var root = doc.RootElement;
+            if (!TryGetInt(root, "_key", out var id)) continue;
+            var (zh, en) = ReadLocalized(root, "name");
+            var cycleTime = TryGetInt(root, "cycleTime", out var ctSec) ? ctSec : 0;
+
+            int outTypeId = 0, outQty = 1;
+            var inputs = new List<object>();
+            if (root.TryGetProperty("types", out var typesArr) && typesArr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var t in typesArr.EnumerateArray())
+                {
+                    if (!TryGetInt(t, "_key", out var tid)) continue;
+                    var qty = TryGetInt(t, "quantity", out var q) ? q : 1;
+                    var isInput = t.TryGetProperty("isInput", out var inp) && inp.ValueKind == JsonValueKind.True;
+                    if (isInput)
+                        inputs.Add(new { type_id = tid, quantity = qty });
+                    else if (outTypeId == 0)
+                    {
+                        outTypeId = tid;
+                        outQty = qty;
+                    }
+                }
+            }
+            if (outTypeId == 0) continue;
+
+            var pinsJson = root.TryGetProperty("pins", out var pins) ? pins.GetRawText() : "[]";
+            var inputsJson = JsonSerializer.Serialize(inputs);
+            list.Add(new SdePlanetSchematicRow(id, zh, en, cycleTime, outTypeId, outQty, inputsJson, pinsJson));
+        }
+        return list;
+    }
+
+    private static List<SdeNpcFactionRow> ParseFactions(ZipArchive zip, CancellationToken ct)
+    {
+        var list = new List<SdeNpcFactionRow>();
+        var entry = FindEntry(zip, "factions.jsonl");
+        if (entry is null) return list;
+
+        using var sr = new StreamReader(entry.Open());
+        while (sr.ReadLine() is { } line)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            using var doc = JsonDocument.Parse(line);
+            var root = doc.RootElement;
+            if (!TryGetInt(root, "_key", out var id)) continue;
+            var (zh, en) = ReadLocalized(root, "name");
+            int? corpId = TryGetInt(root, "corporationID", out var cid) ? cid : null;
+            int? milId = TryGetInt(root, "militiaCorporationID", out var mid) ? mid : null;
+            list.Add(new SdeNpcFactionRow(id, zh, en, corpId, milId));
+        }
+        return list;
+    }
+
+    private static List<SdeNpcCorpRow> ParseNpcCorporations(ZipArchive zip, CancellationToken ct)
+    {
+        var list = new List<SdeNpcCorpRow>();
+        var entry = FindEntry(zip, "npcCorporations.jsonl");
+        if (entry is null) return list;
+
+        using var sr = new StreamReader(entry.Open());
+        while (sr.ReadLine() is { } line)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            using var doc = JsonDocument.Parse(line);
+            var root = doc.RootElement;
+            if (!TryGetInt(root, "_key", out var id)) continue;
+            var (zh, en) = ReadLocalized(root, "name");
+            int? facId = TryGetInt(root, "factionID", out var fid) ? fid : null;
+            var ticker = root.TryGetProperty("tickerName", out var tk) && tk.ValueKind == JsonValueKind.String ? tk.GetString() ?? "" : "";
+            var lpJson = "[]";
+            var hasLp = false;
+            if (root.TryGetProperty("lpOfferTables", out var lp) && lp.ValueKind == JsonValueKind.Array && lp.GetArrayLength() > 0)
+            {
+                lpJson = lp.GetRawText();
+                hasLp = true;
+            }
+            var deleted = root.TryGetProperty("deleted", out var del) && del.ValueKind == JsonValueKind.True;
+            list.Add(new SdeNpcCorpRow(id, zh, en, facId, ticker, lpJson, hasLp, deleted));
+        }
+        return list;
+    }
+
+    private static (string Zh, string En) ReadLocalized(JsonElement root, string prop)
+    {
+        if (!root.TryGetProperty(prop, out var el)) return ("", "");
+        if (el.ValueKind == JsonValueKind.String)
+        {
+            var s = el.GetString() ?? "";
+            return (s, s);
+        }
+        if (el.ValueKind != JsonValueKind.Object) return ("", "");
+        var zh = el.TryGetProperty("zh", out var z) && z.ValueKind == JsonValueKind.String ? z.GetString() ?? "" : "";
+        var en = el.TryGetProperty("en", out var e) && e.ValueKind == JsonValueKind.String ? e.GetString() ?? "" : "";
+        if (string.IsNullOrEmpty(zh)) zh = en;
+        return (zh, en);
+    }
+
+    private static bool TryGetInt(JsonElement root, string prop, out int value)
+    {
+        value = 0;
+        if (!root.TryGetProperty(prop, out var el)) return false;
+        if (el.ValueKind == JsonValueKind.Number && el.TryGetInt32(out value)) return true;
+        if (el.ValueKind == JsonValueKind.String && int.TryParse(el.GetString(), out value)) return true;
+        return false;
+    }
+
+    private static bool TryGetDouble(JsonElement root, string prop, out double value)
+    {
+        value = 0;
+        if (!root.TryGetProperty(prop, out var el)) return false;
+        if (el.ValueKind == JsonValueKind.Number && el.TryGetDouble(out value)) return true;
+        return false;
+    }
+}

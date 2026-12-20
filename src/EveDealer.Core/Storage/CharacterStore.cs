@@ -1,0 +1,606 @@
+using EveDealer.Core.Models;
+using Microsoft.Data.Sqlite;
+
+namespace EveDealer.Core.Storage;
+
+/// <summary>
+/// 阶段 2 角色、资产、蓝图、工业任务、个人订单与财富快照数据访问层（共用 dealer.db，纯 .NET 9 零 WPF 依赖）。
+/// </summary>
+public sealed class CharacterStore
+{
+    private readonly DealerDb _db;
+
+    public CharacterStore(DealerDb db)
+    {
+        _db = db;
+        InitializeSchema();
+    }
+
+    private void InitializeSchema()
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            CREATE TABLE IF NOT EXISTS characters (
+                character_id     INTEGER PRIMARY KEY,
+                name             TEXT    NOT NULL,
+                corporation_id   INTEGER NOT NULL DEFAULT 0,
+                corporation_name TEXT    NOT NULL DEFAULT '',
+                alliance_id      INTEGER NOT NULL DEFAULT 0,
+                wallet_balance   REAL    NOT NULL DEFAULT 0,
+                roles_json       TEXT    NOT NULL DEFAULT '[]',
+                solar_system_id  INTEGER NOT NULL DEFAULT 0,
+                station_id       INTEGER NOT NULL DEFAULT 0,
+                updated_at       INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS character_skills (
+                character_id        INTEGER NOT NULL,
+                skill_id            INTEGER NOT NULL,
+                active_skill_level  INTEGER NOT NULL,
+                trained_skill_level INTEGER NOT NULL,
+                skillpoints         INTEGER NOT NULL,
+                PRIMARY KEY (character_id, skill_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS assets (
+                owner_id          INTEGER NOT NULL,
+                owner_type        TEXT    NOT NULL,
+                item_id           INTEGER NOT NULL,
+                type_id           INTEGER NOT NULL,
+                location_id       INTEGER NOT NULL,
+                location_type     TEXT    NOT NULL,
+                location_flag     TEXT    NOT NULL,
+                quantity          INTEGER NOT NULL,
+                is_singleton      INTEGER NOT NULL,
+                is_blueprint_copy INTEGER NOT NULL,
+                PRIMARY KEY (owner_id, owner_type, item_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_assets_owner_type ON assets (owner_id, owner_type, type_id);
+            CREATE INDEX IF NOT EXISTS idx_assets_loc ON assets (owner_id, owner_type, location_id);
+
+            CREATE TABLE IF NOT EXISTS blueprints (
+                owner_id            INTEGER NOT NULL,
+                owner_type          TEXT    NOT NULL,
+                item_id             INTEGER NOT NULL,
+                type_id             INTEGER NOT NULL,
+                location_id         INTEGER NOT NULL,
+                location_flag       TEXT    NOT NULL,
+                quantity            INTEGER NOT NULL,
+                time_efficiency     INTEGER NOT NULL,
+                material_efficiency INTEGER NOT NULL,
+                runs                INTEGER NOT NULL,
+                PRIMARY KEY (owner_id, owner_type, item_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS industry_jobs (
+                owner_id          INTEGER NOT NULL,
+                owner_type        TEXT    NOT NULL,
+                job_id            INTEGER NOT NULL,
+                installer_id      INTEGER NOT NULL,
+                facility_id       INTEGER NOT NULL,
+                station_id        INTEGER NOT NULL,
+                activity_id       INTEGER NOT NULL,
+                blueprint_id      INTEGER NOT NULL,
+                blueprint_type_id INTEGER NOT NULL,
+                product_type_id   INTEGER,
+                runs              INTEGER NOT NULL,
+                cost              REAL    NOT NULL,
+                status            TEXT    NOT NULL,
+                duration          INTEGER NOT NULL,
+                start_date        TEXT    NOT NULL,
+                end_date          TEXT    NOT NULL,
+                PRIMARY KEY (owner_id, owner_type, job_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS character_orders (
+                character_id   INTEGER NOT NULL,
+                order_id       INTEGER NOT NULL,
+                type_id        INTEGER NOT NULL,
+                region_id      INTEGER NOT NULL,
+                location_id    INTEGER NOT NULL,
+                is_buy         INTEGER NOT NULL,
+                is_corporation INTEGER NOT NULL,
+                price          REAL    NOT NULL,
+                volume_total   INTEGER NOT NULL,
+                volume_remain  INTEGER NOT NULL,
+                min_volume     INTEGER NOT NULL,
+                issued         TEXT    NOT NULL,
+                duration       INTEGER NOT NULL,
+                state          TEXT    NOT NULL,
+                PRIMARY KEY (character_id, order_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS wealth_snapshots (
+                character_id  INTEGER NOT NULL,
+                date_utc      TEXT    NOT NULL,
+                wallet        REAL    NOT NULL,
+                assets_value  REAL    NOT NULL,
+                orders_escrow REAL    NOT NULL,
+                orders_sell   REAL    NOT NULL,
+                total_wealth  REAL    NOT NULL,
+                PRIMARY KEY (character_id, date_utc)
+            );
+
+            CREATE TABLE IF NOT EXISTS universe_names (
+                id       INTEGER PRIMARY KEY,
+                name     TEXT NOT NULL,
+                category TEXT NOT NULL
+            );
+            """;
+        cmd.ExecuteNonQuery();
+    }
+
+    public void UpsertCharacter(CharacterProfileRecord rec)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO characters (
+                character_id, name, corporation_id, corporation_name, alliance_id,
+                wallet_balance, roles_json, solar_system_id, station_id, updated_at
+            ) VALUES (
+                $cid, $name, $corpId, $corpName, $allyId,
+                $wallet, $roles, $sysId, $staId, $ts
+            )
+            ON CONFLICT(character_id) DO UPDATE SET
+                name = excluded.name,
+                corporation_id = excluded.corporation_id,
+                corporation_name = excluded.corporation_name,
+                alliance_id = excluded.alliance_id,
+                wallet_balance = excluded.wallet_balance,
+                roles_json = excluded.roles_json,
+                solar_system_id = excluded.solar_system_id,
+                station_id = excluded.station_id,
+                updated_at = excluded.updated_at;
+            """;
+        cmd.Parameters.AddWithValue("$cid", rec.CharacterId);
+        cmd.Parameters.AddWithValue("$name", rec.Name);
+        cmd.Parameters.AddWithValue("$corpId", rec.CorporationId);
+        cmd.Parameters.AddWithValue("$corpName", rec.CorporationName);
+        cmd.Parameters.AddWithValue("$allyId", rec.AllianceId);
+        cmd.Parameters.AddWithValue("$wallet", rec.WalletBalance);
+        cmd.Parameters.AddWithValue("$roles", rec.RolesJson);
+        cmd.Parameters.AddWithValue("$sysId", rec.SolarSystemId);
+        cmd.Parameters.AddWithValue("$staId", rec.StationId);
+        cmd.Parameters.AddWithValue("$ts", rec.UpdatedAtUnix);
+        cmd.ExecuteNonQuery();
+    }
+
+    public IReadOnlyList<CharacterProfileRecord> ListCharacters()
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT character_id, name, corporation_id, corporation_name, alliance_id, wallet_balance, roles_json, solar_system_id, station_id, updated_at FROM characters ORDER BY character_id;";
+        using var r = cmd.ExecuteReader();
+        var list = new List<CharacterProfileRecord>();
+        while (r.Read())
+        {
+            list.Add(new CharacterProfileRecord(
+                r.GetInt64(0), r.GetString(1), r.GetInt64(2), r.GetString(3), r.GetInt64(4),
+                r.GetDouble(5), r.GetString(6), r.GetInt64(7), r.GetInt64(8), r.GetInt64(9)));
+        }
+        return list;
+    }
+
+    public void ReplaceSkills(long characterId, IReadOnlyList<CharacterSkillRow> rows)
+    {
+        using var conn = _db.OpenConnection();
+        using var tx = conn.BeginTransaction();
+        using (var del = conn.CreateCommand())
+        {
+            del.Transaction = tx;
+            del.CommandText = "DELETE FROM character_skills WHERE character_id = $cid;";
+            del.Parameters.AddWithValue("$cid", characterId);
+            del.ExecuteNonQuery();
+        }
+        using (var ins = conn.CreateCommand())
+        {
+            ins.Transaction = tx;
+            ins.CommandText = "INSERT INTO character_skills (character_id, skill_id, active_skill_level, trained_skill_level, skillpoints) VALUES ($cid, $sid, $act, $trn, $sp);";
+            var pCid = ins.Parameters.Add("$cid", SqliteType.Integer);
+            var pSid = ins.Parameters.Add("$sid", SqliteType.Integer);
+            var pAct = ins.Parameters.Add("$act", SqliteType.Integer);
+            var pTrn = ins.Parameters.Add("$trn", SqliteType.Integer);
+            var pSp = ins.Parameters.Add("$sp", SqliteType.Integer);
+            pCid.Value = characterId;
+            foreach (var r in rows)
+            {
+                pSid.Value = r.SkillId;
+                pAct.Value = r.ActiveLevel;
+                pTrn.Value = r.TrainedLevel;
+                pSp.Value = r.SkillPoints;
+                ins.ExecuteNonQuery();
+            }
+        }
+        tx.Commit();
+    }
+
+    public IReadOnlyList<CharacterSkillRow> GetSkills(long characterId)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT character_id, skill_id, active_skill_level, trained_skill_level, skillpoints FROM character_skills WHERE character_id = $cid ORDER BY skill_id;";
+        cmd.Parameters.AddWithValue("$cid", characterId);
+        using var r = cmd.ExecuteReader();
+        var list = new List<CharacterSkillRow>();
+        while (r.Read())
+            list.Add(new CharacterSkillRow(r.GetInt64(0), r.GetInt32(1), r.GetInt32(2), r.GetInt32(3), r.GetInt64(4)));
+        return list;
+    }
+
+    public void ReplaceAssets(long ownerId, string ownerType, IReadOnlyList<AssetRow> rows)
+    {
+        using var conn = _db.OpenConnection();
+        using var tx = conn.BeginTransaction();
+        using (var del = conn.CreateCommand())
+        {
+            del.Transaction = tx;
+            del.CommandText = "DELETE FROM assets WHERE owner_id = $oid AND owner_type = $ot;";
+            del.Parameters.AddWithValue("$oid", ownerId);
+            del.Parameters.AddWithValue("$ot", ownerType);
+            del.ExecuteNonQuery();
+        }
+        using (var ins = conn.CreateCommand())
+        {
+            ins.Transaction = tx;
+            ins.CommandText = """
+                INSERT INTO assets (owner_id, owner_type, item_id, type_id, location_id, location_type, location_flag, quantity, is_singleton, is_blueprint_copy)
+                VALUES ($oid, $ot, $iid, $tid, $loc, $ltype, $lflag, $qty, $sing, $bpc);
+                """;
+            var pOid = ins.Parameters.Add("$oid", SqliteType.Integer);
+            var pOt = ins.Parameters.Add("$ot", SqliteType.Text);
+            var pIid = ins.Parameters.Add("$iid", SqliteType.Integer);
+            var pTid = ins.Parameters.Add("$tid", SqliteType.Integer);
+            var pLoc = ins.Parameters.Add("$loc", SqliteType.Integer);
+            var pLtype = ins.Parameters.Add("$ltype", SqliteType.Text);
+            var pLflag = ins.Parameters.Add("$lflag", SqliteType.Text);
+            var pQty = ins.Parameters.Add("$qty", SqliteType.Integer);
+            var pSing = ins.Parameters.Add("$sing", SqliteType.Integer);
+            var pBpc = ins.Parameters.Add("$bpc", SqliteType.Integer);
+            pOid.Value = ownerId;
+            pOt.Value = ownerType;
+            foreach (var r in rows)
+            {
+                pIid.Value = r.ItemId;
+                pTid.Value = r.TypeId;
+                pLoc.Value = r.LocationId;
+                pLtype.Value = r.LocationType;
+                pLflag.Value = r.LocationFlag;
+                pQty.Value = r.Quantity;
+                pSing.Value = r.IsSingleton ? 1 : 0;
+                pBpc.Value = r.IsBlueprintCopy ? 1 : 0;
+                ins.ExecuteNonQuery();
+            }
+        }
+        tx.Commit();
+    }
+
+    public IReadOnlyList<AssetRow> GetAssets(long? ownerId = null, string? ownerType = null)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        var sql = "SELECT owner_id, owner_type, item_id, type_id, location_id, location_type, location_flag, quantity, is_singleton, is_blueprint_copy FROM assets WHERE 1=1";
+        if (ownerId.HasValue) { sql += " AND owner_id = $oid"; cmd.Parameters.AddWithValue("$oid", ownerId.Value); }
+        if (!string.IsNullOrEmpty(ownerType)) { sql += " AND owner_type = $ot"; cmd.Parameters.AddWithValue("$ot", ownerType); }
+        sql += " ORDER BY type_id, item_id;";
+        cmd.CommandText = sql;
+        using var r = cmd.ExecuteReader();
+        var list = new List<AssetRow>();
+        while (r.Read())
+            list.Add(new AssetRow(r.GetInt64(0), r.GetString(1), r.GetInt64(2), r.GetInt32(3), r.GetInt64(4), r.GetString(5), r.GetString(6), r.GetInt64(7), r.GetInt32(8) != 0, r.GetInt32(9) != 0));
+        return list;
+    }
+
+    public void ReplaceBlueprints(long ownerId, string ownerType, IReadOnlyList<BlueprintInstanceRow> rows)
+    {
+        using var conn = _db.OpenConnection();
+        using var tx = conn.BeginTransaction();
+        using (var del = conn.CreateCommand())
+        {
+            del.Transaction = tx;
+            del.CommandText = "DELETE FROM blueprints WHERE owner_id = $oid AND owner_type = $ot;";
+            del.Parameters.AddWithValue("$oid", ownerId);
+            del.Parameters.AddWithValue("$ot", ownerType);
+            del.ExecuteNonQuery();
+        }
+        using (var ins = conn.CreateCommand())
+        {
+            ins.Transaction = tx;
+            ins.CommandText = """
+                INSERT INTO blueprints (owner_id, owner_type, item_id, type_id, location_id, location_flag, quantity, time_efficiency, material_efficiency, runs)
+                VALUES ($oid, $ot, $iid, $tid, $loc, $flag, $qty, $te, $me, $runs);
+                """;
+            var pOid = ins.Parameters.Add("$oid", SqliteType.Integer);
+            var pOt = ins.Parameters.Add("$ot", SqliteType.Text);
+            var pIid = ins.Parameters.Add("$iid", SqliteType.Integer);
+            var pTid = ins.Parameters.Add("$tid", SqliteType.Integer);
+            var pLoc = ins.Parameters.Add("$loc", SqliteType.Integer);
+            var pFlag = ins.Parameters.Add("$flag", SqliteType.Text);
+            var pQty = ins.Parameters.Add("$qty", SqliteType.Integer);
+            var pTe = ins.Parameters.Add("$te", SqliteType.Integer);
+            var pMe = ins.Parameters.Add("$me", SqliteType.Integer);
+            var pRuns = ins.Parameters.Add("$runs", SqliteType.Integer);
+            pOid.Value = ownerId;
+            pOt.Value = ownerType;
+            foreach (var r in rows)
+            {
+                pIid.Value = r.ItemId;
+                pTid.Value = r.TypeId;
+                pLoc.Value = r.LocationId;
+                pFlag.Value = r.LocationFlag;
+                pQty.Value = r.Quantity;
+                pTe.Value = r.TimeEfficiency;
+                pMe.Value = r.MaterialEfficiency;
+                pRuns.Value = r.Runs;
+                ins.ExecuteNonQuery();
+            }
+        }
+        tx.Commit();
+    }
+
+    public IReadOnlyList<BlueprintInstanceRow> GetBlueprints(long? ownerId = null, string? ownerType = null)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        var sql = "SELECT owner_id, owner_type, item_id, type_id, location_id, location_flag, quantity, time_efficiency, material_efficiency, runs FROM blueprints WHERE 1=1";
+        if (ownerId.HasValue) { sql += " AND owner_id = $oid"; cmd.Parameters.AddWithValue("$oid", ownerId.Value); }
+        if (!string.IsNullOrEmpty(ownerType)) { sql += " AND owner_type = $ot"; cmd.Parameters.AddWithValue("$ot", ownerType); }
+        sql += " ORDER BY type_id, item_id;";
+        cmd.CommandText = sql;
+        using var r = cmd.ExecuteReader();
+        var list = new List<BlueprintInstanceRow>();
+        while (r.Read())
+            list.Add(new BlueprintInstanceRow(r.GetInt64(0), r.GetString(1), r.GetInt64(2), r.GetInt32(3), r.GetInt64(4), r.GetString(5), r.GetInt32(6), r.GetInt32(7), r.GetInt32(8), r.GetInt32(9)));
+        return list;
+    }
+
+    public void ReplaceIndustryJobs(long ownerId, string ownerType, IReadOnlyList<IndustryJobRow> rows)
+    {
+        using var conn = _db.OpenConnection();
+        using var tx = conn.BeginTransaction();
+        using (var del = conn.CreateCommand())
+        {
+            del.Transaction = tx;
+            del.CommandText = "DELETE FROM industry_jobs WHERE owner_id = $oid AND owner_type = $ot;";
+            del.Parameters.AddWithValue("$oid", ownerId);
+            del.Parameters.AddWithValue("$ot", ownerType);
+            del.ExecuteNonQuery();
+        }
+        using (var ins = conn.CreateCommand())
+        {
+            ins.Transaction = tx;
+            ins.CommandText = """
+                INSERT INTO industry_jobs (
+                    owner_id, owner_type, job_id, installer_id, facility_id, station_id,
+                    activity_id, blueprint_id, blueprint_type_id, product_type_id,
+                    runs, cost, status, duration, start_date, end_date
+                ) VALUES (
+                    $oid, $ot, $jid, $inst, $fac, $sta,
+                    $act, $bpid, $bptid, $ptid,
+                    $runs, $cost, $st, $dur, $sd, $ed
+                );
+                """;
+            var pOid = ins.Parameters.Add("$oid", SqliteType.Integer);
+            var pOt = ins.Parameters.Add("$ot", SqliteType.Text);
+            var pJid = ins.Parameters.Add("$jid", SqliteType.Integer);
+            var pInst = ins.Parameters.Add("$inst", SqliteType.Integer);
+            var pFac = ins.Parameters.Add("$fac", SqliteType.Integer);
+            var pSta = ins.Parameters.Add("$sta", SqliteType.Integer);
+            var pAct = ins.Parameters.Add("$act", SqliteType.Integer);
+            var pBpid = ins.Parameters.Add("$bpid", SqliteType.Integer);
+            var pBptid = ins.Parameters.Add("$bptid", SqliteType.Integer);
+            var pPtid = ins.Parameters.Add("$ptid", SqliteType.Integer);
+            var pRuns = ins.Parameters.Add("$runs", SqliteType.Integer);
+            var pCost = ins.Parameters.Add("$cost", SqliteType.Real);
+            var pSt = ins.Parameters.Add("$st", SqliteType.Text);
+            var pDur = ins.Parameters.Add("$dur", SqliteType.Integer);
+            var pSd = ins.Parameters.Add("$sd", SqliteType.Text);
+            var pEd = ins.Parameters.Add("$ed", SqliteType.Text);
+            pOid.Value = ownerId;
+            pOt.Value = ownerType;
+            foreach (var r in rows)
+            {
+                pJid.Value = r.JobId;
+                pInst.Value = r.InstallerId;
+                pFac.Value = r.FacilityId;
+                pSta.Value = r.StationId;
+                pAct.Value = r.ActivityId;
+                pBpid.Value = r.BlueprintId;
+                pBptid.Value = r.BlueprintTypeId;
+                pPtid.Value = r.ProductTypeId.HasValue ? r.ProductTypeId.Value : DBNull.Value;
+                pRuns.Value = r.Runs;
+                pCost.Value = r.Cost;
+                pSt.Value = r.Status;
+                pDur.Value = r.DurationSeconds;
+                pSd.Value = r.StartDate;
+                pEd.Value = r.EndDate;
+                ins.ExecuteNonQuery();
+            }
+        }
+        tx.Commit();
+    }
+
+    public IReadOnlyList<IndustryJobRow> GetIndustryJobs(long? ownerId = null, string? ownerType = null)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        var sql = "SELECT owner_id, owner_type, job_id, installer_id, facility_id, station_id, activity_id, blueprint_id, blueprint_type_id, product_type_id, runs, cost, status, duration, start_date, end_date FROM industry_jobs WHERE 1=1";
+        if (ownerId.HasValue) { sql += " AND owner_id = $oid"; cmd.Parameters.AddWithValue("$oid", ownerId.Value); }
+        if (!string.IsNullOrEmpty(ownerType)) { sql += " AND owner_type = $ot"; cmd.Parameters.AddWithValue("$ot", ownerType); }
+        sql += " ORDER BY end_date DESC;";
+        cmd.CommandText = sql;
+        using var r = cmd.ExecuteReader();
+        var list = new List<IndustryJobRow>();
+        while (r.Read())
+            list.Add(new IndustryJobRow(r.GetInt64(0), r.GetString(1), r.GetInt64(2), r.GetInt64(3), r.GetInt64(4), r.GetInt64(5), r.GetInt32(6), r.GetInt64(7), r.GetInt32(8), r.IsDBNull(9) ? null : r.GetInt32(9), r.GetInt32(10), r.GetDouble(11), r.GetString(12), r.GetInt32(13), r.GetString(14), r.GetString(15)));
+        return list;
+    }
+
+    public void ReplaceCharacterOrders(long characterId, bool activeOnly, IReadOnlyList<CharacterOrderRow> rows)
+    {
+        using var conn = _db.OpenConnection();
+        using var tx = conn.BeginTransaction();
+        using (var del = conn.CreateCommand())
+        {
+            del.Transaction = tx;
+            del.CommandText = activeOnly
+                ? "DELETE FROM character_orders WHERE character_id = $cid AND state = 'active';"
+                : "DELETE FROM character_orders WHERE character_id = $cid AND state != 'active';";
+            del.Parameters.AddWithValue("$cid", characterId);
+            del.ExecuteNonQuery();
+        }
+        using (var ins = conn.CreateCommand())
+        {
+            ins.Transaction = tx;
+            ins.CommandText = """
+                INSERT INTO character_orders (
+                    character_id, order_id, type_id, region_id, location_id,
+                    is_buy, is_corporation, price, volume_total, volume_remain,
+                    min_volume, issued, duration, state
+                ) VALUES (
+                    $cid, $oid, $tid, $reg, $loc,
+                    $buy, $corp, $price, $vt, $vr,
+                    $min, $iss, $dur, $state
+                )
+                ON CONFLICT(character_id, order_id) DO UPDATE SET
+                    price = excluded.price,
+                    volume_remain = excluded.volume_remain,
+                    state = excluded.state;
+                """;
+            var pCid = ins.Parameters.Add("$cid", SqliteType.Integer);
+            var pOid = ins.Parameters.Add("$oid", SqliteType.Integer);
+            var pTid = ins.Parameters.Add("$tid", SqliteType.Integer);
+            var pReg = ins.Parameters.Add("$reg", SqliteType.Integer);
+            var pLoc = ins.Parameters.Add("$loc", SqliteType.Integer);
+            var pBuy = ins.Parameters.Add("$buy", SqliteType.Integer);
+            var pCorp = ins.Parameters.Add("$corp", SqliteType.Integer);
+            var pPrice = ins.Parameters.Add("$price", SqliteType.Real);
+            var pVt = ins.Parameters.Add("$vt", SqliteType.Integer);
+            var pVr = ins.Parameters.Add("$vr", SqliteType.Integer);
+            var pMin = ins.Parameters.Add("$min", SqliteType.Integer);
+            var pIss = ins.Parameters.Add("$iss", SqliteType.Text);
+            var pDur = ins.Parameters.Add("$dur", SqliteType.Integer);
+            var pState = ins.Parameters.Add("$state", SqliteType.Text);
+            pCid.Value = characterId;
+            foreach (var r in rows)
+            {
+                pOid.Value = r.OrderId;
+                pTid.Value = r.TypeId;
+                pReg.Value = r.RegionId;
+                pLoc.Value = r.LocationId;
+                pBuy.Value = r.IsBuyOrder ? 1 : 0;
+                pCorp.Value = r.IsCorporation ? 1 : 0;
+                pPrice.Value = r.Price;
+                pVt.Value = r.VolumeTotal;
+                pVr.Value = r.VolumeRemain;
+                pMin.Value = r.MinVolume;
+                pIss.Value = r.Issued;
+                pDur.Value = r.Duration;
+                pState.Value = r.State;
+                ins.ExecuteNonQuery();
+            }
+        }
+        tx.Commit();
+    }
+
+    public IReadOnlyList<CharacterOrderRow> GetCharacterOrders(long? characterId = null, bool? activeOnly = null)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        var sql = "SELECT character_id, order_id, type_id, region_id, location_id, is_buy, is_corporation, price, volume_total, volume_remain, min_volume, issued, duration, state FROM character_orders WHERE 1=1";
+        if (characterId.HasValue) { sql += " AND character_id = $cid"; cmd.Parameters.AddWithValue("$cid", characterId.Value); }
+        if (activeOnly == true) sql += " AND state = 'active'";
+        else if (activeOnly == false) sql += " AND state != 'active'";
+        sql += " ORDER BY issued DESC;";
+        cmd.CommandText = sql;
+        using var r = cmd.ExecuteReader();
+        var list = new List<CharacterOrderRow>();
+        while (r.Read())
+            list.Add(new CharacterOrderRow(r.GetInt64(0), r.GetInt64(1), r.GetInt32(2), r.GetInt32(3), r.GetInt64(4), r.GetInt32(5) != 0, r.GetInt32(6) != 0, r.GetDouble(7), r.GetInt32(8), r.GetInt32(9), r.GetInt32(10), r.GetString(11), r.GetInt32(12), r.GetString(13)));
+        return list;
+    }
+
+    public void UpsertWealthSnapshot(WealthSnapshotRow snap)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO wealth_snapshots (character_id, date_utc, wallet, assets_value, orders_escrow, orders_sell, total_wealth)
+            VALUES ($cid, $d, $w, $a, $e, $s, $t)
+            ON CONFLICT(character_id, date_utc) DO UPDATE SET
+                wallet = excluded.wallet,
+                assets_value = excluded.assets_value,
+                orders_escrow = excluded.orders_escrow,
+                orders_sell = excluded.orders_sell,
+                total_wealth = excluded.total_wealth;
+            """;
+        cmd.Parameters.AddWithValue("$cid", snap.CharacterId);
+        cmd.Parameters.AddWithValue("$d", snap.DateUtc);
+        cmd.Parameters.AddWithValue("$w", snap.Wallet);
+        cmd.Parameters.AddWithValue("$a", snap.AssetsValue);
+        cmd.Parameters.AddWithValue("$e", snap.OrdersEscrow);
+        cmd.Parameters.AddWithValue("$s", snap.OrdersSell);
+        cmd.Parameters.AddWithValue("$t", snap.TotalWealth);
+        cmd.ExecuteNonQuery();
+    }
+
+    public IReadOnlyList<WealthSnapshotRow> GetWealthSnapshots(long? characterId = null, int days = 30)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        var sql = "SELECT character_id, date_utc, wallet, assets_value, orders_escrow, orders_sell, total_wealth FROM wealth_snapshots WHERE 1=1";
+        if (characterId.HasValue) { sql += " AND character_id = $cid"; cmd.Parameters.AddWithValue("$cid", characterId.Value); }
+        if (days > 0) { sql += " AND date_utc >= date('now', $off)"; cmd.Parameters.AddWithValue("$off", $"-{days} days"); }
+        sql += " ORDER BY date_utc ASC;";
+        cmd.CommandText = sql;
+        using var r = cmd.ExecuteReader();
+        var list = new List<WealthSnapshotRow>();
+        while (r.Read())
+            list.Add(new WealthSnapshotRow(r.GetInt64(0), r.GetString(1), r.GetDouble(2), r.GetDouble(3), r.GetDouble(4), r.GetDouble(5), r.GetDouble(6)));
+        return list;
+    }
+
+    public void UpsertUniverseNames(IReadOnlyList<(long Id, string Name, string Category)> entries)
+    {
+        if (entries.Count == 0) return;
+        using var conn = _db.OpenConnection();
+        using var tx = conn.BeginTransaction();
+        using var ins = conn.CreateCommand();
+        ins.Transaction = tx;
+        ins.CommandText = """
+            INSERT INTO universe_names (id, name, category) VALUES ($id, $n, $c)
+            ON CONFLICT(id) DO UPDATE SET name = excluded.name, category = excluded.category;
+            """;
+        var pId = ins.Parameters.Add("$id", SqliteType.Integer);
+        var pN = ins.Parameters.Add("$n", SqliteType.Text);
+        var pC = ins.Parameters.Add("$c", SqliteType.Text);
+        foreach (var (id, name, cat) in entries)
+        {
+            pId.Value = id;
+            pN.Value = name;
+            pC.Value = cat;
+            ins.ExecuteNonQuery();
+        }
+        tx.Commit();
+    }
+
+    public Dictionary<long, string> GetUniverseNames(IEnumerable<long> ids)
+    {
+        var list = ids.Distinct().ToList();
+        var map = new Dictionary<long, string>();
+        if (list.Count == 0) return map;
+        using var conn = _db.OpenConnection();
+        foreach (var chunk in list.Chunk(500))
+        {
+            using var cmd = conn.CreateCommand();
+            var marks = string.Join(",", chunk.Select((_, i) => $"$p{i}"));
+            cmd.CommandText = $"SELECT id, name FROM universe_names WHERE id IN ({marks});";
+            for (var i = 0; i < chunk.Length; i++)
+                cmd.Parameters.AddWithValue($"$p{i}", chunk[i]);
+            using var r = cmd.ExecuteReader();
+            while (r.Read()) map[r.GetInt64(0)] = r.GetString(1);
+        }
+        return map;
+    }
+}

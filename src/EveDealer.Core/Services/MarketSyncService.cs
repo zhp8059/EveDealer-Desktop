@@ -1,0 +1,196 @@
+using System.Diagnostics;
+using System.Text.Json.Serialization;
+using EveDealer.Core.Configuration;
+using EveDealer.Core.Models;
+using EveDealer.Core.Networking;
+using EveDealer.Core.Storage;
+
+namespace EveDealer.Core.Services;
+
+public sealed record HubSyncResult(
+    int RegionId,
+    string HubName,
+    int TotalPagesOnServer,
+    int FetchedPages,
+    int StationOrderCount,
+    int RawRegionOrderCount,
+    long ElapsedMs);
+
+public sealed class MarketSyncService
+{
+    private readonly IEsiClient _esi;
+    private readonly DealerDb _db;
+
+    public MarketSyncService(IEsiClient esi, DealerDb db)
+    {
+        _esi = esi;
+        _db = db;
+    }
+
+    public async Task<int> SyncGlobalPricesAsync(CancellationToken ct = default)
+    {
+        var resp = await _esi.GetAsync("/markets/prices/", ct: ct);
+        var dto = EsiClient.Deserialize<List<EsiPriceDto>>(resp.Body);
+        var rows = dto.Where(p => p.TypeId > 0)
+            .Select(p => new GlobalPriceRow(p.TypeId, p.AdjustedPrice, p.AveragePrice))
+            .ToList();
+
+        if (rows.Count < 1000)
+            throw new InvalidDataException($"全服均价条数异常偏少：{rows.Count}");
+
+        _db.ReplaceGlobalPrices(rows);
+        return rows.Count;
+    }
+
+    public async Task<HubSyncResult> SyncHubOrdersAsync(
+        int regionId,
+        int maxConcurrency = 6,
+        int? pageLimit = null,
+        IProgress<(string Message, double Percent)>? progress = null,
+        CancellationToken ct = default)
+    {
+        if (!AppConfig.Hubs.TryGetValue(regionId, out var hub))
+            throw new ArgumentException($"未知贸易中心星域：{regionId}", nameof(regionId));
+
+        var sw = Stopwatch.StartNew();
+        var stationRows = new Dictionary<long, HubOrderRow>();
+        var seenPageOrders = new HashSet<long>();
+        var rawOrderCount = 0;
+        var serverPages = 0;
+
+        async Task<(int TotalPages, List<EsiOrderDto> Orders)> FetchPageAsync(int page)
+        {
+            var resp = await _esi.GetAsync(
+                $"/markets/{regionId}/orders/",
+                new Dictionary<string, string> { ["order_type"] = "all", ["page"] = page.ToString() },
+                ct: ct);
+            var totalPages = resp.XPages ?? 1;
+            var orders = EsiClient.Deserialize<List<EsiOrderDto>>(resp.Body);
+            if (totalPages < page || orders.Count == 0)
+                throw new InvalidDataException($"第 {page} 页不完整或总页数变化 (X-Pages={totalPages})");
+            return (totalPages, orders);
+        }
+
+        void MergePage(int page, int reportedPages, List<EsiOrderDto> orders)
+        {
+            if (serverPages > 0 && Math.Abs(reportedPages - serverPages) > Math.Max(2, serverPages / 50))
+                throw new InvalidOperationException($"市场分页变化过大 ({serverPages} -> {reportedPages})，请稍后重试");
+            serverPages = reportedPages;
+
+            var pageIds = new HashSet<long>(orders.Count);
+            foreach (var o in orders) pageIds.Add(o.OrderId);
+            if (!pageIds.Except(seenPageOrders).Any())
+                throw new InvalidDataException($"第 {page} 页完全重复");
+            seenPageOrders.UnionWith(pageIds);
+            rawOrderCount += orders.Count;
+
+            foreach (var o in orders)
+            {
+                if (o.LocationId != hub.StationId) continue;
+                if (o.VolumeRemain < 0 || o.Price <= 0 || !double.IsFinite(o.Price))
+                    throw new InvalidDataException($"第 {page} 页订单价格或数量无效");
+
+                var qty = o.VolumeRemain;
+                var price = o.Price;
+                if (stationRows.TryGetValue(o.OrderId, out var prev))
+                {
+                    if (prev.TypeId != o.TypeId || prev.IsBuyOrder != o.IsBuyOrder)
+                        throw new InvalidDataException($"订单标识冲突 (order_id={o.OrderId})");
+                    qty = Math.Min(qty, prev.VolumeRemain);
+                    price = o.IsBuyOrder ? Math.Min(price, prev.Price) : Math.Max(price, prev.Price);
+                }
+                if (qty == 0) { stationRows.Remove(o.OrderId); continue; }
+
+                stationRows[o.OrderId] = new HubOrderRow(
+                    regionId, o.OrderId, o.TypeId, o.IsBuyOrder, price, qty, Math.Max(1, o.MinVolume));
+            }
+        }
+
+        progress?.Report(($"正在同步 {hub.ShortName} 第 1 页...", 1));
+        var (firstPages, firstOrders) = await FetchPageAsync(1);
+        MergePage(1, firstPages, firstOrders);
+
+        var targetPages = pageLimit.HasValue ? Math.Min(serverPages, Math.Max(1, pageLimit.Value)) : serverPages;
+        var fetched = 1;
+        progress?.Report(($"同步 {hub.ShortName}：{fetched}/{targetPages} 页", 100.0 * fetched / targetPages));
+
+        using var gate = new SemaphoreSlim(Math.Max(1, maxConcurrency));
+        var start = 2;
+        while (start <= targetPages)
+        {
+            ct.ThrowIfCancellationRequested();
+            var batchEnd = Math.Min(start + 23, targetPages);
+            var tasks = new List<(int Page, Task<(int, List<EsiOrderDto>)> Task)>();
+            for (var p = start; p <= batchEnd; p++)
+            {
+                var pageNum = p;
+                tasks.Add((pageNum, Task.Run(async () =>
+                {
+                    await gate.WaitAsync(ct);
+                    try { return await FetchPageAsync(pageNum); }
+                    finally { gate.Release(); }
+                }, ct)));
+            }
+
+            foreach (var (pageNum, task) in tasks)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (pageNum > targetPages) break;
+                var (rp, orders) = await task;
+                MergePage(pageNum, rp, orders);
+                fetched++;
+                targetPages = pageLimit.HasValue ? Math.Min(serverPages, Math.Max(1, pageLimit.Value)) : serverPages;
+                progress?.Report(($"同步 {hub.ShortName}：{fetched}/{targetPages} 页", 100.0 * fetched / targetPages));
+            }
+            start = batchEnd + 1;
+        }
+
+        if (stationRows.Count == 0 && !pageLimit.HasValue)
+            throw new InvalidDataException($"目标站 {hub.Name} 未获取到有效订单");
+
+        _db.ReplaceHubOrders(regionId, fetched, stationRows.Values);
+        sw.Stop();
+        return new HubSyncResult(regionId, hub.Name, serverPages, fetched, stationRows.Count, rawOrderCount, sw.ElapsedMilliseconds);
+    }
+
+    public async Task<IReadOnlyList<MarketHistoryRow>> SyncHistoryAsync(int regionId, int typeId, CancellationToken ct = default)
+    {
+        var resp = await _esi.GetAsync(
+            $"/markets/{regionId}/history/",
+            new Dictionary<string, string> { ["type_id"] = typeId.ToString() },
+            ct: ct);
+        var dto = EsiClient.Deserialize<List<EsiHistoryDto>>(resp.Body);
+        var rows = dto.Select(h => new MarketHistoryRow(
+            regionId, typeId, h.Date, h.Average, h.Highest, h.Lowest, h.OrderCount, h.Volume)).ToList();
+        _db.UpsertMarketHistory(regionId, typeId, rows);
+        return rows;
+    }
+
+    private sealed class EsiPriceDto
+    {
+        [JsonPropertyName("type_id")] public int TypeId { get; set; }
+        [JsonPropertyName("adjusted_price")] public double? AdjustedPrice { get; set; }
+        [JsonPropertyName("average_price")] public double? AveragePrice { get; set; }
+    }
+
+    private sealed class EsiOrderDto
+    {
+        [JsonPropertyName("order_id")] public long OrderId { get; set; }
+        [JsonPropertyName("type_id")] public int TypeId { get; set; }
+        [JsonPropertyName("location_id")] public long LocationId { get; set; }
+        [JsonPropertyName("is_buy_order")] public bool IsBuyOrder { get; set; }
+        [JsonPropertyName("price")] public double Price { get; set; }
+        [JsonPropertyName("volume_remain")] public int VolumeRemain { get; set; }
+        [JsonPropertyName("min_volume")] public int MinVolume { get; set; }
+    }
+
+    private sealed class EsiHistoryDto
+    {
+        [JsonPropertyName("date")] public string Date { get; set; } = "";
+        [JsonPropertyName("average")] public double Average { get; set; }
+        [JsonPropertyName("highest")] public double Highest { get; set; }
+        [JsonPropertyName("lowest")] public double Lowest { get; set; }
+        [JsonPropertyName("order_count")] public long OrderCount { get; set; }
+        [JsonPropertyName("volume")] public long Volume { get; set; }
+    }
+}

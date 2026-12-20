@@ -1,0 +1,512 @@
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Threading;
+using EveDealer.Core.Configuration;
+using EveDealer.Desktop.Services;
+using EveDealer.Desktop.Views;
+
+namespace EveDealer.Desktop;
+
+public interface IHostNavigator
+{
+    Task RunTaskAsync(string title, Func<IProgress<(string Message, double Percent)>, CancellationToken, Task> work);
+    void NavigateTo(string routeKey);
+    void UpdateRouteBadge(int originRegion, int destRegion);
+}
+
+public partial class MainWindow : Window, IHostNavigator
+{
+    private readonly DesktopServices _services;
+    private readonly Dictionary<string, UserControl> _viewCache = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _loadedRoutes = new(StringComparer.Ordinal);
+    private readonly Stack<string> _history = new();
+    private string? _currentRoute;
+    private bool _isInitializing = true;
+    private int _navVersion;
+    private CancellationTokenSource? _activeCts;
+
+    public MainWindow(DesktopServices services)
+    {
+        _services = services;
+        InitializeComponent();
+
+        DarkThemeCheck.IsChecked = _services.Config.DarkTheme;
+        RefreshCharactersDropdown();
+        RefreshDbStatus();
+        UpdateRouteBadge(_services.Config.DefaultOriginRegion, _services.Config.DefaultDestinationRegion);
+
+        _isInitializing = false;
+        SelectNavByTag("home");
+        NavigateTo("home", recordHistory: false, selectTreeItem: false, immediate: false);
+    }
+
+    private T GetOrCreateView<T>(string key, Func<T> factory) where T : UserControl
+    {
+        if (_viewCache.TryGetValue(key, out var existing) && existing is T typed)
+            return typed;
+        var created = factory();
+        _viewCache[key] = created;
+        return created;
+    }
+
+    private Dealer.Shell? _workbench;
+
+    private void OnWorkbench(object sender, RoutedEventArgs e)
+    {
+        if (_workbench == null)
+        {
+            _workbench = Dealer.Shell.Create(_services.Config);
+            _workbench.Owner = this;
+            _workbench.Closed += (_,_) => _workbench = null;
+            _workbench.Show();
+        }
+        else
+        {
+            if (_workbench.WindowState == WindowState.Minimized) _workbench.WindowState = WindowState.Normal;
+            _workbench.Activate();
+        }
+    }
+
+    private void RefreshCharactersDropdown()
+    {
+        CharacterCombo.Items.Clear();
+        var tokens = _services.Db.GetStats().Tokens;
+        if (tokens.Count == 0)
+        {
+            CharacterCombo.Items.Add("（未登录）");
+            CharacterCombo.SelectedIndex = 0;
+        }
+        else
+        {
+            foreach (var t in tokens)
+                CharacterCombo.Items.Add($"{t.CharacterName} ({t.CharacterId})");
+            CharacterCombo.SelectedIndex = 0;
+        }
+    }
+
+    private void RefreshDbStatus()
+    {
+        var check = _services.Db.QuickCheck();
+        DbStatusLabel.Text = check.Equals("ok", StringComparison.OrdinalIgnoreCase) ? "数据库正常" : $"数据库异常：{check}";
+    }
+
+    private void OnThemeCheckChanged(object sender, RoutedEventArgs e)
+    {
+        if (_isInitializing) return;
+        ((App)Application.Current).ApplyTheme(DarkThemeCheck.IsChecked == true);
+    }
+
+    private void OnWindowKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Left && (Keyboard.Modifiers & ModifierKeys.Alt) == ModifierKeys.Alt)
+        {
+            OnNavigateBack(sender, e);
+            e.Handled = true;
+        }
+    }
+
+    private void OnGlobalSearchKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter) ExecuteGlobalSearch();
+    }
+
+    private void OnGlobalSearchClick(object sender, RoutedEventArgs e) => ExecuteGlobalSearch();
+
+    private void ExecuteGlobalSearch()
+    {
+        var itemsView = GetOrCreateView("物品", () => new ItemsView(_services, this));
+        itemsView.SearchWith(GlobalSearchBox.Text.Trim());
+        SelectNavByTag("物品");
+        NavigateTo("物品");
+    }
+
+    private async void OnLoginEve(object sender, RoutedEventArgs e)
+    {
+        await RunTaskAsync("EVE SSO 登录", async (p, ct) =>
+        {
+            p.Report(("正在打开系统浏览器等待 EVE SSO 授权...", 30));
+            var rec = await _services.Sso.LoginInteractiveAsync(AppConfig.CharacterScopes, ct: ct);
+            p.Report(($"已登录：{rec.CharacterName} ({rec.CharacterId})", 100));
+            RefreshCharactersDropdown();
+        });
+    }
+
+    private async void OnRefreshData(object sender, RoutedEventArgs e)
+    {
+        await RunTaskAsync("刷新数据", async (p, ct) =>
+        {
+            p.Report(("正在拉取全服均价 /markets/prices/ ...", 20));
+            var cnt = await _services.MarketSync.SyncGlobalPricesAsync(ct);
+
+            var tokens = _services.Db.GetStats().Tokens;
+            if (tokens.Count > 0)
+            {
+                var targetChar = tokens[Math.Clamp(CharacterCombo.SelectedIndex, 0, tokens.Count - 1)];
+                var pChar = new Progress<(string Message, double Percent)>(x => p.Report((x.Message, 25 + x.Percent * 0.75)));
+                var sum = await _services.CharacterSync.SyncCharacterAsync(targetChar.CharacterId, pChar, ct);
+                p.Report(($"已刷新均价 {cnt:N0} 条，同步 {sum.CharacterName}（资产 {sum.AssetsCount} / 蓝图 {sum.BlueprintsCount} / 挂单 {sum.ActiveOrdersCount}）", 100));
+            }
+            else
+            {
+                p.Report(($"全服均价已刷新：{cnt:N0} 条（未登录角色）", 100));
+            }
+        });
+    }
+
+    private void OnOpenSyncDetails(object sender, RoutedEventArgs e)
+    {
+        SelectNavByTag("设置");
+        NavigateTo("设置");
+    }
+
+    private void OnNavigateBack(object sender, RoutedEventArgs e)
+    {
+        if (_history.Count == 0) return;
+        var prev = _history.Pop();
+        SelectNavByTag(prev);
+        NavigateTo(prev, recordHistory: false);
+    }
+
+    private void OnNavTreePreviewMouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.OriginalSource is not DependencyObject dep) return;
+        // 如果点击的是折叠箭头 ToggleButton 本身，交给 WPF 默认处理
+        DependencyObject? cur = dep;
+        while (cur is not null && cur is not TreeViewItem)
+        {
+            if (cur is System.Windows.Controls.Primitives.ToggleButton)
+                return;
+            cur = VisualTreeHelper.GetParent(cur);
+        }
+
+        if (cur is TreeViewItem tvi && tvi.HasItems && tvi.Tag is null)
+        {
+            tvi.IsExpanded = !tvi.IsExpanded;
+            e.Handled = true;
+        }
+    }
+
+    private void OnNavSelected(object sender, RoutedPropertyChangedEventArgs<object> e)
+    {
+        if (_isInitializing) return;
+        if (e.NewValue is TreeViewItem item && item.Tag is string tag)
+            NavigateTo(tag, recordHistory: true, selectTreeItem: false, immediate: false);
+    }
+
+    public void NavigateTo(string routeKey)
+    {
+        NavigateTo(routeKey, recordHistory: true, selectTreeItem: true, immediate: false);
+    }
+
+    public void NavigateToImmediate(string routeKey)
+    {
+        NavigateTo(routeKey, recordHistory: true, selectTreeItem: true, immediate: true);
+    }
+
+    private void NavigateTo(string routeKey, bool recordHistory, bool selectTreeItem = true, bool immediate = false)
+    {
+        if (selectTreeItem)
+            SelectNavByTag(routeKey);
+
+        if (recordHistory && !string.IsNullOrEmpty(_currentRoute) && _currentRoute != routeKey)
+            _history.Push(_currentRoute);
+        _currentRoute = routeKey;
+
+        var version = ++_navVersion;
+        var needsRefresh = immediate || !_loadedRoutes.Contains(routeKey);
+        Action? deferredRefresh = null;
+
+        void Schedule(Action refresh)
+        {
+            if (!needsRefresh) return;
+            _loadedRoutes.Add(routeKey);
+            if (immediate) refresh();
+            else deferredRefresh = refresh;
+        }
+
+        switch (routeKey)
+        {
+            case "方向扫描":
+            case "萨沙入侵":
+            case "势力战争":
+            case "星图与跳跃":
+                PageHost.Content = GetOrCreateView(routeKey, () => new PortalView(_services.Portal, this, routeKey));
+                StatusText.Text = $"星域情报 · {routeKey} · { _services.Portal.Http.BaseUri.Host }";
+                break;
+            case "home":
+                var dash = GetOrCreateView("home", () => new DashboardView(_services, this));
+                PageHost.Content = dash;
+                StatusText.Text = "功能模块：首页概览";
+                Schedule(dash.RefreshStats);
+                break;
+            case "物品":
+                var items = GetOrCreateView("物品", () => new ItemsView(_services, this));
+                PageHost.Content = items;
+                StatusText.Text = "物品数据库";
+                Schedule(items.RefreshList);
+                break;
+            case "蓝图计算":
+                var bpCalc = GetOrCreateView("蓝图计算", () => new BlueprintCalcView(_services, this));
+                PageHost.Content = bpCalc;
+                StatusText.Text = "工业制造：蓝图计算";
+                Schedule(bpCalc.RefreshData);
+                break;
+            case "blueprint-library":
+                var bpLib = GetOrCreateView("blueprint-library", () => new BlueprintLibraryView(_services, this));
+                PageHost.Content = bpLib;
+                StatusText.Text = "功能模块：我的蓝图库";
+                Schedule(bpLib.RefreshData);
+                break;
+            case "instances":
+                var holdings = GetOrCreateView("instances", () => new HoldingsView(_services, this));
+                PageHost.Content = holdings;
+                StatusText.Text = "功能模块：蓝图实物明细";
+                Schedule(holdings.RefreshData);
+                break;
+            case "研究模拟":
+                var research = GetOrCreateView("研究模拟", () => new ResearchView(_services, this));
+                PageHost.Content = research;
+                StatusText.Text = "工业制造：研究模拟";
+                Schedule(research.RefreshData);
+                break;
+            case "生产规划":
+                var planner = GetOrCreateView("生产规划", () => new PlannerView(_services, this));
+                PageHost.Content = planner;
+                StatusText.Text = "工业制造：生产规划";
+                Schedule(planner.RefreshData);
+                break;
+            case "batch":
+                var batch = GetOrCreateView("batch", () => new BatchView(_services, this));
+                PageHost.Content = batch;
+                StatusText.Text = "功能模块：批量采购";
+                Schedule(batch.RefreshData);
+                break;
+            case "工业项目":
+                var jobs = GetOrCreateView("工业项目", () => new IndustryJobsView(_services, this));
+                PageHost.Content = jobs;
+                StatusText.Text = "工业制造：工业项目";
+                Schedule(jobs.RefreshData);
+                break;
+            case "refining":
+            case "appraisal":
+                var appraisal = GetOrCreateView("appraisal", () => new AppraisalView(_services, this));
+                appraisal.SelectTab(routeKey == "refining" ? 0 : 1);
+                PageHost.Content = appraisal;
+                StatusText.Text = routeKey == "refining" ? "功能模块：精炼配矿" : "功能模块：物资估价";
+                break;
+            case "planets":
+                var planets = GetOrCreateView("planets", () => new PlanetsView(_services, this));
+                PageHost.Content = planets;
+                StatusText.Text = "功能模块：行星开发";
+                Schedule(planets.RefreshData);
+                break;
+            case "routes":
+                var trade = GetOrCreateView("routes", () => new TradeView(_services, this));
+                PageHost.Content = trade;
+                StatusText.Text = "功能模块：跨星域机会";
+                break;
+            case "product-analysis":
+                var pa = GetOrCreateView("product-analysis", () => new ProductAnalysisView(_services, this));
+                PageHost.Content = pa;
+                StatusText.Text = "功能模块：商品分析";
+                Schedule(() =>
+                {
+                    pa.RefreshCategories();
+                    if (immediate) pa.Calculate();
+                    else _ = pa.CalculateAsync();
+                });
+                break;
+            case "利润排行":
+                var profitRank = GetOrCreateView("利润排行", () => new ProfitRankView(_services, this));
+                PageHost.Content = profitRank;
+                StatusText.Text = "市场贸易：利润排行";
+                Schedule(profitRank.RefreshData);
+                break;
+            case "价格对比":
+                var priceCmp = GetOrCreateView("价格对比", () => new PriceCompareView(_services, this));
+                PageHost.Content = priceCmp;
+                StatusText.Text = "市场贸易：价格对比";
+                Schedule(priceCmp.RefreshData);
+                break;
+            case "contracts":
+                var contracts = GetOrCreateView("contracts", () => new ContractsView(_services, this));
+                PageHost.Content = contracts;
+                StatusText.Text = "功能模块：合同分析";
+                Schedule(contracts.RefreshData);
+                break;
+            case "lp-store":
+                var lp = GetOrCreateView("lp-store", () => new LpStoreView(_services, this));
+                PageHost.Content = lp;
+                StatusText.Text = "功能模块：忠诚点价值";
+                Schedule(lp.RefreshData);
+                break;
+            case "macro-economy":
+                var macro = GetOrCreateView("macro-economy", () => new MacroView(_services, this));
+                PageHost.Content = macro;
+                StatusText.Text = "功能模块：宏观经济";
+                Schedule(macro.RefreshData);
+                break;
+            case "custom-prices":
+                var customPrices = GetOrCreateView("custom-prices", () => new CustomPricesView(_services, this));
+                PageHost.Content = customPrices;
+                StatusText.Text = "功能模块：自定义价格";
+                Schedule(customPrices.RefreshData);
+                break;
+            case "库存":
+                var inv = GetOrCreateView("库存", () => new InventoryView(_services, this));
+                PageHost.Content = inv;
+                StatusText.Text = "资产管理：库存";
+                Schedule(inv.RefreshData);
+                break;
+            case "locations":
+                var loc = GetOrCreateView("locations", () => new AssetsLocationView(_services, this));
+                PageHost.Content = loc;
+                StatusText.Text = "功能模块：资产定位";
+                Schedule(loc.RefreshData);
+                break;
+            case "asset-wealth":
+                var wealth = GetOrCreateView("asset-wealth", () => new WealthView(_services, this));
+                PageHost.Content = wealth;
+                StatusText.Text = "功能模块：资产财富";
+                Schedule(wealth.RefreshData);
+                break;
+            case "overview":
+                var ov = GetOrCreateView("overview", () => new OverviewView(_services, this));
+                PageHost.Content = ov;
+                StatusText.Text = "功能模块：角色与军团总览";
+                Schedule(ov.RefreshData);
+                break;
+            case "character-profile":
+                var profiles = GetOrCreateView("character-profile", () => new ProfilesView(_services, this));
+                PageHost.Content = profiles;
+                StatusText.Text = "功能模块：人物档案";
+                Schedule(profiles.RefreshData);
+                break;
+            case "corp-director":
+                var corp = GetOrCreateView("corp-director", () => new CorpDirectorView(_services, this));
+                PageHost.Content = corp;
+                StatusText.Text = "功能模块：军团总监";
+                Schedule(corp.RefreshData);
+                break;
+            case "maintenance":
+                var maint = GetOrCreateView("maintenance", () => new MaintenanceView(_services, this));
+                PageHost.Content = maint;
+                StatusText.Text = "功能模块：备份与维护";
+                Schedule(maint.RefreshList);
+                break;
+            case "设置":
+                var settings = GetOrCreateView("设置", () => new SettingsView(_services, this));
+                PageHost.Content = settings;
+                StatusText.Text = "设置";
+                Schedule(settings.RefreshStats);
+                break;
+            case "secretary":
+                var secretary = GetOrCreateView("secretary", () => new SecretaryView(_services, this));
+                PageHost.Content = secretary;
+                StatusText.Text = "功能模块：秘书商小助";
+                Schedule(secretary.RefreshData);
+                break;
+            default:
+                StatusText.Text = $"未知路由：{routeKey}";
+                break;
+        }
+
+        if (deferredRefresh is not null)
+        {
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
+            {
+                if (_navVersion != version) return;
+                deferredRefresh();
+            });
+        }
+    }
+
+    public void UpdateRouteBadge(int originRegion, int destRegion)
+    {
+        var a = AppConfig.Hubs.TryGetValue(originRegion, out var ha) ? ha.Name : originRegion.ToString();
+        var b = AppConfig.Hubs.TryGetValue(destRegion, out var hb) ? hb.Name : destRegion.ToString();
+        StatusText.Text = $"{a}  →  {b}";
+    }
+
+    private void SelectNavByTag(string tag)
+    {
+        bool TrySelect(ItemsControl parent)
+        {
+            foreach (var obj in parent.Items)
+            {
+                if (obj is TreeViewItem tvi)
+                {
+                    if (tvi.Tag is string s && s == tag)
+                    {
+                        var prev = _isInitializing;
+                        _isInitializing = true;
+                        tvi.IsSelected = true;
+                        tvi.BringIntoView();
+                        _isInitializing = prev;
+                        return true;
+                    }
+                    if (TrySelect(tvi))
+                    {
+                        tvi.IsExpanded = true;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        TrySelect(NavTree);
+    }
+
+    public async Task RunTaskAsync(string title, Func<IProgress<(string Message, double Percent)>, CancellationToken, Task> work)
+    {
+        if (_activeCts is not null)
+        {
+            MessageBox.Show("当前已有后台任务正在运行，请等待完成或先取消。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        _activeCts = new CancellationTokenSource();
+        CancelTaskButton.IsEnabled = true;
+        TaskLabel.Text = title;
+        GlobalProgress.Value = 0;
+
+        var progress = new Progress<(string Message, double Percent)>(p =>
+        {
+            TaskLabel.Text = p.Message;
+            GlobalProgress.Value = Math.Clamp(p.Percent, 0, 100);
+        });
+
+        try
+        {
+            await work(progress, _activeCts.Token);
+            if (GlobalProgress.Value < 100) GlobalProgress.Value = 100;
+        }
+        catch (OperationCanceledException)
+        {
+            TaskLabel.Text = "已取消";
+            GlobalProgress.Value = 0;
+        }
+        catch (Exception ex)
+        {
+            TaskLabel.Text = $"失败：{ex.Message}";
+            MessageBox.Show(ex.Message, title, MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            _activeCts.Dispose();
+            _activeCts = null;
+            CancelTaskButton.IsEnabled = false;
+            RefreshDbStatus();
+            RefreshCharactersDropdown();
+            _loadedRoutes.Clear();
+            if (_currentRoute is not null) _loadedRoutes.Add(_currentRoute);
+            if (_viewCache.TryGetValue("home", out var dv) && dv is DashboardView d) d.RefreshStats();
+            if (_viewCache.TryGetValue("设置", out var sv) && sv is SettingsView s) s.RefreshStats();
+            if (_viewCache.TryGetValue("maintenance", out var mv) && mv is MaintenanceView m) m.RefreshList();
+        }
+    }
+
+    private void OnCancelTask(object sender, RoutedEventArgs e) => _activeCts?.Cancel();
+}

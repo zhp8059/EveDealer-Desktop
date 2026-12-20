@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>12.0</LangVersion>
+    <RootNamespace>MaoshaPort</RootNamespace>
+    <AssemblyName>MaoshaPort</AssemblyName>
+    <Version>2.0.0</Version>
+    <Description>Typed C# port of public maomao modules (D-Scan, incursions, faction warfare, starmap) and official EVE SSO login.</Description>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+</Project>

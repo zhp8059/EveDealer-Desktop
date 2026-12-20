@@ -1,0 +1,1058 @@
+using System.Globalization;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Data;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using EveDealer.Core.Models;
+using EveDealer.Core.Services;
+using EveDealer.Desktop.Services;
+using Microsoft.Data.Sqlite;
+
+namespace EveDealer.Desktop.Views;
+
+/// <summary>
+/// 严格 1:1 复刻原版 EVE-Dealer 2.5.0「工业制造 → 生产规划」页面（desktop/main.py 标签 8：生产规划）。
+/// 支持目标产品搜索、多级展开（最大层数）、ME/TE 与流程数设置、实物蓝图绑定入口、
+/// 抵扣已同步个人库存、批次清单管理（添加/删除/清空/汇总全部批次）及复制 EVE 多买清单。
+/// </summary>
+public sealed class PlannerView : UserControl
+{
+    private const double DefaultFacilityMaterialBonus = 0.0;
+    private const double DefaultFacilityTimeBonus = 0.0;
+    private const double DefaultSystemCostIndex = 5.0;
+    private const double DefaultFacilityTax = 0.25;
+    private const double DefaultSccTax = 4.0;
+    private const double DefaultSalesTax = 1.5;
+    private const double DefaultBrokerFee = 1.0;
+
+    private readonly DesktopServices _services;
+    private readonly IHostNavigator _host;
+
+    // 顶栏控件（对照 desktop/main.py pbar）
+    private readonly TextBox _runsBox = new() { Text = "1", Width = 54 };
+    private readonly Button _buildPlanButton = new() { Content = "生成计划", Margin = new Thickness(6, 0, 10, 0) };
+    private readonly TextBox _targetQueryBox = new() { Width = 140 };
+    private readonly Button _searchTargetButton = new() { Content = "搜索", Margin = new Thickness(4, 0, 4, 0) };
+    private readonly ComboBox _targetCombo = new() { Width = 240 };
+    private readonly TextBox _depthBox = new() { Text = "3", Width = 44 };
+    private readonly TextBox _meBox = new() { Text = "10", Width = 40 };
+    private readonly TextBox _teBox = new() { Text = "20", Width = 40 };
+    private readonly CheckBox _deductStockCheck = new()
+    {
+        Content = "抵扣已同步个人库存",
+        IsChecked = true,
+        VerticalAlignment = VerticalAlignment.Center,
+        Margin = new Thickness(10, 0, 0, 0)
+    };
+
+    // 第二行控件（对照 desktop/main.py inst + 批次管理）
+    private readonly Button _pickInstanceButton = new() { Content = "选择实物蓝图" };
+    private readonly Button _clearInstanceButton = new() { Content = "解除指定", Margin = new Thickness(4, 0, 0, 0) };
+    private readonly TextBlock _instanceLabel = new()
+    {
+        Text = "未指定实物",
+        VerticalAlignment = VerticalAlignment.Center,
+        Margin = new Thickness(8, 0, 12, 0)
+    };
+    private readonly Button _addBatchButton = new() { Content = "加入批量采购", Margin = new Thickness(6, 0, 0, 0) };
+    private readonly Button _sumAllBatchButton = new() { Content = "汇总全部批次", Margin = new Thickness(6, 0, 0, 0) };
+    private readonly Button _removePlanButton = new() { Content = "删除所选批次", Margin = new Thickness(6, 0, 0, 0) };
+    private readonly Button _clearPlansButton = new() { Content = "清空批次", Margin = new Thickness(6, 0, 0, 0) };
+    private readonly Button _copyMultibuyButton = new() { Content = "复制 EVE 多买", Margin = new Thickness(6, 0, 0, 0) };
+
+    // 摘要标签（对照 desktop/main.py plan_summary）
+    private readonly TextBlock _summaryText = new()
+    {
+        Text = "请在「目标产品」里搜索并选择产品，点击「生成计划」或「汇总全部批次」。",
+        TextWrapping = TextWrapping.Wrap,
+        Margin = new Thickness(0, 4, 0, 6)
+    };
+
+    // 已保存的批次清单表
+    private readonly DataGrid _planListGrid = new() { MaxHeight = 160, MinHeight = 96 };
+
+    // 购物清单表（对照 desktop/main.py plan_tree）
+    private readonly DataGrid _shoppingGrid = new() { RowHeight = 28 };
+
+    // 当前状态
+    private ExpandedPlanSnapshot? _currentPlan;
+    private readonly List<string> _multibuyLines = [];
+    private string? _selectedInstanceNote;
+    private int? _selectedInstanceBpTypeId;
+    private int? _selectedInstanceMe;
+    private int? _selectedInstanceTe;
+
+    private sealed record TargetOption(int ProductTypeId, int BlueprintTypeId, string ProductName, string BlueprintName, string Activity)
+    {
+        public override string ToString() => $"{ProductName}（{ProductTypeId}）";
+    }
+
+    private sealed record ExpandedPlanSnapshot(
+        int BlueprintTypeId,
+        string BlueprintName,
+        int ProductTypeId,
+        string ProductName,
+        string Activity,
+        int Runs,
+        int Me,
+        int Te,
+        int MaxDepth,
+        long OutputQty,
+        double MaterialCost,
+        double JobCost,
+        double ProductRevenueNet,
+        double TotalTimeSeconds,
+        Dictionary<int, long> BaseMaterials,
+        List<string> Notes);
+
+    public sealed record PlanBatchRowVm(
+        long Id,
+        int BlueprintTypeId,
+        string BlueprintName,
+        int Runs,
+        int Me,
+        int Te,
+        string ActivityLabel,
+        string Note);
+
+    public sealed record ShoppingRowVm(
+        BitmapImage? Icon,
+        int TypeId,
+        string Name,
+        long Needed,
+        long InStock,
+        long ToBuy,
+        string UnitPriceText,
+        string BuyCostText);
+
+    public PlannerView(DesktopServices services, IHostNavigator host)
+    {
+        _services = services;
+        _host = host;
+
+        if (TryFindResource("PrimaryButtonStyle") is Style primaryStyle)
+            _buildPlanButton.Style = primaryStyle;
+
+        var root = new Grid { Margin = new Thickness(8) };
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 顶栏
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 实物蓝图 & 批次操作栏
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 摘要
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 批次清单
+        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // 购物清单
+
+        var topBar = BuildTopBar();
+        Grid.SetRow(topBar, 0);
+        root.Children.Add(topBar);
+
+        var secondBar = BuildActionBar();
+        Grid.SetRow(secondBar, 1);
+        root.Children.Add(secondBar);
+
+        var summaryBorder = new Border
+        {
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(8, 6, 8, 6),
+            Margin = new Thickness(0, 4, 0, 6),
+            Child = _summaryText
+        };
+        summaryBorder.SetResourceReference(Border.BackgroundProperty, "AppBgBrush");
+        summaryBorder.SetResourceReference(Border.BorderBrushProperty, "BorderBrushMain");
+        Grid.SetRow(summaryBorder, 2);
+        root.Children.Add(summaryBorder);
+
+        var batchGroup = BuildBatchListSection();
+        Grid.SetRow(batchGroup, 3);
+        root.Children.Add(batchGroup);
+
+        BuildShoppingGridColumns();
+        var shoppingGroup = new GroupBox
+        {
+            Header = "购物清单（合并基础材料）",
+            Margin = new Thickness(0, 6, 0, 0),
+            Content = _shoppingGrid
+        };
+        Grid.SetRow(shoppingGroup, 4);
+        root.Children.Add(shoppingGroup);
+
+        Content = root;
+        RefreshData();
+    }
+
+    private UIElement BuildTopBar()
+    {
+        var bar = new WrapPanel { Margin = new Thickness(0, 0, 0, 4) };
+
+        bar.Children.Add(MakeLabel("流程数"));
+        _runsBox.Margin = new Thickness(4, 0, 8, 2);
+        bar.Children.Add(_runsBox);
+
+        _buildPlanButton.Click += (_, _) => BuildCurrentPlan();
+        bar.Children.Add(_buildPlanButton);
+
+        bar.Children.Add(MakeLabel("目标产品"));
+        _targetQueryBox.Margin = new Thickness(4, 0, 0, 2);
+        _targetQueryBox.KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Enter) SearchPlanTargets();
+        };
+        bar.Children.Add(_targetQueryBox);
+
+        _searchTargetButton.Click += (_, _) => SearchPlanTargets();
+        bar.Children.Add(_searchTargetButton);
+
+        _targetCombo.Margin = new Thickness(0, 0, 8, 2);
+        _targetCombo.SelectionChanged += (_, _) => ClearSelectedInstance(silent: true);
+        bar.Children.Add(_targetCombo);
+
+        bar.Children.Add(MakeLabel("最大层数"));
+        _depthBox.Margin = new Thickness(4, 0, 8, 2);
+        bar.Children.Add(_depthBox);
+
+        bar.Children.Add(MakeLabel("ME"));
+        _meBox.Margin = new Thickness(4, 0, 6, 2);
+        bar.Children.Add(_meBox);
+
+        bar.Children.Add(MakeLabel("TE"));
+        _teBox.Margin = new Thickness(4, 0, 4, 2);
+        bar.Children.Add(_teBox);
+
+        _deductStockCheck.Checked += (_, _) => RecomputeActiveView();
+        _deductStockCheck.Unchecked += (_, _) => RecomputeActiveView();
+        bar.Children.Add(_deductStockCheck);
+
+        return bar;
+    }
+
+    private UIElement BuildActionBar()
+    {
+        var dock = new DockPanel { LastChildFill = false, Margin = new Thickness(0, 2, 0, 2) };
+
+        var left = new WrapPanel();
+        _pickInstanceButton.Click += (_, _) => _host.NavigateTo("instances");
+        _clearInstanceButton.Click += (_, _) => ClearSelectedInstance(silent: false);
+        _instanceLabel.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+
+        left.Children.Add(_pickInstanceButton);
+        left.Children.Add(_clearInstanceButton);
+        left.Children.Add(_instanceLabel);
+        DockPanel.SetDock(left, Dock.Left);
+        dock.Children.Add(left);
+
+        var right = new WrapPanel();
+        _addBatchButton.Click += (_, _) => AddCurrentToBatch();
+        _sumAllBatchButton.Click += (_, _) => SummarizeAllBatches();
+        _removePlanButton.Click += (_, _) => RemoveSelectedBatch();
+        _clearPlansButton.Click += (_, _) => ClearAllBatches();
+        _copyMultibuyButton.Click += (_, _) => CopyMultibuy();
+
+        right.Children.Add(_copyMultibuyButton);
+        right.Children.Add(_sumAllBatchButton);
+        right.Children.Add(_removePlanButton);
+        right.Children.Add(_clearPlansButton);
+        right.Children.Add(_addBatchButton);
+        DockPanel.SetDock(right, Dock.Right);
+        dock.Children.Add(right);
+
+        return dock;
+    }
+
+    private UIElement BuildBatchListSection()
+    {
+        var rightAlign = CreateRightAlignStyle();
+
+        _planListGrid.Columns.Add(new DataGridTextColumn
+        {
+            Header = "ID",
+            Binding = new Binding(nameof(PlanBatchRowVm.Id)),
+            ElementStyle = rightAlign,
+            Width = new DataGridLength(55)
+        });
+        _planListGrid.Columns.Add(new DataGridTextColumn
+        {
+            Header = "蓝图 / 目标",
+            Binding = new Binding(nameof(PlanBatchRowVm.BlueprintName)),
+            Width = new DataGridLength(1, DataGridLengthUnitType.Star)
+        });
+        _planListGrid.Columns.Add(new DataGridTextColumn
+        {
+            Header = "流程数",
+            Binding = new Binding(nameof(PlanBatchRowVm.Runs)) { StringFormat = "N0" },
+            ElementStyle = rightAlign,
+            Width = new DataGridLength(80)
+        });
+        _planListGrid.Columns.Add(new DataGridTextColumn
+        {
+            Header = "ME",
+            Binding = new Binding(nameof(PlanBatchRowVm.Me)),
+            ElementStyle = rightAlign,
+            Width = new DataGridLength(55)
+        });
+        _planListGrid.Columns.Add(new DataGridTextColumn
+        {
+            Header = "TE",
+            Binding = new Binding(nameof(PlanBatchRowVm.Te)),
+            ElementStyle = rightAlign,
+            Width = new DataGridLength(55)
+        });
+        _planListGrid.Columns.Add(new DataGridTextColumn
+        {
+            Header = "活动",
+            Binding = new Binding(nameof(PlanBatchRowVm.ActivityLabel)),
+            Width = new DataGridLength(75)
+        });
+        _planListGrid.Columns.Add(new DataGridTextColumn
+        {
+            Header = "备注",
+            Binding = new Binding(nameof(PlanBatchRowVm.Note)),
+            Width = new DataGridLength(160)
+        });
+
+        _planListGrid.MouseDoubleClick += (_, _) =>
+        {
+            if (_planListGrid.SelectedItem is not PlanBatchRowVm row) return;
+            _runsBox.Text = row.Runs.ToString(CultureInfo.InvariantCulture);
+            _meBox.Text = row.Me.ToString(CultureInfo.InvariantCulture);
+            _teBox.Text = row.Te.ToString(CultureInfo.InvariantCulture);
+            BuildPlanByBlueprintId(row.BlueprintTypeId, row.BlueprintName, row.Runs, row.Me, row.Te);
+        };
+
+        return new GroupBox
+        {
+            Header = "生产规划批次清单（双击单条重算，或点击「汇总全部批次」）",
+            Content = _planListGrid
+        };
+    }
+
+    private void BuildShoppingGridColumns()
+    {
+        var rightAlign = CreateRightAlignStyle();
+
+        // 第 1 列：购物清单（图标 + 名称，1:1 对照原版 #0 购物清单）
+        var nameCol = new DataGridTemplateColumn
+        {
+            Header = "购物清单",
+            SortMemberPath = nameof(ShoppingRowVm.Name),
+            Width = new DataGridLength(1, DataGridLengthUnitType.Star)
+        };
+        var panelFactory = new FrameworkElementFactory(typeof(StackPanel));
+        panelFactory.SetValue(StackPanel.OrientationProperty, Orientation.Horizontal);
+        panelFactory.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+
+        var imgFactory = new FrameworkElementFactory(typeof(Image));
+        imgFactory.SetValue(FrameworkElement.WidthProperty, 22.0);
+        imgFactory.SetValue(FrameworkElement.HeightProperty, 22.0);
+        imgFactory.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 0, 6, 0));
+        imgFactory.SetBinding(Image.SourceProperty, new Binding(nameof(ShoppingRowVm.Icon)));
+        panelFactory.AppendChild(imgFactory);
+
+        var txtFactory = new FrameworkElementFactory(typeof(TextBlock));
+        txtFactory.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        txtFactory.SetBinding(TextBlock.TextProperty, new Binding(nameof(ShoppingRowVm.Name)));
+        panelFactory.AppendChild(txtFactory);
+
+        nameCol.CellTemplate = new DataTemplate { VisualTree = panelFactory };
+        _shoppingGrid.Columns.Add(nameCol);
+
+        // 第 2 列：需要（对照原版 need）
+        _shoppingGrid.Columns.Add(new DataGridTextColumn
+        {
+            Header = "需要",
+            Binding = new Binding(nameof(ShoppingRowVm.Needed)) { StringFormat = "N0" },
+            ElementStyle = rightAlign,
+            Width = new DataGridLength(110)
+        });
+
+        // 第 3 列：已有库存
+        _shoppingGrid.Columns.Add(new DataGridTextColumn
+        {
+            Header = "已有库存",
+            Binding = new Binding(nameof(ShoppingRowVm.InStock)) { StringFormat = "N0" },
+            ElementStyle = rightAlign,
+            Width = new DataGridLength(110)
+        });
+
+        // 第 4 列：需采购（对照原版 buy）
+        _shoppingGrid.Columns.Add(new DataGridTextColumn
+        {
+            Header = "需采购",
+            Binding = new Binding(nameof(ShoppingRowVm.ToBuy)) { StringFormat = "N0" },
+            ElementStyle = rightAlign,
+            Width = new DataGridLength(110)
+        });
+
+        // 第 5 列：单价
+        _shoppingGrid.Columns.Add(new DataGridTextColumn
+        {
+            Header = "单价",
+            Binding = new Binding(nameof(ShoppingRowVm.UnitPriceText)),
+            ElementStyle = rightAlign,
+            Width = new DataGridLength(120)
+        });
+
+        // 第 6 列：采购小计
+        _shoppingGrid.Columns.Add(new DataGridTextColumn
+        {
+            Header = "采购小计",
+            Binding = new Binding(nameof(ShoppingRowVm.BuyCostText)),
+            ElementStyle = rightAlign,
+            Width = new DataGridLength(130)
+        });
+    }
+
+    public void RefreshData()
+    {
+        if (_targetCombo.Items.Count == 0)
+            SearchPlanTargets();
+        ReloadBatchList();
+    }
+
+    /// <summary>
+    /// 允许外部页面（如蓝图实物明细）指定具体实物蓝图并直接刷新状态。
+    /// </summary>
+    public void SelectBlueprintInstance(int blueprintTypeId, string label, int me, int te)
+    {
+        _selectedInstanceBpTypeId = blueprintTypeId;
+        _selectedInstanceNote = label;
+        _selectedInstanceMe = me;
+        _selectedInstanceTe = te;
+        _meBox.Text = me.ToString(CultureInfo.InvariantCulture);
+        _teBox.Text = te.ToString(CultureInfo.InvariantCulture);
+        _instanceLabel.Text = $"已指定：{label}（ME {me} / TE {te}）";
+    }
+
+    private void ClearSelectedInstance(bool silent)
+    {
+        _selectedInstanceBpTypeId = null;
+        _selectedInstanceNote = null;
+        _selectedInstanceMe = null;
+        _selectedInstanceTe = null;
+        _instanceLabel.Text = "未指定实物";
+        if (!silent)
+        {
+            _currentPlan = null;
+            _shoppingGrid.ItemsSource = null;
+            _multibuyLines.Clear();
+            _summaryText.Text = "已解除实物蓝图指定。";
+        }
+    }
+
+    private void SearchPlanTargets()
+    {
+        var q = (_targetQueryBox.Text ?? string.Empty).Trim();
+        var options = new List<TargetOption>();
+
+        try
+        {
+            using var conn = OpenReadOnlyConnection();
+            using var cmd = conn.CreateCommand();
+            var sql = """
+                SELECT DISTINCT ap.product_type_id,
+                                ap.blueprint_type_id,
+                                COALESCE(NULLIF(pt.name_zh, ''), NULLIF(pt.name_en, ''), 'Type #' || ap.product_type_id) AS prod_name,
+                                COALESCE(NULLIF(bt.name_zh, ''), NULLIF(bt.name_en, ''), 'Blueprint #' || ap.blueprint_type_id) AS bp_name,
+                                ap.activity
+                FROM sde_activity_products ap
+                LEFT JOIN sde_types pt ON pt.type_id = ap.product_type_id
+                LEFT JOIN sde_types bt ON bt.type_id = ap.blueprint_type_id
+                WHERE ap.activity IN ('manufacturing', 'reaction')
+                """;
+            if (!string.IsNullOrEmpty(q))
+            {
+                if (int.TryParse(q, out var id))
+                {
+                    sql += " AND (ap.product_type_id = $id OR ap.blueprint_type_id = $id OR pt.name_zh LIKE $like OR pt.name_en LIKE $like OR bt.name_zh LIKE $like OR bt.name_en LIKE $like)";
+                    cmd.Parameters.AddWithValue("$id", id);
+                    cmd.Parameters.AddWithValue("$like", $"%{q}%");
+                }
+                else
+                {
+                    sql += " AND (pt.name_zh LIKE $like OR pt.name_en LIKE $like OR bt.name_zh LIKE $like OR bt.name_en LIKE $like)";
+                    cmd.Parameters.AddWithValue("$like", $"%{q}%");
+                }
+            }
+            sql += " ORDER BY prod_name LIMIT 60;";
+            cmd.CommandText = sql;
+
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                options.Add(new TargetOption(
+                    r.GetInt32(0),
+                    r.GetInt32(1),
+                    r.GetString(2),
+                    r.GetString(3),
+                    r.GetString(4)));
+            }
+        }
+        catch (Exception ex)
+        {
+            _summaryText.Text = $"搜索目标产品失败：{ex.Message}";
+            return;
+        }
+
+        _targetCombo.Items.Clear();
+        foreach (var opt in options)
+            _targetCombo.Items.Add(opt);
+
+        if (_targetCombo.Items.Count > 0)
+        {
+            _targetCombo.SelectedIndex = 0;
+        }
+        else
+        {
+            _summaryText.Text = string.IsNullOrEmpty(q)
+                ? "当前 SDE 中尚无制造配方数据，请先在「设置」中导入 SDE。"
+                : $"没有匹配「{q}」的制造产品（试试别的关键词）。";
+        }
+    }
+
+    private void ReloadBatchList()
+    {
+        try
+        {
+            var plans = _services.IndustryStore.ListProductionPlans();
+            var rows = plans.Select(p => new PlanBatchRowVm(
+                p.Id,
+                p.BlueprintTypeId,
+                p.BlueprintName,
+                p.Runs,
+                p.Me,
+                p.Te,
+                p.Activity.Equals("reaction", StringComparison.OrdinalIgnoreCase) ? "反应" : "制造",
+                p.Note)).ToList();
+            _planListGrid.ItemsSource = rows;
+        }
+        catch (Exception ex)
+        {
+            _summaryText.Text = $"读取批次清单失败：{ex.Message}";
+        }
+    }
+
+    private void BuildCurrentPlan()
+    {
+        if (!TryParseInt(_runsBox.Text, 1, 1_000_000, out var runs))
+        {
+            _summaryText.Text = "流程数必须为正整数。";
+            return;
+        }
+        if (!TryParseInt(_meBox.Text, 0, 10, out var me))
+        {
+            _summaryText.Text = "ME 必须在 0 到 10 之间。";
+            return;
+        }
+        if (!TryParseInt(_teBox.Text, 0, 20, out var te))
+        {
+            _summaryText.Text = "TE 必须在 0 到 20 之间。";
+            return;
+        }
+
+        if (_selectedInstanceBpTypeId.HasValue)
+        {
+            BuildPlanByBlueprintId(
+                _selectedInstanceBpTypeId.Value,
+                _selectedInstanceNote ?? $"Blueprint #{_selectedInstanceBpTypeId.Value}",
+                runs,
+                _selectedInstanceMe ?? me,
+                _selectedInstanceTe ?? te);
+            return;
+        }
+
+        if (_targetCombo.SelectedItem is not TargetOption target)
+        {
+            _summaryText.Text = "请在「目标产品」里搜索并选择一个产品。";
+            return;
+        }
+
+        BuildPlanByBlueprintId(target.BlueprintTypeId, target.ProductName, runs, me, te, target.Activity);
+    }
+
+    private void BuildPlanByBlueprintId(int blueprintTypeId, string displayName, int runs, int me, int te, string? activityHint = null)
+    {
+        var maxDepth = TryParseInt(_depthBox.Text, 1, 10, out var d) ? d : 3;
+        var regionId = _services.Config.DefaultOriginRegion;
+
+        try
+        {
+            var snapshot = ExpandMultiLevel(blueprintTypeId, activityHint, runs, me, te, maxDepth, regionId);
+            if (snapshot is null)
+            {
+                _summaryText.Text = $"「{displayName}」没有制造配方，无法制定生产计划。";
+                _shoppingGrid.ItemsSource = null;
+                _multibuyLines.Clear();
+                return;
+            }
+
+            _currentPlan = snapshot;
+            RenderShoppingList([snapshot], isBatchAggregate: false);
+        }
+        catch (Exception ex)
+        {
+            _summaryText.Text = $"生成计划失败：{ex.Message}";
+        }
+    }
+
+    private void RecomputeActiveView()
+    {
+        if (_currentPlan is not null)
+            RenderShoppingList([_currentPlan], isBatchAggregate: false);
+    }
+
+    private void AddCurrentToBatch()
+    {
+        if (_currentPlan is null)
+        {
+            _summaryText.Text = "请先生成生产计划。";
+            return;
+        }
+
+        try
+        {
+            var item = new ProductionPlanItem(
+                0,
+                _currentPlan.BlueprintTypeId,
+                _currentPlan.ProductName,
+                _currentPlan.Runs,
+                _currentPlan.Me,
+                _currentPlan.Te,
+                DefaultFacilityMaterialBonus,
+                DefaultFacilityTimeBonus,
+                _currentPlan.Activity,
+                _selectedInstanceNote ?? $"最大层数 {_currentPlan.MaxDepth}");
+
+            _services.IndustryStore.AddProductionPlan(item);
+            ReloadBatchList();
+            _summaryText.Text = $"已加入批次：{_currentPlan.ProductName} × {_currentPlan.Runs:N0} 流程（ME {_currentPlan.Me} / TE {_currentPlan.Te}）。";
+        }
+        catch (Exception ex)
+        {
+            _summaryText.Text = $"加入批次失败：{ex.Message}";
+        }
+    }
+
+    private void RemoveSelectedBatch()
+    {
+        if (_planListGrid.SelectedItem is not PlanBatchRowVm row)
+        {
+            _summaryText.Text = "请先在上方批次清单中选中要删除的条目。";
+            return;
+        }
+
+        try
+        {
+            _services.IndustryStore.DeleteProductionPlan(row.Id);
+            ReloadBatchList();
+            _summaryText.Text = $"已删除批次：{row.BlueprintName} × {row.Runs:N0}。";
+        }
+        catch (Exception ex)
+        {
+            _summaryText.Text = $"删除批次失败：{ex.Message}";
+        }
+    }
+
+    private void ClearAllBatches()
+    {
+        try
+        {
+            _services.IndustryStore.ClearProductionPlans();
+            ReloadBatchList();
+            _currentPlan = null;
+            _shoppingGrid.ItemsSource = null;
+            _multibuyLines.Clear();
+            _summaryText.Text = "已清空全部生产规划批次。";
+        }
+        catch (Exception ex)
+        {
+            _summaryText.Text = $"清空批次失败：{ex.Message}";
+        }
+    }
+
+    private void SummarizeAllBatches()
+    {
+        var plans = _services.IndustryStore.ListProductionPlans();
+        if (plans.Count == 0)
+        {
+            _summaryText.Text = "当前没有已加入的批次，请先生成计划并点击「加入批量采购」。";
+            return;
+        }
+
+        var maxDepth = TryParseInt(_depthBox.Text, 1, 10, out var d) ? d : 3;
+        var regionId = _services.Config.DefaultOriginRegion;
+        var snapshots = new List<ExpandedPlanSnapshot>(plans.Count);
+
+        try
+        {
+            foreach (var p in plans)
+            {
+                var snap = ExpandMultiLevel(p.BlueprintTypeId, p.Activity, p.Runs, p.Me, p.Te, maxDepth, regionId);
+                if (snap is not null)
+                    snapshots.Add(snap);
+            }
+
+            if (snapshots.Count == 0)
+            {
+                _summaryText.Text = "批次中的蓝图在当前 SDE 中均无可用配方。";
+                return;
+            }
+
+            _currentPlan = null;
+            RenderShoppingList(snapshots, isBatchAggregate: true);
+        }
+        catch (Exception ex)
+        {
+            _summaryText.Text = $"汇总全部批次失败：{ex.Message}";
+        }
+    }
+
+    private void RenderShoppingList(IReadOnlyList<ExpandedPlanSnapshot> plans, bool isBatchAggregate)
+    {
+        var mergedMaterials = new Dictionary<int, long>();
+        double totalJobCost = 0;
+        double totalNetRevenue = 0;
+        double totalTimeSeconds = 0;
+        var notes = new List<string>();
+
+        foreach (var p in plans)
+        {
+            totalJobCost += p.JobCost;
+            totalNetRevenue += p.ProductRevenueNet;
+            totalTimeSeconds += p.TotalTimeSeconds;
+            foreach (var kv in p.BaseMaterials)
+                mergedMaterials[kv.Key] = mergedMaterials.GetValueOrDefault(kv.Key) + kv.Value;
+            notes.AddRange(p.Notes);
+        }
+
+        // 可选抵扣已同步个人库存
+        var stockByType = new Dictionary<int, long>();
+        if (_deductStockCheck.IsChecked == true)
+        {
+            foreach (var asset in _services.Characters.GetAssets())
+                stockByType[asset.TypeId] = stockByType.GetValueOrDefault(asset.TypeId) + asset.Quantity;
+        }
+
+        var regionId = _services.Config.DefaultOriginRegion;
+        var typeIds = mergedMaterials.Keys.ToList();
+        var names = LoadTypeNames(typeIds);
+        var prices = LoadEffectivePrices(regionId, typeIds);
+
+        var rows = new List<ShoppingRowVm>(mergedMaterials.Count);
+        _multibuyLines.Clear();
+
+        double totalMaterialCost = 0;
+        double buyCost = 0;
+        int missingPriceCount = 0;
+
+        foreach (var kv in mergedMaterials.OrderByDescending(x => x.Value))
+        {
+            var tid = kv.Key;
+            var need = kv.Value;
+            var inStock = _deductStockCheck.IsChecked == true
+                ? Math.Min(need, stockByType.GetValueOrDefault(tid))
+                : 0;
+            var toBuy = Math.Max(0, need - inStock);
+            var name = names.TryGetValue(tid, out var n) ? n : $"Type #{tid}";
+            var unitPrice = prices.TryGetValue(tid, out var p) ? p : 0;
+
+            if (unitPrice <= 0)
+            {
+                missingPriceCount++;
+            }
+            else
+            {
+                totalMaterialCost += need * unitPrice;
+                buyCost += toBuy * unitPrice;
+            }
+
+            if (toBuy > 0)
+                _multibuyLines.Add($"{name} {toBuy}");
+
+            rows.Add(new ShoppingRowVm(
+                _services.GetIconImage(tid),
+                tid,
+                name,
+                need,
+                inStock,
+                toBuy,
+                unitPrice > 0 ? unitPrice.ToString("N2", CultureInfo.InvariantCulture) : "缺价",
+                unitPrice > 0 ? (toBuy * unitPrice).ToString("N0", CultureInfo.InvariantCulture) : "缺价"));
+        }
+
+        _shoppingGrid.ItemsSource = rows;
+
+        var totalInvest = totalMaterialCost + totalJobCost;
+        var cashNeed = buyCost + totalJobCost;
+        var profit = totalNetRevenue - totalInvest;
+        var roiText = totalInvest > 0 ? $"{profit / totalInvest * 100.0:F1}%" : "—";
+
+        var header = isBatchAggregate
+            ? $"批次汇总（{plans.Count} 个计划）"
+            : $"计划：{plans[0].ProductName} × {plans[0].Runs:N0}（ME {plans[0].Me} / TE {plans[0].Te} · 层数 {plans[0].MaxDepth}）";
+
+        if (missingPriceCount > 0)
+        {
+            _summaryText.Text = $"{header}    {missingPriceCount} 项材料缺价，请更新报价后再核算（当前购物清单 {rows.Count} 项）。";
+        }
+        else
+        {
+            var noteLine = notes.Count > 0 ? $"\n{string.Join("　", notes.Take(2))}" : string.Empty;
+            _summaryText.Text =
+                $"{header}\n" +
+                $"总投入 {totalInvest:N0} ISK    材料 {totalMaterialCost:N0}    工单 {totalJobCost:N0}    需采购 {buyCost:N0}    现金需求 {cashNeed:N0}\n" +
+                $"预计净收入 {totalNetRevenue:N0} ISK    预计利润 {profit:N0} ISK    ROI {roiText}    总工时 {totalTimeSeconds / 3600.0:F1}h" +
+                noteLine;
+        }
+    }
+
+    private void CopyMultibuy()
+    {
+        if (_multibuyLines.Count == 0)
+        {
+            _summaryText.Text = "当前没有需要采购的材料可复制。";
+            return;
+        }
+
+        Clipboard.SetText(string.Join(Environment.NewLine, _multibuyLines));
+        _summaryText.Text = $"已复制 {_multibuyLines.Count} 项 EVE 多买清单到剪贴板。";
+    }
+
+    /// <summary>
+    /// 多级制造展开（对齐原版 app/planner.py multi_level）。
+    /// </summary>
+    private ExpandedPlanSnapshot? ExpandMultiLevel(
+        int rootBlueprintTypeId,
+        string? activityHint,
+        int runs,
+        int me,
+        int te,
+        int maxDepth,
+        int regionId)
+    {
+        var act = string.IsNullOrWhiteSpace(activityHint) ? "manufacturing" : activityHint;
+        var rootCalc = _services.Industry.CalculateBlueprint(
+            rootBlueprintTypeId,
+            act,
+            runs,
+            me,
+            te,
+            DefaultFacilityMaterialBonus,
+            DefaultFacilityTimeBonus,
+            DefaultSystemCostIndex,
+            DefaultFacilityTax,
+            DefaultSccTax,
+            DefaultSalesTax,
+            DefaultBrokerFee,
+            regionId);
+
+        if (rootCalc is null && act == "manufacturing")
+        {
+            act = "reaction";
+            rootCalc = _services.Industry.CalculateBlueprint(
+                rootBlueprintTypeId,
+                act,
+                runs,
+                me,
+                te,
+                DefaultFacilityMaterialBonus,
+                DefaultFacilityTimeBonus,
+                DefaultSystemCostIndex,
+                DefaultFacilityTax,
+                DefaultSccTax,
+                DefaultSalesTax,
+                DefaultBrokerFee,
+                regionId);
+        }
+
+        if (rootCalc is null) return null;
+
+        var productBpMap = LoadProductBlueprintLookup();
+        var baseMaterials = new Dictionary<int, long>();
+        var notes = new List<string>();
+        double totalJobCost = rootCalc.InstallFee;
+        double totalTimeSeconds = rootCalc.TimeSeconds;
+
+        var visiting = new HashSet<int> { rootCalc.ProductTypeId };
+
+        void ExpandMaterials(IReadOnlyList<BlueprintMaterialLine> lines, int depth)
+        {
+            foreach (var mat in lines)
+            {
+                if (depth < maxDepth
+                    && mat.HasBlueprint
+                    && !visiting.Contains(mat.TypeId)
+                    && productBpMap.TryGetValue(mat.TypeId, out var subBp))
+                {
+                    var subRuns = (int)Math.Ceiling(mat.RequiredQty / (double)Math.Max(1, subBp.QuantityPerRun));
+                    var subMe = subBp.Activity == "reaction" ? 0 : me;
+                    var subTe = subBp.Activity == "reaction" ? 0 : te;
+                    var subCalc = _services.Industry.CalculateBlueprint(
+                        subBp.BlueprintTypeId,
+                        subBp.Activity,
+                        subRuns,
+                        subMe,
+                        subTe,
+                        DefaultFacilityMaterialBonus,
+                        DefaultFacilityTimeBonus,
+                        DefaultSystemCostIndex,
+                        DefaultFacilityTax,
+                        DefaultSccTax,
+                        DefaultSalesTax,
+                        DefaultBrokerFee,
+                        regionId);
+
+                    if (subCalc is not null)
+                    {
+                        totalJobCost += subCalc.InstallFee;
+                        totalTimeSeconds += subCalc.TimeSeconds;
+                        var surplus = subCalc.ProductQuantity - mat.RequiredQty;
+                        if (surplus > 0 && notes.Count < 4)
+                            notes.Add($"中间产物 {mat.Name} 盈余 {surplus:N0}");
+
+                        visiting.Add(mat.TypeId);
+                        ExpandMaterials(subCalc.Materials, depth + 1);
+                        visiting.Remove(mat.TypeId);
+                        continue;
+                    }
+                }
+
+                baseMaterials[mat.TypeId] = baseMaterials.GetValueOrDefault(mat.TypeId) + mat.RequiredQty;
+            }
+        }
+
+        ExpandMaterials(rootCalc.Materials, 1);
+
+        return new ExpandedPlanSnapshot(
+            rootBlueprintTypeId,
+            rootCalc.BlueprintName,
+            rootCalc.ProductTypeId,
+            rootCalc.ProductName,
+            act,
+            runs,
+            me,
+            te,
+            maxDepth,
+            rootCalc.ProductQuantity,
+            rootCalc.MaterialCost,
+            totalJobCost,
+            rootCalc.NetRevenue,
+            totalTimeSeconds,
+            baseMaterials,
+            notes);
+    }
+
+    private Dictionary<int, (int BlueprintTypeId, string Activity, long QuantityPerRun)> LoadProductBlueprintLookup()
+    {
+        var map = new Dictionary<int, (int, string, long)>();
+        using var conn = OpenReadOnlyConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT product_type_id, blueprint_type_id, activity, quantity
+            FROM sde_activity_products
+            WHERE activity IN ('manufacturing', 'reaction')
+            ORDER BY CASE activity WHEN 'manufacturing' THEN 0 ELSE 1 END, blueprint_type_id;
+            """;
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            var prodId = r.GetInt32(0);
+            if (!map.ContainsKey(prodId))
+                map[prodId] = (r.GetInt32(1), r.GetString(2), Math.Max(1, r.GetInt64(3)));
+        }
+        return map;
+    }
+
+    private Dictionary<int, string> LoadTypeNames(IReadOnlyCollection<int> typeIds)
+    {
+        var map = new Dictionary<int, string>();
+        if (typeIds.Count == 0) return map;
+        using var conn = OpenReadOnlyConnection();
+        foreach (var chunk in typeIds.Distinct().Chunk(400))
+        {
+            using var cmd = conn.CreateCommand();
+            var marks = string.Join(",", chunk.Select((_, i) => $"$p{i}"));
+            cmd.CommandText = $"SELECT type_id, COALESCE(NULLIF(name_zh, ''), NULLIF(name_en, ''), 'Type #' || type_id) FROM sde_types WHERE type_id IN ({marks});";
+            for (var i = 0; i < chunk.Length; i++)
+                cmd.Parameters.AddWithValue($"$p{i}", chunk[i]);
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+                map[r.GetInt32(0)] = r.GetString(1);
+        }
+        return map;
+    }
+
+    private Dictionary<int, double> LoadEffectivePrices(int regionId, IReadOnlyCollection<int> typeIds)
+    {
+        var map = new Dictionary<int, double>();
+        if (typeIds.Count == 0) return map;
+        using var conn = OpenReadOnlyConnection();
+        foreach (var chunk in typeIds.Distinct().Chunk(400))
+        {
+            var marks = string.Join(",", chunk.Select((_, i) => $"$p{i}"));
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = $"SELECT type_id, COALESCE(average_price, adjusted_price, 0) FROM market_prices WHERE type_id IN ({marks});";
+                for (var i = 0; i < chunk.Length; i++)
+                    cmd.Parameters.AddWithValue($"$p{i}", chunk[i]);
+                using var r = cmd.ExecuteReader();
+                while (r.Read())
+                {
+                    var p = r.GetDouble(1);
+                    if (p > 0) map[r.GetInt32(0)] = p;
+                }
+            }
+
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = $"SELECT type_id, MIN(price) FROM hub_orders WHERE region_id = $reg AND is_buy = 0 AND type_id IN ({marks}) GROUP BY type_id;";
+                cmd.Parameters.AddWithValue("$reg", regionId);
+                for (var i = 0; i < chunk.Length; i++)
+                    cmd.Parameters.AddWithValue($"$p{i}", chunk[i]);
+                using var r = cmd.ExecuteReader();
+                while (r.Read())
+                {
+                    var p = r.GetDouble(1);
+                    if (p > 0) map[r.GetInt32(0)] = p;
+                }
+            }
+        }
+        return map;
+    }
+
+    private SqliteConnection OpenReadOnlyConnection()
+    {
+        var cs = new SqliteConnectionStringBuilder
+        {
+            DataSource = _services.Db.DbPath,
+            Mode = SqliteOpenMode.ReadOnly,
+            Cache = SqliteCacheMode.Default,
+            DefaultTimeout = 10
+        }.ToString();
+        var conn = new SqliteConnection(cs);
+        conn.Open();
+        return conn;
+    }
+
+    private static TextBlock MakeLabel(string text) => new()
+    {
+        Text = text,
+        VerticalAlignment = VerticalAlignment.Center,
+        Margin = new Thickness(0, 0, 2, 2)
+    };
+
+    private static Style CreateRightAlignStyle()
+    {
+        var style = new Style(typeof(TextBlock));
+        style.Setters.Add(new Setter(TextBlock.TextAlignmentProperty, TextAlignment.Right));
+        style.Setters.Add(new Setter(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center));
+        return style;
+    }
+
+    private static bool TryParseInt(string? raw, int min, int max, out int value)
+    {
+        if (int.TryParse((raw ?? string.Empty).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out value)
+            && value >= min && value <= max)
+            return true;
+        value = min;
+        return false;
+    }
+}

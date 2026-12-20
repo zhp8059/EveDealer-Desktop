@@ -1,0 +1,685 @@
+using System.IO;
+using System.Text.Json;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Data;
+using System.Windows.Media;
+using System.Windows.Shapes;
+using EveDealer.Core.Configuration;
+using EveDealer.Core.Models;
+using EveDealer.Core.Services;
+using EveDealer.Desktop.Services;
+
+namespace EveDealer.Desktop.Views;
+
+/// <summary>
+/// 1:1 复刻老版 desktop/dealer_ui/routes.py（跨星域机会）：
+/// 即时成交/挂单估算切换、起终点互换、12 项参数筛选、12 列分页表格、共享预算装货清单与底部历史明细（不跳转新页）。
+/// </summary>
+public sealed class TradeView : UserControl
+{
+    private readonly DesktopServices _services;
+    private readonly IHostNavigator _host;
+
+    private readonly RadioButton _instantRadio = new() { Content = "即时成交", IsChecked = true, GroupName = "TradeMode", Margin = new Thickness(0, 0, 10, 0) };
+    private readonly RadioButton _listingRadio = new() { Content = "挂单估算", GroupName = "TradeMode", Margin = new Thickness(0, 0, 10, 0) };
+    private readonly ComboBox _originCombo = new() { Width = 175 };
+    private readonly ComboBox _destCombo = new() { Width = 175 };
+    private readonly TextBox _queryBox = new() { Width = 140 };
+    private readonly TextBox _cashBox = new() { Width = 105, Text = "100,000,000" };
+    private readonly TextBox _cargoBox = new() { Width = 72, Text = "10,000" };
+    private readonly TextBox _freightBox = new() { Width = 58, Text = "0" };
+    private readonly TextBox _slipBox = new() { Width = 48, Text = "1" };
+    private readonly TextBox _taxBox = new() { Width = 48, Text = "1.5" };
+    private readonly TextBox _brokerBox = new() { Width = 48, Text = "1" };
+    private readonly TextBox _minProfitBox = new() { Width = 72, Text = "0" };
+    private readonly TextBox _minRoiBox = new() { Width = 48, Text = "0" };
+    private readonly TextBox _minDensityBox = new() { Width = 58, Text = "0" };
+    private readonly TextBox _minDailyBox = new() { Width = 58, Text = "0" };
+    private readonly TextBox _minOrdersBox = new() { Width = 48, Text = "0" };
+    private readonly TextBox _maxDaysBox = new() { Width = 48, Text = "0" };
+    private readonly CheckBox _abnormalCheck = new() { Content = "异常价", Margin = new Thickness(6, 0, 0, 0) };
+    private readonly CheckBox _staleCheck = new() { Content = "旧报价", Margin = new Thickness(6, 0, 0, 0) };
+
+    private readonly TextBlock _infoText = new() { Foreground = System.Windows.Media.Brushes.LightSeaGreen, Margin = new Thickness(0, 4, 0, 4) };
+    private readonly DataGrid _grid = new();
+    private readonly TextBlock _pageLabel = new() { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 8, 0), Text = "第 0 / 0 页" };
+    private readonly ComboBox _strategyCombo = new() { Width = 105 };
+    private readonly TextBlock _detailBar = new() { Margin = new Thickness(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, Opacity = 0.9, Text = "选中一行后显示该商品在终点的成交历史摘要。" };
+    private readonly RadioButton _metricAvgRadio = new() { Content = "均价", IsChecked = true, GroupName = "RouteChartMetric", Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
+    private readonly RadioButton _metricVolRadio = new() { Content = "成交量", GroupName = "RouteChartMetric", Margin = new Thickness(0, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center };
+    private readonly RadioButton _days7Radio = new() { Content = "7 天", GroupName = "RouteChartDays", Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
+    private readonly RadioButton _days30Radio = new() { Content = "30 天", IsChecked = true, GroupName = "RouteChartDays", Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
+    private readonly RadioButton _days90Radio = new() { Content = "90 天", GroupName = "RouteChartDays", Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
+    private readonly Canvas _chartCanvas = new() { Height = 115, ClipToBounds = true };
+
+    private static readonly Dictionary<int, int> HubSystemIds = new()
+    {
+        [10000002] = 30000142, // Jita
+        [10000043] = 30002187, // Amarr
+        [10000032] = 30002659, // Dodixie
+        [10000030] = 30002510, // Rens
+        [10000042] = 30002053  // Hek
+    };
+
+    private IReadOnlyList<TradeOpportunity> _allRows = [];
+    private IReadOnlyList<ManifestItem> _lastManifest = [];
+    private List<(string Date, double Value)> _chartPoints = [];
+    private readonly string _watchPath;
+    private Dictionary<string, double> _watchMap = new(StringComparer.Ordinal);
+    private int _pageIndex;
+    private const int PageSize = 100;
+
+    public TradeView(DesktopServices services, IHostNavigator host)
+    {
+        _services = services;
+        _host = host;
+        _watchPath = System.IO.Path.Combine(_services.Config.DataDirectory, "route-watch.json");
+        _watchMap = LoadWatchMap();
+
+        var hubs = AppConfig.Hubs.Values.ToList();
+        foreach (var h in hubs)
+        {
+            _originCombo.Items.Add(h);
+            _destCombo.Items.Add(h);
+        }
+        _originCombo.SelectedItem = hubs.FirstOrDefault(h => h.RegionId == _services.Config.DefaultOriginRegion) ?? hubs[0];
+        _destCombo.SelectedItem = hubs.FirstOrDefault(h => h.RegionId == _services.Config.DefaultDestinationRegion) ?? hubs[1];
+
+        _strategyCombo.Items.Add("利润优先");
+        _strategyCombo.Items.Add("货舱优先");
+        _strategyCombo.Items.Add("稳健优先");
+        _strategyCombo.SelectedIndex = 0;
+
+        var layout = new Grid();
+        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        layout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        // Row 0: 模式 + 起终点 + 互换 + 同步整条路线
+        var r0 = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
+        r0.Children.Add(_instantRadio);
+        r0.Children.Add(_listingRadio);
+        r0.Children.Add(_originCombo);
+        var btnSwap = new Button { Content = "⇄", Width = 34, Margin = new Thickness(4, 0, 4, 0) };
+        btnSwap.Click += (_, _) =>
+        {
+            (_originCombo.SelectedItem, _destCombo.SelectedItem) = (_destCombo.SelectedItem, _originCombo.SelectedItem);
+            RunScan();
+        };
+        r0.Children.Add(btnSwap);
+        r0.Children.Add(_destCombo);
+        var btnSync = new Button { Content = "同步整条路线", Margin = new Thickness(8, 0, 0, 0) };
+        btnSync.Click += async (_, _) => await SyncRouteAsync();
+        r0.Children.Add(btnSync);
+        Grid.SetRow(r0, 0);
+        layout.Children.Add(r0);
+
+        // Row 1: 物品/分类/ID + 资金 + 货舱 + 运费 + 滑点
+        var r1 = new WrapPanel { Margin = new Thickness(0, 0, 0, 5) };
+        r1.Children.Add(Lbl("物品 / 分类 / ID ")); r1.Children.Add(_queryBox);
+        r1.Children.Add(Lbl("  资金 ")); r1.Children.Add(_cashBox);
+        r1.Children.Add(Lbl("  货舱 m³ ")); r1.Children.Add(_cargoBox);
+        r1.Children.Add(Lbl("  运费/m³ ")); r1.Children.Add(_freightBox);
+        r1.Children.Add(Lbl("  单侧滑点 % ")); r1.Children.Add(_slipBox);
+        _queryBox.KeyDown += (_, e) => { if (e.Key == System.Windows.Input.Key.Enter) RunScan(); };
+        Grid.SetRow(r1, 1);
+        layout.Children.Add(r1);
+
+        // Row 2: 税 + 挂单费 + 最低净利 + ROI + 利润/m³
+        var r2 = new WrapPanel { Margin = new Thickness(0, 0, 0, 5) };
+        r2.Children.Add(Lbl("税 % ")); r2.Children.Add(_taxBox);
+        r2.Children.Add(Lbl("  挂单费 % ")); r2.Children.Add(_brokerBox);
+        r2.Children.Add(Lbl("  最低净利 ")); r2.Children.Add(_minProfitBox);
+        r2.Children.Add(Lbl("  ROI % ")); r2.Children.Add(_minRoiBox);
+        r2.Children.Add(Lbl("  利润/m³ ")); r2.Children.Add(_minDensityBox);
+        Grid.SetRow(r2, 2);
+        layout.Children.Add(r2);
+
+        // Row 3: 日均量 + 目的订单数 + 最多天数 + 复选框 + 扫描
+        var r3 = new WrapPanel { Margin = new Thickness(0, 0, 0, 4) };
+        r3.Children.Add(Lbl("日均量 ")); r3.Children.Add(_minDailyBox);
+        r3.Children.Add(Lbl("  目的订单数 ")); r3.Children.Add(_minOrdersBox);
+        r3.Children.Add(Lbl("  最多天数 ")); r3.Children.Add(_maxDaysBox);
+        r3.Children.Add(_abnormalCheck);
+        r3.Children.Add(_staleCheck);
+        var btnScan = new Button { Content = "扫描", Margin = new Thickness(10, 0, 0, 0) };
+        btnScan.SetResourceReference(FrameworkElement.StyleProperty, "PrimaryButtonStyle");
+        btnScan.Click += (_, _) => RunScan();
+        r3.Children.Add(btnScan);
+        Grid.SetRow(r3, 3);
+        layout.Children.Add(r3);
+
+        Grid.SetRow(_infoText, 4);
+        layout.Children.Add(_infoText);
+
+        // 12 列（与 routes.py cols 完全一致）
+        _grid.Columns.Add(new DataGridTextColumn { Header = "物品", Binding = new Binding(nameof(TradeOpportunity.Name)), Width = 170 });
+        _grid.Columns.Add(new DataGridTextColumn { Header = "采购均价", Binding = new Binding(nameof(TradeOpportunity.AvgAsk)) { StringFormat = "N2" }, Width = 95 });
+        _grid.Columns.Add(new DataGridTextColumn { Header = "售出均价", Binding = new Binding(nameof(TradeOpportunity.AvgBid)) { StringFormat = "N2" }, Width = 95 });
+        _grid.Columns.Add(new DataGridTextColumn { Header = "数量", Binding = new Binding(nameof(TradeOpportunity.Quantity)) { StringFormat = "N0" }, Width = 72 });
+        _grid.Columns.Add(new DataGridTextColumn { Header = "净利润", Binding = new Binding(nameof(TradeOpportunity.NetProfit)) { StringFormat = "N0" }, Width = 110 });
+        _grid.Columns.Add(new DataGridTextColumn { Header = "ROI %", Binding = new Binding(nameof(TradeOpportunity.RoiPercent)) { StringFormat = "N2" }, Width = 72 });
+        _grid.Columns.Add(new DataGridTextColumn { Header = "利润/m³", Binding = new Binding(nameof(TradeOpportunity.ProfitPerM3)) { StringFormat = "N1" }, Width = 88 });
+        _grid.Columns.Add(new DataGridTextColumn { Header = "占用 m³", Binding = new Binding(nameof(TradeOpportunity.TotalVolume)) { StringFormat = "N1" }, Width = 80 });
+        _grid.Columns.Add(new DataGridTextColumn { Header = "订单数", Binding = new Binding(nameof(TradeOpportunity.OrderCount)), Width = 62 });
+        _grid.Columns.Add(new DataGridTextColumn { Header = "日均量", Binding = new Binding(nameof(TradeOpportunity.DailyVolume)) { StringFormat = "N1" }, Width = 70 });
+        _grid.Columns.Add(new DataGridTextColumn { Header = "占用天数", Binding = new Binding(nameof(TradeOpportunity.EstimatedDays)) { StringFormat = "N1" }, Width = 76 });
+        _grid.Columns.Add(new DataGridTextColumn { Header = "提示", Binding = new Binding(nameof(TradeOpportunity.Note)), Width = 140 });
+        _grid.SelectionChanged += (_, _) => UpdateInlineDetail();
+        Grid.SetRow(_grid, 5);
+        layout.Children.Add(_grid);
+
+        // 分页 + 装货 + 更新历史
+        var r6 = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
+        var btnPrev = new Button { Content = "上一页" };
+        btnPrev.Click += (_, _) => TurnPage(-1);
+        var btnNext = new Button { Content = "下一页" };
+        btnNext.Click += (_, _) => TurnPage(1);
+        r6.Children.Add(btnPrev);
+        r6.Children.Add(_pageLabel);
+        r6.Children.Add(btnNext);
+
+        _strategyCombo.Margin = new Thickness(10, 0, 6, 0);
+        r6.Children.Add(_strategyCombo);
+        var btnManifest = new Button { Content = "生成装货清单", Margin = new Thickness(0, 0, 6, 0) };
+        btnManifest.Click += (_, _) => BuildManifestDialog();
+        r6.Children.Add(btnManifest);
+
+        var btnCopy = new Button { Content = "复制多买", Margin = new Thickness(0, 0, 6, 0) };
+        btnCopy.Click += (_, _) =>
+        {
+            if (_lastManifest.Count == 0) { MessageBox.Show("请先点击「生成装货清单」。", "提示"); return; }
+            Clipboard.SetText(TradeEngine.FormatMultibuy(_lastManifest));
+            _infoText.Text = $"已复制 {_lastManifest.Count} 项至剪贴板（EVE 多买格式）";
+        };
+        r6.Children.Add(btnCopy);
+
+        var btnHist = new Button { Content = "更新所选历史", Margin = new Thickness(0, 0, 6, 0) };
+        btnHist.Click += async (_, _) => await FetchSelectedHistoryAsync();
+        r6.Children.Add(btnHist);
+
+        var btnAlert = new Button { Content = "目标买单提醒", Margin = new Thickness(0, 0, 6, 0) };
+        btnAlert.Click += (_, _) => SetTargetBuyAlert();
+        r6.Children.Add(btnAlert);
+
+        var btnDepth = new Button { Content = "深度与回测", Margin = new Thickness(0, 0, 6, 0) };
+        btnDepth.Click += (_, _) => ShowDepthAndBacktestDialog();
+        r6.Children.Add(btnDepth);
+
+        var btnRoute = new Button { Content = "星门路线" };
+        btnRoute.Click += (_, _) => ShowStargateRouteDialog();
+        r6.Children.Add(btnRoute);
+
+        Grid.SetRow(r6, 6);
+        layout.Children.Add(r6);
+
+        // 历史曲线控制条（对齐 routes.py：均价/成交量 + 7/30/90 天 + 明细提示）
+        var r7 = new WrapPanel { Margin = new Thickness(0, 6, 0, 2) };
+        _metricAvgRadio.Checked += (_, _) => UpdateInlineDetail();
+        _metricVolRadio.Checked += (_, _) => UpdateInlineDetail();
+        _days7Radio.Checked += (_, _) => UpdateInlineDetail();
+        _days30Radio.Checked += (_, _) => UpdateInlineDetail();
+        _days90Radio.Checked += (_, _) => UpdateInlineDetail();
+        r7.Children.Add(_metricAvgRadio);
+        r7.Children.Add(_metricVolRadio);
+        r7.Children.Add(_days7Radio);
+        r7.Children.Add(_days30Radio);
+        r7.Children.Add(_days90Radio);
+        r7.Children.Add(_detailBar);
+        Grid.SetRow(r7, 7);
+        layout.Children.Add(r7);
+
+        // 底部历史折线图（对齐 routes.py Canvas #122334 + #42d2bc）
+        var chartBorder = new Border
+        {
+            Background = new SolidColorBrush(Color.FromRgb(0x12, 0x23, 0x34)),
+            BorderThickness = new Thickness(1),
+            BorderBrush = new SolidColorBrush(Color.FromRgb(0x34, 0x51, 0x6b)),
+            Margin = new Thickness(0, 2, 0, 0),
+            Child = _chartCanvas
+        };
+        _chartCanvas.SizeChanged += (_, _) => DrawHistoryChart();
+        Grid.SetRow(chartBorder, 8);
+        layout.Children.Add(chartBorder);
+
+        DrawHistoryChart();
+        Content = layout;
+    }
+
+    private async Task SyncRouteAsync()
+    {
+        if (_originCombo.SelectedItem is not HubInfo origin || _destCombo.SelectedItem is not HubInfo dest) return;
+        if (origin.RegionId == dest.RegionId) { MessageBox.Show("请选择两个不同的贸易中心。", "提示"); return; }
+
+        _services.Config.DefaultOriginRegion = origin.RegionId;
+        _services.Config.DefaultDestinationRegion = dest.RegionId;
+        _host.UpdateRouteBadge(origin.RegionId, dest.RegionId);
+
+        await _host.RunTaskAsync($"同步路线 {origin.ShortName} → {dest.ShortName}", async (p, ct) =>
+        {
+            var p1 = new Progress<(string Message, double Percent)>(x => p.Report((x.Message, x.Percent * 0.5)));
+            var p2 = new Progress<(string Message, double Percent)>(x => p.Report((x.Message, 50 + x.Percent * 0.5)));
+            var r1 = await _services.MarketSync.SyncHubOrdersAsync(origin.RegionId, 6, null, p1, ct);
+            var r2 = await _services.MarketSync.SyncHubOrdersAsync(dest.RegionId, 6, null, p2, ct);
+            p.Report(($"路线同步完成：{origin.ShortName} {r1.StationOrderCount:N0} 单，{dest.ShortName} {r2.StationOrderCount:N0} 单", 100));
+        });
+        RunScan();
+    }
+
+    private TradeParams ReadParams() => new()
+    {
+        Cash = ParseDouble(_cashBox.Text, 1e8),
+        Cargo = ParseDouble(_cargoBox.Text, 10000),
+        FreightPerM3 = ParseDouble(_freightBox.Text, 0),
+        SlippagePercent = ParseDouble(_slipBox.Text, 1.0),
+        SalesTaxPercent = ParseDouble(_taxBox.Text, 1.5),
+        BrokerFeePercent = ParseDouble(_brokerBox.Text, 1.0),
+        MinProfit = ParseDouble(_minProfitBox.Text, 0),
+        MinRoiPercent = ParseDouble(_minRoiBox.Text, 0),
+        MinDensity = ParseDouble(_minDensityBox.Text, 0),
+        MinDailyVolume = ParseDouble(_minDailyBox.Text, 0),
+        MinOrders = (int)ParseDouble(_minOrdersBox.Text, 0),
+        MaxSellDays = (int)ParseDouble(_maxDaysBox.Text, 0),
+        ListingMode = _listingRadio.IsChecked == true,
+        AllowAbnormalPrice = _abnormalCheck.IsChecked == true,
+        AllowStale = _staleCheck.IsChecked == true
+    };
+
+    private void RunScan()
+    {
+        if (_originCombo.SelectedItem is not HubInfo origin || _destCombo.SelectedItem is not HubInfo dest) return;
+        try
+        {
+            _host.UpdateRouteBadge(origin.RegionId, dest.RegionId);
+            var res = _services.Trade.Scan(origin.RegionId, dest.RegionId, ReadParams(), _queryBox.Text);
+            _allRows = ApplyWatchNotes(dest.RegionId, res.Opportunities);
+            _lastManifest = [];
+            _pageIndex = 0;
+            _infoText.Text = res.SummaryText;
+            RenderPage();
+        }
+        catch (Exception ex)
+        {
+            _infoText.Text = ex.Message;
+        }
+    }
+
+    private void RenderPage()
+    {
+        var totalPages = Math.Max(1, (_allRows.Count + PageSize - 1) / PageSize);
+        _pageIndex = Math.Clamp(_pageIndex, 0, totalPages - 1);
+        _grid.ItemsSource = _allRows.Skip(_pageIndex * PageSize).Take(PageSize).ToList();
+        _pageLabel.Text = _allRows.Count == 0 ? "第 0 / 0 页" : $"第 {_pageIndex + 1} / {totalPages} 页（共 {_allRows.Count:N0} 项）";
+    }
+
+    private void TurnPage(int delta)
+    {
+        if (_allRows.Count == 0) return;
+        _pageIndex += delta;
+        RenderPage();
+    }
+
+    private void UpdateInlineDetail()
+    {
+        if (_grid.SelectedItem is not TradeOpportunity opp || _destCombo.SelectedItem is not HubInfo dest)
+        {
+            _chartPoints = [];
+            DrawHistoryChart();
+            return;
+        }
+        var hist = _services.Db.GetTypeHistory(dest.RegionId, opp.TypeId);
+        if (hist.Count == 0)
+        {
+            _chartPoints = [];
+            DrawHistoryChart();
+            _detailBar.Text = $"{opp.Name}（ID {opp.TypeId}）：{dest.ShortName} 暂无本地成交历史，可点「更新所选历史」获取。";
+            return;
+        }
+        var days = _days7Radio.IsChecked == true ? 7 : _days90Radio.IsChecked == true ? 90 : 30;
+        var cutoff = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(-(days - 1));
+        var useVol = _metricVolRadio.IsChecked == true;
+        _chartPoints = hist
+            .Where(h => DateOnly.TryParse(h.Date, out var d) && d >= cutoff)
+            .OrderBy(h => h.Date, StringComparer.Ordinal)
+            .Select(h => (h.Date, useVol ? (double)h.Volume : h.Average))
+            .ToList();
+        DrawHistoryChart();
+
+        var sums = TradeEngine.SummarizeHistory(hist);
+        var stamp = opp.SnapshotStampUnix > 0
+            ? DateTimeOffset.FromUnixTimeSeconds(opp.SnapshotStampUnix).ToLocalTime().ToString("MM-dd HH:mm")
+            : "未知";
+        _detailBar.Text = $"{opp.Name} · 较早报价 {stamp} · " + string.Join("  |  ",
+            sums.Select(s => $"近 {s.Days} 天日均 {s.DailyAverageVolume:N0} / 均价 {s.WeightedAveragePrice:N2} ISK"));
+    }
+
+    private void DrawHistoryChart()
+    {
+        _chartCanvas.Children.Clear();
+        var w = Math.Max(300, _chartCanvas.ActualWidth > 0 ? _chartCanvas.ActualWidth : 640);
+        var h = Math.Max(90, _chartCanvas.ActualHeight > 0 ? _chartCanvas.ActualHeight : 115);
+
+        if (_chartPoints.Count == 0)
+        {
+            var empty = new TextBlock
+            {
+                Text = "当前周期暂无数据",
+                Foreground = new SolidColorBrush(Color.FromRgb(0xae, 0xc6, 0xde)),
+                FontSize = 12
+            };
+            Canvas.SetLeft(empty, 18);
+            Canvas.SetTop(empty, 24);
+            _chartCanvas.Children.Add(empty);
+            return;
+        }
+
+        var unit = _metricVolRadio.IsChecked == true ? "件" : "ISK";
+        var hi = _chartPoints.Max(p => p.Value);
+        var lo = _chartPoints.Min(p => p.Value);
+        var span = hi - lo;
+        if (span <= 0) span = 1;
+
+        var teal = new SolidColorBrush(Color.FromRgb(0x42, 0xd2, 0xbc));
+        var pts = new PointCollection(_chartPoints.Count);
+        for (var i = 0; i < _chartPoints.Count; i++)
+        {
+            var x = 18 + (w - 36) * i / Math.Max(1, _chartPoints.Count - 1);
+            var y = h - 28 - (h - 56) * (_chartPoints[i].Value - lo) / span;
+            pts.Add(new Point(x, y));
+        }
+
+        if (pts.Count > 1)
+        {
+            _chartCanvas.Children.Add(new Polyline
+            {
+                Points = pts,
+                Stroke = teal,
+                StrokeThickness = 2
+            });
+        }
+
+        var lastPt = pts[^1];
+        var dot = new Ellipse { Width = 6, Height = 6, Fill = teal };
+        Canvas.SetLeft(dot, lastPt.X - 3);
+        Canvas.SetTop(dot, lastPt.Y - 3);
+        _chartCanvas.Children.Add(dot);
+
+        var legend = new TextBlock
+        {
+            Text = $"{unit}    最新 {_chartPoints[^1].Value:N2}    最低 {lo:N2}    最高 {hi:N2}    {_chartPoints.Count} 个记录日",
+            Foreground = Brushes.White,
+            FontSize = 11.5
+        };
+        Canvas.SetLeft(legend, 18);
+        Canvas.SetTop(legend, 6);
+        _chartCanvas.Children.Add(legend);
+
+        var dateColor = new SolidColorBrush(Color.FromRgb(0xab, 0xc5, 0xdf));
+        var dStart = new TextBlock { Text = _chartPoints[0].Date, Foreground = dateColor, FontSize = 11 };
+        Canvas.SetLeft(dStart, 18);
+        Canvas.SetTop(dStart, h - 20);
+        _chartCanvas.Children.Add(dStart);
+
+        var dEnd = new TextBlock { Text = _chartPoints[^1].Date, Foreground = dateColor, FontSize = 11 };
+        Canvas.SetRight(dEnd, 18);
+        Canvas.SetTop(dEnd, h - 20);
+        _chartCanvas.Children.Add(dEnd);
+    }
+
+    private Dictionary<string, double> LoadWatchMap()
+    {
+        try
+        {
+            if (File.Exists(_watchPath))
+                return JsonSerializer.Deserialize<Dictionary<string, double>>(File.ReadAllText(_watchPath))
+                       ?? new Dictionary<string, double>(StringComparer.Ordinal);
+        }
+        catch { }
+        return new Dictionary<string, double>(StringComparer.Ordinal);
+    }
+
+    private void SaveWatchMap()
+    {
+        try
+        {
+            var dir = System.IO.Path.GetDirectoryName(_watchPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            File.WriteAllText(_watchPath, JsonSerializer.Serialize(_watchMap, new JsonSerializerOptions { WriteIndented = true }));
+        }
+        catch { }
+    }
+
+    private IReadOnlyList<TradeOpportunity> ApplyWatchNotes(int destRegion, IReadOnlyList<TradeOpportunity> rows)
+    {
+        if (_watchMap.Count == 0) return rows;
+        return rows.Select(r =>
+        {
+            var key = $"{destRegion}/{r.TypeId}";
+            if (_watchMap.TryGetValue(key, out var target) && target > 0)
+            {
+                var bestBid = r.Bids.Count > 0 ? r.Bids[0].Price : r.AvgBid;
+                if (bestBid >= target)
+                {
+                    var note = string.IsNullOrEmpty(r.Note) ? "已达目标" : $"{r.Note} · 已达目标";
+                    return r with { Note = note };
+                }
+            }
+            return r;
+        }).ToList();
+    }
+
+    private void SetTargetBuyAlert()
+    {
+        if (_grid.SelectedItem is not TradeOpportunity opp || _destCombo.SelectedItem is not HubInfo dest)
+        {
+            MessageBox.Show("请先在表格中选中一项商品。", "提示");
+            return;
+        }
+        var key = $"{dest.RegionId}/{opp.TypeId}";
+        var existing = _watchMap.TryGetValue(key, out var v) ? v.ToString("0.##") : "";
+
+        var dlg = new Window
+        {
+            Title = $"目标价 · {opp.Name}",
+            Width = 360,
+            Height = 165,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Owner = Window.GetWindow(this),
+            ResizeMode = ResizeMode.NoResize
+        };
+        var panel = new StackPanel { Margin = new Thickness(14) };
+        panel.Children.Add(new TextBlock { Text = "目的星域买单达到此价时标记「已达目标」，填 0 删除：", TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 8) });
+        var box = new TextBox { Text = existing, Margin = new Thickness(0, 0, 0, 10) };
+        panel.Children.Add(box);
+        var btns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+        var ok = new Button { Content = "确定", Width = 72, IsDefault = true, Margin = new Thickness(0, 0, 8, 0) };
+        var cancel = new Button { Content = "取消", Width = 72, IsCancel = true };
+        ok.Click += (_, _) => { dlg.DialogResult = true; dlg.Close(); };
+        btns.Children.Add(ok);
+        btns.Children.Add(cancel);
+        panel.Children.Add(btns);
+        dlg.Content = panel;
+
+        if (dlg.ShowDialog() != true) return;
+        if (!double.TryParse(box.Text.Replace(",", "").Trim(), out var target) || target < 0)
+        {
+            MessageBox.Show("请输入有效的非负数值。", "提示");
+            return;
+        }
+        if (target == 0) _watchMap.Remove(key);
+        else _watchMap[key] = target;
+        SaveWatchMap();
+        RunScan();
+    }
+
+    private void ShowDepthAndBacktestDialog()
+    {
+        if (_grid.SelectedItem is not TradeOpportunity opp || _originCombo.SelectedItem is not HubInfo origin || _destCombo.SelectedItem is not HubInfo dest)
+        {
+            MessageBox.Show("请先在表格中选中一项商品。", "提示");
+            return;
+        }
+
+        var win = new Window
+        {
+            Title = $"深度与回测 · {opp.Name}（{origin.ShortName} → {dest.ShortName}）",
+            Width = 960,
+            Height = 520,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Owner = Window.GetWindow(this)
+        };
+        var grid = new Grid { Margin = new Thickness(10) };
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        var hist = _services.Db.GetTypeHistory(dest.RegionId, opp.TypeId);
+        var histText = hist.Count > 0
+            ? string.Join(" | ", TradeEngine.SummarizeHistory(hist).Select(s => $"{s.Days}天日均 {s.DailyAverageVolume:N0} / 均价 {s.WeightedAveragePrice:N2}"))
+            : "暂无目的星域历史";
+        var header = new TextBlock
+        {
+            Text = $"采购均价 {opp.AvgAsk:N2} | 售出均价 {opp.AvgBid:N2} | 数量 {opp.Quantity:N0} | 净利 {opp.NetProfit:N0} ISK | ROI {opp.RoiPercent:N2}% | {histText}",
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 8)
+        };
+        Grid.SetRow(header, 0);
+        Grid.SetColumnSpan(header, 2);
+        grid.Children.Add(header);
+
+        DataGrid MakeDepthGrid(IReadOnlyList<OrderDepthRow> rows)
+        {
+            var dg = new DataGrid { AutoGenerateColumns = false, IsReadOnly = true, ItemsSource = rows };
+            dg.Columns.Add(new DataGridTextColumn { Header = "单价 (ISK)", Binding = new Binding(nameof(OrderDepthRow.Price)) { StringFormat = "N2" }, Width = 100 });
+            dg.Columns.Add(new DataGridTextColumn { Header = "档位量", Binding = new Binding(nameof(OrderDepthRow.Quantity)) { StringFormat = "N0" }, Width = 72 });
+            dg.Columns.Add(new DataGridTextColumn { Header = "起订", Binding = new Binding(nameof(OrderDepthRow.MinVolume)), Width = 48 });
+            dg.Columns.Add(new DataGridTextColumn { Header = "累计量", Binding = new Binding(nameof(OrderDepthRow.CumulativeQty)) { StringFormat = "N0" }, Width = 76 });
+            dg.Columns.Add(new DataGridTextColumn { Header = "累计金额", Binding = new Binding(nameof(OrderDepthRow.CumulativeValue)) { StringFormat = "N0" }, Width = 102 });
+            dg.Columns.Add(new DataGridTextColumn { Header = "加权均价", Binding = new Binding(nameof(OrderDepthRow.WeightedAveragePrice)) { StringFormat = "N2" }, Width = 92 });
+            return dg;
+        }
+
+        var leftGroup = new GroupBox
+        {
+            Header = $"卖单盘口（起点 · {origin.ShortName}）",
+            Margin = new Thickness(0, 0, 4, 0),
+            Content = MakeDepthGrid(TradeEngine.BuildOrderDepth(opp.Asks))
+        };
+        var rightGroup = new GroupBox
+        {
+            Header = $"买单盘口（终点 · {dest.ShortName}）",
+            Margin = new Thickness(4, 0, 0, 0),
+            Content = MakeDepthGrid(TradeEngine.BuildOrderDepth(opp.Bids))
+        };
+        Grid.SetRow(leftGroup, 1); Grid.SetColumn(leftGroup, 0);
+        Grid.SetRow(rightGroup, 1); Grid.SetColumn(rightGroup, 1);
+        grid.Children.Add(leftGroup);
+        grid.Children.Add(rightGroup);
+        win.Content = grid;
+        win.ShowDialog();
+    }
+
+    private void ShowStargateRouteDialog()
+    {
+        if (_originCombo.SelectedItem is not HubInfo origin || _destCombo.SelectedItem is not HubInfo dest) return;
+        if (!HubSystemIds.TryGetValue(origin.RegionId, out var fromSys) || !HubSystemIds.TryGetValue(dest.RegionId, out var toSys))
+        {
+            MessageBox.Show("当前起终点暂未映射中心星系 ID。", "提示");
+            return;
+        }
+
+        var path = _services.Db.FindShortestStargateRoute(fromSys, toSys);
+        if (path.Count == 0)
+        {
+            MessageBox.Show("未能计算星门路线：请先在「设置」页导入官方 SDE（含星系与星门数据）。", "星门路线");
+            return;
+        }
+
+        var hops = Math.Max(0, path.Count - 1);
+        var high = path.Count(s => s.Security >= 0.45);
+        var low = path.Count(s => s.Security >= 0.05 && s.Security < 0.45);
+        var nul = path.Count(s => s.Security < 0.05);
+
+        var win = new Window
+        {
+            Title = $"星门路线 · {origin.ShortName} → {dest.ShortName}（{hops} 跳）",
+            Width = 560,
+            Height = 460,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Owner = Window.GetWindow(this)
+        };
+        var grid = new Grid { Margin = new Thickness(10) };
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+        var summary = new TextBlock
+        {
+            Text = $"共 {hops} 跳（含起终点 {path.Count} 星系） · 高安 {high} · 低安 {low} · 0.0 {nul}",
+            FontWeight = FontWeights.Bold,
+            Margin = new Thickness(0, 0, 0, 8)
+        };
+        Grid.SetRow(summary, 0);
+        grid.Children.Add(summary);
+
+        var dg = new DataGrid
+        {
+            AutoGenerateColumns = false,
+            IsReadOnly = true,
+            ItemsSource = path.Select((s, idx) => new { Index = idx, s.Name, Security = s.Security.ToString("F2"), s.SystemId }).ToList()
+        };
+        dg.Columns.Add(new DataGridTextColumn { Header = "跳数", Binding = new Binding("Index"), Width = 54 });
+        dg.Columns.Add(new DataGridTextColumn { Header = "星系", Binding = new Binding("Name"), Width = 220 });
+        dg.Columns.Add(new DataGridTextColumn { Header = "安全等级", Binding = new Binding("Security"), Width = 90 });
+        dg.Columns.Add(new DataGridTextColumn { Header = "星系 ID", Binding = new Binding("SystemId"), Width = 110 });
+        Grid.SetRow(dg, 1);
+        grid.Children.Add(dg);
+        win.Content = grid;
+        win.ShowDialog();
+    }
+
+    private async Task FetchSelectedHistoryAsync()
+    {
+        if (_grid.SelectedItem is not TradeOpportunity opp || _destCombo.SelectedItem is not HubInfo dest)
+        {
+            MessageBox.Show("请先在表格中选中一项商品。", "提示");
+            return;
+        }
+        await _host.RunTaskAsync($"更新 {opp.Name} 历史", async (p, ct) =>
+        {
+            p.Report(($"正在拉取 {dest.ShortName} 历史成交...", 40));
+            var rows = await _services.MarketSync.SyncHistoryAsync(dest.RegionId, opp.TypeId, ct);
+            p.Report(($"已更新 {rows.Count} 天历史", 100));
+        });
+        UpdateInlineDetail();
+    }
+
+    private void BuildManifestDialog()
+    {
+        if (_allRows.Count == 0) { MessageBox.Show("请先点击「扫描」。", "提示"); return; }
+        var strategy = _strategyCombo.SelectedIndex switch
+        {
+            1 => ManifestStrategy.CargoDensityFirst,
+            2 => ManifestStrategy.SafeLiquidityFirst,
+            _ => ManifestStrategy.ProfitFirst
+        };
+        _lastManifest = TradeEngine.BuildManifest(_allRows, ReadParams(), strategy);
+        var preview = string.Join("\n", _lastManifest.Select(m =>
+            $"{m.Name} x{m.Quantity:N0} | 成本 {m.TotalCost:N0} | 净利 {m.NetProfit:N0} ISK | {m.TotalVolume:N1} m³"));
+        MessageBox.Show(
+            string.IsNullOrEmpty(preview) ? "当前预算/货舱条件下没有可装入的商品。" : preview,
+            $"装货清单（{_strategyCombo.SelectedItem} · {_lastManifest.Count} 项）");
+    }
+
+    private static double ParseDouble(string text, double fallback) =>
+        double.TryParse((text ?? "").Replace(",", "").Trim(), out var v) ? v : fallback;
+
+    private static TextBlock Lbl(string text) => new() { Text = text, VerticalAlignment = VerticalAlignment.Center };
+}
