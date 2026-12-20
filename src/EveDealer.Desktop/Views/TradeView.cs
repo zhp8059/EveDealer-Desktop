@@ -230,6 +230,9 @@ public sealed class TradeView : UserControl
         var btnRoute = new Button { Content = "星门路线" };
         btnRoute.Click += (_, _) => ShowStargateRouteDialog();
         r6.Children.Add(btnRoute);
+        var btnLogistics = new Button { Content = "任意星系路线", Margin = new Thickness(6, 0, 0, 0), ToolTip = "用主库SDE规划任意星系路线；支持避让、高安优先、每跳费用估算。" };
+        btnLogistics.Click += (_, _) => ShowLogisticsRouteDialog();
+        r6.Children.Add(btnLogistics);
 
         Grid.SetRow(r6, 6);
         layout.Children.Add(r6);
@@ -705,6 +708,71 @@ public sealed class TradeView : UserControl
             }
         };
         Render();
+        win.ShowDialog();
+    }
+
+    private void ShowLogisticsRouteDialog()
+    {
+        LogisticsRouteGraph graph;
+        try { graph = LogisticsRouteGraph.Load(_services.Db); }
+        catch (Exception ex) { MessageBox.Show("无法读取主库星图：" + ex.Message, "任意星系路线"); return; }
+        if (graph.SystemCount == 0)
+        {
+            MessageBox.Show("主库尚无星系与星门数据：请先在「设置与维护 → 设置」导入官方 SDE。", "任意星系路线");
+            return;
+        }
+        var win = new Window
+        {
+            Title = "任意星系路线 · 主库SDE离线规划", Width = 820, Height = 560,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner, Owner = Window.GetWindow(this)
+        };
+        var panel = new DockPanel { Margin = new Thickness(12) };
+        var bar = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
+        TextBox Field(string label, string value, double width)
+        {
+            bar.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 4, 0) });
+            var box = new TextBox { Text = value, Width = width, VerticalAlignment = VerticalAlignment.Center }; bar.Children.Add(box); return box;
+        }
+        var origin = Field("起点", "", 130); var destination = Field("终点", "", 130);
+        var avoid = Field("避让", "", 150); avoid.ToolTip = "星系全名或 ID，支持中英文逗号、顿号、分号分隔。";
+        var fee = Field("每跳 ISK", "0", 80);
+        var strategy = new ComboBox { ItemsSource = new[] { "最少跳数", "高安优先" }, SelectedIndex = 0, Width = 110, Margin = new Thickness(6, 0, 6, 0) };
+        strategy.ToolTip = "高安优先先减少经过的非高安/未知星系，再比较跳数；高安按静态安全等级 0.45–1 判断。";
+        bar.Children.Add(strategy);
+        var calculate = new Button { Content = "计算路线", Margin = new Thickness(6, 0, 0, 0) };
+        calculate.SetResourceReference(FrameworkElement.StyleProperty, "PrimaryButtonStyle"); bar.Children.Add(calculate);
+        DockPanel.SetDock(bar, Dock.Top); panel.Children.Add(bar);
+        var status = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 0) }; DockPanel.SetDock(status, Dock.Bottom); panel.Children.Add(status);
+        var grid = new DataGrid { AutoGenerateColumns = false, IsReadOnly = true, CanUserAddRows = false };
+        foreach (var (header, binding, format, width) in new[]
+        {
+            ("跳（起点0）", nameof(LogisticsHop.Step), "", 90), ("星系", nameof(LogisticsHop.Name), "", 220), ("星系 ID", nameof(LogisticsHop.SystemId), "", 110),
+            ("安全区", nameof(LogisticsHop.Zone), "", 90), ("安全等级原值", nameof(LogisticsHop.Security), "0.00", 120)
+        })
+            grid.Columns.Add(new DataGridTextColumn { Header = header, Binding = new Binding(binding) { StringFormat = format }, Width = width });
+        panel.Children.Add(grid); win.Content = panel;
+        void Run()
+        {
+            try
+            {
+                if (!decimal.TryParse(fee.Text.Trim(), out decimal perHop) || perHop < 0) throw new ArgumentException("请输入非负每跳费用。");
+                var excluded = graph.ParseAvoided(avoid.Text);
+                bool preferHigh = strategy.SelectedIndex == 1;
+                var shortest = graph.Route(origin.Text, destination.Text, false, excluded);
+                var hops = preferHigh ? graph.Route(origin.Text, destination.Text, true, excluded) : shortest;
+                if (hops.Count == 0)
+                {
+                    grid.ItemsSource = null; status.Text = "未找到可行路线：请检查起终点名称/ID，或避让星系是否切断了全部通路。";
+                    return;
+                }
+                grid.ItemsSource = hops;
+                int jumps = Math.Max(0, hops.Count - 1);
+                string comparison = preferHigh ? $" · 较高安策略相比最少跳数多 {Math.Max(0, hops.Count - shortest.Count)} 跳" : "";
+                status.Text = $"{jumps} 跳{comparison} · 单程运输费用 {perHop * jumps:N2} ISK · 含起终点：高安 {hops.Count(h => h.Zone == "高安")}，低安 {hops.Count(h => h.Zone == "低安")}，零安 {hops.Count(h => h.Zone == "零安")}，未知 {hops.Count(h => h.Zone == "未知")}。\n仅按主库静态安全等级与星门规划，不保证实时安全、建筑可达性或燃料；未保存常用路线。";
+            }
+            catch (Exception ex) { grid.ItemsSource = null; status.Text = "无法计算：" + ex.Message; }
+        }
+        calculate.Click += (_, _) => Run();
         win.ShowDialog();
     }
 
