@@ -1,6 +1,6 @@
 namespace EveDealer.Core.Services;
 
-public sealed record ScheduleOrder(string BlueprintName,string Scope,long InstanceId,int BlueprintTypeId,int Runs,decimal FacilityTimeFactor=1m);
+public sealed record ScheduleOrder(string BlueprintName,string Scope,long InstanceId,int BlueprintTypeId,int Runs,decimal FacilityTimeFactor=1m,decimal MaterialFactor=1m);
 public sealed record SchedulePilot(long CharacterId,string Name,long CorporationId,IReadOnlyDictionary<int,int> SkillLevels,IReadOnlyList<long> FreeSlots);
 public sealed record ScheduleBlueprint(long InstanceId,int BlueprintTypeId,int? MaterialEfficiency,int? TimeEfficiency,long? Quantity,long? RunsRemaining,bool HasUndeliveredJob,long? BaseTimeSeconds=null);
 public readonly record struct BlueprintKey(string Scope,int BlueprintTypeId,long InstanceId);

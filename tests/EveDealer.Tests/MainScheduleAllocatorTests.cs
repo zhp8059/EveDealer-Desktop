@@ -24,9 +24,9 @@ public sealed class MainScheduleAllocatorTests
                 [new("char:2",100,1)]=Copy(1,5),[new("char:1",100,2)]=Copy(2,2)
             }
         };
-        var result=MainScheduleAllocator.Allocate(snapshot,[new("成品",100,2),new("追加",100,1)]);
+        var result=MainScheduleAllocator.Allocate(snapshot,[new("成品",100,2,1m,.8m),new("追加",100,1)]);
         var order=Assert.Single(result.Orders);
-        Assert.Equal("char:1",order.Scope);Assert.Equal(2,order.InstanceId);Assert.Equal(2,order.Runs);
+        Assert.Equal("char:1",order.Scope);Assert.Equal(2,order.InstanceId);Assert.Equal(2,order.Runs);Assert.Equal(.8m,order.MaterialFactor);
         var notice=Assert.Single(result.Notices);
         Assert.Contains("追加",notice);
         Assert.Contains("制造技能 #3389 1 → 3 级",notice);

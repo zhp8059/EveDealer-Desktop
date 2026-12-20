@@ -88,6 +88,7 @@ public sealed class BatchView : UserControl
         long QuantityProduced,
         double JobCost,
         double TimeSeconds,
+        double FacilityMaterialBonusPercent,
         double FacilityTimeBonusPercent,
         IReadOnlyList<(int MaterialTypeId, long Quantity)> Materials);
 
@@ -749,7 +750,7 @@ public sealed class BatchView : UserControl
         var notices = new List<string>();
         if (reactions > 0) notices.Add($"有 {reactions} 项反应工单未纳入本次仅制造排程。");
         var demands = manufacturing.Select(job => new MainScheduleDemand(
-            $"{job.ProductName}（{job.Activity}）", job.BlueprintTypeId, job.Runs, (decimal)(1.0 - job.FacilityTimeBonusPercent / 100.0))).ToList();
+            $"{job.ProductName}（{job.Activity}）", job.BlueprintTypeId, job.Runs, (decimal)(1.0 - job.FacilityTimeBonusPercent / 100.0), (decimal)(1.0 - job.FacilityMaterialBonusPercent / 100.0))).ToList();
         MainScheduleAllocation allocation;
         try
         {
@@ -771,9 +772,10 @@ public sealed class BatchView : UserControl
         var panel = new DockPanel { Margin = new Thickness(12) };
         var bar = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
         var linked = new CheckBox { Content = "依赖排程并核对库存（主库全部地点，含在用）", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) };
+        var shopping = new CheckBox { Content = "试算采购需求（库存+计划确定产出抵扣）", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) };
         var calculate = new Button { Content = "计算多角色排程" };
         calculate.SetResourceReference(FrameworkElement.StyleProperty, "PrimaryButtonStyle");
-        bar.Children.Add(linked); bar.Children.Add(calculate);
+        bar.Children.Add(linked); bar.Children.Add(shopping); bar.Children.Add(calculate);
         DockPanel.SetDock(bar, Dock.Top); panel.Children.Add(bar);
         var status = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0) };
         DockPanel.SetDock(status, Dock.Bottom); panel.Children.Add(status);
@@ -786,34 +788,57 @@ public sealed class BatchView : UserControl
             ("工时", nameof(ScheduledOperation.Duration), "", 108), ("前置实例", nameof(ScheduledOperation.Parents), "", 130)
         })
             grid.Columns.Add(new DataGridTextColumn { Header = header, Binding = new Binding(binding) { StringFormat = format }, Width = width });
-        panel.Children.Add(grid);
+        var shoppingGrid = new DataGrid { AutoGenerateColumns = false, IsReadOnly = true };
+        foreach (var (header, binding, width) in new[]
+        {
+            ("材料", nameof(ShoppingMaterial.Name), 240), ("总需求", nameof(ShoppingMaterial.Needed), 120), ("库存抵扣", nameof(ShoppingMaterial.Stock), 120),
+            ("计划产出抵扣", nameof(ShoppingMaterial.Planned), 120), ("仍需采购", nameof(ShoppingMaterial.Buy), 120)
+        })
+            shoppingGrid.Columns.Add(new DataGridTextColumn { Header = header, Binding = new Binding(binding) { StringFormat = "N0" }, Width = width });
+        var tabs = new TabControl();
+        tabs.Items.Add(new TabItem { Header = "多角色排程", Content = grid });
+        tabs.Items.Add(new TabItem { Header = "采购需求（试算）", Content = shoppingGrid });
+        panel.Children.Add(tabs);
         window.Content = panel;
         void Run()
         {
             if (orders.Count == 0)
             {
-                grid.ItemsSource = null;
+                grid.ItemsSource = null; shoppingGrid.ItemsSource = null;
                 status.Text = "没有可排的制造工单。" + (notices.Count > 0 ? "\n" + string.Join("\n", notices) : "");
                 return;
             }
             try
             {
                 bool depend = linked.IsChecked == true;
-                var snapshot = MainScheduleSnapshotLoader.Load(_services.Db, orders, useStock: depend);
+                var snapshot = MainScheduleSnapshotLoader.Load(_services.Db, orders, useStock: true);
                 var plan = ManufacturingScheduler.Build(snapshot, orders, dependencies: depend, useStock: depend);
                 grid.ItemsSource = plan;
+                string shoppingNote = "";
+                if (shopping.IsChecked == true)
+                {
+                    try
+                    {
+                        var rows = ManufacturingShoppingCalculator.Calculate(snapshot, orders.Select(o => new ShoppingOrder(o.Scope, o.InstanceId, o.BlueprintTypeId, o.Runs, o.MaterialFactor)).ToList(), useStock: true, usePlannedOutput: true);
+                        shoppingGrid.ItemsSource = rows;
+                        shoppingNote = $" · 采购试算：{rows.Count} 种材料，{rows.Count(r => r.Buy > 0)} 种仍需采购，合计 {rows.Sum(r => r.Buy):N0} 件；按全部地点库存与计划内确定产出抵扣，未计价格、税费、运输、调拨或外购在途。";
+                    }
+                    catch (Exception ex) { shoppingGrid.ItemsSource = null; shoppingNote = " · 采购试算失败：" + ex.Message; }
+                }
+                else shoppingGrid.ItemsSource = null;
                 status.Text = $"已排 {plan.Count}/{orders.Count} 项" + (plan.Count > 0 ? $" · 预计总历时 {plan.Max(x => x.Finish)}" : "") +
-                              (depend ? " · 已核对计划内确定中间产物及主库库存，未扣外购/运输，未检查军团职位。" : " · 未启用依赖/库存抵扣，未检查外购或军团职位。") +
+                              (depend ? " · 已核对计划内确定中间产物及主库库存，未扣外购/运输，未检查军团职位。" : " · 未启用排程依赖/库存等待，未检查外购或军团职位。") + shoppingNote +
                               (notices.Count > 0 ? "\n" + string.Join("\n", notices) : "") + "\n仅按主库 ESI 有效技能试排，不读取旧工作台人工技能覆盖；不创建游戏内工业任务。";
             }
             catch (Exception ex)
             {
-                grid.ItemsSource = null;
+                grid.ItemsSource = null; shoppingGrid.ItemsSource = null;
                 status.Text = "无法排程：" + ex.Message + (notices.Count > 0 ? "\n" + string.Join("\n", notices) : "");
             }
         }
         calculate.Click += (_, _) => Run();
         linked.Click += (_, _) => { status.Text = "条件改变，请重新计算。"; };
+        shopping.Click += (_, _) => { status.Text = "条件改变，请重新计算。"; };
         Run();
         window.ShowDialog();
     }
@@ -991,6 +1016,7 @@ public sealed class BatchView : UserControl
                     calc.ProductQuantity,
                     calc.InstallFee,
                     calc.TimeSeconds,
+                    matBonus,
                     timeBonus,
                     calc.Materials.Select(m => (m.TypeId, m.RequiredQty)).ToList()));
 

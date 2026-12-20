@@ -1,6 +1,6 @@
 namespace EveDealer.Core.Services;
 
-public sealed record MainScheduleDemand(string Name,int BlueprintTypeId,int Runs,decimal FacilityTimeFactor=1m);
+public sealed record MainScheduleDemand(string Name,int BlueprintTypeId,int Runs,decimal FacilityTimeFactor=1m,decimal MaterialFactor=1m);
 public sealed record MainScheduleAllocation(IReadOnlyList<ScheduleOrder> Orders,IReadOnlyList<string> Notices);
 
 public static class MainScheduleAllocator
@@ -67,7 +67,7 @@ public static class MainScheduleAllocator
             }
             var pick=chosen.Value;
             if(IsCopy(pick.Blueprint))remaining[pick.Key]-=demand.Runs;
-            orders.Add(new(demand.Name,pick.Key.Scope,pick.Key.InstanceId,pick.Key.BlueprintTypeId,demand.Runs,demand.FacilityTimeFactor));
+            orders.Add(new(demand.Name,pick.Key.Scope,pick.Key.InstanceId,pick.Key.BlueprintTypeId,demand.Runs,demand.FacilityTimeFactor,demand.MaterialFactor));
         }
         return new(orders,notices);
     }
