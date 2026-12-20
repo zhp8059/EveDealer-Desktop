@@ -77,6 +77,11 @@ public partial class App : Application
             main.Opacity = 0;
             lines.Add($"VERIFY START {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
             lines.Add($"DB_QUICK_CHECK={Services.Db.QuickCheck()}");
+            // Preserve the last attempted step if a native failure prevents the final report.
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(logPath))!);
+            File.WriteAllLines(logPath, lines);
+            void Step(string name) => File.AppendAllText(logPath, $"START {name}{Environment.NewLine}");
+            Step("layout");
             main.Show();
 
             main.UpdateLayout(); lines.Add($"layout={start.Elapsed.TotalMilliseconds:F2} ms {main.ActualWidth}x{main.ActualHeight} dpi={System.Windows.Media.VisualTreeHelper.GetDpi(main).PixelsPerInchX}"); var samples = Environment.GetEnvironmentVariable("EVE_VERIFY_FIXTURES");
@@ -89,11 +94,14 @@ public partial class App : Application
                 }
                 main.NavigateToImmediate("home");
             }
+            Step("inventory and partial snapshots");
             PlannerView.VerifyShopping(main);
+            lines.Add("PASS known zero / unknown / missing price");
             lines.Add("PASS inventory scope / location / depth / shortfall");
             var visited = new HashSet<object>();
             foreach (var r in routes)
             {
+                Step(r);
                 start.Restart(); main.NavigateToImmediate(r);
                 main.UpdateLayout();
                 if (main.PageHost.Content is null || (!visited.Add(main.PageHost.Content) && r != "appraisal"))
@@ -123,6 +131,7 @@ public partial class App : Application
                 lines.Add($"OK route={r} ms={start.Elapsed.TotalMilliseconds:F2} content={main.PageHost.Content.GetType().Name}");
             }
 
+            Step("shared tabs");
             main.NavigateToImmediate("refining");
             var shared = (AppraisalView)main.PageHost.Content;
             shared.SelectTab(1);
@@ -158,6 +167,7 @@ public partial class App : Application
             if (main.PageHost.Content != overview) throw new InvalidDataException("总览合回失败");
             lines.Add("PASS multi-window / shared tabs / remembered size");
 
+            Step("workbench and themes");
             foreach(var r in routes.Take(5)){start.Restart();main.NavigateTo(r);main.UpdateLayout();lines.Add($"repeat {r} ms={start.Elapsed.TotalMilliseconds:F2}");} var bench = new Dealer.Shell { Owner = main, ShowInTaskbar = false, Opacity = 0 };
             bench.Show();
             bench.UpdateLayout();

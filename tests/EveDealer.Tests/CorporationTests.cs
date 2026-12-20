@@ -12,26 +12,83 @@ public sealed class CorporationTests
     private sealed class Pages : IEsiClient
     {
         public bool FailSecond {get;set;}
+        public string? Wallet { get; set; }
+        public bool FailOrders { get; set; }
         public HttpClient RawHttpClient=>throw new NotSupportedException();
         public void Dispose(){}
         public Task<EsiResponse> PostAsync(string path,object payload,Dictionary<string,string>? query=null,string? bearerToken=null,int maxRetries=2,CancellationToken ct=default)
             =>throw new NotSupportedException();
         public Task<EsiResponse> GetAsync(string path,Dictionary<string,string>? query=null,string? bearerToken=null,int maxRetries=2,CancellationToken ct=default)
         {
-            if(bearerToken!="pilot-102")throw new InvalidDataException("wrong viewer");
+            if(bearerToken!="pilot-102" && path is not ("/characters/102/" or "/corporations/9001/"))throw new InvalidDataException("wrong viewer");
             int page=int.Parse(query?.GetValueOrDefault("page")??"1");
             if(FailSecond && page==2)throw new IOException("page two");
             var body=path switch
             {
+                "/characters/102/" => """{"corporation_id":9001}""",
+                "/corporations/9001/" => """{"name":"Corp"}""",
+                "/characters/102/location/" => "{}",
+                "/characters/102/skills/" => """{"skills":[]}""",
+                "/characters/102/wallet/" => Wallet ?? throw new IOException("wallet unavailable"),
+                "/characters/102/assets/" => """[{"item_id":1,"type_id":34,"location_id":55,"quantity":3}]""",
+                "/characters/102/orders/" => FailOrders ? throw new IOException("orders unavailable") : """
+                    [{"order_id":1,"type_id":34,"price":5,"volume_remain":2,"is_buy_order":true},
+                     {"order_id":2,"type_id":34,"price":2,"volume_remain":4},
+                     {"order_id":3,"type_id":34,"price":1000,"volume_remain":1,"is_corporation":true}]
+                    """,
                 "/corporations/9001/assets/"=>$"[{{\"item_id\":{page},\"type_id\":34,\"location_id\":55,\"quantity\":{(FailSecond?99:page)}}}]",
                 "/corporations/9001/blueprints/"=>$"[{{\"item_id\":{page},\"type_id\":691,\"location_id\":55,\"quantity\":-2,\"runs\":2}}]",
                 "/corporations/9001/industry/jobs/"=>$"[{{\"job_id\":{page},\"installer_id\":102,\"activity_id\":1,\"status\":\"active\"}}]",
                 _=>"[]"
             };
-            return Task.FromResult(new EsiResponse(System.Net.HttpStatusCode.OK,body,body=="[]"?1:2,null,null,null,null));
+            return Task.FromResult(new EsiResponse(System.Net.HttpStatusCode.OK,body,path.StartsWith("/corporations/9001/") && body.StartsWith("[{") ? 2 : 1,null,null,null,null));
         }
     }
 
+    [Fact]
+    public async Task PartialCharacterSyncKeepsPriorNetWorthAndSeparatesZeroFromUnknown()
+    {
+        var dir=Directory.CreateTempSubdirectory("pilot-wealth-");
+        try
+        {
+            using var db=new DealerDb(Path.Combine(dir.FullName,"dealer.db"));
+            var store=new CharacterStore(db);
+            db.SaveToken(new(102,"P102","esi-wallet.read_character_wallet.v1",TokenProtector.Protect("refresh"),
+                TokenProtector.Protect("pilot-102"),DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds(),false));
+            using var esi=new Pages();
+            var service=new CharacterSyncService(esi,new SsoAuthService(new AppConfig(),db),db,store);
+            Assert.Contains("钱包",(await service.SyncCharacterAsync(102)).SnapshotNotice);
+            Assert.False(store.SnapshotTimes().ContainsKey((102,"wallet")));
+            Assert.True(store.SnapshotTimes().ContainsKey((102,"blueprints")));
+            Assert.Empty(store.GetWealthSnapshots(102));
+
+            esi.Wallet="0";
+            Assert.Contains("物价",(await service.SyncCharacterAsync(102)).SnapshotNotice);
+            Assert.True(store.SnapshotTimes().ContainsKey((102,"wallet")));
+            Assert.Empty(store.GetWealthSnapshots(102));
+            db.ReplaceGlobalPrices([new(34,4,4)]);
+            var ok=await service.SyncCharacterAsync(102);
+            Assert.Null(ok.SnapshotNotice);
+            Assert.Empty(ok.Warnings);
+            var prior=Assert.Single(store.GetWealthSnapshots(102));
+            Assert.Equal(0,prior.Wallet);
+            Assert.Equal(12,prior.AssetsValue);
+            Assert.Equal(8,prior.OrdersSell);
+            Assert.Equal(10,prior.OrdersEscrow);
+            Assert.Equal(20,prior.TotalWealth);
+
+            esi.Wallet="80";
+            esi.FailOrders=true;
+            Assert.Contains("订单",(await service.SyncCharacterAsync(102)).SnapshotNotice);
+            Assert.Equal(prior,Assert.Single(store.GetWealthSnapshots(102)));
+            esi.FailOrders=false;
+            esi.Wallet=null;
+            Assert.Contains("钱包",(await service.SyncCharacterAsync(102)).SnapshotNotice);
+            Assert.Equal(80,Assert.Single(store.ListCharacters()).WalletBalance);
+            Assert.Equal(prior,Assert.Single(store.GetWealthSnapshots(102)));
+        }
+        finally { dir.Delete(true); }
+    }
     [Fact]
     public async Task SharedCorpPagesAreAtomicAndSeparateFromPersonalAssets()
     {

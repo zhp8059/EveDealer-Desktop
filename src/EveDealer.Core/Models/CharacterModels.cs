@@ -95,4 +95,5 @@ public sealed record CharacterSyncSummary(
     int ActiveOrdersCount,
     int SkillsCount,
     double WalletBalance,
-    IReadOnlyList<string> Warnings);
+    IReadOnlyList<string> Warnings,
+    string? SnapshotNotice = null);

@@ -54,13 +54,32 @@ public sealed class OverviewView : UserControl
         double OrdersValue,
         int RunningJobs,
         int FreeBlueprints, int Orders,
+        bool KnownAssets, int MissingPrices, bool KnownJobs, bool KnownBlueprints, bool KnownOrders,
         IReadOnlyDictionary<int, int> Skills)
     {
-        public string TotalValueText => TotalValue.ToString("N0", CultureInfo.InvariantCulture);
+        public bool HasAssetValue => KnownAssets && (MissingPrices == 0 || AssetsValue > 0);
+        public bool HasValue => HasAssetValue || KnownCash || KnownOrders;
+        public bool Complete => KnownAssets && MissingPrices == 0 && (IsCorporation || KnownCash && KnownOrders);
+        public string TotalValueText => HasValue ? TotalValue.ToString("N0", CultureInfo.InvariantCulture) : "—";
+        public string InventoryText => HasAssetValue ? AssetsValue.ToString("N0", CultureInfo.InvariantCulture) : "—";
+        public string CapitalRatioText => !IsCorporation && Complete && TotalValue > 0
+            ? ((AssetsValue + OrdersValue) / TotalValue).ToString("P1", CultureInfo.InvariantCulture) : "—";
+        public string Coverage
+        {
+            get
+            {
+                var gaps = new List<string>();
+                if (!KnownAssets) gaps.Add("缺库存");
+                if (MissingPrices > 0) gaps.Add($"{MissingPrices} 条缺价");
+                if (!IsCorporation && !KnownCash) gaps.Add("缺钱包");
+                if (!IsCorporation && !KnownOrders) gaps.Add("缺订单");
+                return gaps.Count > 0 ? string.Join(" · ", gaps) : IsCorporation ? "仅军团库存" : "已覆盖";
+            }
+        }
         public string CashText => KnownCash ? Cash.ToString("N0", CultureInfo.InvariantCulture) : "—";
-        public string OrdersValueText => OrdersValue.ToString("N0", CultureInfo.InvariantCulture);
-        public string RunningText => RunningJobs.ToString(CultureInfo.InvariantCulture);
-        public string FreeText => FreeBlueprints.ToString(CultureInfo.InvariantCulture);
+        public string OrdersValueText => KnownOrders ? OrdersValue.ToString("N0", CultureInfo.InvariantCulture) : "—";
+        public string RunningText => KnownJobs ? RunningJobs.ToString(CultureInfo.InvariantCulture) : "—";
+        public string FreeText => KnownBlueprints && (KnownJobs || FreeBlueprints == 0) ? FreeBlueprints.ToString(CultureInfo.InvariantCulture) : "—";
         public string IndustrySkillText => FormatSkill(SkillIndustry);
         public string MassProductionSkillText => FormatSkill(SkillMassProduction);
         public string AdvMassProductionSkillText => FormatSkill(SkillAdvancedMassProduction);
@@ -98,7 +117,7 @@ public sealed class OverviewView : UserControl
         // Row 1: 说明文字
         var hint = new TextBlock
         {
-            Text = "按角色与军团分开估值 · 缺失钱包显示 — · 资产采用缓存均价及基础价，拷贝估值可能偏高",
+            Text = "— 表示未取得或不适用 · 估值只计已知库存、钱包和个人卖单，军团仅计库存 · 缺价物品未计入，蓝图拷贝估值可能偏高",
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(2, 0, 0, 6)
         };
@@ -106,12 +125,14 @@ public sealed class OverviewView : UserControl
         Grid.SetRow(hint, 1);
         layout.Children.Add(hint);
 
-        // Row 2: 角色与军团总览表（10 列，与 overview.py 严格一致）
+        // Row 2: 角色与军团总览表
         ConfigureGrid(_peopleGrid);
         var rightAlign = CreateRightAlignStyle();
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "对象", Binding = new Binding(nameof(OverviewRow.Name)), Width = 140 });
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "范围", Binding = new Binding(nameof(OverviewRow.ScopeLabel)), Width = 70 });
-        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "总估值", SortMemberPath=nameof(OverviewRow.TotalValue), Binding = new Binding(nameof(OverviewRow.TotalValueText)), Width = 125, ElementStyle = rightAlign });
+        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "估值范围", Binding = new Binding(nameof(OverviewRow.Coverage)), Width = 182 });
+        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "库存估值", SortMemberPath=nameof(OverviewRow.AssetsValue), Binding = new Binding(nameof(OverviewRow.InventoryText)), Width = 115, ElementStyle = rightAlign });
+        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "已知估值", SortMemberPath=nameof(OverviewRow.TotalValue), Binding = new Binding(nameof(OverviewRow.TotalValueText)), Width = 125, ElementStyle = rightAlign });
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "钱包", SortMemberPath=nameof(OverviewRow.Cash), Binding = new Binding(nameof(OverviewRow.CashText)), Width = 115, ElementStyle = rightAlign });
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "卖单", SortMemberPath=nameof(OverviewRow.OrdersValue), Binding = new Binding(nameof(OverviewRow.OrdersValueText)), Width = 110, ElementStyle = rightAlign });
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "生产中", SortMemberPath=nameof(OverviewRow.RunningJobs), Binding = new Binding(nameof(OverviewRow.RunningText)), Width = 68, ElementStyle = rightAlign });
@@ -261,18 +282,28 @@ public sealed class OverviewView : UserControl
                 var skills=tab==3?store.GetSkills(id):[];
                 var ids=assets.Select(x=>x.TypeId).Concat(jobs.Select(x=>x.BlueprintTypeId)).Concat(skills.Select(x=>x.SkillId));
                 var names=new Dictionary<int,string>();
+                var prices=new Dictionary<int,double>();
                 using var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=_services.Db.DbPath,Mode=SqliteOpenMode.ReadOnly}.ToString());
                 db.Open();
                 foreach(var chunk in ids.Distinct().Chunk(400))
                 {
                     using var cmd=db.CreateCommand();
                     cmd.CommandText=$"SELECT type_id,COALESCE(NULLIF(name_zh,''),name_en,'') FROM sde_types WHERE type_id IN ({string.Join(',',chunk)})";
-                    using var reader=cmd.ExecuteReader();
-                    while(reader.Read())names[reader.GetInt32(0)]=reader.GetString(1);
+                    using (var reader=cmd.ExecuteReader())
+                        while(reader.Read())names[reader.GetInt32(0)]=reader.GetString(1);
+                    if (tab != 1) continue;
+                    cmd.CommandText=$"SELECT type_id, COALESCE(average_price, adjusted_price, 0) FROM market_prices WHERE type_id IN ({string.Join(',',chunk)})";
+                    using var priceReader=cmd.ExecuteReader();
+                    while (priceReader.Read())
+                    {
+                        var price = priceReader.GetDouble(1);
+                        if (price > 0 && double.IsFinite(price)) prices[priceReader.GetInt32(0)] = price;
+                    }
                 }
                 string Name(int type)=>names.GetValueOrDefault(type) is {Length:>0} name?name:$"#{type}";
+                double? UnitPrice(int type) => prices.TryGetValue(type, out var price) ? price : null;
                 System.Collections.IList rows=tab switch{
-                    1=>assets.Select(x=>new{物品=Name(x.TypeId),数量=x.Quantity,位置=x.LocationId,分区=x.LocationFlag,类型ID=x.TypeId,物品ID=x.ItemId}).ToList(),
+                    1=>assets.Select(x=>new{物品=Name(x.TypeId),数量=x.Quantity,估价状态=prices.ContainsKey(x.TypeId)?"有价":"缺价",单价=UnitPrice(x.TypeId),估值=UnitPrice(x.TypeId)*x.Quantity,位置=x.LocationId,分区=x.LocationFlag,类型ID=x.TypeId,物品ID=x.ItemId}).ToList(),
                     2=>jobs.Select(x=>new{蓝图=Name(x.BlueprintTypeId),活动=GetActivityName(x.ActivityId),状态=x.Status,流程=x.Runs,安装人=x.InstallerId,结束UTC=x.EndDate,任务ID=x.JobId}).ToList(),
                     _=>skills.Select(x=>new{技能=Name(x.SkillId),生效等级=x.ActiveLevel,训练等级=x.TrainedLevel,技能点=x.SkillPoints,技能ID=x.SkillId}).ToList()
                 };
@@ -335,6 +366,16 @@ public sealed class OverviewView : UserControl
         if (_peopleGrid.SelectedItem is not OverviewRow row)
             return;
 
+        if (!row.HasValue)
+        {
+            _statusLabel.Text = "没有可记录的估值，请先同步数据和物价。";
+            return;
+        }
+        if (!row.Complete && MessageBox.Show(Window.GetWindow(this),
+            $"{row.Name} 的估值不完整（{row.Coverage}）。只记录已知部分将覆盖该对象当天的净值快照。继续吗？",
+            "记录部分估值", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
+            return;
+
         await _host.RunTaskAsync("记录快照", async (progress, ct) =>
         {
             progress.Report(($"正在记录 {row.Name} 今日净值快照...", 35));
@@ -365,13 +406,9 @@ public sealed class OverviewView : UserControl
         var owners = new Dictionary<string, (long OwnerId, bool IsCorp, string Name)>(StringComparer.Ordinal);
         var charProfiles = new Dictionary<long, CharacterProfileRecord>();
         var skillsByScope = new Dictionary<string, IReadOnlyDictionary<int, int>>(StringComparer.Ordinal);
-        var walletScopeByChar = new Dictionary<long, bool>();
-
-        foreach (var tok in _services.Db.GetStats().Tokens)
-        {
-            walletScopeByChar[tok.CharacterId] =
-                tok.Scopes.Contains("esi-wallet.read_character_wallet", StringComparison.OrdinalIgnoreCase);
-        }
+        var times = _services.Characters.SnapshotTimes();
+        foreach (var token in _services.Db.GetStats().Tokens)
+            owners[$"char:{token.CharacterId}"] = (token.CharacterId, false, token.CharacterName);
 
         foreach (var ch in _services.Characters.ListCharacters())
         {
@@ -463,14 +500,19 @@ public sealed class OverviewView : UserControl
 
         // 6. 按 scope 汇总资产估值
         var assetsValueByScope = new Dictionary<string, double>(StringComparer.Ordinal);
+        var missingPrices = new Dictionary<string, int>();
+        var jobOwners = allJobs.Select(j => NormalizeScope(j.OwnerType,j.OwnerId)).ToHashSet();
+        var blueprintOwners = allBlueprints.Select(b => NormalizeScope(b.OwnerType,b.OwnerId)).ToHashSet();
         foreach (var a in allAssets)
         {
             if (a.Quantity <= 0) continue;
             var scope = NormalizeScope(a.OwnerType, a.OwnerId);
             if (scope is null) continue;
 
-            if (priceMap.TryGetValue(a.TypeId, out var unitPrice) && unitPrice > 0)
+            if (priceMap.TryGetValue(a.TypeId, out var unitPrice) && double.IsFinite(unitPrice) && unitPrice > 0)
                 assetsValueByScope[scope] = assetsValueByScope.GetValueOrDefault(scope) + unitPrice * a.Quantity;
+            else
+                missingPrices[scope] = missingPrices.GetValueOrDefault(scope) + 1;
         }
 
         // 7. 按角色汇总卖单与买单托管估值
@@ -500,13 +542,14 @@ public sealed class OverviewView : UserControl
                 if (charProfiles.TryGetValue(meta.OwnerId, out var prof))
                 {
                     cash = prof.WalletBalance;
-                    var hasWalletScope = walletScopeByChar.GetValueOrDefault(meta.OwnerId);
-                    knownCash = cash > 0 || (hasWalletScope && prof.UpdatedAtUnix > 0);
+
+                    knownCash = cash != 0 || times.ContainsKey((meta.OwnerId, "wallet"));
                 }
                 sellVal = sellOrdersByChar.GetValueOrDefault(meta.OwnerId);
                 escrowVal = buyEscrowByChar.GetValueOrDefault(meta.OwnerId);
             }
 
+            bool Synced(string module) => times.ContainsKey((meta.OwnerId, meta.IsCorp ? "corp." + module : module));
             var totalVal = assetsVal + sellVal + (knownCash ? cash : 0.0);
             var skills = skillsByScope.TryGetValue(scope, out var sk)
                 ? sk
@@ -526,7 +569,13 @@ public sealed class OverviewView : UserControl
                 OrdersValue: sellVal,
                 RunningJobs: runningCount.GetValueOrDefault(scope),
                 FreeBlueprints: freeBlueprintCount.GetValueOrDefault(scope),
-                Orders: meta.IsCorp ? 0 : activeOrders.Count(o => o.CharacterId == meta.OwnerId), Skills: skills));
+                Orders: meta.IsCorp ? 0 : activeOrders.Count(o => o.CharacterId == meta.OwnerId),
+                KnownAssets: Synced("assets") || assetsValueByScope.ContainsKey(scope) || missingPrices.ContainsKey(scope),
+                MissingPrices: missingPrices.GetValueOrDefault(scope),
+                KnownJobs: Synced("jobs") || jobOwners.Contains(scope),
+                KnownBlueprints: Synced("blueprints") || blueprintOwners.Contains(scope),
+                KnownOrders: !meta.IsCorp && (Synced("orders") || sellOrdersByChar.ContainsKey(meta.OwnerId) || buyEscrowByChar.ContainsKey(meta.OwnerId)),
+                Skills: skills));
         }
 
         return (rows, notices);
@@ -552,7 +601,7 @@ public sealed class OverviewView : UserControl
         }
         catch
         {
-            // 价格表尚未初始化时按 0 估值
+            // 没有价格时只展示数量，并将对应记录标为缺价。
         }
         return map;
     }

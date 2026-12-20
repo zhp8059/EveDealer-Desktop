@@ -725,13 +725,14 @@ public sealed class WealthView : UserControl
 
             // 现金：手动设置优先，否则取 ESI 钱包余额
             double cash;
-            string cashSource;
+            string? cashSource;
             if (_prefs.ManualCash.TryGetValue(charId, out var manualCash))
             {
                 cash = manualCash;
-                cashSource = "manual";
+                cashSource = "手动设置";
             }
-            else if (profile is not null)
+            else if (profile is not null && (profile.WalletBalance != 0 ||
+                     _services.Characters.SnapshotTimes().ContainsKey((charId, "wallet"))))
             {
                 cash = profile.WalletBalance;
                 cashSource = "ESI 钱包";
@@ -739,7 +740,7 @@ public sealed class WealthView : UserControl
             else
             {
                 cash = 0;
-                cashSource = "未设置";
+                cashSource = null;
             }
 
             // 1. 资产分布
@@ -799,7 +800,7 @@ public sealed class WealthView : UserControl
         Dictionary<int, TypeMeta> metaMap,
         Dictionary<int, double> unitPrices,
         double cash,
-        string cashSource,
+        string? cashSource,
         double discount)
     {
         var productionLocs = new HashSet<long>();
@@ -871,7 +872,7 @@ public sealed class WealthView : UserControl
         var ordersSellVal = activeOrders.Where(o => !o.IsBuyOrder).Sum(o => o.Price * o.VolumeRemain);
         var totalVal = invVal + prodVal + plexVal + bpVal + ordersSellVal + cash;
 
-        _assetSummaryTexts["cash"].Text = CompactIsk(cash);
+        _assetSummaryTexts["cash"].Text = cashSource is null ? "—" : CompactIsk(cash);
         _assetSummaryTexts["inventory"].Text = CompactIsk(invVal);
         _assetSummaryTexts["orders"].Text = CompactIsk(ordersSellVal);
         _assetSummaryTexts["production"].Text = CompactIsk(prodVal);
@@ -880,8 +881,7 @@ public sealed class WealthView : UserControl
         _assetSummaryTexts["total"].Text = CompactIsk(totalVal);
 
         var note = $"按「{SelectedPriceModeLabel()}」估值，折扣 {discount:F2}。估值使用本地市场价缓存。";
-        if (!string.IsNullOrWhiteSpace(cashSource))
-            note += $"  现金来源：{cashSource}";
+        note += cashSource == null ? "  钱包尚未同步，合计未含现金。" : $"  现金来源：{cashSource}";
         _assetNoteText.Text = note;
 
         _assetGrid.ItemsSource = rows;
@@ -924,7 +924,10 @@ public sealed class WealthView : UserControl
                     CompactIsk(bd.Plex),
                     CompactIsk(bd.Blueprint)));
             }
-            else if (s.DateUtc == today && currentBreakdown.Total > 0)
+            else if (s.DateUtc == today && currentBreakdown.Total > 0 &&
+                     Math.Abs(currentBreakdown.Total - s.TotalWealth) < 0.01 &&
+                     Math.Abs(currentBreakdown.Cash - s.Wallet) < 0.01 &&
+                     Math.Abs(currentBreakdown.Orders - s.OrdersSell) < 0.01)
             {
                 viewRows.Add(new SnapshotViewRow(
                     s.DateUtc,
@@ -944,17 +947,17 @@ public sealed class WealthView : UserControl
                     s.TotalWealth,
                     CompactIsk(s.TotalWealth),
                     CompactIsk(s.AssetsValue),
-                    CompactIsk(0),
+                    "—",
                     CompactIsk(s.OrdersSell),
                     CompactIsk(s.Wallet),
-                    CompactIsk(0),
-                    CompactIsk(0)));
+                    "—",
+                    "—"));
             }
         }
 
         _historySnapshots = viewRows;
         _historyGrid.ItemsSource = viewRows;
-        _historyInfoText.Text = $"每天保留最新一次资产快照；共 {viewRows.Count} 天。";
+        _historyInfoText.Text = $"共 {viewRows.Count} 天 · 未记录分类时，库存列显示资产合计。";
         DrawHistoryChart();
     }
 
@@ -1122,7 +1125,7 @@ public sealed class WealthView : UserControl
         IReadOnlyList<CharacterOrderRow> activeOrders,
         Dictionary<int, TypeMeta> metaMap,
         double cash,
-        string cashSource)
+        string? cashSource)
     {
         double sellTotal = 0, buyTotal = 0;
         var grouped = new Dictionary<int, (long SellQty, double SellVal, long BuyQty, double BuyVal, int Count)>();
@@ -1147,7 +1150,7 @@ public sealed class WealthView : UserControl
             grouped[o.TypeId] = cur;
         }
 
-        _moneySummaryTexts["cash"].Text = CompactIsk(cash);
+        _moneySummaryTexts["cash"].Text = cashSource is null ? "—" : CompactIsk(cash);
         _moneySummaryTexts["sell"].Text = CompactIsk(sellTotal);
         _moneySummaryTexts["buy"].Text = CompactIsk(buyTotal);
         _moneySummaryTexts["count"].Text = activeOrders.Count.ToString(CultureInfo.InvariantCulture);
@@ -1349,7 +1352,9 @@ public sealed class WealthView : UserControl
             if(SelectedCharacterId()!=cid)return;
 
             // 同步后把当前细分估值写入今日快照元数据，供历史记录 8 列完整展示
-            if (syncSummary is { Warnings.Count: 0 })
+            if (syncSummary?.SnapshotNotice is string notice)
+                _statusText.Text = notice;
+            else if (syncSummary is { Warnings.Count: 0 })
             {
                 SaveTodayBreakdown(cid.Value);
                 LoadLocal();

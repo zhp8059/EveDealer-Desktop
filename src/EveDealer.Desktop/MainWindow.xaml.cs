@@ -248,7 +248,10 @@ public partial class MainWindow : Window, IHostNavigator
             {
                 var pChar = new Progress<(string Message, double Percent)>(x => p.Report((x.Message, 25 + x.Percent * 0.75)));
                 var sum = await _services.CharacterSync.SyncCharacterAsync(pilot, pChar, ct);
-                p.Report(($"已刷新均价 {cnt:N0} 条，同步 {sum.CharacterName}（资产 {sum.AssetsCount} / 蓝图 {sum.BlueprintsCount} / 挂单 {sum.ActiveOrdersCount}）", 100));
+                var status = sum.Warnings.Count == 0
+                    ? $"已刷新均价 {cnt:N0} 条，同步 {sum.CharacterName}（资产 {sum.AssetsCount} / 蓝图 {sum.BlueprintsCount} / 挂单 {sum.ActiveOrdersCount}）"
+                    : $"{sum.CharacterName} · {sum.Warnings.Count} 项提示 · {sum.Warnings.Last()}";
+                p.Report((sum.SnapshotNotice == null ? status : $"{sum.CharacterName} · {sum.SnapshotNotice}（{sum.Warnings.Count} 项警告）", 100));
             }
             else
             {

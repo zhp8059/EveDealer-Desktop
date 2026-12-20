@@ -164,7 +164,7 @@ public sealed class DashboardView : UserControl
         // 2. 指标卡片区（对照 desktop/dealer_ui/dashboard.py L29-40）
         (string Label, string RouteKey, Color Accent)[] cardDefs =
         [
-            ("个人总估值 · ISK", "overview", Color.FromRgb(0x38, 0xc5, 0xb1)),
+            ("个人已知估值 · ISK", "overview", Color.FromRgb(0x38, 0xc5, 0xb1)),
             ("已知钱包 · ISK", "asset-wealth", Color.FromRgb(0x6d, 0xb6, 0xfa)),
             ("活跃个人订单", "routes", Color.FromRgb(0xde, 0xae, 0xff)),
             ("个人工业项目", "工业项目", Color.FromRgb(0xb3, 0xa1, 0xff)),
@@ -302,7 +302,7 @@ public sealed class DashboardView : UserControl
             ("在售估值", nameof(OwnerAssetRow.OrdersValue), 125),
             ("订单", nameof(OwnerAssetRow.OpenOrders), 75),
             ("工业项目", nameof(OwnerAssetRow.RunningJobs), 85),
-            ("空闲蓝图", nameof(OwnerAssetRow.FreeBlueprints), 85),
+            ("未见占用蓝图", nameof(OwnerAssetRow.FreeBlueprints), 110),
             ("资金占用率", nameof(OwnerAssetRow.CapitalRatio), 100)
         ]);
         AddTab(tabs, "stagnant", "积压观察",
@@ -470,7 +470,7 @@ public sealed class DashboardView : UserControl
         _tables["market"].ItemsSource = marketRows;
 
         // Tab 4: 资产与资金
-        _hints["owners"].Text = "资金占用率 =（库存估值 + 在售估值）÷（库存估值 + 在售估值 + 钱包）。无余额记录时留空。";
+        _hints["owners"].Text = "资金占用率 =（库存估值 + 在售估值）÷（库存估值 + 在售估值 + 钱包）。个人估值不完整或总额不为正时不计算。军团只统计库存。";
         try
         {
             var store=_services.Characters;
@@ -484,18 +484,19 @@ public sealed class DashboardView : UserControl
             if(version!=generation)return;
             var rows=result.snapshot.Rows;
             var people=rows.Where(x=>!x.IsCorporation).ToList();
-            bool Known(long id,string kind)=>result.times.ContainsKey((id,kind));
-            var inventories=people.Where(x=>Known(x.OwnerId,"assets")||x.AssetsValue>0).ToList();
+            var inventories=people.Where(x=>x.HasAssetValue).ToList();
             var wallets=people.Where(x=>x.KnownCash).ToList();
-            var orders=people.Where(x=>Known(x.OwnerId,"orders")||x.Orders>0).ToList();
-            var jobs=people.Where(x=>Known(x.OwnerId,"jobs")||x.RunningJobs>0).ToList();
+            var orders=people.Where(x=>x.KnownOrders).ToList();
+            var jobs=people.Where(x=>x.KnownJobs).ToList();
             _cards[0].ValueText.Text=Money(inventories.Count+wallets.Count+orders.Count==0?null:people.Sum(x=>x.TotalValue));
             _cards[1].ValueText.Text=Money(wallets.Count==0?null:wallets.Sum(x=>x.Cash));
             _cards[2].ValueText.Text=orders.Count==0?"—":orders.Sum(x=>x.Orders).ToString();
             _cards[3].ValueText.Text=jobs.Count==0?"—":jobs.Sum(x=>x.RunningJobs).ToString();
-            _tables["owners"].ItemsSource=rows.Select(x=>new OwnerAssetRow(x.ScopeLabel+" · "+x.Name,Money(x.KnownCash?x.Cash:null),
-                Money(inventories.Contains(x)||x.AssetsValue>0?x.AssetsValue:null),Money(orders.Contains(x)?x.OrdersValue:null),
-                orders.Contains(x)?x.Orders.ToString():"—",jobs.Contains(x)||x.RunningJobs>0?x.RunningText:"—",x.FreeText,"—")).ToList();
+            _tables["owners"].ItemsSource=rows.Select(x=>new OwnerAssetRow(
+                x.ScopeLabel+" · "+x.Name, Money(x.KnownCash ? x.Cash : null),
+                Money(x.HasAssetValue ? x.AssetsValue : null), Money(x.KnownOrders ? x.OrdersValue : null),
+                x.KnownOrders ? x.Orders.ToString() : "—", x.RunningText, x.FreeText,
+                hide ? "••••" : x.CapitalRatioText)).ToList();
             var active=people.Find(x=>x.OwnerId==pilot);
             var slots="技能与槽位未同步";
             if(active!=null && active.Skills.Count>0)
@@ -513,7 +514,9 @@ public sealed class DashboardView : UserControl
             }
             var latest=result.times.Where(x=>x.Key.Item2=="assets").Select(x=>x.Value).DefaultIfEmpty().Max();
             var stampText=latest>0?DateTimeOffset.FromUnixTimeSeconds(latest).LocalDateTime.ToString("MM-dd HH:mm"):"时间未知";
-            summary.Text=$"库存 {Money(inventories.Count==0?null:inventories.Sum(x=>x.AssetsValue))} ISK · {inventories.Count}/{people.Count} 角色 · {stampText}   |   待核对交付 {result.snapshot.Notes.Count(x=>x.Event=="待核对交付")}   |   {slots}";
+            var missing = people.Sum(x => x.MissingPrices);
+            var gap = missing > 0 ? $" · {missing} 条缺价" : "";
+            summary.Text=$"库存 {Money(inventories.Count==0?null:inventories.Sum(x=>x.AssetsValue))} ISK · {inventories.Count}/{people.Count} 角色{gap} · {stampText}   |   待核对交付 {result.snapshot.Notes.Count(x=>x.Event=="待核对交付")}   |   {slots}";
             staleSummary=summary.Text.Replace(slots,"任务已过期 · 可用槽位未知");
             if(showTrend && people.Count>0)
             {

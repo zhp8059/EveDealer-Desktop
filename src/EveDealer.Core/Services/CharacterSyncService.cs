@@ -96,11 +96,13 @@ public sealed class CharacterSyncService
 
         // 4. 个人资产（支持多页）
         progress?.Report(("正在同步个人资产...", 45));
+        bool assetsSynced = false, ordersSynced = false, walletSynced = false;
         var assets = new List<AssetRow>();
         try
         {
             assets = await ReadAssetsAsync(_esi,characterId,false,accessToken,ct);
             _chars.ReplaceAssets(characterId, "character", assets);
+            assetsSynced = true;
         }
         catch (Exception ex) when(!ct.IsCancellationRequested) { warnings.Add($"资产：{ex.Message}"); }
 
@@ -141,6 +143,7 @@ public sealed class CharacterSyncService
             foreach (var o in EsiClient.Deserialize<List<EsiOrderDto>>(oResp.Body))
                 activeOrders.Add(NormalizeOrder(characterId, o, true));
             _chars.ReplaceCharacterOrders(characterId, true, activeOrders);
+            ordersSynced = true;
 
             var hResp = await _esi.GetAsync($"/characters/{characterId}/orders/history/", bearerToken: accessToken, ct: ct);
             var histOrders = EsiClient.Deserialize<List<EsiOrderDto>>(hResp.Body).Select(o => NormalizeOrder(characterId, o, false)).ToList();
@@ -154,6 +157,7 @@ public sealed class CharacterSyncService
         {
             var wResp = await _esi.GetAsync($"/characters/{characterId}/wallet/", bearerToken: accessToken, ct: ct);
             wallet=EsiClient.Deserialize<double>(wResp.Body);
+            walletSynced = true;
         }
         catch(Exception ex) when(!ct.IsCancellationRequested){if(tokenRec.Scopes.Contains("esi-wallet."))warnings.Add($"钱包：{ex.Message}");}
         ct.ThrowIfCancellationRequested();
@@ -161,22 +165,30 @@ public sealed class CharacterSyncService
         // 9. 保存角色资料与当日财富快照
         _chars.UpsertCharacter(new CharacterProfileRecord(
             characterId, tokenRec.CharacterName, corpId, corpName, allyId,
-            wallet, rolesJson, sysId, staId, DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
+            wallet, rolesJson, sysId, staId, DateTimeOffset.UtcNow.ToUnixTimeSeconds()), walletSynced);
 
         assets=_chars.GetAssets(characterId,"character").ToList();
         activeOrders=_chars.GetCharacterOrders(characterId,true).Where(o=>!o.IsCorporation).ToList();
-        var assetsVal = EstimateAssetsValue(assets);
-        var sellVal = activeOrders.Where(o => !o.IsBuyOrder).Sum(o => o.Price * o.VolumeRemain);
-        var escrowVal = activeOrders.Where(o => o.IsBuyOrder).Sum(o => o.Price * o.VolumeRemain);
-        _chars.UpsertWealthSnapshot(new WealthSnapshotRow(
-            characterId,
-            DateTime.UtcNow.ToString("yyyy-MM-dd"),
-            wallet,
-            assetsVal,
-            escrowVal,
-            sellVal,
-            wallet + assetsVal + escrowVal + sellVal));
-
+        // Never replace a same-day snapshot with stale modules or zero-filled estimates.
+        var assetsVal = assetsSynced ? EstimateAssetsValue(assets) : null;
+        string? snapshotNotice = null;
+        if (walletSynced && ordersSynced && assetsVal.HasValue)
+        {
+            var sellVal = activeOrders.Where(o => !o.IsBuyOrder).Sum(o => o.Price * o.VolumeRemain);
+            var escrowVal = activeOrders.Where(o => o.IsBuyOrder).Sum(o => o.Price * o.VolumeRemain);
+            _chars.UpsertWealthSnapshot(new WealthSnapshotRow(
+                characterId, DateTime.UtcNow.ToString("yyyy-MM-dd"), wallet, assetsVal.Value,
+                escrowVal, sellVal, wallet + assetsVal.Value + sellVal));
+        }
+        else
+        {
+            var missing = new List<string>();
+            if (!walletSynced) missing.Add("钱包");
+            if (!ordersSynced) missing.Add("当前订单");
+            if (!assetsSynced) missing.Add("资产");
+            else if (!assetsVal.HasValue) missing.Add("部分物价");
+            snapshotNotice = $"未更新今日净值快照，缺少{string.Join("、", missing)}。";
+        }
         // 10. 尽力解析空间站/星系 int32 ID 名称
         var int32Ids = assets.Select(a => a.LocationId)
             .Concat(blueprints.Select(b => b.LocationId))
@@ -202,10 +214,10 @@ public sealed class CharacterSyncService
         progress?.Report(($"角色 {tokenRec.CharacterName} 同步完成", 100));
         return new CharacterSyncSummary(
             characterId, tokenRec.CharacterName,
-            assets.Count, blueprints.Count, jobs.Count, activeOrders.Count, skills.Count, wallet, warnings);
+            assets.Count, blueprints.Count, jobs.Count, activeOrders.Count, skills.Count, wallet, warnings, snapshotNotice);
     }
 
-    private double EstimateAssetsValue(IReadOnlyList<AssetRow> assets)
+    private double? EstimateAssetsValue(IReadOnlyList<AssetRow> assets)
     {
         if (assets.Count == 0) return 0;
         using var conn = _db.OpenConnection();
@@ -216,7 +228,14 @@ public sealed class CharacterSyncService
             using var r = cmd.ExecuteReader();
             while (r.Read()) priceMap[r.GetInt32(0)] = r.GetDouble(1);
         }
-        return assets.Sum(a => priceMap.TryGetValue(a.TypeId, out var p) ? p * a.Quantity : 0);
+        double total = 0;
+        foreach (var a in assets)
+        {
+            if (a.Quantity <= 0) continue;
+            if (!priceMap.TryGetValue(a.TypeId, out var unit) || !double.IsFinite(unit) || unit <= 0) return null;
+            total += unit * a.Quantity;
+        }
+        return total;
     }
 
     internal static async Task<List<T>> ReadPagesAsync<T>(IEsiClient esi,string path,string token,CancellationToken ct,bool completed=false)

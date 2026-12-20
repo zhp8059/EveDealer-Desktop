@@ -647,6 +647,24 @@ public sealed class PlannerView : UserControl
                 rows.Single(x => x.OwnerId == 101) is not { AssetsValue: 12 } a || a.Skills[3380] != 2 ||
                 rows.Single(x => x.OwnerId == 102) is not { AssetsValue: 0 } b || b.Skills[3380] != 4)
                 throw new System.IO.InvalidDataException("角色或军团汇总错误");
+            if (b.CashText != "—" || b.InventoryText != "—" || b.RunningText != "—" ||
+                b.OrdersValueText != "—" || b.FreeText != "—" || b.HasValue)
+                throw new System.IO.InvalidDataException("未同步数据被当成零值");
+            store.ReplaceAssets(102,"character",[]);
+            store.ReplaceIndustryJobs(102,"character",[]);
+            store.ReplaceBlueprints(102,"character",[]);
+            store.ReplaceCharacterOrders(102,true,[]);
+            store.UpsertCharacter(new(102,"P102",9001,"Corp",0,0,"[]",0,0,1),walletSynced:true);
+            var zero = OverviewView.BuildOverviewSnapshot(services).Rows.Single(x => x.OwnerId == 102);
+            if (!zero.Complete || zero.TotalValueText != "0" || zero.CashText != "0" ||
+                zero.InventoryText != "0" || zero.FreeText != "0" || zero.RunningText != "0" ||
+                zero.OrdersValueText != "0" || zero.CapitalRatioText != "—")
+                throw new System.IO.InvalidDataException("已同步零值或占用率错误");
+            store.ReplaceAssets(102,"character",[new(102,"character",3,35,55,"station","Hangar",2,false,false)]);
+            var unpriced = OverviewView.BuildOverviewSnapshot(services).Rows.Single(x => x.OwnerId == 102);
+            if (unpriced.Complete || unpriced.MissingPrices != 1 || unpriced.InventoryText != "—")
+                throw new System.IO.InvalidDataException("未标记缺价资产");
+            store.ReplaceAssets(102,"character",[]);
             services.Db.ReplaceHubOrders(10000002,1,[new(10000002,1,34,false,4,3,1),new(10000002,2,34,false,5,5,1)]);
             services.Db.ReplaceHubOrders(10000043,1,[new(10000043,3,34,false,3,4,1)]);
             var view=new PlannerView(services,host);

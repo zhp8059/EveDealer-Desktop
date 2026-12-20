@@ -134,10 +134,12 @@ public sealed class CharacterStore
         cmd.ExecuteNonQuery();
     }
 
-    public void UpsertCharacter(CharacterProfileRecord rec)
+    public void UpsertCharacter(CharacterProfileRecord rec, bool walletSynced = false)
     {
         using var conn = _db.OpenConnection();
+        using var tx = conn.BeginTransaction();
         using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
         cmd.CommandText = """
             INSERT INTO characters (
                 character_id, name, corporation_id, corporation_name, alliance_id,
@@ -168,6 +170,8 @@ public sealed class CharacterStore
         cmd.Parameters.AddWithValue("$staId", rec.StationId);
         cmd.Parameters.AddWithValue("$ts", rec.UpdatedAtUnix);
         cmd.ExecuteNonQuery();
+        if (walletSynced) Stamp(tx, rec.CharacterId, "wallet");
+        tx.Commit();
     }
 
     public IReadOnlyList<CharacterProfileRecord> ListCharacters()
@@ -369,6 +373,7 @@ public sealed class CharacterStore
                 ins.ExecuteNonQuery();
             }
         }
+        if(ownerType=="character") Stamp(tx,ownerId,"blueprints");
         if(ownerType=="corporation") Stamp(tx,ownerId,"corp.blueprints");
         tx.Commit();
     }

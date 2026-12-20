@@ -734,7 +734,7 @@ public sealed class InventoryView : UserControl
                 var msg = summary.Warnings.Count == 0
                     ? $"同步完成：{summary.CharacterName}（资产 {summary.AssetsCount} 条）"
                     : $"同步完成（含 {summary.Warnings.Count} 项警告）：{string.Join("；", summary.Warnings.Take(3))}";
-                progress.Report((msg, 100));
+                progress.Report((summary.SnapshotNotice == null ? msg : $"{msg} · {summary.SnapshotNotice}", 100));
             }, refreshSnapshots: true);
         }
         finally
