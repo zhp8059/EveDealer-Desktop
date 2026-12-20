@@ -37,6 +37,17 @@ public sealed class LogisticsRoutePlannerTests
     }
 
     [Fact]
+    public void In_memory_graph_construction_preserves_weighted_routes_and_rejects_duplicate_systems()
+    {
+        var graph=LogisticsRouteGraph.From([
+            new(1,"起点","Start",0.9),new(2,"低安","Low",0.3),new(3,"终点","Target",0.9),new(4,"安全绕路","Safe",0.6)
+        ],[(1,2),(2,3),(1,4),(4,3)]);
+        Assert.Equal([1,2,3],graph.Route("Start","Target").Select(h=>h.SystemId));
+        Assert.Equal([1,4,3],graph.Route("Start","Target",preferHigh:true).Select(h=>h.SystemId));
+        Assert.Throws<ArgumentException>(()=>LogisticsRouteGraph.From([new(1,"A","A",0),new(1,"B","B",0)],[]));
+    }
+
+    [Fact]
     public void Names_ids_aliases_and_invalid_avoid_or_ambiguous_names_are_handled()
     {
         using var db=Database();var graph=LogisticsRouteGraph.Load(db);

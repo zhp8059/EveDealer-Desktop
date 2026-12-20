@@ -8,12 +8,31 @@ public sealed record LogisticsHop(int Step,int SystemId,string Name,double? Secu
     public string Zone=>High?"高安":Security switch { >0 and <0.45=>"低安",>=-1 and <=0=>"零安",_=>"未知" };
 }
 
+public sealed record LogisticsRouteSystem(int SystemId,string Name,string English,double? Security);
+
 public sealed class LogisticsRouteGraph
 {
     readonly Dictionary<int,(string Name,string English,double? Security)> _systems=new();
     readonly Dictionary<int,List<int>> _gates=new();
 
     public int SystemCount=>_systems.Count;
+
+    public static LogisticsRouteGraph From(IEnumerable<LogisticsRouteSystem> systems,IEnumerable<(int From,int To)> gates)
+    {
+        ArgumentNullException.ThrowIfNull(systems);ArgumentNullException.ThrowIfNull(gates);
+        var graph=new LogisticsRouteGraph();
+        foreach(var system in systems)
+        {
+            if(graph._systems.ContainsKey(system.SystemId))throw new ArgumentException($"重复的星系 ID：{system.SystemId}。");
+            graph._systems[system.SystemId]=(system.Name??"",system.English??"",system.Security);
+        }
+        foreach(var (from,to) in gates)
+        {
+            if(!graph._gates.TryGetValue(from,out var links))graph._gates[from]=links=[];
+            links.Add(to);
+        }
+        return graph;
+    }
 
     public static LogisticsRouteGraph Load(DealerDb db)
     {

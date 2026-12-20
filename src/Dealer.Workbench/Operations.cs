@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
+using EveDealer.Core.Services;
 
 namespace Dealer;
 
@@ -139,37 +140,10 @@ internal class Operations
 
     internal List<Hop> Route(string origin,string destination,bool preferHigh=false,HashSet<int>? avoid=null)
     {
-        int a=Find(origin),b=Find(destination);
-        if(avoid!=null && (avoid.Contains(a)||avoid.Contains(b)))
-            throw new ArgumentException("避让列表包含起点或终点，请先移除。");
-        Dictionary<int,int> previous=new(){{a,a}};
-        Dictionary<int,(int Risk,int Jumps)> best=new(){{a,(0,0)}};
-        PriorityQueue<int,(int Risk,int Jumps,int Sequence)> queue=new();
-        int sequence=0;
-        queue.Enqueue(a,(0,0,sequence++));
-        while(queue.TryDequeue(out int current,out var rank))
-        {
-            if(best[current]!=(rank.Risk,rank.Jumps))continue;
-            if(current==b)
-            {
-                Stack<int> path=new();
-                while(current!=a){path.Push(current);current=previous[current];}
-                path.Push(a);
-                return path.Select((id,i)=>new Hop(i,id,systems[id].Name,systems[id].Security)).ToList();
-            }
-            if(gates.TryGetValue(current,out var links))
-                foreach(var id in links)
-                {
-                    if(avoid?.Contains(id)==true || !systems.TryGetValue(id,out var system))continue;
-                    int risk=rank.Risk+(preferHigh&&!Hop.High(system.Security)?1:0);
-                    var next=(risk,rank.Jumps+1);
-                    if(best.TryGetValue(id,out var known)&&known.CompareTo(next)<=0)continue;
-                    best[id]=next;
-                    previous[id]=current;
-                    queue.Enqueue(id,(risk,rank.Jumps+1,sequence++));
-                }
-        }
-        return [];
+        var graph=LogisticsRouteGraph.From(
+            systems.Select(system=>new LogisticsRouteSystem(system.Key,system.Value.Name,system.Value.English,system.Value.Security)),
+            gates.SelectMany(pair=>pair.Value.Select(to=>(pair.Key,to))));
+        return graph.Route(origin,destination,preferHigh,avoid).Select(hop=>new Hop(hop.Step,hop.SystemId,hop.Name,hop.Security)).ToList();
     }
 }
 
