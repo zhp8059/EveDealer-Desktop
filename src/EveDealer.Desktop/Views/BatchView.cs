@@ -7,6 +7,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using EveDealer.Core.Configuration;
 using EveDealer.Core.Models;
+using EveDealer.Core.Services;
 using EveDealer.Desktop.Services;
 using Microsoft.Data.Sqlite;
 using Microsoft.Win32;
@@ -87,6 +88,7 @@ public sealed class BatchView : UserControl
         long QuantityProduced,
         double JobCost,
         double TimeSeconds,
+        double FacilityTimeBonusPercent,
         IReadOnlyList<(int MaterialTypeId, long Quantity)> Materials);
 
     private sealed record ExpandedPlan(
@@ -218,6 +220,9 @@ public sealed class BatchView : UserControl
         actions.Children.Add(_exportButton);
         actions.Children.Add(_compareButton);
         actions.Children.Add(_scheduleButton);
+        var multiPilotButton = new Button { Content = "多角色排程", Margin = new Thickness(6, 0, 0, 0), ToolTip = "使用主程序已同步的角色、技能、物理蓝图与SDE，为展开后的制造工单匹配真实蓝图并安排多角色/槽位；反应工单和缺少物理蓝图的工单会明确列出。" };
+        multiPilotButton.Click += (_, _) => ShowMultiPilotScheduleDialog();
+        actions.Children.Add(multiPilotButton);
 
         return actions;
     }
@@ -734,6 +739,90 @@ public sealed class BatchView : UserControl
         return lines;
     }
 
+    private void ShowMultiPilotScheduleDialog()
+    {
+        if (_plans.Count == 0) { _statusText.Text = "请先加入生产计划"; return; }
+        var expanded = ExpandAllPlans(_plans, _services.Config.DefaultOriginRegion);
+        var jobs = expanded.SelectMany(e => e.Jobs).ToList();
+        var reactions = jobs.Count(j => !j.Activity.Equals("manufacturing", StringComparison.OrdinalIgnoreCase));
+        var manufacturing = jobs.Where(j => j.Activity.Equals("manufacturing", StringComparison.OrdinalIgnoreCase)).ToList();
+        var blueprints = _services.Characters.GetBlueprints();
+        var remaining = new Dictionary<(long OwnerId,string OwnerType,long ItemId),int>();
+        foreach (var bp in blueprints)
+            if (bp.Runs >= 0) remaining[(bp.OwnerId, bp.OwnerType, bp.ItemId)] = bp.Runs;
+        var orders = new List<ScheduleOrder>();
+        var notices = new List<string>();
+        if (reactions > 0) notices.Add($"有 {reactions} 项反应工单未纳入本次仅制造排程。");
+        foreach (var job in manufacturing)
+        {
+            var chosen = blueprints.FirstOrDefault(bp => bp.TypeId == job.BlueprintTypeId && (!remaining.TryGetValue((bp.OwnerId, bp.OwnerType, bp.ItemId), out int left) || left >= job.Runs));
+            if (chosen is null)
+            {
+                notices.Add($"{job.ProductName} × {job.Runs:N0} 流程：没有剩余流程足够的物理蓝图。");
+                continue;
+            }
+            if (remaining.ContainsKey((chosen.OwnerId, chosen.OwnerType, chosen.ItemId)))
+                remaining[(chosen.OwnerId, chosen.OwnerType, chosen.ItemId)] -= job.Runs;
+            string scope = chosen.OwnerType.StartsWith("corp", StringComparison.OrdinalIgnoreCase) ? $"corp:{chosen.OwnerId}" : $"char:{chosen.OwnerId}";
+            decimal factor = (decimal)(1.0 - job.FacilityTimeBonusPercent / 100.0);
+            orders.Add(new ScheduleOrder($"{job.ProductName}（{job.Activity}）", scope, chosen.ItemId, job.BlueprintTypeId, job.Runs, factor));
+        }
+
+        var window = new Window
+        {
+            Title = "多角色制造排程 · 主程序数据试排（不写库）",
+            Width = 1050, Height = 610, WindowStartupLocation = WindowStartupLocation.CenterOwner, Owner = Window.GetWindow(this)
+        };
+        var panel = new DockPanel { Margin = new Thickness(12) };
+        var bar = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
+        var linked = new CheckBox { Content = "依赖排程并核对库存（主库全部地点，含在用）", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) };
+        var calculate = new Button { Content = "计算多角色排程" };
+        calculate.SetResourceReference(FrameworkElement.StyleProperty, "PrimaryButtonStyle");
+        bar.Children.Add(linked); bar.Children.Add(calculate);
+        DockPanel.SetDock(bar, Dock.Top); panel.Children.Add(bar);
+        var status = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0) };
+        DockPanel.SetDock(status, Dock.Bottom); panel.Children.Add(status);
+        var grid = new DataGrid { AutoGenerateColumns = false, IsReadOnly = true };
+        foreach (var (header, binding, format, width) in new[]
+        {
+            ("角色", nameof(ScheduledOperation.Pilot), "", 170), ("槽", nameof(ScheduledOperation.Slot), "", 48), ("蓝图", nameof(ScheduledOperation.BlueprintName), "", 190),
+            ("物理实例", nameof(ScheduledOperation.InstanceId), "", 120), ("流程", nameof(ScheduledOperation.Runs), "N0", 64),
+            ("开始", nameof(ScheduledOperation.Start), "", 108), ("完成", nameof(ScheduledOperation.Finish), "", 108),
+            ("工时", nameof(ScheduledOperation.Duration), "", 108), ("前置实例", nameof(ScheduledOperation.Parents), "", 130)
+        })
+            grid.Columns.Add(new DataGridTextColumn { Header = header, Binding = new Binding(binding) { StringFormat = format }, Width = width });
+        panel.Children.Add(grid);
+        window.Content = panel;
+        void Run()
+        {
+            if (orders.Count == 0)
+            {
+                grid.ItemsSource = null;
+                status.Text = "没有可排的制造工单。" + (notices.Count > 0 ? "\n" + string.Join("\n", notices) : "");
+                return;
+            }
+            try
+            {
+                bool depend = linked.IsChecked == true;
+                var snapshot = MainScheduleSnapshotLoader.Load(_services.Db, orders, useStock: depend);
+                var plan = ManufacturingScheduler.Build(snapshot, orders, dependencies: depend, useStock: depend);
+                grid.ItemsSource = plan;
+                status.Text = $"已排 {plan.Count}/{orders.Count} 项" + (plan.Count > 0 ? $" · 预计总历时 {plan.Max(x => x.Finish)}" : "") +
+                              (depend ? " · 已核对计划内确定中间产物及主库库存，未扣外购/运输，未检查军团职位。" : " · 未启用依赖/库存抵扣，未检查外购或军团职位。") +
+                              (notices.Count > 0 ? "\n" + string.Join("\n", notices) : "") + "\n仅按主库 ESI 有效技能试排，不读取旧工作台人工技能覆盖；不创建游戏内工业任务。";
+            }
+            catch (Exception ex)
+            {
+                grid.ItemsSource = null;
+                status.Text = "无法排程：" + ex.Message + (notices.Count > 0 ? "\n" + string.Join("\n", notices) : "");
+            }
+        }
+        calculate.Click += (_, _) => Run();
+        linked.Click += (_, _) => { status.Text = "条件改变，请重新计算。"; };
+        Run();
+        window.ShowDialog();
+    }
+
     internal static CharacterProfileRecord? SelectScheduleCharacter(IReadOnlyList<CharacterProfileRecord> characters,long? activeCharacterId)
     {
         if(characters.Count==0)return null;
@@ -907,6 +996,7 @@ public sealed class BatchView : UserControl
                     calc.ProductQuantity,
                     calc.InstallFee,
                     calc.TimeSeconds,
+                    timeBonus,
                     calc.Materials.Select(m => (m.TypeId, m.RequiredQty)).ToList()));
 
                 foreach (var mat in calc.Materials)
