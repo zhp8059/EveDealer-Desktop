@@ -123,11 +123,14 @@ internal static class Data
 
     static readonly byte[] CatalogBinaryMagic=Encoding.ASCII.GetBytes("EVCATALOG2\n");
     const int MaxCatalogItems=2_000_000;
+    const int MaxCatalogStringBytes=1024*1024;
+    static readonly UTF8Encoding CatalogUtf8=new(false,true);
 
     internal static void WriteCatalog(Stream output,Item[] items)
     {
         ArgumentNullException.ThrowIfNull(output);ArgumentNullException.ThrowIfNull(items);
-        if(items.Length==0 || items.Length>MaxCatalogItems || items.Any(x=>x is null || x.Id<0 || x.Name is null || x.English is null || x.Group is null))
+        if(items.Length==0 || items.Length>MaxCatalogItems || items.Any(x=>x is null || x.Id<0 || x.Name is null || x.English is null || x.Group is null
+            || CatalogUtf8.GetByteCount(x.Name)>MaxCatalogStringBytes || CatalogUtf8.GetByteCount(x.English)>MaxCatalogStringBytes || CatalogUtf8.GetByteCount(x.Group)>MaxCatalogStringBytes))
             throw new InvalidDataException("物品目录为空或包含无效记录。");
         output.Write(CatalogBinaryMagic);
         using var writer=new BinaryWriter(output,new UTF8Encoding(false,true),leaveOpen:true);
@@ -144,14 +147,14 @@ internal static class Data
     {
         try
         {
-            using var reader=new BinaryReader(input,new UTF8Encoding(false,true),leaveOpen:true);
+            using var reader=new BinaryReader(input,CatalogUtf8,leaveOpen:true);
             int count=reader.ReadInt32();
             if(count<1 || count>MaxCatalogItems)throw new InvalidDataException($"物品目录条数无效：{count}。");
             var items=new Item[count];
             for(int i=0;i<count;i++)
             {
                 int id=reader.ReadInt32();
-                string name=reader.ReadString(),english=reader.ReadString(),group=reader.ReadString();
+                string name=ReadCatalogString(input),english=ReadCatalogString(input),group=ReadCatalogString(input);
                 decimal size=reader.ReadDecimal();
                 int groupId=reader.ReadInt32(),categoryId=reader.ReadInt32(),portion=reader.ReadInt32();
                 if(id<0)throw new InvalidDataException($"物品目录第 {i+1} 条记录编号无效。");
@@ -169,6 +172,30 @@ internal static class Data
         {
             throw new InvalidDataException("物品目录二进制载荷损坏或截断："+ex.Message,ex);
         }
+    }
+
+    static string ReadCatalogString(Stream input)
+    {
+        int length=0,shift=0;bool complete=false;
+        for(int i=0;i<5;i++)
+        {
+            int b=input.ReadByte();
+            if(b<0)throw new EndOfStreamException("目录字符串长度不完整。");
+            length|=(b&0x7F)<<shift;
+            if((b&0x80)==0){complete=true;break;}
+            shift+=7;
+        }
+        if(!complete || length<0 || length>MaxCatalogStringBytes)
+            throw new InvalidDataException($"物品目录字符串长度无效：{length}。");
+        byte[] bytes=new byte[length];
+        int got=0;
+        while(got<length)
+        {
+            int read=input.Read(bytes,got,length-got);
+            if(read==0)throw new EndOfStreamException("目录字符串内容不完整。");
+            got+=read;
+        }
+        return CatalogUtf8.GetString(bytes);
     }
 
     public static Item[] Catalog(string? path)

@@ -21,6 +21,7 @@ public sealed class CatalogCodecTests
         new Item(0, "系统占位", "System", "Placeholder", 0m) { GroupId = 0, CategoryId = 0, Portion = 1 },
         new Item(34, "三钛合金 \"精炼\" \\ 换行\n结束", "Tritanium", "矿物", 0.01m) { GroupId = 18, CategoryId = 4, Portion = 100 },
         new Item(587, "裂谷级 𐐷", "Rifter", "护卫舰", 123.4567890123456789012345678m) { GroupId = 25, CategoryId = 6, Portion = 1 },
+        new Item(600, new string('舰', 300), new string('x', 130), "", 1.2300m) { GroupId = 7, CategoryId = 8, Portion = 42 },
         new Item(999999, "", "", "", 0m) { GroupId = 1, CategoryId = 2, Portion = 7 }
     ];
 
@@ -94,6 +95,21 @@ public sealed class CatalogCodecTests
         compressed[^1] ^= 0xFF;
         var error = Assert.Throws<InvalidDataException>(() => Data.ReadCatalog(new MemoryStream(compressed, writable: false)));
         Assert.Contains("物品目录", error.Message);
+    }
+
+    [Fact]
+    public void Impossible_string_length_prefix_is_rejected_before_allocating()
+    {
+        byte[] valid = Compress(gzip => Data.WriteCatalog(gzip, Sample()));
+        using var input = new GZipStream(new MemoryStream(valid), CompressionMode.Decompress);
+        using var raw = new MemoryStream();
+        input.CopyTo(raw);
+        byte[] damaged = raw.ToArray();
+        byte[] prefix = [0xFF, 0xFF, 0xFF, 0xFF, 0x7F];
+        prefix.CopyTo(damaged, 11 + 4 + 4);
+        byte[] compressed = Compress(gzip => gzip.Write(damaged));
+        var error = Assert.Throws<InvalidDataException>(() => Data.ReadCatalog(new MemoryStream(compressed, writable: false)));
+        Assert.Contains("物品目录字符串长度无效", error.Message);
     }
 
     [Fact]
