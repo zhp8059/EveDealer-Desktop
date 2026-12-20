@@ -25,7 +25,7 @@
                 <!-- 右侧：深色复选框 + 版本号 -->
                 <CheckBox x:Name="DarkThemeCheck" Content="深色" DockPanel.Dock="Right" Margin="10,0,0,0"
                           VerticalAlignment="Center" Checked="OnThemeCheckChanged" Unchecked="OnThemeCheckChanged"/>
-                <TextBlock Text="v3.4.0 P9" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center"
+                <TextBlock Text="v3.5.0" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center"
                            DockPanel.Dock="Right" Margin="10,0,0,0"/>
 
                 <!-- 中右：刷新数据 + 登录 EVE + 角色下拉 + 搜索按钮 -->

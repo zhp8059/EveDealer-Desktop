@@ -2,7 +2,7 @@
 
 ## 源码关系
 
-解决方案为 `EveDealer.sln`。桌面启动项目是 `src/EveDealer.Desktop`，目标系统 Windows x64，统一使用 .NET 10。主窗口版本从原工程 3.0.0 更新至 3.1.0-preview，交易与工业工作台保留来源版本 0.9.70。项目在本地独立 Git 仓库管理。
+解决方案为 `EveDealer.sln`。桌面启动项目是 `src/EveDealer.Desktop`，目标系统 Windows x64，统一使用 .NET 10。主窗口版本从原工程 3.0.0 更新至当前 3.5.0，交易与工业工作台保留来源版本 0.9.70。项目在本地独立 Git 仓库管理。
 
 | 项目 | 职责 |
 |---|---|
