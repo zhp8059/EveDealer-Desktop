@@ -8,11 +8,24 @@ namespace Dealer;
 
 internal sealed partial class Sync(Action<string> report, CancellationToken stop,
     Func<int,CancellationToken,Task<(int count,JsonElement data)>>? pageSource = null,
-    Func<int,int,CancellationToken,Task<(JsonElement data,DateTimeOffset? expires)>>? historySource = null)
+    Func<int,int,CancellationToken,Task<(JsonElement data,DateTimeOffset? expires)>>? historySource = null,
+    Func<CancellationToken,Task<Item[]?>>? typesSource = null,
+    Func<CancellationToken,Task<(JsonElement data,DateTimeOffset? expires)>>? pricesSource = null)
 {
-    internal static readonly string Root = Path.Combine(AppContext.BaseDirectory,"data","csharp");
-    internal static readonly string Market = Path.Combine(Root,"stations.db");
-    internal static readonly string Catalog = Path.Combine(Root,"types.gz");
+    static readonly string DefaultRoot = Path.Combine(AppContext.BaseDirectory,"data","csharp");
+    internal static string Root {get;private set;}=DefaultRoot;
+    internal static string Market=>Path.Combine(Root,"stations.db");
+    internal static string Catalog=>Path.Combine(Root,"types.gz");
+    sealed class RootScope(string previous):IDisposable
+    {
+        public void Dispose()=>Root=previous;
+    }
+    internal static IDisposable UseRootForTests(string root)
+    {
+        var previous=Root;
+        Root=Path.GetFullPath(root);
+        return new RootScope(previous);
+    }
     static readonly HttpClient Client = new(){Timeout=TimeSpan.FromMinutes(5)};
     static readonly Dictionary<int,long> Stations = new(){
         [10000002]=60003760,[10000043]=60008494,[10000032]=60011866,
@@ -86,6 +99,7 @@ internal sealed partial class Sync(Action<string> report, CancellationToken stop
     internal async Task<Item[]?> UpdateTypes()
     {
         report("检查 SDE 版本");
+        if(typesSource!=null)return await typesSource(stop);
         const string root="https://developers.eveonline.com/static-data/";
         using var meta=await Get(root+"tranquility/latest.jsonl");
         long build=0;

@@ -68,6 +68,12 @@ internal sealed partial class Sync
         var previous=PublicPrices.Read(PriceFile);
         if(previous!=null && previous.RefreshAfter>DateTimeOffset.UtcNow)return;
         report("同步 ESI 全服市场均价");
+        if(pricesSource!=null)
+        {
+            var source=await pricesSource(stop);
+            PublicPrices.Save(PriceFile,source.data,source.expires,stop);
+            return;
+        }
         using var response=await Get("https://esi.evetech.net/markets/prices/");
         using var deadline=CancellationTokenSource.CreateLinkedTokenSource(stop);
         deadline.CancelAfter(TimeSpan.FromSeconds(60));

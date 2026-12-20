@@ -88,6 +88,9 @@ public partial class Shell : Window
     }
 
     CancellationTokenSource? syncing;
+    internal Func<Action<string>,CancellationToken,Sync>? CreateSyncForTests {get;set;}
+    internal bool SyncInProgress=>syncing!=null;
+    internal string SyncStatus=>SyncLabel.Text;
     static string SettingsFile => Path.Combine(Sync.Root,"route.txt");
     void SaveSettings(object? sender,RoutedEventArgs e)
     {
@@ -170,7 +173,8 @@ public partial class Shell : Window
         Busy.Visibility=Visibility.Visible;
         List<string> errors=[];
         bool imported = false;
-        var service=new Sync(s=>Dispatcher.Invoke(()=>SyncLabel.Text=s),source.Token);
+        Action<string> report=s=>Dispatcher.Invoke(()=>SyncLabel.Text=s);
+        var service=CreateSyncForTests?.Invoke(report,source.Token)??new Sync(report,source.Token);
         try
         {
             Directory.CreateDirectory(Sync.Root);
