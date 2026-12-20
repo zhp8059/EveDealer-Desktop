@@ -113,7 +113,6 @@ public sealed class ItemsView : UserControl
 
     public sealed record ItemVm(
         int TypeId,
-        BitmapImage? Icon,
         string NameZh,
         string NameEn,
         string GroupName,
@@ -122,7 +121,11 @@ public sealed class ItemsView : UserControl
         double PackagedVolume,
         double EffectiveVolume,
         double? AveragePrice,
-        double? AdjustedPrice);
+        double? AdjustedPrice)
+    {
+        internal Func<int,BitmapImage?>? IconLoader {get;init;}
+        public BitmapImage? Icon=>IconLoader?.Invoke(TypeId);
+    }
 
     private sealed record HubSnapshot(
         bool HasSynced,
@@ -960,7 +963,6 @@ public sealed class ItemsView : UserControl
             var typeId = r.GetInt32(0);
             list.Add(new ItemVm(
                 typeId,
-                _services.GetIconImage(typeId),
                 r.GetString(1),
                 r.GetString(2),
                 r.GetString(3),
@@ -969,7 +971,7 @@ public sealed class ItemsView : UserControl
                 r.GetDouble(6),
                 r.GetDouble(7),
                 r.IsDBNull(8) ? null : r.GetDouble(8),
-                r.IsDBNull(9) ? null : r.GetDouble(9)));
+                r.IsDBNull(9) ? null : r.GetDouble(9)){IconLoader=_services.GetIconImage});
         }
         return list;
     }

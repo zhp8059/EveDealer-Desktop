@@ -114,14 +114,17 @@ public sealed class PlannerView : UserControl
         string Note);
 
     public sealed record ShoppingRowVm(
-        BitmapImage? Icon,
         int TypeId,
         string Name,
         long Needed,
         long InStock,
         long ToBuy,
         string UnitPriceText,
-        string BuyCostText, double? Jita, double? Amarr, string Issue);
+        string BuyCostText, double? Jita, double? Amarr, string Issue)
+    {
+        internal Func<int,BitmapImage?>? IconLoader {get;init;}
+        public BitmapImage? Icon=>IconLoader?.Invoke(TypeId);
+    }
 
     public PlannerView(DesktopServices services, IHostNavigator host)
     {
@@ -906,14 +909,13 @@ public sealed class PlannerView : UserControl
             amarrTotal+=amarr;
             if(unitPrice<=0)issues.Add("估算缺价");
             rows.Add(new ShoppingRowVm(
-                _services.GetIconImage(tid),
                 tid,
                 name,
                 need,
                 inStock,
                 toBuy,
                 unitPrice > 0 ? unitPrice.ToString("N2", CultureInfo.InvariantCulture) : "缺价",
-                unitPrice > 0 ? (toBuy * unitPrice).ToString("N0", CultureInfo.InvariantCulture) : "缺价",jita,amarr,string.Join(" · ",issues)));
+                unitPrice > 0 ? (toBuy * unitPrice).ToString("N0", CultureInfo.InvariantCulture) : "缺价",jita,amarr,string.Join(" · ",issues)){IconLoader=_services.GetIconImage});
         }
 
         _shoppingGrid.IsEnabled=true;

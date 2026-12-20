@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.IO;
 using System.Windows.Media.Imaging;
 using EveDealer.Core.Auth;
@@ -31,7 +30,21 @@ public sealed class DesktopServices : IDisposable
     public CharacterSyncService CharacterSync { get; }
     public ExtendedServices Extended { get; }
 
-    private readonly ConcurrentDictionary<int, BitmapImage?> _iconCache = new();
+    sealed class IconCacheEntry(int typeId,BitmapImage? image)
+    {
+        internal int TypeId {get;}=typeId;
+        internal BitmapImage? Image {get;}=image;
+    }
+    internal const int IconCacheCapacity=256;
+    readonly object _iconGate=new();
+    readonly Dictionary<int,LinkedListNode<IconCacheEntry>> _iconCache=new();
+    readonly LinkedList<IconCacheEntry> _iconLru=new();
+    int _iconHits,_iconMisses,_iconDecoded,_iconEvicted;
+    internal int IconCacheCount {get{lock(_iconGate)return _iconCache.Count;}}
+    internal int IconCacheHits {get{lock(_iconGate)return _iconHits;}}
+    internal int IconCacheMisses {get{lock(_iconGate)return _iconMisses;}}
+    internal int IconBitmapDecodeCount {get{lock(_iconGate)return _iconDecoded;}}
+    internal int IconCacheEvictions {get{lock(_iconGate)return _iconEvicted;}}
 
     public DesktopServices(string? baseDir=null)
     {
@@ -65,26 +78,46 @@ public sealed class DesktopServices : IDisposable
 
     public BitmapImage? GetIconImage(int typeId)
     {
-        return _iconCache.GetOrAdd(typeId, id =>
+        lock(_iconGate)
         {
-            var bytes = Icons.GetIconPngBytes(id);
-            if (bytes is null || bytes.Length == 0) return null;
-            try
+            if(_iconCache.TryGetValue(typeId,out var hit))
             {
-                using var ms = new MemoryStream(bytes);
-                var bmp = new BitmapImage();
-                bmp.BeginInit();
-                bmp.CacheOption = BitmapCacheOption.OnLoad;
-                bmp.StreamSource = ms;
-                bmp.EndInit();
-                bmp.Freeze();
-                return bmp;
+                _iconHits++;
+                _iconLru.Remove(hit);
+                _iconLru.AddFirst(hit);
+                return hit.Value.Image;
             }
-            catch
+            _iconMisses++;
+            BitmapImage? image=DecodeIcon(typeId);
+            var node=_iconLru.AddFirst(new IconCacheEntry(typeId,image));
+            _iconCache[typeId]=node;
+            while(_iconCache.Count>IconCacheCapacity && _iconLru.Last is {} oldest)
             {
-                return null;
+                _iconLru.RemoveLast();
+                _iconCache.Remove(oldest.Value.TypeId);
+                _iconEvicted++;
             }
-        });
+            return image;
+        }
+    }
+
+    BitmapImage? DecodeIcon(int typeId)
+    {
+        var bytes=Icons.GetIconPngBytes(typeId);
+        if(bytes is null || bytes.Length==0)return null;
+        try
+        {
+            using var ms=new MemoryStream(bytes);
+            var bmp=new BitmapImage();
+            bmp.BeginInit();
+            bmp.CacheOption=BitmapCacheOption.OnLoad;
+            bmp.StreamSource=ms;
+            bmp.EndInit();
+            bmp.Freeze();
+            _iconDecoded++;
+            return bmp;
+        }
+        catch{return null;}
     }
 
     private static string? FindIconPack(string baseDir)
@@ -100,6 +133,7 @@ public sealed class DesktopServices : IDisposable
 
     public void Dispose()
     {
+        lock(_iconGate){_iconCache.Clear();_iconLru.Clear();}
         Config.Save(ConfigPath);
         Icons.Dispose();
         Portal.Dispose();

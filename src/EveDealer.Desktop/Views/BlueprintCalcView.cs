@@ -125,14 +125,17 @@ public sealed class BlueprintCalcView : UserControl
 
     private sealed record MaterialRowVm(
         int TypeId,
-        BitmapImage? Icon,
         string Name,
         long BaseQtyPerRun,
         long RequiredQty,
         double? UnitPrice,
         double? TotalCost,
         double TotalVolume,
-        string SourceLabel);
+        string SourceLabel)
+    {
+        internal Func<int,BitmapImage?>? IconLoader {get;init;}
+        public BitmapImage? Icon=>IconLoader?.Invoke(TypeId);
+    }
 
     private sealed record SkillRowVm(
         int SkillId,
@@ -649,14 +652,13 @@ public sealed class BlueprintCalcView : UserControl
         // 材料清单
         var matRows = res.Materials.Select(m => new MaterialRowVm(
             m.TypeId,
-            _services.GetIconImage(m.TypeId),
             m.Name,
             m.BaseQtyPerRun,
             m.RequiredQty,
             m.UnitPrice>0?m.UnitPrice:null,
             m.UnitPrice>0?m.TotalCost:null,
             m.TotalVolume,
-            m.HasBlueprint ? "可自制" : "原料")).ToList();
+            m.HasBlueprint ? "可自制" : "原料"){IconLoader=_services.GetIconImage}).ToList();
         _materialsGrid.ItemsSource = matRows;
 
         // 所需技能

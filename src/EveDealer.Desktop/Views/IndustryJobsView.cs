@@ -85,7 +85,7 @@ public sealed class IndustryJobsView : UserControl
 
     public sealed record IndustryJobRowVm(
         long JobId,
-        BitmapImage? Icon,
+        int IconTypeId,
         string ProductName,
         string BlueprintName,
         int ActivityId,
@@ -102,7 +102,11 @@ public sealed class IndustryJobsView : UserControl
         string StartDateDisplay,
         DateTimeOffset? StartDateUtc,
         string EndDateDisplay,
-        DateTimeOffset? EndDateUtc);
+        DateTimeOffset? EndDateUtc)
+    {
+        internal Func<int,BitmapImage?>? IconLoader {get;init;}
+        public BitmapImage? Icon=>IconLoader?.Invoke(IconTypeId);
+    }
 
     public IndustryJobsView(DesktopServices services, IHostNavigator host)
     {
@@ -539,7 +543,7 @@ public sealed class IndustryJobsView : UserControl
 
                 rows.Add(new IndustryJobRowVm(
                     j.JobId,
-                    _services.GetIconImage(iconTypeId),
+                    iconTypeId,
                     prodName,
                     bpName,
                     j.ActivityId,
@@ -556,7 +560,7 @@ public sealed class IndustryJobsView : UserControl
                     FormatDateTimeDisplay(startUtc, j.StartDate),
                     startUtc,
                     FormatDateTimeDisplay(endUtc, j.EndDate),
-                    endUtc));
+                    endUtc){IconLoader=_services.GetIconImage});
             }
 
             var sorted = ApplySorting(rows);

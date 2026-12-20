@@ -98,13 +98,17 @@ public sealed class BatchView : UserControl
         List<ExpandedJob> Jobs);
 
     public sealed record BatchMaterialRowVm(
-        BitmapImage? Icon,
+        int IconTypeId,
         string MaterialName,
         long Needed,
         long Deducted,
         long ToBuy,
         string UnitPriceText,
-        string PriceSource);
+        string PriceSource)
+    {
+        internal Func<int,BitmapImage?>? IconLoader {get;init;}
+        public BitmapImage? Icon=>IconLoader?.Invoke(IconTypeId);
+    }
 
     public BatchView(DesktopServices services, IHostNavigator host)
     {
@@ -463,13 +467,13 @@ public sealed class BatchView : UserControl
                     _multibuyLines.Add($"{name} {buy}");
 
                 rows.Add(new BatchMaterialRowVm(
-                    _services.GetIconImage(tid),
+                    tid,
                     name,
                     need,
                     used,
                     buy,
                     unitPrice > 0 ? unitPrice.ToString("N2", CultureInfo.InvariantCulture) : "缺价",
-                    source));
+                    source){IconLoader=_services.GetIconImage});
             }
 
             _table.ItemsSource = rows;

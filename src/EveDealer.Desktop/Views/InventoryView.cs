@@ -72,14 +72,17 @@ public sealed class InventoryView : UserControl
         string LocationName);
 
     public sealed record InventoryRowVm(
-        BitmapImage? Icon,
         string Name,
         long Quantity,
         int Stacks,
         string LocationName,
         double TotalVolume,
         double PackagedVolume,
-        int TypeId);
+        int TypeId)
+    {
+        internal Func<int,BitmapImage?>? IconLoader {get;init;}
+        public BitmapImage? Icon=>IconLoader?.Invoke(TypeId);
+    }
 
     public InventoryView(DesktopServices services, IHostNavigator host)
     {
@@ -547,14 +550,13 @@ public sealed class InventoryView : UserControl
             {
                 pageTotalVol += r.TotalVolume;
                 vms.Add(new InventoryRowVm(
-                    _services.GetIconImage(r.TypeId),
                     r.Name,
                     r.Quantity,
                     r.Stacks,
                     r.LocationName,
                     r.TotalVolume,
                     r.PackagedVolume,
-                    r.TypeId));
+                    r.TypeId){IconLoader=_services.GetIconImage});
             }
 
             var visible = vms.Select(x => x.TypeId).ToHashSet();
