@@ -61,7 +61,12 @@ internal sealed class CombatView : UserControl
         nav.Children.Add(Btn("刷新",()=>_=Refresh()));
         Top(nav);
         Top(status);
-        Top(new ScrollViewer{Content=cards,MaxHeight=232,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled});
+        var cardScroll=new ScrollViewer{Content=cards,MaxHeight=232,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};
+        Top(cardScroll);
+        SizeChanged+=(_,_)=>{
+            cardScroll.MaxHeight=Math.Clamp(ActualHeight*.32,72,232);
+            extra.Height=Math.Clamp(ActualHeight*.21,64,155);
+        };
         Top(filters);
         if(route!="萨沙入侵")
         {
@@ -206,7 +211,8 @@ internal sealed class CombatView : UserControl
             }
             else if(rebellion!=null)Campaigns(rebellion);
             var time=war?.UpdatedAt??rebellion?.UpdatedAt??Cached<IncursionListResponse>("incursions")?.Value.UpdatedAt;
-            status.Text=(time==null?"暂无快照":$"快照  {time.Value.LocalDateTime:g}")+"    "+string.Join("  /  ",errors);
+            status.ToolTip=string.Join(Environment.NewLine,errors);
+            status.Text=(time==null?"暂无快照":$"快照  {time.Value.LocalDateTime:g}")+(errors.Count>0?$"    {errors.Count} 项更新失败 · 悬停查看详情":"");
         }
         catch(Exception e){status.Text=e.Message;}
         finally{busy=false;next=DateTime.UtcNow.AddMinutes(2);if(refreshAgain){refreshAgain=false;_=Refresh();}}
@@ -249,6 +255,8 @@ internal sealed class CombatView : UserControl
         }
         Filter();
     }
+    record WarRow(string 星系,double 安等,string 占领者,double 进度百分比,string 战线,string 状态,string 拥有者,double 变化24h,int 击杀24h,string 星座,string 星域,long ID,string 英文);
+    HashSet<long> visibleIds=[];
     void Filter()
     {
         string[] lines={"all","front","command","rear"}, states={"all","contested","uncontested","vulnerable","captured"};
@@ -256,12 +264,24 @@ internal sealed class CombatView : UserControl
         bool Match(FwSystemInfo s,string l)=>(line.SelectedIndex==0 || lines[line.SelectedIndex]==l) &&
             (s.Id.ToString()==q || s.Name.Zh.Contains(q,StringComparison.OrdinalIgnoreCase)||s.Name.En.Contains(q,StringComparison.OrdinalIgnoreCase));
         string Owner(long id,bool original=false)=>owners.TryGetValue(id,out var o)?F(original?o.owner_faction_id:o.occupier_faction_id):"未知";
-        if(war!=null) SetRows(war.Systems.Where(x=>Match(x.System,x.Line)&&(state.SelectedIndex==0||states[state.SelectedIndex]==x.Contested))
-            .Select(x=>new{星系=x.System.Name.Resolve(),安等=Math.Round(x.System.Security,1),占领者=Owner(x.System.Id),进度百分比=x.Progress,
-                战线=LineLabel(x.Line),状态=MaoshaPort.FactionWarfare.FactionWarfareInsights.StateLabel(x.Contested),拥有者=Owner(x.System.Id,true),变化24h=x.Progress24h,击杀24h=x.Kills24h,星座=x.System.Constellation.Resolve(),星域=x.System.Region.Resolve(),ID=x.System.Id,英文=x.System.Name.En}).ToList());
+        if(war!=null)
+        {
+            var rows=war.Systems.Select(x=>new WarRow(x.System.Name.Resolve(),Math.Round(x.System.Security,1),Owner(x.System.Id),x.Progress,
+                LineLabel(x.Line),MaoshaPort.FactionWarfare.FactionWarfareInsights.StateLabel(x.Contested),Owner(x.System.Id,true),x.Progress24h,x.Kills24h,
+                x.System.Constellation.Resolve(),x.System.Region.Resolve(),x.System.Id,x.System.Name.En)).ToList();
+            SetRows(rows);
+            var ids=war.Systems.Where(x=>Match(x.System,x.Line)&&(state.SelectedIndex==0||states[state.SelectedIndex]==x.Contested))
+                .Select(x=>x.System.Id).ToHashSet();
+            if(!visibleIds.SetEquals(ids) || grid.Items.Filter==null)
+            {
+                visibleIds=ids;
+                grid.Items.Filter=item=>ids.Contains(((WarRow)item).ID);
+            }
+        }
+        static string Level(int x)=>x is >=0 and <=5?"⓪①②③④⑤"[x].ToString():x.ToString();
         if(rebellion!=null) SetRows((rebellion.Campaigns.ElementAtOrDefault(campaign.SelectedIndex)?.Systems??[]).Where(x=>Match(x.System,x.Line))
             .Select(x=>new{星系=x.System.Name.Resolve(),安等=Math.Round(x.System.Security,1),占领者=Owner(x.System.Id),腐蚀百分比=x.CorruptionPct,镇压百分比=x.SuppressionPct,
-                腐蚀等级=x.CorruptionState,镇压等级=x.SuppressionState,腐蚀变化24h=x.Corruption24h,镇压变化24h=x.Suppression24h,战线=LineLabel(x.Line),ID=x.System.Id,英文=x.System.Name.En}).ToList());
+                腐蚀等级=Level(x.CorruptionState),镇压等级=Level(x.SuppressionState),腐蚀变化24h=x.Corruption24h,镇压变化24h=x.Suppression24h,战线=LineLabel(x.Line),ID=x.System.Id,英文=x.System.Name.En}).ToList());
     }
     void SetRows<T>(List<T> rows)
     {
@@ -271,6 +291,7 @@ internal sealed class CombatView : UserControl
         var key=typeof(T).GetProperty("ID")??typeof(T).GetProperty("编号");
         var scroll=FindScroll(grid);
         var offset=scroll?.VerticalOffset??0;
+        if(grid.Items.Filter!=null)grid.Items.Filter=null;
         grid.ItemsSource=rows;
         foreach(var sort in sorts)grid.Items.SortDescriptions.Add(sort);
         if(selected is T item && key!=null)grid.SelectedItem=rows.FirstOrDefault(x=>Equals(key.GetValue(x),key.GetValue(item)));
@@ -384,6 +405,8 @@ internal sealed class CombatView : UserControl
             throw new InvalidDataException("拆合丢失状态");
     }
 }
+
+
 
 
 
