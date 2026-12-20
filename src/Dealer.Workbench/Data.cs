@@ -63,7 +63,8 @@ internal static class Data
             json.Write(chunk,0,count);
         }
         var items=JsonSerializer.Deserialize<Item[]>(json.GetBuffer().AsSpan(0,(int)json.Length));
-        if(items==null || items.Length==0 || items.Any(x=>x==null || x.Id<=0))
+        // Official SDE includes the system placeholder with type ID 0.
+        if(items==null || items.Length==0 || items.Any(x=>x==null || x.Id<0))
             throw new InvalidDataException("物品目录为空或包含无效记录。");
         return items;
     }
