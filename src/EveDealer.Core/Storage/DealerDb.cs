@@ -575,6 +575,36 @@ public sealed class DealerDb : IDisposable
         tx.Commit();
     }
 
+    public long? GetGlobalPricesUpdatedAt()
+    {
+        using var conn=OpenConnection();using var cmd=conn.CreateCommand();
+        cmd.CommandText="SELECT max(updated_at) FROM market_prices;";
+        object? value=cmd.ExecuteScalar();return value is null or DBNull?null:Convert.ToInt64(value);
+    }
+
+    public void ImportLegacyAveragePrices(IReadOnlyList<GlobalPriceRow> rows,long fetchedUnix)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        if(fetchedUnix<=0 || rows.Count<1000 || rows.Select(r=>r.TypeId).Distinct().Count()!=rows.Count || rows.Any(r=>r.TypeId<=0 || r.AdjustedPrice.HasValue || r.AveragePrice is not >0 || !double.IsFinite(r.AveragePrice.Value)))
+            throw new InvalidDataException("旧参考价导入仅接受至少1000条、ID唯一且平均价为正的有限数值；不伪造官方调整价，源时间必须为正。");
+        using var conn=OpenConnection();using var tx=conn.BeginTransaction();
+        using(var current=conn.CreateCommand())
+        {
+            current.Transaction=tx;current.CommandText="SELECT max(updated_at) FROM market_prices;";
+            object? value=current.ExecuteScalar();
+            if(value is not null and not DBNull && Convert.ToInt64(value)>fetchedUnix)throw new InvalidOperationException("主库全服参考价比旧源更新，拒绝以旧文件覆盖。");
+        }
+        using(var del=conn.CreateCommand()){del.Transaction=tx;del.CommandText="DELETE FROM market_prices;";del.ExecuteNonQuery();}
+        using var ins=conn.CreateCommand();ins.Transaction=tx;
+        ins.CommandText="INSERT INTO market_prices(type_id,adjusted_price,average_price,updated_at) VALUES($id,NULL,$avg,$ts);";
+        ins.Parameters.Add("$id",SqliteType.Integer);ins.Parameters.Add("$avg",SqliteType.Real);ins.Parameters.Add("$ts",SqliteType.Integer);
+        foreach(var r in rows){ins.Parameters["$id"].Value=r.TypeId;ins.Parameters["$avg"].Value=r.AveragePrice!.Value;ins.Parameters["$ts"].Value=fetchedUnix;ins.ExecuteNonQuery();}
+        using var verify=conn.CreateCommand();verify.Transaction=tx;verify.CommandText="SELECT count(*),min(updated_at),max(updated_at) FROM market_prices;";
+        using(var reader=verify.ExecuteReader())
+            if(!reader.Read() || reader.GetInt64(0)!=rows.Count || reader.GetInt64(1)!=fetchedUnix || reader.GetInt64(2)!=fetchedUnix)throw new InvalidDataException("旧参考价事务内校验失败，全部回滚。");
+        tx.Commit();
+    }
+
     public void ReplaceHubOrders(int regionId, int pages, IReadOnlyCollection<HubOrderRow> rows)
     {
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();

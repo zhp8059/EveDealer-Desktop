@@ -75,6 +75,7 @@ public sealed class MaintenanceView : UserControl
         bar1.Children.Add(Btn("旧工作台（兼容维护）", () => { _host.OpenLegacyWorkbench(); return Task.CompletedTask; }));
         bar1.Children.Add(Btn("导入旧路线收藏", ImportLegacyRoutePresetsAsync));
         bar1.Children.Add(Btn("备份旧工作台个人库", BackupLegacyPrivateDatabaseAsync));
+        bar1.Children.Add(Btn("导入旧工作台参考价", ImportLegacyPricesAsync));
         bar1.Children.Add(Btn("刷新列表", () => { RefreshList(); return Task.CompletedTask; }));
         bar1.Children.Add(Btn("打开目录", () =>
         {
@@ -135,7 +136,9 @@ public sealed class MaintenanceView : UserControl
                 : stem.EndsWith("before-restore", StringComparison.OrdinalIgnoreCase) ? "恢复前"
                 : stem.EndsWith("manual", StringComparison.OrdinalIgnoreCase) ? "手动"
                 : stem.EndsWith("sde", StringComparison.OrdinalIgnoreCase) ? "SDE 更新前"
-                : stem.StartsWith("legacy-workbench-", StringComparison.OrdinalIgnoreCase) || f.Name.StartsWith("legacy-workbench-", StringComparison.OrdinalIgnoreCase) ? "旧工作台备份"
+                : stem.EndsWith("before-legacy-price-import", StringComparison.OrdinalIgnoreCase) ? "旧参考价导入前"
+                : stem.EndsWith("before-legacy-market-import", StringComparison.OrdinalIgnoreCase) ? "旧行情导入前"
+                : stem.StartsWith("legacy-workbench-", StringComparison.OrdinalIgnoreCase) ? "旧工作台备份"
                 : "其他";
             return new BackupRow(f.Name, reason, (f.Length / 1048576.0).ToString("F2"));
         }).ToList();
@@ -249,6 +252,29 @@ public sealed class MaintenanceView : UserControl
         root.Children.Add(notes);
         window.Content = root;
         window.ShowDialog();
+    }
+
+    private async Task ImportLegacyPricesAsync()
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = "选择旧工作台全服平均价 prices.json（主库先备份）",
+            Filter = "旧参考价缓存 (prices.json)|prices.json|JSON 文件 (*.json)|*.json|所有文件 (*.*)|*.*",
+            CheckFileExists = true, Multiselect = false
+        };
+        if (dialog.ShowDialog() != true) return;
+        string source = dialog.FileName;
+        LegacyPriceImportReport? report = null;
+        await _host.RunTaskAsync("导入旧工作台参考价", async (p, ct) =>
+        {
+            p.Report(("校验旧全服平均价；主库需更新时先备份再单事务替换，保留源采集时间…", 35));
+            report = await Task.Run(() => LegacyPriceImporter.Import(source, _services.Db, _backupDir), ct);
+            p.Report((report.Status, 100));
+        });
+        if (report is null) return;
+        RefreshList();
+        MessageBox.Show($"{report.Status}\n\n主库快照时间（Unix）：{(report.Imported ? report.SourceFetchedUnix.ToString() : "未改变")}\n备份：{report.BackupPath ?? "未写入，无需备份"}\n\n旧文件只读未改。仅导入全服平均价；没有官方调整价/枢纽订单/历史时不会伪造；若主库有更新快照则拒绝倒退。",
+            "旧工作台参考价导入结果", MessageBoxButton.OK, report.Imported ? MessageBoxImage.Information : MessageBoxImage.Warning);
     }
 
     private async Task BackupLegacyPrivateDatabaseAsync()
