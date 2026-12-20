@@ -98,6 +98,7 @@ public partial class App : Application
             OverviewView.VerifyDetailFilters();
             lines.Add("PASS overview filter / sort / selection");
             PlannerView.VerifyShopping(main);
+            lines.Add("PASS inventory distribution / scope / selection");
             lines.Add("PASS known zero / unknown / missing price");
             lines.Add("PASS inventory scope / location / depth / shortfall");
             var visited = new HashSet<object>();

@@ -637,7 +637,8 @@ public sealed class PlannerView : UserControl
             var store=services.Characters;
             foreach(var pilot in new[]{101,102})
                 store.UpsertCharacter(new(pilot,"P"+pilot,9001,"Corp",0,0,"[]",0,0,1));
-            store.ReplaceAssets(101,"character",[new(101,"character",1,34,55,"station","Hangar",3,false,false)]);
+            store.ReplaceAssets(101,"character",[new(101,"character",1,34,55,"station","Hangar",1,false,false),
+                new(101,"character",4,34,55,"station","Hangar",2,false,false)]);
             store.ReplaceAssets(9001,"corporation",[new(9001,"corporation",2,34,56,"station","Hangar",6,false,false)]);
             services.Db.ReplaceGlobalPrices([new(34,4,4)]);
             store.ReplaceSkills(101,[new(101,3380,2,5,0)]);
@@ -682,6 +683,7 @@ public sealed class PlannerView : UserControl
             view._missing.IsChecked=true;
             view.FilterQuotes();
             if(view._shoppingGrid.Items.Count!=1)throw new System.IO.InvalidDataException("缺价筛选");
+            InventoryView.VerifyDistribution(services, host);
             var owners = new ComboBox();
             ScopeOption.Bind(owners, services, 101);
             owners.SelectedItem = owners.Items.Cast<ScopeOption>().Single(o => o.Key == "corp:9001");

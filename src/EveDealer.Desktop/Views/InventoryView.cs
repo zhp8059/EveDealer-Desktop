@@ -12,10 +12,7 @@ using Microsoft.Data.Sqlite;
 namespace EveDealer.Desktop.Views;
 
 /// <summary>
-/// 严格 1:1 复刻原版 EVE-Dealer 2.5.0「资产管理 → 库存」页面（desktop/main.py inv_tab &amp; app/inventory.py）：
-/// 顶部筛选栏（查看范围、搜索框、读取库存、从 ESI 刷新、清空搜索）+
-/// 分页提示栏（上一页、下一页、页码/行数/总体积/筛选提示）+
-/// 7 列库存汇总表（物品、数量、堆叠数、代表位置、总体积 m³、包装 m³、类型 ID），支持跨页列头排序与图标展示。
+/// 按物品汇总本地库存，按归属和直接位置核对所选物品。
 /// </summary>
 public sealed class InventoryView : UserControl
 {
@@ -50,7 +47,7 @@ public sealed class InventoryView : UserControl
         ["name"] = "物品",
         ["quantity"] = "数量",
         ["stacks"] = "堆叠数",
-        ["location_name"] = "代表位置",
+        ["location_name"] = "库存位置",
         ["total_volume"] = "总体积 m³",
         ["packaged_volume"] = "包装 m³",
         ["type_id"] = "类型 ID"
@@ -59,11 +56,6 @@ public sealed class InventoryView : UserControl
     private readonly List<(string Key, bool Descending)> _sortKeys = [];
     private int _page;
     private bool _suppressScopeSelection;
-
-    private sealed record ScopeOption(string Key, string Label, long? OwnerId, string? OwnerType)
-    {
-        public override string ToString() => Label;
-    }
 
     private sealed record TypeMeta(string NameZh, string NameEn, double Volume, double PackagedVolume);
 
@@ -125,6 +117,14 @@ public sealed class InventoryView : UserControl
         Grid.SetRow(_grid, 2);
         root.Children.Add(_grid);
 
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        _grid.SelectionMode = DataGridSelectionMode.Single;
+        _grid.SelectionChanged += (_, _) => ShowDistribution();
+        _distribution.Content = _parts;
+        root.SizeChanged += (_, e) => _parts.MaxHeight = e.NewSize.Height < 480 ? 88 : 150;
+        _distribution.Expanded += (_, _) => ShowDistribution();
+        Grid.SetRow(_distribution, 3);
+        root.Children.Add(_distribution);
         Content = root;
         SelectActive();
     }
@@ -173,11 +173,7 @@ public sealed class InventoryView : UserControl
         bar.Children.Add(_searchBox);
 
         _readButton.SetResourceReference(FrameworkElement.StyleProperty, "PrimaryButtonStyle");
-        _readButton.Click += (_, _) =>
-        {
-            LoadScopes();
-            LoadInventory(0);
-        };
+        _readButton.Click += (_, _) => RefreshData();
         bar.Children.Add(_readButton);
 
         _refreshEsiButton.Click += OnRefreshFromEsiClick;
@@ -195,7 +191,7 @@ public sealed class InventoryView : UserControl
 
     private UIElement BuildPagerBar()
     {
-        var pager = new StackPanel
+        var pager = new WrapPanel
         {
             Orientation = Orientation.Horizontal,
             Margin = new Thickness(0, 0, 0, 6)
@@ -269,7 +265,7 @@ public sealed class InventoryView : UserControl
             Width = new DataGridLength(80)
         });
 
-        // 4. 代表位置
+        // 4. 库存位置
         AddTrackedColumn("location_name", new DataGridTextColumn
         {
             Header = _columnBaseTitles["location_name"],
@@ -316,82 +312,94 @@ public sealed class InventoryView : UserControl
         _grid.Columns.Add(column);
     }
 
-    public void RefreshData()
+    public void RefreshData() => Reload(true);
+    internal void SelectActive() => Reload(false);
+
+    private void Reload(bool keepSelection)
     {
-        LoadScopes();
-        LoadInventory(0);
-    }
-
-    internal void SelectActive()
-    {
-        LoadScopes(_host.ActiveCharacterId);
-        LoadInventory(0);
-    }
-
-    private void LoadScopes(long? pilot=null)
-    {
-        var previousKey = pilot.HasValue?$"char:{pilot}":(_scopeCombo.SelectedItem as ScopeOption)?.Key ?? "all";
-        var options = new List<ScopeOption>
-        {
-            new("all", "全部", null, null)
-        };
-
-        try
-        {
-            var chars = _services.Characters.ListCharacters();
-            var seenCharIds = new HashSet<long>();
-            var seenCorpIds = new HashSet<long>();
-
-            foreach (var ch in chars)
-            {
-                if (seenCharIds.Add(ch.CharacterId))
-                {
-                    var label = $"角色：{(string.IsNullOrWhiteSpace(ch.Name) ? ch.CharacterId.ToString(CultureInfo.InvariantCulture) : ch.Name)}";
-                    options.Add(new ScopeOption($"char:{ch.CharacterId}", label, ch.CharacterId, "character"));
-                }
-
-                if (ch.CorporationId > 0 && seenCorpIds.Add(ch.CorporationId))
-                {
-                    var corpName = string.IsNullOrWhiteSpace(ch.CorporationName)
-                        ? ch.CorporationId.ToString(CultureInfo.InvariantCulture)
-                        : ch.CorporationName;
-                    options.Add(new ScopeOption($"corp:{ch.CorporationId}", $"军团：{corpName}", ch.CorporationId, "corporation"));
-                }
-            }
-
-            // 若有已登录但尚未同步过资料的角色，也补入候选列表
-            var tokens = _services.Db.GetStats().Tokens;
-            foreach (var tok in tokens)
-            {
-                if (seenCharIds.Add(tok.CharacterId))
-                {
-                    var label = $"角色：{(string.IsNullOrWhiteSpace(tok.CharacterName) ? tok.CharacterId.ToString(CultureInfo.InvariantCulture) : tok.CharacterName)}";
-                    options.Add(new ScopeOption($"char:{tok.CharacterId}", label, tok.CharacterId, "character"));
-                }
-            }
-        }
-        catch
-        {
-            // 数据库读取失败时保留「全部」选项
-        }
-
         _suppressScopeSelection = true;
         try
         {
-            _scopeCombo.Items.Clear();
-            var selectedIdx = 0;
-            for (var i = 0; i < options.Count; i++)
-            {
-                _scopeCombo.Items.Add(options[i]);
-                if (string.Equals(options[i].Key, previousKey, StringComparison.Ordinal))
-                    selectedIdx = i;
-            }
-            _scopeCombo.SelectedIndex = selectedIdx;
+            ScopeOption.Bind(_scopeCombo, _services, _host.ActiveCharacterId, keepSelection);
         }
-        finally
+        catch (Exception ex)
         {
-            _suppressScopeSelection = false;
+            _scopeCombo.SelectedIndex = -1;
+            ClearInventory(ex);
+            return;
         }
+        finally { _suppressScopeSelection = false; }
+        LoadInventory(keepSelection ? _page : 0);
+    }
+
+    private readonly Expander _distribution = new() { Header = "选择物品查看归属和位置" };
+    private readonly DataGrid _parts = new() { IsReadOnly = true, AutoGenerateColumns = true, MaxHeight = 150 };
+    private Dictionary<int, List<AssetRow>> _pageAssets = new();
+    private string? _loadedScope;
+    private sealed record Part(string 归属, long 数量, int 堆叠数, string 位置, string 分区, long 位置ID, long 归属ID);
+
+    private void ShowDistribution()
+    {
+        _parts.ItemsSource = null;
+        if (_grid.SelectedItem is not InventoryRowVm item || !_pageAssets.TryGetValue(item.TypeId, out var assets))
+        {
+            _distribution.Header = "选择物品查看归属和位置";
+            return;
+        }
+        _distribution.Header = $"{item.Name} · {item.Quantity:N0} 件 · 按归属和直接位置核对";
+        if (!_distribution.IsExpanded) return;
+        try
+        {
+            var owners = _scopeCombo.Items.Cast<ScopeOption>().Where(x => x.OwnerId.HasValue)
+                .ToDictionary(x => (x.OwnerType, x.OwnerId!.Value), x => x.Label);
+            var names = ResolveLocationNames(assets.Select(x => x.LocationId));
+            _parts.ItemsSource = assets.GroupBy(x => (x.OwnerType, x.OwnerId, x.LocationId, x.LocationFlag))
+                .Select(g => new Part(
+                    owners.GetValueOrDefault((g.Key.OwnerType, g.Key.OwnerId)) ??
+                        (g.Key.OwnerType == "corporation" ? "军团" : "角色") + $" #{g.Key.OwnerId}",
+                    g.Sum(x => x.Quantity), g.Count(), FormatLocationName(g.Key.LocationId, names),
+                    g.Key.LocationFlag, g.Key.LocationId, g.Key.OwnerId))
+                .OrderByDescending(p => p.数量).ThenBy(p => p.归属ID).ThenBy(p => p.位置ID).ToList();
+        }
+        catch (Exception ex) { _distribution.Header = $"位置明细读取失败 · {ex.Message}"; }
+    }
+
+    private void ClearInventory(Exception ex)
+    {
+        _loadedScope = null;
+        _pageAssets.Clear();
+        _grid.ItemsSource = null;
+        _parts.ItemsSource = null;
+        _prevButton.IsEnabled = _nextButton.IsEnabled = false;
+        _hintText.Text = $"读取库存失败：{ex.Message}";
+    }
+
+    internal static void VerifyDistribution(DesktopServices services, IHostNavigator host)
+    {
+        var view = new InventoryView(services, host);
+        void Scope(string key) => view._scopeCombo.SelectedItem =
+            view._scopeCombo.Items.Cast<ScopeOption>().Single(x => x.Key == key);
+        InventoryRowVm Row() => view._grid.Items.Cast<InventoryRowVm>().Single();
+        Scope("all");
+        if (Row() is not { Quantity: 9, LocationName: "2 个位置" })
+            throw new System.IO.InvalidDataException("合并库存位置错误");
+        view._grid.SelectedIndex = 0;
+        view._distribution.IsExpanded = true;
+        var parts = view._parts.Items.Cast<Part>().ToList();
+        if (parts.Count != 2 || parts[0] is not { 归属ID: 9001, 数量: 6, 位置ID: 56 } ||
+            parts[1] is not { 归属ID: 101, 数量: 3, 堆叠数: 2, 位置ID: 55 })
+            throw new System.IO.InvalidDataException("个人军团库存明细混合");
+        view.RefreshData();
+        if (view._grid.SelectedIndex != 0 || view._parts.Items.Count != 2)
+            throw new System.IO.InvalidDataException("刷新丢失库存选择");
+        Scope("character");
+        if (Row().Quantity != 3 || view._parts.Items.Count != 0)
+            throw new System.IO.InvalidDataException("个人范围残留旧明细");
+        Scope("corporation");
+        if (Row().Quantity != 6) throw new System.IO.InvalidDataException("军团库存重复");
+        Scope("char:102");
+        if (view._grid.Items.Count != 0 || view._parts.Items.Count != 0)
+            throw new System.IO.InvalidDataException("空角色包含其他库存");
     }
 
     private void OnGridSorting(object sender, DataGridSortingEventArgs e)
@@ -444,7 +452,9 @@ public sealed class InventoryView : UserControl
     private void LoadInventory(int page = 0)
     {
         if (page < 0) page = 0;
-        var scope = _scopeCombo.SelectedItem as ScopeOption ?? new ScopeOption("all", "全部", null, null);
+        if (_scopeCombo.SelectedItem is not ScopeOption scope) return;
+        var selected = _loadedScope == scope.Key ? (_grid.SelectedItem as InventoryRowVm)?.TypeId : null;
+        if (_loadedScope != scope.Key) page = 0;
         var query = (_searchBox.Text ?? "").Trim();
 
         try
@@ -479,16 +489,9 @@ public sealed class InventoryView : UserControl
                         continue;
                 }
 
-                long qty = 0;
-                int stacks = 0;
-                long maxLocId = 0;
-                foreach (var a in g)
-                {
-                    qty += a.Quantity;
-                    stacks++;
-                    if (a.LocationId > maxLocId)
-                        maxLocId = a.LocationId;
-                }
+                var qty = g.Sum(a => a.Quantity);
+                var stacks = g.Count();
+                var locations = stacks == 1 ? new[] { g.First().LocationId } : g.Select(a => a.LocationId).Distinct().ToArray();
 
                 var vol = meta?.Volume ?? 0;
                 var pkgVol = meta?.PackagedVolume ?? 0;
@@ -500,11 +503,11 @@ public sealed class InventoryView : UserControl
                     nameEn,
                     qty,
                     stacks,
-                    maxLocId,
+                    locations.Length == 1 ? locations[0] : 0,
                     vol,
                     pkgVol,
                     totalVol,
-                    ""));
+                    locations.Length > 1 ? $"{locations.Length} 个位置" : ""));
             }
 
             // 按位置排序时需先解析所有位置名；否则仅解析本页位置名以提升速度
@@ -515,11 +518,12 @@ public sealed class InventoryView : UserControl
                 for (var i = 0; i < grouped.Count; i++)
                 {
                     var item = grouped[i];
-                    grouped[i] = item with { LocationName = FormatLocationName(item.LocationId, locNames) };
+                    grouped[i] = item with { LocationName = item.LocationName.Length > 0 ? item.LocationName : FormatLocationName(item.LocationId, locNames) };
                 }
             }
 
             var sorted = ApplySorting(grouped);
+            page = Math.Min(page, Math.Max(0, sorted.Count - 1) / PageSize);
             var slice = sorted.Skip(page * PageSize).Take(PageSize + 1).ToList();
 
             _page = page;
@@ -533,7 +537,7 @@ public sealed class InventoryView : UserControl
                 for (var i = 0; i < pageItems.Count; i++)
                 {
                     var item = pageItems[i];
-                    pageItems[i] = item with { LocationName = FormatLocationName(item.LocationId, locNames) };
+                    pageItems[i] = item with { LocationName = item.LocationName.Length > 0 ? item.LocationName : FormatLocationName(item.LocationId, locNames) };
                 }
             }
 
@@ -553,15 +557,22 @@ public sealed class InventoryView : UserControl
                     r.TypeId));
             }
 
+            var visible = vms.Select(x => x.TypeId).ToHashSet();
+            _pageAssets = rawAssets.Where(x => visible.Contains(x.TypeId)).GroupBy(x => x.TypeId)
+                .ToDictionary(g => g.Key, g => g.ToList());
+            _loadedScope = scope.Key;
+            _grid.SelectedItem = null;
             _grid.ItemsSource = vms;
+            _grid.SelectedItem = vms.Find(x => x.TypeId == selected);
+            if (_grid.SelectedItem != null) _grid.ScrollIntoView(_grid.SelectedItem);
             UpdateColumnSortHeaders();
 
             var filterSuffix = string.IsNullOrEmpty(query) ? "" : $"　筛选：「{query}」";
-            _hintText.Text = $"第 {page + 1} 页 · 本页 {pageItems.Count} 行 · 体积 {Math.Round(pageTotalVol, 2):0.##} m³{filterSuffix}";
+            _hintText.Text = $"共 {sorted.Count} 种 · 第 {page + 1} 页 · 本页 {pageItems.Count} 行 · 体积 {Math.Round(pageTotalVol, 2):0.##} m³{filterSuffix}";
         }
         catch (Exception ex)
         {
-            _hintText.Text = $"读取库存失败：{ex.Message}";
+            ClearInventory(ex);
         }
     }
 
@@ -705,8 +716,7 @@ public sealed class InventoryView : UserControl
             return "—";
         if (knownNames.TryGetValue(locationId, out var name) && !string.IsNullOrWhiteSpace(name))
             return name;
-        if (locationId >= 1_000_000_000_000L)
-            return $"建筑 {locationId}（未解析）";
+
         return $"位置 {locationId}（未解析，可能是集装箱内的物品）";
     }
 
