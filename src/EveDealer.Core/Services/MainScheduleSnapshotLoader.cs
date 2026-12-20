@@ -8,7 +8,7 @@ public static class MainScheduleSnapshotLoader
     static string Scope(string ownerType,long ownerId)=>
         ownerType.StartsWith("corp",StringComparison.OrdinalIgnoreCase)?$"corp:{ownerId}":$"char:{ownerId}";
 
-    public static ScheduleSnapshot Load(DealerDb db,IReadOnlyList<ScheduleOrder> orders,bool useStock=false,long? site=null)
+    public static ScheduleSnapshot Load(DealerDb db,IReadOnlyList<ScheduleOrder> orders,bool useStock=false,long? site=null,bool allBlueprints=false)
     {
         ArgumentNullException.ThrowIfNull(db);ArgumentNullException.ThrowIfNull(orders);
         if(site is <=0)throw new ArgumentException("地点 ID 必须为正数。");
@@ -66,13 +66,15 @@ public static class MainScheduleSnapshotLoader
             {
                 string scope=Scope(reader.GetString(1),reader.GetInt64(0));long item=reader.GetInt64(2);int type=reader.GetInt32(3);
                 var key=new BlueprintKey(scope,type,item);
-                if(!wanted.Contains(key))continue;
+                if(!allBlueprints && !wanted.Contains(key))continue;
                 blueprints[key]=new(item,type,reader.GetInt32(6),reader.GetInt32(5),reader.GetInt64(4),reader.GetInt64(4),
                     jobScopes.Contains((scope,item)),reader.IsDBNull(7)?null:reader.GetInt64(7));
             }
 
         var recipes=new Dictionary<int,ScheduleRecipe>();
-        foreach(int type in orders.Select(o=>o.BlueprintTypeId).Distinct())
+        var recipeTypes=orders.Select(o=>o.BlueprintTypeId);
+        if(allBlueprints)recipeTypes=recipeTypes.Concat(blueprints.Keys.Select(k=>k.BlueprintTypeId));
+        foreach(int type in recipeTypes.Distinct())
         {
             var products=new List<ScheduleProduct>();
             cmd.Parameters.Clear();cmd.Parameters.AddWithValue("$type",type);

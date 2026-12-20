@@ -52,6 +52,11 @@ public sealed class MainScheduleAdapterTests
             Assert.Equal(new ScheduleSkillRequirement(3389,3,"制造技能"),Assert.Single(recipe.RequiredSkills));
             Assert.Equal(14,all.StockByScope["char:1"][500]);
 
+            var inventory=MainScheduleSnapshotLoader.Load(db,[],allBlueprints:true);
+            Assert.Contains(new BlueprintKey("char:1",100,1),inventory.Blueprints.Keys);
+            Assert.Contains(new BlueprintKey("char:1",101,2),inventory.Blueprints.Keys);
+            Assert.True(inventory.Recipes.ContainsKey(100));Assert.True(inventory.Recipes.ContainsKey(101));
+
             var site=MainScheduleSnapshotLoader.Load(db,Orders(),useStock:true,site:100);
             Assert.Equal(4,site.StockByScope["char:1"][500]);
             var plan=ManufacturingScheduler.Build(site,Orders(),dependencies:true,useStock:true);

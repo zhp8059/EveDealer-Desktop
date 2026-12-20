@@ -746,27 +746,22 @@ public sealed class BatchView : UserControl
         var jobs = expanded.SelectMany(e => e.Jobs).ToList();
         var reactions = jobs.Count(j => !j.Activity.Equals("manufacturing", StringComparison.OrdinalIgnoreCase));
         var manufacturing = jobs.Where(j => j.Activity.Equals("manufacturing", StringComparison.OrdinalIgnoreCase)).ToList();
-        var blueprints = _services.Characters.GetBlueprints();
-        var remaining = new Dictionary<(long OwnerId,string OwnerType,long ItemId),int>();
-        foreach (var bp in blueprints)
-            if (bp.Runs >= 0) remaining[(bp.OwnerId, bp.OwnerType, bp.ItemId)] = bp.Runs;
-        var orders = new List<ScheduleOrder>();
         var notices = new List<string>();
         if (reactions > 0) notices.Add($"有 {reactions} 项反应工单未纳入本次仅制造排程。");
-        foreach (var job in manufacturing)
+        var demands = manufacturing.Select(job => new MainScheduleDemand(
+            $"{job.ProductName}（{job.Activity}）", job.BlueprintTypeId, job.Runs, (decimal)(1.0 - job.FacilityTimeBonusPercent / 100.0))).ToList();
+        MainScheduleAllocation allocation;
+        try
         {
-            var chosen = blueprints.FirstOrDefault(bp => bp.TypeId == job.BlueprintTypeId && (!remaining.TryGetValue((bp.OwnerId, bp.OwnerType, bp.ItemId), out int left) || left >= job.Runs));
-            if (chosen is null)
-            {
-                notices.Add($"{job.ProductName} × {job.Runs:N0} 流程：没有剩余流程足够的物理蓝图。");
-                continue;
-            }
-            if (remaining.ContainsKey((chosen.OwnerId, chosen.OwnerType, chosen.ItemId)))
-                remaining[(chosen.OwnerId, chosen.OwnerType, chosen.ItemId)] -= job.Runs;
-            string scope = chosen.OwnerType.StartsWith("corp", StringComparison.OrdinalIgnoreCase) ? $"corp:{chosen.OwnerId}" : $"char:{chosen.OwnerId}";
-            decimal factor = (decimal)(1.0 - job.FacilityTimeBonusPercent / 100.0);
-            orders.Add(new ScheduleOrder($"{job.ProductName}（{job.Activity}）", scope, chosen.ItemId, job.BlueprintTypeId, job.Runs, factor));
+            var inventory = MainScheduleSnapshotLoader.Load(_services.Db, [], allBlueprints: true);
+            allocation = MainScheduleAllocator.Allocate(inventory, demands);
         }
+        catch (Exception ex)
+        {
+            allocation = new MainScheduleAllocation([], [$"无法匹配物理蓝图：{ex.Message}"]);
+        }
+        var orders = allocation.Orders.ToList();
+        notices.AddRange(allocation.Notices);
 
         var window = new Window
         {
