@@ -53,7 +53,19 @@ internal static class Data
     internal static Item[] ReadCatalog(Stream stream)
     {
         using var gz = new GZipStream(stream,CompressionMode.Decompress);
-        return JsonSerializer.Deserialize<Item[]>(gz)!;
+        // Parse a contiguous UTF-8 document to avoid resuming a partial token across gzip reads.
+        using var json=new MemoryStream();
+        byte[] chunk=new byte[65536];
+        int count;
+        while((count=gz.Read(chunk))>0)
+        {
+            if(json.Length+count>128L*1024*1024)throw new InvalidDataException("物品目录解压后超过 128 MiB");
+            json.Write(chunk,0,count);
+        }
+        var items=JsonSerializer.Deserialize<Item[]>(json.GetBuffer().AsSpan(0,(int)json.Length));
+        if(items==null || items.Length==0 || items.Any(x=>x==null || x.Id<=0))
+            throw new InvalidDataException("物品目录为空或包含无效记录。");
+        return items;
     }
 
     public static Item[] Catalog(string? path)
@@ -61,8 +73,7 @@ internal static class Data
         if (path == null)
         {
             using var file = typeof(Data).Assembly.GetManifestResourceStream("catalog")!;
-            using var gz = new GZipStream(file, CompressionMode.Decompress);
-            return JsonSerializer.Deserialize<Item[]>(gz)!;
+            return ReadCatalog(file);
         }
         using var db = Open(path);
         using var cmd = db.CreateCommand();
