@@ -74,6 +74,7 @@ public sealed class MaintenanceView : UserControl
         bar1.Children.Add(Btn("导入旧工作台公开行情", ImportLegacyPublicMarketAsync));
         bar1.Children.Add(Btn("旧工作台（兼容维护）", () => { _host.OpenLegacyWorkbench(); return Task.CompletedTask; }));
         bar1.Children.Add(Btn("导入旧路线收藏", ImportLegacyRoutePresetsAsync));
+        bar1.Children.Add(Btn("备份旧工作台个人库", BackupLegacyPrivateDatabaseAsync));
         bar1.Children.Add(Btn("刷新列表", () => { RefreshList(); return Task.CompletedTask; }));
         bar1.Children.Add(Btn("打开目录", () =>
         {
@@ -134,6 +135,7 @@ public sealed class MaintenanceView : UserControl
                 : stem.EndsWith("before-restore", StringComparison.OrdinalIgnoreCase) ? "恢复前"
                 : stem.EndsWith("manual", StringComparison.OrdinalIgnoreCase) ? "手动"
                 : stem.EndsWith("sde", StringComparison.OrdinalIgnoreCase) ? "SDE 更新前"
+                : stem.StartsWith("legacy-workbench-", StringComparison.OrdinalIgnoreCase) || f.Name.StartsWith("legacy-workbench-", StringComparison.OrdinalIgnoreCase) ? "旧工作台备份"
                 : "其他";
             return new BackupRow(f.Name, reason, (f.Length / 1048576.0).ToString("F2"));
         }).ToList();
@@ -247,6 +249,30 @@ public sealed class MaintenanceView : UserControl
         root.Children.Add(notes);
         window.Content = root;
         window.ShowDialog();
+    }
+
+    private async Task BackupLegacyPrivateDatabaseAsync()
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = "选择旧工作台 SQLite 数据库进行只读完整备份（例如 personal.db）",
+            Filter = "SQLite 数据库 (*.db;*.sqlite;*.sqlite3)|*.db;*.sqlite;*.sqlite3|所有文件 (*.*)|*.*",
+            CheckFileExists = true, Multiselect = false
+        };
+        if (dialog.ShowDialog() != true) return;
+        string source = dialog.FileName;
+        LegacyDataBackupResult? result = null;
+        await _host.RunTaskAsync("备份旧工作台数据库", async (p, ct) =>
+        {
+            p.Report(("以只读SQLite在线备份到主程序本地备份目录，并校验新副本完整性；不导入、不上传…", 35));
+            result = await Task.Run(() => LegacyDataBackupService.BackupSqlite(source, _backupDir), ct);
+            p.Report(("旧工作台数据库备份副本已生成并通过完整性检查。", 100));
+        });
+        if (result is null) return;
+        RefreshList();
+        MessageBox.Show(
+            $"旧库原文件未修改；已生成独立备份副本：\n{result.BackupPath}\n大小 {result.Bytes / 1048576.0:F2} MB，列表原因显示“旧工作台备份”。\n\n副本可能包含旧账户/令牌/资产等私人信息，仅保存在本机，切勿上传。本操作只做保留/备份，不把旧私人数据或令牌导入主库。",
+            "旧工作台数据库备份完成", MessageBoxButton.OK, MessageBoxImage.Information);
     }
 
     private async Task ImportLegacyRoutePresetsAsync()
