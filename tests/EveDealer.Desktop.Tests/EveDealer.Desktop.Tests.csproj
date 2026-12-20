@@ -17,4 +17,8 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\EveDealer.Desktop\EveDealer.Desktop.csproj" />
   </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="..\MaoshaPort.Tests\Fixtures\*.json" Link="Fixtures\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>

@@ -5,10 +5,12 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using MaoshaPort;
 using MaoshaPort.Common;
 using MaoshaPort.FactionWarfare;
 using MaoshaPort.Incursion;
+using EveDealer.Desktop.Services;
 using static EveDealer.Desktop.Services.PublicIntel;
 using static MaoshaPort.FactionWarfare.FactionWarfareInsights;
 using static MaoshaPort.Incursion.IncursionInsights;
@@ -17,7 +19,8 @@ namespace EveDealer.Desktop.Views;
 
 internal sealed class CombatView : UserControl
 {
-    readonly MaoshaClient api;
+    readonly ICombatGateway gateway;
+    readonly CombatRuntime runtime;
     readonly string route;
     readonly TextBlock status=new(){Margin=new(8),TextWrapping=TextWrapping.Wrap};
     readonly WrapPanel cards=new(), filters=new();
@@ -37,6 +40,19 @@ internal sealed class CombatView : UserControl
     DateTime next;
     int detailVersion;
     Window? observedWindow;
+    string? overviewSignature,campaignSignature,incursionSignature,flipsSignature;
+    internal int OverviewRenderCount {get;private set;}
+    internal int CampaignRenderCount {get;private set;}
+    internal int IncursionRenderCount {get;private set;}
+    internal int FlipsRenderCount {get;private set;}
+    internal int RowsRebindCount {get;private set;}
+    internal bool IsBusy=>busy;
+    static string ContentSignature<T>(T data)
+    {
+        var node=JsonSerializer.SerializeToNode(data,JsonOptions.Default);
+        if(node is JsonObject obj)obj.Remove("updated_at");
+        return node?.ToJsonString()??"";
+    }
     static DataGrid Table()=>new(){AutoGenerateColumns=true,IsReadOnly=true,CanUserAddRows=false,
         EnableRowVirtualization=true,EnableColumnVirtualization=true,RowHeight=30,Margin=new(0,5,0,0),SelectionMode=DataGridSelectionMode.Single};
     static Button Btn(string label,Action action)
@@ -45,9 +61,11 @@ internal sealed class CombatView : UserControl
         b.Click+=(_,_)=>action();
         return b;
     }
-    public CombatView(MaoshaClient api,IHostNavigator host,string route)
+    public CombatView(MaoshaClient api,IHostNavigator host,string route):this(new MaoshaCombatGateway(api),host,route,CombatRuntime.Production()){}
+    internal CombatView(ICombatGateway gateway,IHostNavigator host,string route,CombatRuntime runtime)
     {
-        this.api=api;
+        this.gateway=gateway;
+        this.runtime=runtime;
         this.route=route;
         var root=new DockPanel{Margin=new(10)};
         Content=root;
@@ -118,13 +136,16 @@ internal sealed class CombatView : UserControl
         };
         root.Children.Add(grid);
         timer.Tick+=(_,_)=>Tick();
-        Loaded+=(_,_)=>{if(!Testing){AttachWindow();timer.Start();Tick();}};
-        Unloaded+=(_,_)=>{timer.Stop();DetachWindow();};
+        if(runtime.AutomaticTimers)
+        {
+            Loaded+=(_,_)=>{AttachWindow();timer.Start();Tick();};
+            Unloaded+=(_,_)=>{timer.Stop();DetachWindow();};
+        }
     }
-    bool CanAutoRefresh()=>IsVisible && Window.GetWindow(this)?.WindowState!=WindowState.Minimized;
-    void Tick()
+    bool CanAutoRefresh()=>runtime.AutoVisible?.Invoke()??(IsVisible && Window.GetWindow(this)?.WindowState!=WindowState.Minimized);
+    internal void Tick()
     {
-        if(!Testing && CanAutoRefresh() && DateTime.UtcNow>=next) _=Refresh();
+        if(runtime.AutomaticTimers && CanAutoRefresh() && runtime.UtcNow()>=next) _=Refresh();
     }
     void AttachWindow()
     {
@@ -141,12 +162,12 @@ internal sealed class CombatView : UserControl
     }
     void WindowStateChanged(object? sender,EventArgs e)
     {
-        if(!Testing && observedWindow?.WindowState!=WindowState.Minimized) Tick();
+        if(observedWindow?.WindowState!=WindowState.Minimized) Tick();
     }
     void ReleaseBusy(bool completedRefresh=true)
     {
         busy=false;
-        if(completedRefresh)next=DateTime.UtcNow.AddMinutes(2);
+        if(completedRefresh)next=runtime.UtcNow().AddMinutes(2);
         if(!refreshAgain)return;
         refreshAgain=false;
         next=DateTime.MinValue;
@@ -154,11 +175,11 @@ internal sealed class CombatView : UserControl
     }
     static string F(long id)=>Services.PublicIntel.FactionName(id);
     static string Logo(long id)=>$"https://images.evetech.net/corporations/{id}/logo?size=64";
-    static StackPanel Card(string title,string text,double? pct=null,string? logo=null)
+    StackPanel Card(string title,string text,double? pct=null,string? logo=null)
     {
         var box=new StackPanel{MinWidth=188,Margin=new(7)};
         var head=new StackPanel{Orientation=Orientation.Horizontal};
-        if(!Testing && logo!=null)
+        if(runtime.LoadLogos && logo!=null)
         {
             var image=new Image{Width=28,Height=28,Margin=new(0,0,6,0)};
             image.ImageFailed+=(_,e)=>{e.Handled=true;image.Source=null;};
@@ -190,45 +211,42 @@ internal sealed class CombatView : UserControl
         }
         try
         {
-            var fw=api.FactionWarfare;
-            var inc=api.Incursions;
             var tasks=new List<Task>();
             void Add<T>(string key,Func<Task<T>> fetch,Action<T> render) where T:class
             {
                 tasks.Add(Try(key,async ()=>{
-                    if(Cached<T>(key)==null)
-                        try {await Read<T>(key,diskOnly:true);}catch(FileNotFoundException){}
-                    var previous=Cached<T>(key)?.Value;
+                    await gateway.Prime<T>(key);
+                    var previous=gateway.Cached<T>(key);
                     if(previous!=null)render(previous);
-                    var fresh=await Read(key,fetch);
+                    var fresh=await gateway.Read(key,fetch);
                     if(!ReferenceEquals(fresh,previous))render(fresh);
                 }));
 
             }
-            tasks.Add(Try("ESI 势力",async()=>await Read<Faction[]>("universe/factions")));
+            tasks.Add(Try("ESI 势力",async()=>await gateway.ReadDefault<Faction[]>("universe/factions")));
             if(route=="萨沙入侵")
             {
-                tasks.Add(Try("ESI 主权",async()=>await Read<Map>("sovereignty/systems")));
-                Add("incursions",()=>inc.GetCurrentAsync(),x=>ShowIncursions(x));
-                if(history==null || historyStart==null)Add("incursion_history",()=>inc.GetHistoryAsync(),x=>ShowHistory(x,null));
+                tasks.Add(Try("ESI 主权",async()=>await gateway.ReadDefault<Map>("sovereignty/systems")));
+                Add("incursions",()=>gateway.FetchIncursionsAsync(),x=>ShowIncursions(x));
+                if(history==null || historyStart==null)Add("incursion_history",()=>gateway.FetchHistoryAsync(null),x=>ShowHistory(x,null));
             }
             else
             {
-                tasks.Add(Try("ESI 战区",async()=>await Read<Occupation[]>("fw/systems")));
+                tasks.Add(Try("ESI 战区",async()=>await gateway.ReadDefault<Occupation[]>("fw/systems")));
                 if(route=="势力战争")
                 {
-                    Add("fw_overview",()=>fw.GetOverviewAsync(),Overview);
-                    Add("fw_systems",()=>fw.GetSystemsAsync(),x=>{war=x;Filter();});
+                    Add("fw_overview",()=>gateway.FetchOverviewAsync(),Overview);
+                    Add("fw_systems",()=>gateway.FetchSystemsAsync(),x=>{war=x;Filter();});
                     var requested=range;
-                    Add("flips"+requested,()=>fw.GetFlipsAsync(requested),x=>{if(range==requested)Flips(x);});
+                    Add("flips"+requested,()=>gateway.FetchFlipsAsync(requested),x=>{if(range==requested)Flips(x);});
                 }
-                else Add("fw_insurgency",()=>fw.GetInsurgencyAsync(),Campaigns);
+                else Add("fw_insurgency",()=>gateway.FetchInsurgencyAsync(),Campaigns);
             }
             await Task.WhenAll(tasks);
-            owners=Cached<Occupation[]>("fw/systems")?.Value.ToDictionary(x=>x.solar_system_id)??new();
+            owners=gateway.Cached<Occupation[]>("fw/systems")?.ToDictionary(x=>x.solar_system_id)??new();
             // Each feed rendered its cached/fresh value once when it arrived. Reapply owner labels/filter after the shared owner lookup is ready.
             if(route!="萨沙入侵")Filter();
-            var time=war?.UpdatedAt??rebellion?.UpdatedAt??Cached<IncursionListResponse>("incursions")?.Value.UpdatedAt;
+            var time=war?.UpdatedAt??rebellion?.UpdatedAt??gateway.Cached<IncursionListResponse>("incursions")?.UpdatedAt;
             status.ToolTip=string.Join(Environment.NewLine,errors);
             status.Text=(time==null?"暂无快照":$"快照  {time.Value.LocalDateTime:g}")+(errors.Count>0?$"    {errors.Count} 项更新失败 · 悬停查看详情":"");
         }
@@ -237,6 +255,10 @@ internal sealed class CombatView : UserControl
     }
     void Overview(FwOverview data)
     {
+        var signature=ContentSignature(data);
+        if(signature==overviewSignature)return;
+        overviewSignature=signature;
+        OverviewRenderCount++;
         cards.Children.Clear();
         foreach(var x in data.Fronts)
             cards.Children.Add(Card($"{F(x.AFactionId)}   {x.AHeld} : {x.BHeld}   {F(x.BFactionId)}",$"争夺  {x.AContested} : {x.BContested}    24h 易手 {x.Flips24h}",100d*x.AHeld/Math.Max(1,x.AHeld+x.BHeld)));
@@ -246,10 +268,21 @@ internal sealed class CombatView : UserControl
             cards.Children.Add(Card($"{name} · {F(x.FactionId)}",$"控制 {x.Held}    前线 {x.Front} / 指挥 {x.Command} / 后方 {x.Rear}\n争夺 {x.Contested}    ≥80%  {x.Critical}    24h 夺取 {x.Captured24h}  击杀 {x.Kills24h}",logo:Logo(x.FactionId)));
         }
     }
-    void Flips(FwFlipsResponse data)=>extra.ItemsSource=data.Flips.Select(x=>new{时段=range,夺取时间=x.ObservedAt.LocalDateTime,星系=x.System?.Name.Resolve(),原占领=F(x.FromFactionId),新占领=F(x.ToFactionId)}).ToList();
+    void Flips(FwFlipsResponse data)
+    {
+        var signature=range+"|"+ContentSignature(data);
+        if(signature==flipsSignature)return;
+        flipsSignature=signature;
+        FlipsRenderCount++;
+        extra.ItemsSource=data.Flips.Select(x=>new{时段=range,夺取时间=x.ObservedAt.LocalDateTime,星系=x.System?.Name.Resolve(),原占领=F(x.FromFactionId),新占领=F(x.ToFactionId)}).ToList();
+    }
 
     void Campaigns(FwInsurgencyResponse data)
     {
+        var signature=ContentSignature(data);
+        if(signature==campaignSignature)return;
+        campaignSignature=signature;
+        CampaignRenderCount++;
         var index=campaign.SelectedIndex;
         var selected=rebellion?.Campaigns.ElementAtOrDefault(index)?.CampaignId;
         rebellion=data;
@@ -304,6 +337,7 @@ internal sealed class CombatView : UserControl
     void SetRows<T>(List<T> rows)
     {
         if(grid.ItemsSource is List<T> old && old.SequenceEqual(rows))return;
+        RowsRebindCount++;
         var sorts=grid.Items.SortDescriptions.ToArray();
         var selected=grid.SelectedItem;
         var key=typeof(T).GetProperty("ID")??typeof(T).GetProperty("编号");
@@ -329,6 +363,10 @@ internal sealed class CombatView : UserControl
     string? historyStart;
     void ShowIncursions(IncursionListResponse data)
     {
+        var signature=ContentSignature(data);
+        if(signature==incursionSignature)return;
+        incursionSignature=signature;
+        IncursionRenderCount++;
         var version=++cardVersion;
         cards.Children.Clear();
         foreach(var x in data.Items)
@@ -339,7 +377,7 @@ internal sealed class CombatView : UserControl
             void Render(string name,string? logo)
             {
                 button.Content=Card($"{x.Staging.Security:F1}   {x.Staging.Name}   {FormatInfluence(x.Influence)}",
-                    $"{x.Constellation.Name} / {x.Region.Name}\n{name}\n{MaoshaPort.Incursion.IncursionInsights.StateLabel(x.State)}   {(x.HasBoss?"◆ 母舰":"")}   {x.InfestedCount} 星系   {FormatDuration(x,DateTimeOffset.UtcNow)}\n24h 损失 {x.Losses24h.Count}   {x.Losses24h.Value:N0} ISK",x.Influence*100,logo);
+                    $"{x.Constellation.Name} / {x.Region.Name}\n{name}\n{MaoshaPort.Incursion.IncursionInsights.StateLabel(x.State)}   {(x.HasBoss?"◆ 母舰":"")}   {x.InfestedCount} 星系   {FormatDuration(x,runtime.Clock())}\n24h 损失 {x.Losses24h.Count}   {x.Losses24h.Value:N0} ISK",x.Influence*100,logo);
             }
             Render("未知",null);
             _=Resolve();
@@ -369,7 +407,7 @@ internal sealed class CombatView : UserControl
     {
         if(busy)return;
         busy=true;
-        try{ShowHistory(await api.Incursions.GetHistoryAsync(before:start),start);}
+        try{ShowHistory(await gateway.FetchHistoryAsync(start),start);}
         catch(Exception e){status.Text=e.Message;}
         finally{ReleaseBusy(false);}
     }
@@ -378,7 +416,7 @@ internal sealed class CombatView : UserControl
         var version=++detailVersion;
         try
         {
-            var data=await api.Incursions.GetDetailAsync(id);
+            var data=await gateway.FetchDetailAsync(id);
             var rows=await Task.WhenAll(data.Systems.Select(async x=>new{编号=id,星系=x.System.Name.Resolve(),安等=x.System.Security,集结=x.Staging,当前主权=(await Sovereignty(x.System.Id)).Name,损失24h=x.Losses24h.Count,金额24h=x.Losses24h.Value}));
             if(version==detailVersion)extra.ItemsSource=rows;
         }

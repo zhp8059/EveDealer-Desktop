@@ -1,0 +1,233 @@
+using System.IO;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Threading;
+using EveDealer.Desktop.Services;
+using EveDealer.Desktop.Views;
+using MaoshaPort.Common;
+using MaoshaPort.FactionWarfare;
+using MaoshaPort.Incursion;
+using Xunit;
+using static EveDealer.Desktop.Services.PublicIntel;
+
+namespace EveDealer.Desktop.Tests;
+
+public sealed class CombatRefreshTests
+{
+    sealed class Host : IHostNavigator
+    {
+        public long? ActiveCharacterId => null;
+        public Task RunTaskAsync(string title, Func<IProgress<(string Message, double Percent)>, CancellationToken, Task> work, bool refreshSnapshots = false) => work(new Progress<(string, double)>(), CancellationToken.None);
+        public void NavigateTo(string routeKey) { }
+        public void PlanBlueprint(int typeId, string label, int me, int te) { }
+        public void UpdateRouteBadge(int originRegion, int destRegion) { }
+    }
+
+    static Task RunOnSta(Func<Task> body)
+    {
+        var completion = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
+        {
+            var dispatcher = Dispatcher.CurrentDispatcher;
+            SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(dispatcher));
+            async void Start()
+            {
+                try { await body(); completion.TrySetResult(null); }
+                catch (Exception ex) { completion.TrySetException(ex); }
+                finally { dispatcher.BeginInvokeShutdown(DispatcherPriority.Background); }
+            }
+            dispatcher.BeginInvoke(new Action(Start));
+            Dispatcher.Run();
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.IsBackground = true;
+        thread.Start();
+        return completion.Task;
+    }
+
+    static async Task WaitUntil(Func<bool> condition, string what)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (!condition())
+        {
+            if (DateTime.UtcNow >= deadline) throw new TimeoutException(what);
+            await Task.Delay(10);
+        }
+    }
+
+    sealed class FakeCombatGateway : ICombatGateway
+    {
+        readonly Func<DateTimeOffset> clock;
+        readonly Dictionary<string, (object Value, DateTimeOffset Until)> cache = new();
+        public readonly Dictionary<string, int> Calls = new();
+        public TimeSpan Ttl { get; set; } = TimeSpan.FromMinutes(2);
+        public int OverviewCalls => Calls.GetValueOrDefault("fw_overview");
+        public int SystemCalls => Calls.GetValueOrDefault("fw_systems");
+        public int FlipCalls => Calls.GetValueOrDefault("flips:24h");
+        public int InsurgencyCalls => Calls.GetValueOrDefault("fw_insurgency");
+        public Func<Task<FwOverview>>? OverviewFetch { get; set; }
+        public FwOverview Overview { get; }
+        public FwSystemsResponse Systems { get; }
+        public FwFlipsResponse FlipsData { get; }
+        public FwInsurgencyResponse Insurgency { get; }
+
+        public FakeCombatGateway(Func<DateTimeOffset> clock)
+        {
+            this.clock = clock;
+            string folder = Path.Combine(AppContext.BaseDirectory, "Fixtures");
+            T Load<T>(string name) => JsonSerializer.Deserialize<T>(File.ReadAllText(Path.Combine(folder, name + ".json")), JsonOptions.Default)!;
+            Overview = Load<FwOverview>("fw_overview");
+            Systems = Load<FwSystemsResponse>("fw_systems");
+            FlipsData = Load<FwFlipsResponse>("fw_flips");
+            Insurgency = Load<FwInsurgencyResponse>("fw_insurgency");
+        }
+
+        public T Copy<T>(T value) => JsonSerializer.Deserialize<T>(JsonSerializer.Serialize(value, JsonOptions.Default), JsonOptions.Default)!;
+        void Count(string key) => Calls[key] = Calls.GetValueOrDefault(key) + 1;
+        public T? Cached<T>(string key) where T : class => cache.TryGetValue(key, out var entry) ? (T)entry.Value : null;
+        public Task Prime<T>(string key) where T : class => Task.CompletedTask;
+        public async Task<T> Read<T>(string key, Func<Task<T>>? fetch = null) where T : class
+        {
+            if (cache.TryGetValue(key, out var entry) && (fetch == null || entry.Until > clock()))
+                return (T)entry.Value;
+            if (fetch == null) return await ReadDefault<T>(key);
+            var value = await fetch();
+            cache[key] = (value, clock() + Ttl);
+            return value;
+        }
+        public Task<T> ReadDefault<T>(string key) where T : class
+        {
+            Count(key);
+            object value = key switch
+            {
+                "universe/factions" => Array.Empty<Faction>(),
+                "fw/systems" => Array.Empty<Occupation>(),
+                _ => throw new InvalidOperationException("unexpected default feed " + key)
+            };
+            var typed = (T)value;
+            cache[key] = (typed, clock() + Ttl);
+            return Task.FromResult(typed);
+        }
+        public async Task<FwOverview> FetchOverviewAsync()
+        {
+            Count("fw_overview");
+            return OverviewFetch != null ? await OverviewFetch() : Copy(Overview);
+        }
+        public Task<FwSystemsResponse> FetchSystemsAsync() { Count("fw_systems"); return Task.FromResult(Copy(Systems)); }
+        public Task<FwFlipsResponse> FetchFlipsAsync(string range) { Count("flips:" + range); return Task.FromResult(Copy(FlipsData)); }
+        public Task<FwInsurgencyResponse> FetchInsurgencyAsync() { Count("fw_insurgency"); return Task.FromResult(Copy(Insurgency)); }
+        public Task<IncursionListResponse> FetchIncursionsAsync() { Count("incursions"); return Task.FromResult(new IncursionListResponse()); }
+        public Task<IncursionHistoryResponse> FetchHistoryAsync(string? before) { Count("incursion_history"); return Task.FromResult(new IncursionHistoryResponse()); }
+        public Task<IncursionDetail> FetchDetailAsync(long id) { Count("incursion_detail"); return Task.FromException<IncursionDetail>(new NotSupportedException()); }
+    }
+
+    sealed class Lab : IDisposable
+    {
+        public DateTimeOffset Now { get; set; } = new(2026, 12, 21, 4, 0, 0, TimeSpan.Zero);
+        public bool Visible { get; set; } = true;
+        public FakeCombatGateway Gateway { get; }
+        public CombatRuntime Runtime { get; }
+        public CombatView View { get; }
+        public Lab(string route)
+        {
+            Gateway = new FakeCombatGateway(() => Now);
+            Runtime = new CombatRuntime(() => Now, () => Visible, AutomaticTimers: true, LoadLogos: false);
+            View = new CombatView(Gateway, new Host(), route, Runtime);
+        }
+        public void Dispose() { }
+    }
+
+    [Fact]
+    public Task Hidden_battle_view_does_not_fetch_then_expired_restore_fetches_and_unchanged_payload_keeps_cards()
+    {
+        return RunOnSta(async () =>
+        {
+            using var lab = new Lab("势力战争");
+            lab.View.Tick();
+            await WaitUntil(() => lab.Gateway.OverviewCalls == 1 && !lab.View.IsBusy, "first refresh");
+            Assert.Equal(1, lab.View.OverviewRenderCount);
+            Assert.Equal(1, lab.View.FlipsRenderCount);
+            Assert.Equal(1, lab.View.RowsRebindCount);
+            Assert.Equal(1, lab.Gateway.SystemCalls);
+
+            lab.Visible = false;
+            lab.Now = lab.Now.AddMinutes(3);
+            lab.View.Tick();
+            await Task.Delay(80);
+            Assert.Equal(1, lab.Gateway.OverviewCalls);
+            Assert.Equal(1, lab.Gateway.SystemCalls);
+            Assert.Equal(1, lab.Gateway.FlipCalls);
+
+            lab.Visible = true;
+            lab.View.Tick();
+            await WaitUntil(() => lab.Gateway.OverviewCalls == 2 && !lab.View.IsBusy, "restore refresh");
+            Assert.Equal(2, lab.Gateway.SystemCalls);
+            Assert.Equal(2, lab.Gateway.FlipCalls);
+            Assert.Equal(1, lab.View.OverviewRenderCount);
+            Assert.Equal(1, lab.View.FlipsRenderCount);
+            Assert.Equal(1, lab.View.RowsRebindCount);
+
+            lab.Gateway.Overview.Fronts[0].AHeld++;
+            lab.Now = lab.Now.AddMinutes(3);
+            lab.View.Tick();
+            await WaitUntil(() => lab.Gateway.OverviewCalls == 3 && !lab.View.IsBusy, "changed refresh");
+            Assert.Equal(2, lab.View.OverviewRenderCount);
+            Assert.Equal(1, lab.View.FlipsRenderCount);
+            Assert.Equal(1, lab.View.RowsRebindCount);
+        });
+    }
+
+    [Fact]
+    public Task Refresh_requested_while_busy_is_coalesced_and_not_run_until_restored_visible()
+    {
+        return RunOnSta(async () =>
+        {
+            using var lab = new Lab("势力战争");
+            var gate = new TaskCompletionSource<FwOverview>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int rawCalls = 0;
+            lab.Gateway.OverviewFetch = () => Interlocked.Increment(ref rawCalls) == 1 ? gate.Task : Task.FromResult(lab.Gateway.Copy(lab.Gateway.Overview));
+
+            lab.View.Tick();
+            await WaitUntil(() => lab.Gateway.OverviewCalls == 1 && lab.View.IsBusy, "gated refresh entered");
+            lab.View.Tick();
+            lab.View.Tick();
+            lab.Visible = false;
+            gate.SetResult(lab.Gateway.Copy(lab.Gateway.Overview));
+            await WaitUntil(() => !lab.View.IsBusy, "first refresh complete");
+            await Task.Delay(80);
+            Assert.Equal(1, lab.Gateway.OverviewCalls);
+            Assert.Equal(1, lab.Gateway.SystemCalls);
+            Assert.Equal(1, lab.View.OverviewRenderCount);
+
+            lab.Visible = true;
+            lab.Now = lab.Now.AddMinutes(3);
+            lab.View.Tick();
+            await WaitUntil(() => lab.Gateway.OverviewCalls == 2 && !lab.View.IsBusy, "queued refresh on restore");
+            Assert.Equal(2, rawCalls);
+            Assert.Equal(1, lab.View.OverviewRenderCount);
+            Assert.Equal(1, lab.View.FlipsRenderCount);
+            Assert.Equal(1, lab.View.RowsRebindCount);
+        });
+    }
+
+    [Fact]
+    public Task Insurgency_refresh_reuses_campaign_cards_and_rows_for_identical_new_payload()
+    {
+        return RunOnSta(async () =>
+        {
+            using var lab = new Lab("叛乱");
+            lab.View.Tick();
+            await WaitUntil(() => lab.Gateway.InsurgencyCalls == 1 && !lab.View.IsBusy, "first insurgency refresh");
+            Assert.Equal(1, lab.View.CampaignRenderCount);
+            int binds = lab.View.RowsRebindCount;
+            Assert.True(binds >= 1);
+
+            lab.Now = lab.Now.AddMinutes(3);
+            lab.View.Tick();
+            await WaitUntil(() => lab.Gateway.InsurgencyCalls == 2 && !lab.View.IsBusy, "second insurgency refresh");
+            Assert.Equal(1, lab.View.CampaignRenderCount);
+            Assert.Equal(binds, lab.View.RowsRebindCount);
+        });
+    }
+}
