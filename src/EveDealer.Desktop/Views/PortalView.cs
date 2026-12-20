@@ -25,6 +25,7 @@ internal sealed class PortalView : UserControl
         CanUserAddRows = false, EnableRowVirtualization = true };
     private readonly string route;
     private StarmapIndex? map;
+    private StarLayer? layer;
     private readonly Image plot = new() { Height = 220, Visibility = Visibility.Collapsed, Stretch = Stretch.Uniform };
 
     internal PortalView(MaoshaClient client, IHostNavigator navigator, string routeKey)
@@ -188,12 +189,18 @@ internal sealed class PortalView : UserControl
                 光年 = h.DistanceLy, 燃料 = h.Fuel, 冷却分钟 = h.CooldownMinutes, 疲劳分钟 = h.FatigueMinutes }),
                 $"跳跃路线 · {path.TotalLy:N1} 光年 · {path.FuelName} {path.TotalFuel:N0} · 等待 {StarmapAnalyzer.FormatWait(path.WaitMinutes)}");
         });
+        SizeChanged += (_, e) => plot.Height = Math.Clamp(e.NewSize.Height - bar.ActualHeight - 210, 64, 220);
         Top(plot);
     }
 
-    private void SetMap(StarmapResponse data)
+    private void SetMap(StarmapResponse data, Action<string>? step = null)
     {
-        map = new StarmapIndex(data);
+        step?.Invoke("星图 · 构建索引");
+        var next = new StarmapIndex(data);
+        step?.Invoke("星图 · 绘制底图");
+        layer = BuildLayer(next);
+        map = next;
+        step?.Invoke("星图 · 绑定表格");
         ShowStars(data.Systems,"星图 · 按 Ctrl+C 可复制选中行");
     }
 
@@ -211,43 +218,73 @@ internal sealed class PortalView : UserControl
         ShowStars(ids.Select(id=>map!.SystemsById[id]),caption,ids);
     }
 
-    private void Draw(IReadOnlyList<long> routeIds)
+    private sealed record StarLayer(DrawingImage Image, Dictionary<long, Point> Points);
+
+    private static StarLayer? BuildLayer(StarmapIndex stars)
     {
-        var points=map!.SystemsById.Values.Where(s=>s.Position2d is {Length:>=2} && double.IsFinite(s.Position2d[0]) && double.IsFinite(s.Position2d[1]))
-            .ToDictionary(s=>s.Id,s=>new Point(s.Position2d[0],s.Position2d[1]));
-        plot.Visibility=Visibility.Collapsed;
-        if(points.Count==0) return;
-        var minX=points.Values.Min(p=>p.X);
-        var minY=points.Values.Min(p=>p.Y);
-        var scale=Math.Min(940/Math.Max(1,points.Values.Max(p=>p.X)-minX),210/Math.Max(1,points.Values.Max(p=>p.Y)-minY));
-        Point Project(Point p)=>new((p.X-minX)*scale+10,(p.Y-minY)*scale+5);
-        var scene=new DrawingGroup();
-        using(var dc=scene.Open())
+        var visible = stars.SystemsById.Values.Where(s => s.Position2d is { Length: >= 2 } p &&
+            double.IsFinite(p[0]) && double.IsFinite(p[1])).ToArray();
+        if (visible.Length == 0) return null;
+        var minX = visible.Min(s => s.Position2d[0]);
+        var minY = visible.Min(s => s.Position2d[1]);
+        var scale = Math.Min(940 / Math.Max(1, visible.Max(s => s.Position2d[0]) - minX),
+            210 / Math.Max(1, visible.Max(s => s.Position2d[1]) - minY));
+        var points = new Dictionary<long, Point>(visible.Length);
+        var scene = new DrawingGroup();
+        using (var dc = scene.Open())
         {
-            dc.DrawRectangle(new SolidColorBrush(Color.FromRgb(14,23,36)),null,new Rect(0,0,960,220));
-            var pen=new Pen(Brushes.Gold,1.3);
-            foreach(var pair in points)
+            dc.DrawRectangle(new SolidColorBrush(Color.FromRgb(14,23,36)), null, new Rect(0,0,960,220));
+            foreach (var s in visible)
             {
-                var sec=map.SystemsById[pair.Key].Security;
-                dc.DrawEllipse(sec>=0.45?Brushes.Turquoise:sec>0?Brushes.Orange:Brushes.SlateGray,null,Project(pair.Value),0.78,0.78);
-            }
-            Point? last=null;
-            foreach(var id in routeIds)
-            {
-                if(!points.TryGetValue(id,out var pos)) {last=null;continue;}
-                var here=Project(pos);
-                if(last.HasValue)dc.DrawLine(pen,last.Value,here);
-                dc.DrawEllipse(Brushes.Gold,null,here,2.2,2.2);
-                last=here;
+                var point = new Point((s.Position2d[0] - minX) * scale + 10, (s.Position2d[1] - minY) * scale + 5);
+                points.Add(s.Id, point);
+                var brush = s.Security >= 0.45 ? Brushes.Turquoise : s.Security > 0 ? Brushes.Orange : Brushes.SlateGray;
+                dc.DrawEllipse(brush, null, point, 0.78, 0.78);
             }
         }
-        scene.Freeze();
-        plot.Source=new DrawingImage(scene);
-        plot.ToolTip="青色高安 · 橙色低安 · 灰色零安 · 金色路线";
-        plot.Visibility=Visibility.Visible;
+        var image = new DrawingImage(scene);
+        image.Freeze();
+        return new StarLayer(image, points);
     }
 
-    internal void VerifySamples(string directory)
+    private void Draw(IReadOnlyList<long> routeIds)
+    {
+        if (layer == null)
+        {
+            plot.Source = null;
+            plot.Visibility = Visibility.Collapsed;
+            return;
+        }
+        if (routeIds.Count == 0)
+        {
+            plot.Source = layer.Image;
+        }
+        else
+        {
+            var scene = new DrawingGroup();
+            using (var dc = scene.Open())
+            {
+                dc.DrawDrawing(layer.Image.Drawing);
+                var pen = new Pen(Brushes.Gold, 1.3);
+                Point? last = null;
+                foreach (var id in routeIds)
+                {
+                    if (!layer.Points.TryGetValue(id, out var here)) { last = null; continue; }
+                    if (last.HasValue) dc.DrawLine(pen, last.Value, here);
+                    dc.DrawEllipse(Brushes.Gold, null, here, 2.2, 2.2);
+                    last = here;
+                }
+            }
+            var image = new DrawingImage(scene);
+            image.Freeze();
+            plot.Source = image;
+        }
+        plot.ToolTip = "青色高安 · 橙色低安 · 灰色零安 · 金色路线";
+        plot.Visibility = Visibility.Visible;
+    }
+
+
+    internal void VerifySamples(string directory, Action<string> step)
     {
         T Sample<T>(string name) => JsonSerializer.Deserialize<T>(File.ReadAllText(Path.Combine(directory,name+".json")),JsonOptions.Default)
             ?? throw new InvalidDataException(name);
@@ -259,11 +296,28 @@ internal sealed class PortalView : UserControl
                 DisplayScan(Sample<DscanCreateResponse>("dscan_create").Scan);
                 break;
             case "星图与跳跃":
-                SetMap(Sample<StarmapResponse>("starmap"));
-                if(plot.Source==null)throw new InvalidDataException("星图未绘制");
+                step("星图 · 检查缺失坐标");
+                SetMap(new StarmapResponse { Systems = [new StarSystem { Id = 1, Position2d = [1,2] }] });
+                if (plot.Source == null) throw new InvalidDataException("单星系绘制失败");
+                SetMap(new StarmapResponse { Systems = [new StarSystem { Id = 2, Position2d = [double.NaN,0] }] });
+                if (plot.Source != null || layer != null) throw new InvalidDataException("刷新后残留旧星图");
+                step("星图 · 解析样本");
+                var data = Sample<StarmapResponse>("starmap");
+                SetMap(data, step);
+                var original = layer ?? throw new InvalidDataException("星图未绘制");
+                if (plot.Source != original.Image || !original.Image.IsFrozen)
+                    throw new InvalidDataException("星图底图错误");
+                step("星图 · 解析路线");
                 var gates=Sample<GateRouteResponse>("route_shortest");
+                step("星图 · 叠加路线");
                 ShowPath(gates.Systems,"样本路线");
                 if(grid.Items.Count!=gates.Systems.Count)throw new InvalidDataException("路线长度不符");
+                if (plot.Source is not DrawingImage { Drawing: DrawingGroup overlay } ||
+                    overlay.Children.Count < 2 || overlay.Children[0] != original.Image.Drawing)
+                    throw new InvalidDataException("未复用底图或路线缺失");
+                Draw([]);
+                if (plot.Source != original.Image) throw new InvalidDataException("路线未清除");
+                Draw(gates.Systems);
                 break;
         }
         if(grid.Items.Count==0)throw new InvalidDataException(route+" 样本为空");

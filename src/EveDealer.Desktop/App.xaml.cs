@@ -106,6 +106,7 @@ public partial class App : Application
             {
                 Step(r);
                 start.Restart(); main.NavigateToImmediate(r);
+                if (r == "星图与跳跃") Step(r + " · 首次布局");
                 main.UpdateLayout();
                 if (main.PageHost.Content is null || (!visited.Add(main.PageHost.Content) && r != "appraisal"))
                     throw new InvalidDataException($"页面未切换到 {r}");
@@ -127,10 +128,13 @@ public partial class App : Application
                 }
                 if (main.PageHost.Content is PortalView portal && !string.IsNullOrEmpty(samples))
                 {
-                    portal.VerifySamples(samples);
+                    Step(r + " · 样本验证");
+                    portal.VerifySamples(samples, Step);
+                    Step(r + " · 样本布局");
                     main.UpdateLayout();
                     lines.Add($"SAMPLE PASS {r}");
                 }
+                if (r == "星图与跳跃") Step(r + " · 已完成");
                 lines.Add($"OK route={r} ms={start.Elapsed.TotalMilliseconds:F2} content={main.PageHost.Content.GetType().Name}");
             }
 
