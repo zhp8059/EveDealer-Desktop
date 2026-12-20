@@ -33,7 +33,7 @@ public partial class App : Application
             Services = new DesktopServices();
             ApplyTheme(Services.Config.DarkTheme);
 
-            var main = new MainWindow(Services);
+            var main = new MainWindow(Services) { SuppressStartupAutomation = e.Args.Length > 0 };
             MainWindow = main;
 
             var verifyIdx = Array.IndexOf(e.Args, "--verify-all-views");

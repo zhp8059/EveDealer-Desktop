@@ -5,6 +5,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 using EveDealer.Core.Configuration;
+using EveDealer.Core.Services;
 using EveDealer.Desktop.Services;
 using EveDealer.Desktop.Views;
 
@@ -48,6 +49,23 @@ public partial class MainWindow : Window, IHostNavigator
         _isInitializing = false;
         SelectNavByTag("home");
         NavigateTo("home", recordHistory: false, selectTreeItem: false, immediate: false);
+        Loaded += async (_, _) => await TryRunStartupMarketSyncAsync();
+    }
+
+    internal bool SuppressStartupAutomation { get; set; }
+
+    internal async Task<bool> TryRunStartupMarketSyncAsync()
+    {
+        if (SuppressStartupAutomation || _closing || !StartupMarketSync.ReadAutoSyncPreference(_services.Config.DataDirectory))
+            return false;
+        if (_activeCts is not null) return false;
+        await RunTaskAsync("启动自动同步行情", async (p, ct) =>
+        {
+            await StartupMarketSync.RunAsync(_services.MarketSync,
+                _services.Config.DefaultOriginRegion, _services.Config.DefaultDestinationRegion,
+                (message, percent) => p.Report((message, percent)), ct);
+        }, refreshSnapshots: true);
+        return true;
     }
 
     private T GetOrCreateView<T>(string key, Func<T> factory) where T : UserControl
@@ -66,6 +84,7 @@ public partial class MainWindow : Window, IHostNavigator
     protected override void OnClosed(EventArgs e)
     {
         _closing = true;
+        _activeCts?.Cancel();
         foreach (var window in _floating.Values.ToArray()) window.Close();
         base.OnClosed(e);
     }
