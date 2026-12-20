@@ -88,6 +88,15 @@ public sealed class CatalogCodecTests
     }
 
     [Fact]
+    public void Corrupted_compressed_binary_catalog_fails_crc_as_invalid_data()
+    {
+        byte[] compressed = Compress(gzip => Data.WriteCatalog(gzip, Sample()));
+        compressed[^1] ^= 0xFF;
+        var error = Assert.Throws<InvalidDataException>(() => Data.ReadCatalog(new MemoryStream(compressed, writable: false)));
+        Assert.Contains("物品目录", error.Message);
+    }
+
+    [Fact]
     public void Invalid_items_are_refused_before_writing_a_catalog()
     {
         using var output = new MemoryStream();

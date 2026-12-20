@@ -51,24 +51,35 @@ internal static class Data
         return db;
     }
 
+    const long MaxCatalogBytes=128L*1024*1024;
+
     internal static Item[] ReadCatalog(Stream stream)
     {
-        using var gz = new GZipStream(stream,CompressionMode.Decompress);
-        // Parse a contiguous UTF-8 document to avoid resuming a partial token across gzip reads.
-        using var json=new MemoryStream();
-        byte[] chunk=new byte[65536];
-        int count;
-        while((count=gz.Read(chunk))>0)
+        using var gz=new GZipStream(stream,CompressionMode.Decompress);
+        byte[] prefix=new byte[CatalogBinaryMagic.Length];
+        int got=0;
+        while(got<prefix.Length)
         {
-            if(json.Length+count>128L*1024*1024)throw new InvalidDataException("物品目录解压后超过 128 MiB");
-            json.Write(chunk,0,count);
+            int read=gz.Read(prefix,got,prefix.Length-got);
+            if(read==0)break;
+            got+=read;
         }
-        byte[] raw=json.GetBuffer();int length=(int)json.Length;
         Item[]? items;
-        if(raw.AsSpan(0,length).StartsWith(CatalogBinaryMagic))
-            items=ReadBinaryCatalog(raw,length);
+        if(got==prefix.Length && prefix.AsSpan().SequenceEqual(CatalogBinaryMagic))
+            items=ReadBinaryCatalog(new BoundedCatalogStream(gz,MaxCatalogBytes-got));
         else
         {
+            // Legacy JSON needs a contiguous UTF-8 document to avoid resuming a partial token across gzip reads.
+            using var json=new MemoryStream();
+            json.Write(prefix,0,got);
+            byte[] chunk=new byte[65536];
+            int count;
+            while((count=gz.Read(chunk))>0)
+            {
+                if(got+json.Length+count>MaxCatalogBytes)throw new InvalidDataException("物品目录解压后超过 128 MiB");
+                json.Write(chunk,0,count);
+            }
+            byte[] raw=json.GetBuffer();int length=(int)json.Length;
             try { items=JsonSerializer.Deserialize<Item[]>(raw.AsSpan(0,length)); }
             catch(NullReferenceException ex)
             {
@@ -80,6 +91,34 @@ internal static class Data
         if(items==null || items.Length==0 || items.Any(x=>x==null || x.Id<0))
             throw new InvalidDataException("物品目录为空或包含无效记录。");
         return items;
+    }
+
+    sealed class BoundedCatalogStream(Stream inner,long limit):Stream
+    {
+        long consumed;
+        public override bool CanRead=>true;
+        public override bool CanSeek=>false;
+        public override bool CanWrite=>false;
+        public override long Length=>throw new NotSupportedException();
+        public override long Position{get=>throw new NotSupportedException();set=>throw new NotSupportedException();}
+        public override void Flush(){}
+        public override long Seek(long offset,SeekOrigin origin)=>throw new NotSupportedException();
+        public override void SetLength(long value)=>throw new NotSupportedException();
+        public override void Write(byte[] buffer,int offset,int count)=>throw new NotSupportedException();
+        public override int Read(byte[] buffer,int offset,int count)=>Read(buffer.AsSpan(offset,count));
+        public override int Read(Span<byte> buffer)
+        {
+            if(buffer.Length==0)return 0;
+            if(consumed>=limit)
+            {
+                if(inner.ReadByte()>=0)throw new InvalidDataException("物品目录解压后超过 128 MiB");
+                return 0;
+            }
+            int allowed=(int)Math.Min(buffer.Length,limit-consumed);
+            int read=inner.Read(buffer[..allowed]);
+            consumed+=read;
+            return read;
+        }
     }
 
     static readonly byte[] CatalogBinaryMagic=Encoding.ASCII.GetBytes("EVCATALOG2\n");
@@ -101,11 +140,10 @@ internal static class Data
         writer.Flush();
     }
 
-    static Item[] ReadBinaryCatalog(byte[] raw,int length)
+    static Item[] ReadBinaryCatalog(Stream input)
     {
         try
         {
-            using var input=new MemoryStream(raw,CatalogBinaryMagic.Length,length-CatalogBinaryMagic.Length,writable:false,publiclyVisible:true);
             using var reader=new BinaryReader(input,new UTF8Encoding(false,true),leaveOpen:true);
             int count=reader.ReadInt32();
             if(count<1 || count>MaxCatalogItems)throw new InvalidDataException($"物品目录条数无效：{count}。");
@@ -119,8 +157,12 @@ internal static class Data
                 if(id<0)throw new InvalidDataException($"物品目录第 {i+1} 条记录编号无效。");
                 items[i]=new Item(id,name,english,group,size){GroupId=groupId,CategoryId=categoryId,Portion=portion};
             }
-            if(input.Position!=input.Length)throw new InvalidDataException("物品目录二进制载荷包含尾随数据。");
+            if(input.ReadByte()!=-1)throw new InvalidDataException("物品目录二进制载荷包含尾随数据。");
             return items;
+        }
+        catch(InvalidDataException ex) when(!ex.Message.StartsWith("物品目录",StringComparison.Ordinal))
+        {
+            throw new InvalidDataException("物品目录二进制载荷或压缩流损坏："+ex.Message,ex);
         }
         catch(InvalidDataException){throw;}
         catch(Exception ex) when(ex is IOException or DecoderFallbackException or ArgumentException or FormatException or OverflowException)
