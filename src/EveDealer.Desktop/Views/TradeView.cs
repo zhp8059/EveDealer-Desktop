@@ -743,6 +743,28 @@ public sealed class TradeView : UserControl
         calculate.SetResourceReference(FrameworkElement.StyleProperty, "PrimaryButtonStyle"); bar.Children.Add(calculate);
         DockPanel.SetDock(bar, Dock.Top); panel.Children.Add(bar);
         var status = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 0) }; DockPanel.SetDock(status, Dock.Bottom); panel.Children.Add(status);
+        string presetPath = System.IO.Path.Combine(_services.Config.DataDirectory, "logistics-routes.json");
+        var savedBox = new ComboBox { Width = 390, Margin = new Thickness(0, 0, 6, 0), DisplayMemberPath = null };
+        var savePreset = new Button { Content = "保存常用路线", Margin = new Thickness(0, 0, 6, 0) };
+        var deletePreset = new Button { Content = "删除所选常用路线" };
+        var presetBar = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
+        presetBar.Children.Add(new TextBlock { Text = "常用路线", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) });
+        presetBar.Children.Add(savedBox); presetBar.Children.Add(savePreset); presetBar.Children.Add(deletePreset);
+        DockPanel.SetDock(presetBar, Dock.Top); panel.Children.Add(presetBar);
+        List<LogisticsRoutePreset> presetRows = [];
+        bool bindingPreset = false;
+        string? presetError = null;
+        void BindPresets()
+        {
+            bindingPreset = true;
+            savedBox.ItemsSource = presetRows.ToList();
+            savedBox.SelectedIndex = -1;
+            bindingPreset = false;
+        }
+        try { presetRows = LogisticsRoutePreset.Read(presetPath); }
+        catch (Exception ex) { presetError = ex.Message; }
+        BindPresets();
+        string lastSaveNote = "";
         var grid = new DataGrid { AutoGenerateColumns = false, IsReadOnly = true, CanUserAddRows = false };
         foreach (var (header, binding, format, width) in new[]
         {
@@ -768,11 +790,45 @@ public sealed class TradeView : UserControl
                 grid.ItemsSource = hops;
                 int jumps = Math.Max(0, hops.Count - 1);
                 string comparison = preferHigh ? $" · 较高安策略相比最少跳数多 {Math.Max(0, hops.Count - shortest.Count)} 跳" : "";
-                status.Text = $"{jumps} 跳{comparison} · 单程运输费用 {perHop * jumps:N2} ISK · 含起终点：高安 {hops.Count(h => h.Zone == "高安")}，低安 {hops.Count(h => h.Zone == "低安")}，零安 {hops.Count(h => h.Zone == "零安")}，未知 {hops.Count(h => h.Zone == "未知")}。\n仅按主库静态安全等级与星门规划，不保证实时安全、建筑可达性或燃料；未保存常用路线。";
+                status.Text = $"{jumps} 跳{comparison} · 单程运输费用 {perHop * jumps:N2} ISK · 含起终点：高安 {hops.Count(h => h.Zone == "高安")}，低安 {hops.Count(h => h.Zone == "低安")}，零安 {hops.Count(h => h.Zone == "零安")}，未知 {hops.Count(h => h.Zone == "未知")}。\n仅按主库静态安全等级与星门规划，不保证实时安全、建筑可达性或燃料。常用路线保存在主程序本地数据目录。";
+                if (lastSaveNote.Length > 0) status.Text += "\n" + lastSaveNote;
+                lastSaveNote = "";
             }
             catch (Exception ex) { grid.ItemsSource = null; status.Text = "无法计算：" + ex.Message; }
         }
-        calculate.Click += (_, _) => Run();
+        calculate.Click += (_, _) => { lastSaveNote = ""; Run(); };
+        savedBox.SelectionChanged += (_, _) =>
+        {
+            if (bindingPreset || savedBox.SelectedItem is not LogisticsRoutePreset preset) return;
+            origin.Text = preset.Origin; destination.Text = preset.Destination; avoid.Text = preset.Avoid; fee.Text = preset.Fee.ToString();
+            strategy.SelectedIndex = preset.High ? 1 : 0;
+            lastSaveNote = "已载入常用路线：" + preset;
+            Run();
+        };
+        savePreset.Click += (_, _) =>
+        {
+            try
+            {
+                if (!decimal.TryParse(fee.Text.Trim(), out decimal perHop) || perHop < 0) throw new ArgumentException("请输入非负每跳费用。");
+                if (string.IsNullOrWhiteSpace(origin.Text) || string.IsNullOrWhiteSpace(destination.Text)) throw new ArgumentException("保存前请填写起点与终点。");
+                var excluded = graph.ParseAvoided(avoid.Text);
+                var preset = new LogisticsRoutePreset(origin.Text.Trim(), destination.Text.Trim(), string.Join(", ", excluded.Order()), strategy.SelectedIndex == 1, perHop);
+                presetRows = LogisticsRoutePreset.Update(presetPath, preset, false);
+                BindPresets(); lastSaveNote = "已保存常用路线：" + preset; status.Text = lastSaveNote;
+            }
+            catch (Exception ex) { status.Text = "无法保存常用路线：" + ex.Message; }
+        };
+        deletePreset.Click += (_, _) =>
+        {
+            if (savedBox.SelectedItem is not LogisticsRoutePreset preset) { status.Text = "请先在下拉框选择要删除的常用路线；当前输入保留。"; return; }
+            try
+            {
+                presetRows = LogisticsRoutePreset.Update(presetPath, preset, true);
+                BindPresets(); lastSaveNote = ""; status.Text = "已删除常用路线：" + preset + "；当前输入保留。";
+            }
+            catch (Exception ex) { status.Text = "无法删除常用路线：" + ex.Message; }
+        };
+        status.Text = presetError is null ? "填写起终点后计算；可从常用路线载入，或把当前条件保存到主程序本地数据目录。" : "常用路线文件无法读取：" + presetError;
         win.ShowDialog();
     }
 
