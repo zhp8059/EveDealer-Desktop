@@ -112,8 +112,9 @@ public sealed class IconLazyLoadingTests
             await WithServices(async services =>
             {
                 int calls = 0;
-                BitmapImage? Loader(int id) { calls++; return services.GetIconImage(id); }
-                var items = Enumerable.Range(0, 300).Select(i => new ItemsView.ItemVm(34, "合成物品 " + i, "Synthetic " + i, "分组", "类别", 1, 1, 1, null, null) { IconLoader = Loader }).ToList();
+                var requestedRows = new HashSet<int>();
+                BitmapImage? Loader(int id) { calls++; requestedRows.Add(id); return id == 34 ? services.GetIconImage(id) : null; }
+                var items = Enumerable.Range(0, 300).Select(i => new ItemsView.ItemVm(34 + i, "合成物品 " + i, "Synthetic " + i, "分组", "类别", 1, 1, 1, null, null) { IconLoader = Loader }).ToList();
                 Assert.Equal(0, calls);
 
                 var grid = new DataGrid
@@ -139,10 +140,12 @@ public sealed class IconLazyLoadingTests
                     await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                     grid.UpdateLayout();
                     await Task.Delay(120);
-                    Assert.InRange(calls, 1, 60);
-                    Assert.True(calls < items.Count / 4);
+                    Assert.True(calls >= requestedRows.Count);
+                    Assert.InRange(requestedRows.Count, 1, 60);
+                    Assert.True(requestedRows.Count < items.Count / 4);
+                    Assert.Contains(34, requestedRows);
                     Assert.Equal(1, services.IconBitmapDecodeCount);
-                    Assert.True(services.IconCacheHits >= calls - 1);
+                    Assert.Equal(1, services.IconCacheMisses);
                 }
                 finally { window.Close(); }
                 await Task.CompletedTask;
