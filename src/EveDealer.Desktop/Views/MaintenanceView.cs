@@ -18,7 +18,7 @@ namespace EveDealer.Desktop.Views;
 /// </summary>
 public sealed class MaintenanceView : UserControl
 {
-    private const string AppVersion = "2.5.0";
+
 
     private readonly DesktopServices _services;
     private readonly IHostNavigator _host;
@@ -114,7 +114,7 @@ public sealed class MaintenanceView : UserControl
         // 底部 4 按钮（顺序与文案 1:1 对齐 maintenance.py，共 9 个按钮）
         var bar2 = new WrapPanel { Margin = new Thickness(0, 4, 0, 0) };
         bar2.Children.Add(Btn("清理过期 HTTP 缓存", CleanExpiredHttpCacheAsync));
-        bar2.Children.Add(Btn($"查看发布页 · 当前 v{AppVersion}", () =>
+        bar2.Children.Add(Btn($"查看发布页 · 当前 {App.VersionLabel}", () =>
         {
             Process.Start(new ProcessStartInfo("https://github.com/zhp8059/eve-dealer-local/releases") { UseShellExecute = true });
             return Task.CompletedTask;

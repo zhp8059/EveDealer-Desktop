@@ -55,4 +55,66 @@ public sealed class LegacyMarketInventoryTests
         {db.Open();using var cmd=db.CreateCommand();cmd.CommandText="CREATE TABLE personal(wallet REAL);";cmd.ExecuteNonQuery();}
         Assert.Throws<InvalidDataException>(()=>LegacyMarketInventoryReader.Read(missing,DateTimeOffset.FromUnixTimeSeconds(now)));
     }
+    [Fact]
+    public void Regional_history_is_read_only_and_keeps_periods_and_sources_separate()
+    {
+        var at = new DateTimeOffset(2026,12,21,12,0,0,TimeSpan.Zero);
+        long now = at.ToUnixTimeSeconds();
+        var file = Fixture(now, $"""
+            INSERT INTO market_history VALUES
+            (10000002,34,'2026-12-15',50,8),(10000002,34,'2026-12-14',10,20),
+            (10000002,34,'2026-11-21',20,25),(10000002,34,'2026-09-22',1000,99);
+            INSERT INTO history_sync VALUES
+            (10000043,34,{now-600},{now}),(10000032,34,{now-10},{now+60}),(10000030,34,{now+1},{now+60});
+            """);
+        var before = File.ReadAllBytes(file);
+        var history = LegacyRegionalHistory.Load(file,34,at:at);
+        var rows = history.Compare(7,at);
+        Assert.Equal(5,rows.Count);
+        Assert.Equal("有效",rows[0].StateLabel);
+        Assert.Equal(150,rows[0].Volume);
+        Assert.Equal(6,rows[0].WeightedAveragePrice);
+        Assert.Equal(now,rows[0].FetchedUnix);
+        Assert.Equal("已过期",rows[1].StateLabel);
+        Assert.Equal(80,rows[1].Volume);
+        Assert.Equal("无成交",rows[2].StateLabel);
+        Assert.Equal(0,rows[2].Volume);
+        Assert.Null(rows[2].WeightedAveragePrice);
+        Assert.Equal("时间异常",rows[3].StateLabel);
+        Assert.Null(rows[3].Volume);
+        Assert.Equal("未缓存",rows[4].StateLabel);
+        Assert.Null(rows[4].Volume);
+        Assert.Equal(160,history.Compare(30,at)[0].Volume);
+        Assert.Equal(180,history.Compare(90,at)[0].Volume);
+        Assert.Equal(before,File.ReadAllBytes(file));
+    }
+
+    [Fact]
+    public void Missing_history_timestamp_is_never_inferred()
+    {
+        var at = new DateTimeOffset(2026,12,21,12,0,0,TimeSpan.Zero);
+        var file = Fixture(at.ToUnixTimeSeconds(),"DROP TABLE history_sync;");
+        var rows = LegacyRegionalHistory.Load(file,35,at:at).Compare(7,at);
+        Assert.Equal("时间未核验",rows[0].StateLabel);
+        Assert.Equal(50,rows[0].Volume);
+        Assert.Null(rows[0].FetchedUnix);
+        Assert.Null(rows[1].Volume);
+        Assert.Throws<OperationCanceledException>(()=>LegacyRegionalHistory.Load(file,35,new CancellationToken(true)));
+    }
+
+    [Theory]
+    [InlineData("CREATE TABLE private_data(token TEXT);")]
+    [InlineData("DROP TABLE market_history;")]
+    [InlineData("INSERT INTO market_history VALUES(10000002,34,'2026-12-20',9,10);")]
+    [InlineData("UPDATE market_history SET date='bad-date';")]
+    [InlineData("UPDATE market_history SET date='2099-01-01';")]
+    [InlineData("UPDATE market_history SET volume=-2;")]
+    [InlineData("UPDATE market_history SET average=0;")]
+    public void Invalid_history_is_rejected_without_writes(string sql)
+    {
+        var file = Fixture(1700000000,sql);
+        var before = File.ReadAllBytes(file);
+        Assert.Throws<InvalidDataException>(()=>LegacyRegionalHistory.Load(file,34,at:new DateTimeOffset(2026,12,21,0,0,0,TimeSpan.Zero)));
+        Assert.Equal(before, File.ReadAllBytes(file));
+    }
 }

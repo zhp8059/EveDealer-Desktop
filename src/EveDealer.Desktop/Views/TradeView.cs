@@ -642,60 +642,142 @@ public sealed class TradeView : UserControl
             MessageBox.Show("请先在表格中选中一项商品。", "提示");
             return;
         }
+        var dialog = CreateRegionalHistoryWindow(_services, opp.TypeId, opp.Name, owner =>
+        {
+            var picker = new Microsoft.Win32.OpenFileDialog
+            {
+                Title = "选择旧工作台公开行情库 stations.db（只读）",
+                Filter = "SQLite 行情缓存|*.db;*.sqlite;*.sqlite3"
+            };
+            return picker.ShowDialog(owner) == true ? picker.FileName : null;
+        });
+        dialog.Owner = Window.GetWindow(this);
+        dialog.ShowDialog();
+    }
+
+    internal static Window CreateRegionalHistoryWindow(DesktopServices services, int typeId, string name, Func<Window,string?> pickFile)
+    {
         var win = new Window
         {
-            Title = $"五枢纽历史 · {opp.Name}",
-            Width = 820,
+            Title = $"五枢纽历史 · {name}",
+            Width = 900, MinWidth = 480, MinHeight = 360,
             Height = 500,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
-            Owner = Window.GetWindow(this)
+            ShowInTaskbar = false
         };
         var panel = new DockPanel { Margin = new Thickness(12) };
         var controls = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
         controls.Children.Add(Lbl("统计天数 "));
         var period = new ComboBox { Width = 70, ItemsSource = new[] { 7, 30, 90 }, SelectedIndex = 1 };
         controls.Children.Add(period);
-        var refresh = new Button { Content = "补齐缺失/过期枢纽", Margin = new Thickness(10, 0, 0, 0) };
+        var refresh = new Button { Content = "补齐主库历史", Margin = new Thickness(10, 0, 0, 0) };
         controls.Children.Add(refresh);
-        var status = new TextBlock { Margin = new Thickness(10, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
-        controls.Children.Add(status);
+        var legacyButton = new Button { Content = "对照旧库…", Margin = new Thickness(8, 0, 0, 0) };
+        controls.Children.Add(legacyButton);
         DockPanel.SetDock(controls, Dock.Top);
         panel.Children.Add(controls);
+        var status = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0,0,0,6) };
+        DockPanel.SetDock(status, Dock.Top);
+        panel.Children.Add(status);
+        var note = new TextBlock
+        {
+            TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0,0,0,8),
+            Text = "选择旧工作台 stations.db 可只读对照成交量和加权均价。补齐只更新主库。"
+        };
+        DockPanel.SetDock(note, Dock.Top);
+        panel.Children.Add(note);
         var grid = new DataGrid { AutoGenerateColumns = false, IsReadOnly = true };
+        grid.Columns.Add(new DataGridTextColumn { Header = "来源", Binding = new Binding("Source"), Width = 78 });
         grid.Columns.Add(new DataGridTextColumn { Header = "中心所在星域", Binding = new Binding("Hub"), Width = 100 });
         grid.Columns.Add(new DataGridTextColumn { Header = "成交数量", Binding = new Binding("Volume") { StringFormat = "N0", TargetNullValue = "—" }, Width = 130 });
         grid.Columns.Add(new DataGridTextColumn { Header = "加权均价 ISK", Binding = new Binding("Price") { StringFormat = "N2", TargetNullValue = "—" }, Width = 145 });
-        grid.Columns.Add(new DataGridTextColumn { Header = "采集时间", Binding = new Binding("Fetched"), Width = 135 });
+        grid.Columns.Add(new DataGridTextColumn { Header = "采集时间（本地）", Binding = new Binding("Fetched"), Width = 165 });
         grid.Columns.Add(new DataGridTextColumn { Header = "缓存状态", Binding = new Binding("State"), Width = 100 });
         panel.Children.Add(grid);
         win.Content = panel;
         var pending = default(CancellationTokenSource);
         win.Closed += (_, _) => pending?.Cancel();
+        LegacyRegionalHistory? legacy = null;
         void Render()
         {
             int days = period.SelectedItem is int value ? value : 30;
-            var rows = _services.Trade.CompareRegionalHistory(opp.TypeId, days);
-            grid.ItemsSource = rows.Select(r => new
+            var now = DateTimeOffset.UtcNow;
+            var rows = services.Trade.CompareRegionalHistory(typeId, days, now);
+            Dictionary<int, RegionalHistoryRow>? old = null;
+            try { old = legacy?.Compare(days, now).ToDictionary(r => r.RegionId); }
+            catch (Exception ex) when (ex is OverflowException or InvalidDataException)
             {
-                r.Hub,
-                Volume = r.Volume,
+                legacy = null;
+                legacyButton.Content = "对照旧库…";
+                note.Text = "旧历史数据超出统计范围，已移除对照。";
+            }
+            static object Display(RegionalHistoryRow r, string source) => new
+            {
+                Source = source, r.Hub, r.Volume,
                 Price = r.WeightedAveragePrice,
-                Fetched = r.FetchedUnix.HasValue ? DateTimeOffset.FromUnixTimeSeconds(r.FetchedUnix.Value).LocalDateTime.ToString("MM-dd HH:mm") : "—",
+                Fetched = r.FetchedUnix.HasValue ? DateTimeOffset.FromUnixTimeSeconds(r.FetchedUnix.Value).LocalDateTime.ToString("yyyy-MM-dd HH:mm") : "—",
                 State = r.StateLabel
-            }).ToList();
-            status.Text = $"有效 {rows.Count(r => r.State == RegionalHistoryState.Available)} · 无成交 {rows.Count(r => r.State == RegionalHistoryState.NoTrades)} · 待补齐 {rows.Count(r => r.State is RegionalHistoryState.NotCached or RegionalHistoryState.Expired or RegionalHistoryState.InvalidTime)}";
+            };
+            var display = new List<object>();
+            foreach (var row in rows)
+            {
+                display.Add(Display(row, "主库"));
+                if (old != null) display.Add(Display(old[row.RegionId], "旧库"));
+            }
+            grid.ItemsSource = display;
+            status.Text = $"主库 · 有效 {rows.Count(r => r.State == RegionalHistoryState.Available)} · 无成交 {rows.Count(r => r.State == RegionalHistoryState.NoTrades)} · 待补齐 {rows.Count(r => r.State is RegionalHistoryState.NotCached or RegionalHistoryState.Expired or RegionalHistoryState.InvalidTime)}";
         }
         period.SelectionChanged += (_, _) => Render();
+        string defaultNote = note.Text;
+        legacyButton.Click += async (_, _) =>
+        {
+            if (legacy != null)
+            {
+                legacy = null;
+                note.Text = defaultNote;
+                legacyButton.Content = "对照旧库…";
+                Render();
+                return;
+            }
+            var file = pickFile(win);
+            if (file == null || !win.IsVisible) return;
+            using var stop = new CancellationTokenSource();
+            pending = stop;
+            legacyButton.IsEnabled = refresh.IsEnabled = false;
+            note.Text = "正在只读检查旧库和所选商品的历史…";
+            try
+            {
+                var snapshot = await Task.Run(() => LegacyRegionalHistory.Load(file, typeId, stop.Token), stop.Token);
+                if (!win.IsVisible) return;
+                legacy = snapshot;
+                Render();
+                if (legacy == null) return;
+                legacyButton.Content = "移除对照";
+                note.Text = $"旧库 · {System.IO.Path.GetFileName(file)} · 只读快照，未写入主库或参与交易计算。时间未核验表示缺少采集记录。补齐只更新主库。";
+            }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            catch (Exception ex)
+            {
+                legacy = null;
+                if (win.IsVisible) note.Text = "旧库对照失败，未写入数据。"+ex.Message;
+            }
+            finally
+            {
+                pending = null;
+                legacyButton.IsEnabled = refresh.IsEnabled = true;
+            }
+        };
         refresh.Click += async (_, _) =>
         {
             if (pending is not null) { pending.Cancel(); return; }
             using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
             pending = timeout;
+            legacyButton.IsEnabled = false;
             refresh.Content = "取消补齐";
             string? outcome = null;
             try
             {
-                var result = await _services.MarketSync.SyncRegionalHistoriesAsync(opp.TypeId, text => status.Text = text, timeout.Token);
+                var result = await services.MarketSync.SyncRegionalHistoriesAsync(typeId, text => status.Text = text, timeout.Token);
                 outcome = $"五枢纽检查完成：共 {result.Requested} · 更新 {result.Updated} · 复用有效缓存 {result.Skipped}";
             }
             catch (OperationCanceledException) { outcome = "补齐已取消或超时；已完成的记录已保存。"; }
@@ -703,12 +785,13 @@ public sealed class TradeView : UserControl
             finally
             {
                 pending = null;
-                refresh.Content = "补齐缺失/过期枢纽";
+                legacyButton.IsEnabled = true;
+                refresh.Content = "补齐主库历史";
                 if (win.IsVisible) { Render(); status.Text = outcome ?? status.Text; }
             }
         };
         Render();
-        win.ShowDialog();
+        return win;
     }
 
     private void ShowLogisticsRouteDialog()

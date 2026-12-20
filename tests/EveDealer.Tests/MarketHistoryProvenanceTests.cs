@@ -61,12 +61,19 @@ public sealed class MarketHistoryProvenanceTests
             long secondAfter = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             provenance = Assert.Single(db.LoadMarketHistoryFreshness(Region));
             Assert.InRange(provenance.Value.Fetched, secondBefore, secondAfter);
-            long nextUtcDay = new DateTimeOffset(DateTimeOffset.UtcNow.UtcDateTime.Date.AddDays(1), TimeSpan.Zero).ToUnixTimeSeconds();
-            Assert.Equal(nextUtcDay, provenance.Value.Expires);
+            // A five-minute response can extend past midnight. Use the recorded fetch day even if the test crosses UTC midnight.
+            static long NextMidnight(long fetched) => new DateTimeOffset(
+                DateTimeOffset.FromUnixTimeSeconds(fetched).UtcDateTime.Date.AddDays(1)).ToUnixTimeSeconds();
+            Assert.Equal(Math.Max(NextMidnight(provenance.Value.Fetched), esi.Expires.Value.ToUnixTimeSeconds()), provenance.Value.Expires);
             var stored = Assert.Single(db.GetTypeHistory(Region, Type));
             Assert.Equal(today.ToString("yyyy-MM-dd"), stored.Date);
             Assert.Equal(119.0, stored.Average, 8);
             Assert.Equal(3100L, stored.Volume);
+
+            esi.Expires = null;
+            await sync.SyncHistoryAsync(Region, Type);
+            var unstamped = Assert.Single(db.LoadMarketHistoryFreshness(Region)).Value;
+            Assert.Equal(NextMidnight(unstamped.Fetched), unstamped.Expires);
         }
         finally { try { temp.Delete(true); } catch { } }
     }

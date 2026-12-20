@@ -34,41 +34,7 @@ public static class LegacyMarketInventoryReader
         if(!File.Exists(path))throw new FileNotFoundException("未找到旧公开行情缓存。",path);
         var builder=new SqliteConnectionStringBuilder{DataSource=Path.GetFullPath(path),Mode=SqliteOpenMode.ReadOnly,Pooling=false,DefaultTimeout=3};
         using var db=new SqliteConnection(builder.ToString());db.Open();
-        using(var check=db.CreateCommand())
-        {
-            check.CommandText="PRAGMA quick_check(1)";
-            if(check.ExecuteScalar() as string!="ok")throw new InvalidDataException("旧公开行情缓存未通过完整性检查；原文件未修改。");
-        }
-        var tables=new List<string>();
-        using(var list=db.CreateCommand())
-        {
-            list.CommandText="SELECT type,name,tbl_name FROM sqlite_master WHERE substr(name,1,7)<>'sqlite_' ORDER BY type,name";
-            using var r=list.ExecuteReader();
-            while(r.Read())
-            {
-                string type=r.GetString(0),name=r.GetString(1),table=r.GetString(2);
-                if(type=="table")
-                {
-                    if(!AllowedTables.Contains(name) || !Expected.ContainsKey(name))
-                        throw new InvalidDataException($"不是可识别的旧公开行情缓存：包含未知表 {name}；拒绝读取并保留原文件。");
-                    tables.Add(name);
-                }
-                else if(type=="index")
-                {
-                    if(!AllowedTables.Contains(table))throw new InvalidDataException($"旧公开行情缓存包含未知索引 {name}；拒绝读取。");
-                }
-                else throw new InvalidDataException($"旧公开行情缓存包含未识别对象 {type} {name}；拒绝读取。");
-            }
-        }
-        if(!tables.Contains("hub_sync",StringComparer.OrdinalIgnoreCase) || !tables.Contains("hub_orders",StringComparer.OrdinalIgnoreCase))
-            throw new InvalidDataException("不是完整的旧公开行情缓存：缺少 hub_sync 或 hub_orders。");
-        foreach(var table in tables)
-        {
-            var actual=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            using var info=db.CreateCommand();info.CommandText=$"PRAGMA table_info(\"{table}\")";
-            using var r=info.ExecuteReader();while(r.Read())actual.Add(r.GetString(1));
-            if(Expected[table].Any(column=>!actual.Contains(column)))throw new InvalidDataException($"旧公开行情缓存表 {table} 缺少预期列；拒绝读取。");
-        }
+        var tables=ValidateTables(db);
         var now=(at??DateTimeOffset.UtcNow).ToUnixTimeSeconds();
         var hubs=new List<LegacyMarketHubInventory>();
         using var cmd=db.CreateCommand();
@@ -101,6 +67,48 @@ public static class LegacyMarketInventoryReader
                 hubs.Add(new(region,name,stamp,pages,recorded,(int)actual,buys!=0,sells!=0,history,provenance,(int)state));
             }
         return new(tables,hubs);
+    }
+
+    internal static List<string> ValidateTables(SqliteConnection db, SqliteTransaction? tx=null)
+    {
+        using(var check=db.CreateCommand())
+        {
+            check.Transaction=tx;
+            check.CommandText="PRAGMA quick_check(1)";
+            if(check.ExecuteScalar() as string!="ok")throw new InvalidDataException("旧公开行情缓存未通过完整性检查；原文件未修改。");
+        }
+        var tables=new List<string>();
+        using(var list=db.CreateCommand())
+        {
+            list.Transaction=tx;
+            list.CommandText="SELECT type,name,tbl_name FROM sqlite_master WHERE substr(name,1,7)<>'sqlite_' ORDER BY type,name";
+            using var r=list.ExecuteReader();
+            while(r.Read())
+            {
+                string type=r.GetString(0),name=r.GetString(1),table=r.GetString(2);
+                if(type=="table")
+                {
+                    if(!AllowedTables.Contains(name) || !Expected.ContainsKey(name))
+                        throw new InvalidDataException($"不是可识别的旧公开行情缓存：包含未知表 {name}；拒绝读取并保留原文件。");
+                    tables.Add(name);
+                }
+                else if(type=="index")
+                {
+                    if(!AllowedTables.Contains(table))throw new InvalidDataException($"旧公开行情缓存包含未知索引 {name}；拒绝读取。");
+                }
+                else throw new InvalidDataException($"旧公开行情缓存包含未识别对象 {type} {name}；拒绝读取。");
+            }
+        }
+        if(!tables.Contains("hub_sync",StringComparer.OrdinalIgnoreCase) || !tables.Contains("hub_orders",StringComparer.OrdinalIgnoreCase))
+            throw new InvalidDataException("不是完整的旧公开行情缓存：缺少 hub_sync 或 hub_orders。");
+        foreach(var table in tables)
+        {
+            var actual=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            using var info=db.CreateCommand();info.Transaction=tx;info.CommandText=$"PRAGMA table_info(\"{table}\")";
+            using var r=info.ExecuteReader();while(r.Read())actual.Add(r.GetString(1));
+            if(Expected[table].Any(column=>!actual.Contains(column)))throw new InvalidDataException($"旧公开行情缓存表 {table} 缺少预期列；拒绝读取。");
+        }
+        return tables;
     }
 
     public static IReadOnlyList<EveDealer.Core.Models.HubOrderRow> ReadOrders(string path,int region,long expectedStamp,int expectedCount)

@@ -1,4 +1,5 @@
 using System.IO;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Windows;
 using System.Windows.Controls;
@@ -10,6 +11,10 @@ namespace EveDealer.Desktop;
 
 public partial class App : Application
 {
+    public static string VersionLabel { get; } = "v" + (typeof(App).Assembly
+        .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion.Split('+')[0]
+        ?? typeof(App).Assembly.GetName().Version?.ToString() ?? "未知");
+
     public DesktopServices Services { get; private set; } = null!;
 
     protected override void OnStartup(StartupEventArgs e)
@@ -77,6 +82,7 @@ public partial class App : Application
             main.ShowInTaskbar = false;
             main.Opacity = 0;
             lines.Add($"VERIFY START {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            lines.Add($"VERSION={VersionLabel}");
             lines.Add($"DB_QUICK_CHECK={Services.Db.QuickCheck()}");
             // Preserve the last attempted step if a native failure prevents the final report.
             Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(logPath))!);

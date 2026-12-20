@@ -187,7 +187,8 @@ public enum RegionalHistoryState
     InvalidTime,
     Expired,
     NoTrades,
-    Available
+    Available,
+    Unverified
 }
 
 public sealed record RegionalHistoryRow(
@@ -202,6 +203,7 @@ public sealed record RegionalHistoryRow(
 {
     public string StateLabel => State switch
     {
+        RegionalHistoryState.Unverified => "时间未核验",
         RegionalHistoryState.NotCached => "未缓存",
         RegionalHistoryState.InvalidTime => "时间异常",
         RegionalHistoryState.Expired => "已过期",
