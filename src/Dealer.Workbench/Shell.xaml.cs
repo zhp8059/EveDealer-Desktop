@@ -129,7 +129,31 @@ public partial class Shell : Window
         var dialog=new OpenFileDialog{Title="导入 EVE JSONL 静态数据",Filter="SDE JSONL|*.zip"};
         if(dialog.ShowDialog(this)==true)await Synchronize(false,dialog.FileName);
     }
-    async Task Synchronize(bool auto,string? archive=null)
+    string lastImport = "";
+    void ShowSdeDetails(object sender, RoutedEventArgs e)
+    {
+        var details = new TextBox
+        {
+            IsReadOnly = true, Text = lastImport, TextWrapping = TextWrapping.Wrap,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Padding = new Thickness(14)
+        };
+        new Window
+        {
+            Owner = this, Title = "最近一次 SDE 导入记录", Content = details,
+            Width = 660, Height = 380, WindowStartupLocation = WindowStartupLocation.CenterOwner
+        }.ShowDialog();
+    }
+
+    internal void ShowImportResult(Sync service)
+    {
+        if (service.SdeLog.Count == 0) return;
+        lastImport = string.Join(Environment.NewLine + Environment.NewLine, service.SdeLog);
+        SdeDetails.ToolTip = service.SdeLog[0] + " · 点击查看构建与备份记录";
+        SdeDetails.Visibility = Visibility.Visible;
+        SdeDetails.Content = service.Rebuilds == 0 ? "SDE 记录" : $"SDE 重建 {service.Rebuilds} 次";
+    }
+
+    internal async Task Synchronize(bool auto,string? archive=null)
     {
         if(syncing!=null || scan!=null) return;
         string a=(string)Origin.SelectedItem,b=(string)Destination.SelectedItem;
@@ -139,6 +163,7 @@ public partial class Shell : Window
         OpenButton.IsEnabled=Calculate.IsEnabled=Refresh.IsEnabled=Origin.IsEnabled=Destination.IsEnabled=Swap.IsEnabled=false;
         Busy.Visibility=Visibility.Visible;
         List<string> errors=[];
+        bool imported = false;
         var service=new Sync(s=>Dispatcher.Invoke(()=>SyncLabel.Text=s),source.Token);
         try
         {
@@ -146,6 +171,7 @@ public partial class Shell : Window
             if(archive!=null)
             {
                 localItems=await Task.Run(()=>service.Import(archive,Sync.StaticFile));
+                imported = true;
                 legacyFile=null;
                 SyncLabel.Text=$"已导入 {localItems.Length:N0} 个物品、工业配方和星门 · 可离线使用";
                 return;
@@ -155,6 +181,7 @@ public partial class Shell : Window
                 if(await Task.Run(service.UpdateTypes) is Item[] updated) localItems=updated;
             }
             catch(Exception ex) when(!source.IsCancellationRequested){errors.Add("SDE "+ex.Message);}
+            finally { ShowImportResult(service); }
             source.Token.ThrowIfCancellationRequested();
             try{await Task.Run(service.UpdatePrices);}
             catch(Exception ex) when(!source.IsCancellationRequested){errors.Add("市场均价 "+ex.Message);}
@@ -166,11 +193,12 @@ public partial class Shell : Window
             }
             SyncLabel.Text=errors.Count==0?"同步完成   "+DateTime.Now.ToString("HH:mm"):string.Join(" · ",errors);
         }
-        catch(OperationCanceledException){SyncLabel.Text="同步已取消，保留完整快照";}
+        catch(OperationCanceledException){SyncLabel.Text=archive == null ? "同步已取消，保留完整快照" : "导入已取消，静态库未替换";}
         catch(Exception ex){SyncLabel.Text=ex.Message;}
         finally
         {
-            if(archive!=null && legacyFile!=null) DescribeSources();
+            if (archive != null) ShowImportResult(service);
+            if(archive!=null && !imported) DescribeSources();
             else if(errors.Count==0 && !source.IsCancellationRequested) UsePublicCache();
             else if(path==null || path==Sync.Market) UsePublicCache();
             else SyncLabel.Text+=" · 保留旧库行情";

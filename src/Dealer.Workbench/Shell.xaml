@@ -39,6 +39,7 @@
    <Button x:Name="Refresh" Content="同步当前路线" Click="RefreshClick"/>
    <Button x:Name="Abort" Content="停止同步" IsEnabled="False" Click="AbortClick"/>
    <CheckBox x:Name="Auto" IsChecked="True" Foreground="{DynamicResource BE5EDF7}" VerticalAlignment="Center" Margin="6" Content="启动同步" Click="SaveSettings"/>
+   <Button x:Name="SdeDetails" Content="SDE 记录" Click="ShowSdeDetails" Visibility="Collapsed" ToolTip="查看本次打开工作台后最近一次静态库导入的构建、重试与备份记录"/>
    <TextBlock x:Name="SyncLabel" MaxHeight="40" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text,RelativeSource={RelativeSource Self}}" VerticalAlignment="Center" Foreground="{DynamicResource B56D6BE}" TextWrapping="Wrap"/>
   </DockPanel>
   <ProgressBar DockPanel.Dock="Bottom" IsIndeterminate="True" Height="4" x:Name="Busy" Foreground="#44C8DC" Visibility="Collapsed"/>

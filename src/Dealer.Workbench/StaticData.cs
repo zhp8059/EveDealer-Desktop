@@ -9,7 +9,7 @@ internal sealed partial class Sync
 {
     internal static string StaticFile=>Path.Combine(Root,"sde.db");
 
-    internal static Item[] ReadStatic(string file,long? expected=null)
+    internal static Item[] ReadStatic(string file,long? expected=null,byte[]? expectedCatalog=null)
     {
         using var db=Data.Open(file);
         using var cmd=db.CreateCommand();
@@ -21,10 +21,45 @@ internal sealed partial class Sync
         cmd.CommandText="SELECT build,items FROM catalog";
         using var r=cmd.ExecuteReader();
         if(!r.Read() || expected.HasValue && r.GetInt64(0)!=expected.Value)return [];
-        return Data.ReadCatalog(new MemoryStream((byte[])r[1]));
+        var compressed = (byte[])r[1];
+        if (expectedCatalog != null && !compressed.AsSpan().SequenceEqual(expectedCatalog))
+            throw new InvalidDataException("物品目录压缩数据在写入前与回读后不一致。");
+        try { return Data.ReadCatalog(new MemoryStream(compressed, writable: false)); }
+        catch (Exception ex) when (expectedCatalog != null && ex is JsonException or InvalidDataException)
+        {
+            throw new InvalidDataException($"压缩数据回读一致，但解压或解析失败 · {ex.Message}", ex);
+        }
     }
 
+    internal readonly List<string> SdeLog = [];
+    internal int Rebuilds { get; private set; }
+    string importStage = "";
+
     internal Item[] Import(string file,string target,long build=0)
+    {
+        SdeLog.Clear();
+        Rebuilds = 0;
+        importStage = "检查压缩包";
+        SdeLog.Add($"本次导入  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+        try
+        {
+            var result = ImportVerified(file,target,build);
+            SdeLog.Add($"已启用新库 · {result.Length:N0} 个物品 · 重建 {Rebuilds} 次");
+            return result;
+        }
+        catch (OperationCanceledException)
+        {
+            SdeLog.Add($"{importStage} · 已取消，未替换静态库");
+            throw;
+        }
+        catch (Exception ex)
+        {
+            SdeLog.Add($"{importStage} · 未替换静态库 · {ex.Message}");
+            throw;
+        }
+    }
+
+    Item[] ImportVerified(string file,string target,long build)
     {
         stop.ThrowIfCancellationRequested();
         using var archiveLock=File.Open(file,FileMode.Open,FileAccess.Read,FileShare.Read);
@@ -35,6 +70,7 @@ internal sealed partial class Sync
             long actual=version.RootElement.GetProperty("buildNumber").GetInt64();
             if(actual<=0 || build!=0 && actual!=build)throw new InvalidDataException("SDE 版本与下载清单不符，请稍后重试");
             build=actual;
+            SdeLog.Add($"SDE 版本 {build}");
         }
         // Keep the archive stable until two independent imports agree byte for byte.
 
@@ -46,29 +82,42 @@ internal sealed partial class Sync
             for(int attempt=1;;attempt++)
             {
                 stop.ThrowIfCancellationRequested();
+                importStage = $"第 {attempt} 次构建 · 清理临时库";
                 DeleteTemporaryDatabase(temp);
                 report($"SDE 独立构建 {attempt}/4");
+                var watch = System.Diagnostics.Stopwatch.StartNew();
                 byte[] digest;
                 try
                 {
+                    importStage = $"第 {attempt} 次构建 · 解析目录";
                     items=Parse(file);
-                    WriteStatic(file,temp,build,items);
+                    var parsed = watch.ElapsedMilliseconds;
+                    importStage = $"第 {attempt} 次构建 · 写入数据";
+                    var compressed = WriteStatic(file,temp,build,items);
                     stop.ThrowIfCancellationRequested();
+                    var written = watch.ElapsedMilliseconds;
+                    importStage = $"第 {attempt} 次构建 · 完整性检查";
                     report("校验临时 SDE 库完整性与物品目录");
                     var info=Backup.Inspect(temp);
-                    if(info.Kind!="独立 SDE 库" || info.Types!=items.Length || !ReadStatic(temp,build).SequenceEqual(items))
+                    importStage = $"第 {attempt} 次构建 · 目录回读";
+                    if(info.Kind!="独立 SDE 库" || info.Types!=items.Length || !ReadStatic(temp,build,compressed).SequenceEqual(items))
                         throw new InvalidDataException("SDE 物品回读不一致。");
+                    importStage = $"第 {attempt} 次构建 · 文件校验";
                     using var input=File.OpenRead(temp);
                     digest=System.Security.Cryptography.SHA256.HashData(input);
+                    SdeLog.Add($"第 {attempt} 次构建 · 解析 {parsed} ms · 写入 {written-parsed} ms · 校验 {watch.ElapsedMilliseconds-written} ms");
                 }
                 catch(Exception ex) when((ex is InvalidDataException or JsonException or KeyNotFoundException) &&
                     attempt<(previous==null?3:4) && !stop.IsCancellationRequested)
                 {
+                    Rebuilds++;
+                    SdeLog.Add($"{importStage} · {watch.ElapsedMilliseconds} ms · 将重建 · {ex.Message}");
                     report($"SDE 构建失败，丢弃临时库并重建 · {ex.Message}");
                     continue;
                 }
                 if(previous!=null)
                 {
+                    importStage = "比对两次构建";
                     if(!digest.SequenceEqual(previous))
                         throw new InvalidDataException("两次 SDE 构建内容不一致，已停止替换。");
                     report("两次 SDE 构建内容一致");
@@ -80,16 +129,22 @@ internal sealed partial class Sync
             if(File.Exists(target) && new FileInfo(target).Length>0)
             {
                 report("备份并验证上一版 SDE");
-                Backup.SaveStatic(target,report);
+                importStage = "备份旧库";
+                var backup = Backup.SaveStatic(target,report);
+                SdeLog.Add($"旧库备份 · {Path.GetFileName(backup)}");
             }
             stop.ThrowIfCancellationRequested();
+            importStage = "替换静态库";
             File.Move(temp,target,true);
             return items;
         }
         finally
         {
             try { DeleteTemporaryDatabase(temp); }
-            catch (IOException ex) { report($"临时库清理失败，请稍后检查 {Path.GetFileName(temp)} · {ex.Message}"); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                SdeLog.Add($"临时库清理失败，请稍后检查 {Path.GetFileName(temp)} · {ex.Message}");
+            }
         }
     }
 
@@ -142,7 +197,7 @@ internal sealed partial class Sync
         public void Dispose()=>command.Dispose();
     }
 
-    void WriteStatic(string file,string temp,long build,Item[] items)
+    byte[] WriteStatic(string file,string temp,long build,Item[] items)
     {
         using var archive=ZipFile.OpenRead(file);
         using var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=temp,Pooling=false}.ToString());
@@ -168,7 +223,8 @@ internal sealed partial class Sync
         using(var gz=new GZipStream(buffer,CompressionLevel.Fastest,true)) JsonSerializer.Serialize(gz,items);
         cmd.CommandText="INSERT INTO catalog VALUES($build,$blob)";
         cmd.Parameters.AddWithValue("$build",build);
-        cmd.Parameters.AddWithValue("$blob",buffer.ToArray());
+        var compressed = buffer.ToArray();
+        cmd.Parameters.AddWithValue("$blob",compressed);
         cmd.ExecuteNonQuery();
 
         StaticInsert Insert(string table,int count)=>new(tx,table,count);
@@ -244,5 +300,6 @@ internal sealed partial class Sync
         if((long)cmd.ExecuteScalar()! !=1)throw new InvalidDataException("星门或工业配方数据不完整");
         stop.ThrowIfCancellationRequested();
         tx.Commit();
+        return compressed;
     }
 }

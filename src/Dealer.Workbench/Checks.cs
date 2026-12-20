@@ -629,14 +629,20 @@ internal static class Checks
                         }
                         Stage("SDE import");
                         bool injected=false,verified=false;
-                        types=new Sync(message=>{
+                        var importer=new Sync(message=>{
                             Stage(message);
                             if(message=="两次 SDE 构建内容一致")verified=true;
                             if(args.Contains("--test-rebuild") && !injected && message.StartsWith("校验临时 SDE")){
                                 injected=true;
                                 throw new System.IO.InvalidDataException("测试首轮临时库校验失败");
                             }
-                        },default).Import(args[2],target);
+                        },default);
+                        types=importer.Import(args[2],target);
+                        w.ShowImportResult(importer);
+                        Require(w.SdeDetails.Visibility==Visibility.Visible && importer.SdeLog.Last().Contains("已启用新库") &&
+                            importer.SdeLog.Count(x=>x.Contains(" ms · 写入 "))==2 &&
+                            (!injected || importer.Rebuilds>0 && importer.SdeLog.Any(x=>x.Contains("测试首轮临时库校验失败"))),
+                            "SDE progress summary");
                         Require(injected==args.Contains("--test-rebuild") && verified,"SDE rebuild and independent validation");
                         using var original=Data.Open(target);
                         using var version=original.CreateCommand();
@@ -660,8 +666,12 @@ internal static class Checks
                         bool damaged=false;
                         try{svc.Import(target,target);}
                         catch(System.IO.InvalidDataException){damaged=true;}
-                        Require(damaged,"invalid archive");
+                        Require(damaged && svc.SdeLog.Last().Contains("未替换静态库"),"invalid archive");
                         Require(Sync.ReadStatic(target,build).SequenceEqual(types) && Sync.ReadStatic(target,build+1).Length==0,"static version");
+                        bool mismatch = false;
+                        try { Sync.ReadStatic(target, build, [0]); }
+                        catch (InvalidDataException ex) { mismatch = ex.Message.Contains("压缩数据"); }
+                        Require(mismatch, "SDE compressed catalog mismatch");
                         var chain=Materials.Expand(target,681,2,10,1,false,null,target+".missing");
                         Require(chain.Purchases.Any(m=>m.Id==38 && m.Needed==155) && chain.Cost==null,"real chain missing prices");
                         var trial=new Invention([new("产物",4,.5m)],[new(1,"材料",2,2,50)],new(){[34201]=10},"测试");
@@ -818,9 +828,31 @@ internal static class Checks
                         Console.WriteLine($"offline jumps={direct.Count-1}");
                         Require(direct.Count>1,"offline gates");
                         using var cancel=new CancellationTokenSource();
-                        try{new Sync(s=>{Stage(s);if(s.Contains("星门"))cancel.Cancel();},cancel.Token).Import(args[2],target);}
+                        var cancelledImport = new Sync(s=>{Stage(s);if(s.Contains("星门"))cancel.Cancel();},cancel.Token);
+                        try{cancelledImport.Import(args[2],target);}
                         catch(OperationCanceledException){}
-                        Require(cancel.IsCancellationRequested && Sync.ReadStatic(target,build).Length==types.Length,"static rollback");
+                        Require(cancel.IsCancellationRequested && cancelledImport.SdeLog.Last().Contains("已取消") &&
+                            Sync.ReadStatic(target,build).SequenceEqual(types),"static rollback");
+                        if (args.Contains("--test-rebuild"))
+                        {
+                            Stage("SDE exhausted retries");
+                            byte[] Digest()
+                            {
+                                using var stream=File.OpenRead(target);
+                                return System.Security.Cryptography.SHA256.HashData(stream);
+                            }
+                            var prior=Digest();
+                            var failing = new Sync(message=>{
+                                if (message.StartsWith("校验临时 SDE")) throw new InvalidDataException("模拟持续校验失败");
+                            }, default);
+                            bool refused=false;
+                            try { failing.Import(args[2],target); }
+                            catch(InvalidDataException) { refused=true; }
+                            Require(refused && failing.Rebuilds==2 && failing.SdeLog.Last().Contains("未替换静态库")
+                                && prior.SequenceEqual(Digest()) && Sync.ReadStatic(target,build).SequenceEqual(types),
+                                "exhausted retries preserve old SDE");
+                            Stage("PASS bounded retries, original digest and catalog");
+                        }
                     }
                     finally{System.IO.File.Delete(target);}
                     Require(types.Any(i=>i.Id==34 && i.Name.Contains("三钛")),"SDE");
@@ -1558,6 +1590,12 @@ internal static class Checks
                     w.UsePublicCache();
                     Require(w.ChooseLegacy()==args[1],"preserve legacy on public sync");
                     await w.LoadData(args[1]);
+                    var oldSource=w.SourceLabel.Text;
+                    string brokenArchive=Path.GetTempFileName();
+                    try { await w.Synchronize(false,brokenArchive); }
+                    finally { File.Delete(brokenArchive); }
+                    Require(w.SourceLabel.Text==oldSource && w.SdeDetails.IsVisible && w.Refresh.IsEnabled &&
+                        Equals(w.SdeDetails.Content,"SDE 记录"),"failed import keeps source and resets status");
                     var bulk=Appraisal.Calculate([item],"34 100",args[1],10000002,10000043,default).Rows.Single();
                     Console.WriteLine($"bulk={bulk.Purchase}/{bulk.Sale}");
                     Require(bulk.Purchase>0 && bulk.Sale>0,"snapshot appraisal");
