@@ -46,7 +46,7 @@ public sealed class OverviewView : UserControl
         double OrdersEscrow,
         double OrdersValue,
         int RunningJobs,
-        int FreeBlueprints,
+        int FreeBlueprints, int Orders,
         IReadOnlyDictionary<int, int> Skills)
     {
         public string TotalValueText => TotalValue.ToString("N0", CultureInfo.InvariantCulture);
@@ -157,7 +157,6 @@ public sealed class OverviewView : UserControl
         layout.Children.Add(_statusLabel);
 
         Content = layout;
-        RefreshData();
     }
 
     public void RefreshData()
@@ -165,7 +164,7 @@ public sealed class OverviewView : UserControl
         var version = Interlocked.Increment(ref _loadVersion);
         _statusLabel.Text = "正在汇总角色和军团...";
 
-        _ = Task.Run(BuildOverviewSnapshot).ContinueWith(t =>
+        _ = Task.Run(() => BuildOverviewSnapshot(_services)).ContinueWith(t =>
         {
             Dispatcher.Invoke(() =>
             {
@@ -275,7 +274,7 @@ public sealed class OverviewView : UserControl
         UpdateSelectionDetail();
     }
 
-    private (List<OverviewRow> Rows, List<TodoRow> Notes) BuildOverviewSnapshot()
+    internal static (List<OverviewRow> Rows, List<TodoRow> Notes) BuildOverviewSnapshot(DesktopServices _services)
     {
         var nowUtc = DateTimeOffset.UtcNow;
 
@@ -310,7 +309,7 @@ public sealed class OverviewView : UserControl
             {
                 var map = new Dictionary<int, int>(skRows.Count);
                 foreach (var s in skRows)
-                    map[s.SkillId] = s.ActiveLevel > 0 ? s.ActiveLevel : s.TrainedLevel;
+                    map[s.SkillId] = s.ActiveLevel;
                 skillsByScope[charKey] = map;
             }
         }
@@ -320,7 +319,7 @@ public sealed class OverviewView : UserControl
         var allBlueprints = _services.Characters.GetBlueprints();
         var allJobs = _services.Characters.GetIndustryJobs();
         var activeOrders = _services.Characters.GetCharacterOrders(activeOnly: true);
-        var priceMap = LoadMarketPriceMap();
+        var priceMap = LoadMarketPriceMap(_services);
 
         foreach (var a in allAssets)
             EnsureOwner(owners, a.OwnerType, a.OwnerId);
@@ -365,7 +364,7 @@ public sealed class OverviewView : UserControl
         }
 
         // 4. 军团建筑 72 小时内燃料预警（若数据库存在 corp_structures 表）
-        AppendCorpStructureFuelNotices(owners, notices, nowUtc);
+        AppendCorpStructureFuelNotices(_services, owners, notices, nowUtc);
 
         // 5. 未见占用蓝图计数
         var freeBlueprintCount = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -444,13 +443,13 @@ public sealed class OverviewView : UserControl
                 OrdersValue: sellVal,
                 RunningJobs: runningCount.GetValueOrDefault(scope),
                 FreeBlueprints: freeBlueprintCount.GetValueOrDefault(scope),
-                Skills: skills));
+                Orders: meta.IsCorp ? 0 : activeOrders.Count(o => o.CharacterId == meta.OwnerId), Skills: skills));
         }
 
         return (rows, notices);
     }
 
-    private Dictionary<int, double> LoadMarketPriceMap()
+    private static Dictionary<int, double> LoadMarketPriceMap(DesktopServices _services)
     {
         var map = new Dictionary<int, double>();
         try
@@ -475,7 +474,7 @@ public sealed class OverviewView : UserControl
         return map;
     }
 
-    private void AppendCorpStructureFuelNotices(
+    private static void AppendCorpStructureFuelNotices(DesktopServices _services,
         Dictionary<string, (long OwnerId, bool IsCorp, string Name)> owners,
         List<TodoRow> notices,
         DateTimeOffset nowUtc)
@@ -673,3 +672,6 @@ public sealed class OverviewView : UserControl
         return b;
     }
 }
+
+
+

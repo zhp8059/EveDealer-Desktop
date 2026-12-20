@@ -9,7 +9,7 @@
     <RootNamespace>EveDealer.Desktop</RootNamespace>
     <AssemblyName>EveDealer.Desktop</AssemblyName>
     <ApplicationIcon>app.ico</ApplicationIcon>
-    <Version>3.1.0-preview</Version>
+    <Version>3.2.0-preview</Version>
     <StartupObject>EveDealer.Desktop.Program</StartupObject>
     <TieredCompilation>false</TieredCompilation>
   </PropertyGroup>
@@ -23,3 +23,4 @@
     <ProjectReference Include="../Dealer.Workbench/Dealer.csproj" />
   </ItemGroup>
 </Project>
+

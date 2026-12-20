@@ -270,6 +270,8 @@ public sealed class CoreEngineTests
             cs.ReplaceIndustryJobs(101, "character", [new IndustryJobRow(101, "character", 70001, 101, 60003760, 60003760, 1, 60001, 587, 587, 5, 1000, "active", 3600, "2026-12-18T00:00:00Z", "2026-12-18T01:00:00Z")]);
             cs.ReplaceCharacterOrders(101, true, [new CharacterOrderRow(101, 80001, 34, 10000002, 60003760, false, false, 4.5, 1000, 500, 1, "2026-12-18T00:00:00Z", 90, "active")]);
             cs.ReplaceSkills(101, [new CharacterSkillRow(101, 3380, 5, 5, 256000)]);
+            Assert.True(cs.SnapshotTimes()[(101,"jobs")] > 0);
+            Assert.False(cs.SnapshotTimes().ContainsKey((102,"jobs")));
             cs.UpsertWealthSnapshot(new WealthSnapshotRow(101, "2026-12-18", 5_000_000, 1_000_000, 0, 2250, 6_002_250));
             cs.UpsertUniverseNames([(60003760, "Jita IV - Moon 4 - Caldari Navy Assembly Plant", "station")]);
 
@@ -462,3 +464,4 @@ public sealed class CoreEngineTests
         sw.Write(content);
     }
 }
+

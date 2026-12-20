@@ -26,7 +26,7 @@ public partial class App : Application
 
         try
         {
-            base.OnStartup(e);
+            var start = System.Diagnostics.Stopwatch.StartNew(); base.OnStartup(e);
             Services = new DesktopServices();
             ApplyTheme(Services.Config.DarkTheme);
 
@@ -39,7 +39,7 @@ public partial class App : Application
                 var logPath = verifyIdx + 1 < e.Args.Length && !e.Args[verifyIdx + 1].StartsWith('-')
                     ? e.Args[verifyIdx + 1]
                     : Path.Combine(AppContext.BaseDirectory, "verify-views.log");
-                RunAllViewsVerification(main, logPath);
+                RunAllViewsVerification(main, logPath, start);
                 return;
             }
 
@@ -53,11 +53,11 @@ public partial class App : Application
         }
     }
 
-    private void RunAllViewsVerification(MainWindow main, string logPath)
+    private async void RunAllViewsVerification(MainWindow main, string logPath, System.Diagnostics.Stopwatch start)
     {
         string[] routes =
         [
-            "home", "方向扫描", "萨沙入侵", "势力战争", "星图与跳跃", "物品", "蓝图计算", "blueprint-library", "instances", "研究模拟", "生产规划",
+            "home", "方向扫描", "萨沙入侵", "势力战争", "叛乱", "星图与跳跃", "物品", "蓝图计算", "blueprint-library", "instances", "研究模拟", "生产规划",
             "batch", "工业项目", "refining", "planets", "routes", "product-analysis", "利润排行",
             "价格对比", "appraisal", "contracts", "lp-store", "macro-economy", "custom-prices",
             "库存", "locations", "asset-wealth", "overview", "character-profile", "corp-director",
@@ -76,24 +76,49 @@ public partial class App : Application
             lines.Add($"DB_QUICK_CHECK={Services.Db.QuickCheck()}");
             main.Show();
 
-            var samples = Environment.GetEnvironmentVariable("EVE_VERIFY_FIXTURES");
+            main.UpdateLayout(); lines.Add($"layout={start.Elapsed.TotalMilliseconds:F2} ms {main.ActualWidth}x{main.ActualHeight} dpi={System.Windows.Media.VisualTreeHelper.GetDpi(main).PixelsPerInchX}"); var samples = Environment.GetEnvironmentVariable("EVE_VERIFY_FIXTURES");
+            if(Environment.GetCommandLineArgs().Contains("--verify-public"))
+            {
+                foreach(var key in new[]{"势力战争","叛乱","萨沙入侵"})
+                {
+                    main.NavigateToImmediate(key);
+                    lines.Add(await ((CombatView)main.PageHost.Content).VerifyPublicAsync());
+                }
+                main.NavigateToImmediate("home");
+            }
             var visited = new HashSet<object>();
             foreach (var r in routes)
             {
-                main.NavigateToImmediate(r);
+                start.Restart(); main.NavigateToImmediate(r);
                 main.UpdateLayout();
                 if (main.PageHost.Content is null || (!visited.Add(main.PageHost.Content) && r != "appraisal"))
                     throw new InvalidDataException($"页面未切换到 {r}");
+                if (main.PageHost.Content is CombatView combat && !string.IsNullOrEmpty(samples))
+                {
+                    combat.VerifySamples(samples);
+                    main.UpdateLayout();
+                    if(r=="势力战争")
+                    {
+                        main.Detach(null,new RoutedEventArgs());
+                        main.NavigateTo("叛乱");
+                        main.NavigateTo("萨沙入侵");
+                        Window.GetWindow(combat).Close();
+                        main.UpdateLayout();
+                        combat.CheckState();
+                        lines.Add("PASS detach / reattach");
+                    }
+                    lines.Add($"SAMPLE PASS {r}");
+                }
                 if (main.PageHost.Content is PortalView portal && !string.IsNullOrEmpty(samples))
                 {
                     portal.VerifySamples(samples);
                     main.UpdateLayout();
                     lines.Add($"SAMPLE PASS {r}");
                 }
-                lines.Add($"OK route={r} content={main.PageHost.Content.GetType().Name}");
+                lines.Add($"OK route={r} ms={start.Elapsed.TotalMilliseconds:F2} content={main.PageHost.Content.GetType().Name}");
             }
 
-            var bench = new Dealer.Shell { Owner = main, ShowInTaskbar = false, Opacity = 0 };
+            foreach(var r in routes.Take(5)){start.Restart();main.NavigateTo(r);main.UpdateLayout();lines.Add($"repeat {r} ms={start.Elapsed.TotalMilliseconds:F2}");} var bench = new Dealer.Shell { Owner = main, ShowInTaskbar = false, Opacity = 0 };
             bench.Show();
             bench.UpdateLayout();
             if (bench.Content == null || Services.Icons.IndexedCount == 0) throw new InvalidDataException("工作台或图标缺失");
@@ -143,3 +168,6 @@ public partial class App : Application
         base.OnExit(e);
     }
 }
+
+
+

@@ -21,6 +21,9 @@ public sealed class CharacterStore
         using var conn = _db.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
+            CREATE TABLE IF NOT EXISTS snapshot_times (
+                pilot INTEGER NOT NULL, module TEXT NOT NULL, stamp INTEGER NOT NULL,
+                PRIMARY KEY(pilot,module));
             CREATE TABLE IF NOT EXISTS characters (
                 character_id     INTEGER PRIMARY KEY,
                 name             TEXT    NOT NULL,
@@ -183,6 +186,27 @@ public sealed class CharacterStore
         return list;
     }
 
+    private static void Stamp(SqliteTransaction tx,long pilot,string module)
+    {
+        using var cmd=tx.Connection!.CreateCommand();
+        cmd.Transaction=tx;
+        cmd.CommandText="INSERT OR REPLACE INTO snapshot_times VALUES ($id,$module,unixepoch())";
+        cmd.Parameters.AddWithValue("$id",pilot);
+        cmd.Parameters.AddWithValue("$module",module);
+        cmd.ExecuteNonQuery();
+    }
+
+    public Dictionary<(long,string),long> SnapshotTimes()
+    {
+        using var conn=_db.OpenConnection();
+        using var cmd=conn.CreateCommand();
+        cmd.CommandText="SELECT pilot,module,stamp FROM snapshot_times";
+        using var reader=cmd.ExecuteReader();
+        var times=new Dictionary<(long,string),long>();
+        while(reader.Read()) times[(reader.GetInt64(0),reader.GetString(1))]=reader.GetInt64(2);
+        return times;
+    }
+
     public void ReplaceSkills(long characterId, IReadOnlyList<CharacterSkillRow> rows)
     {
         using var conn = _db.OpenConnection();
@@ -213,6 +237,7 @@ public sealed class CharacterStore
                 ins.ExecuteNonQuery();
             }
         }
+        Stamp(tx,characterId,"skills");
         tx.Commit();
     }
 
@@ -273,6 +298,7 @@ public sealed class CharacterStore
                 ins.ExecuteNonQuery();
             }
         }
+        if(ownerType=="character") Stamp(tx,ownerId,"assets");
         tx.Commit();
     }
 
@@ -418,6 +444,7 @@ public sealed class CharacterStore
                 ins.ExecuteNonQuery();
             }
         }
+        if(ownerType=="character") Stamp(tx,ownerId,"jobs");
         tx.Commit();
     }
 
@@ -501,6 +528,7 @@ public sealed class CharacterStore
                 ins.ExecuteNonQuery();
             }
         }
+        if(activeOnly) Stamp(tx,characterId,"orders");
         tx.Commit();
     }
 
@@ -604,3 +632,4 @@ public sealed class CharacterStore
         return map;
     }
 }
+

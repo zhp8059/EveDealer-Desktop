@@ -38,8 +38,6 @@ internal sealed class PortalView : UserControl
         switch (route)
         {
             case "方向扫描": Dscan(); break;
-            case "萨沙入侵": Incursions(); break;
-            case "势力战争": Warfare(); break;
             case "星图与跳跃": Starmap(); break;
             default: throw new ArgumentOutOfRangeException(nameof(routeKey));
         }
@@ -139,59 +137,6 @@ internal sealed class PortalView : UserControl
             Rows(local.Characters.Select(c => new { 角色 = c.Name, 军团ID = c.CorporationId, 联盟ID = c.AllianceId }), "本地成员");
         else Rows(Array.Empty<string>(), "未返回可用的扫描结果");
     }
-
-    private void Incursions()
-    {
-        status.Text = "按需查询当前入侵、历史或指定入侵中的星系。";
-        ActionButton("当前入侵", async ct => ShowIncursions(await api.Incursions.GetCurrentAsync(ct)));
-        ActionButton("最近 20 次", async ct =>
-        {
-            var history = await api.Incursions.GetHistoryAsync(cancellationToken: ct);
-            Rows(history.Items.Select(x => new { 编号 = x.Id, 星域 = x.Region.Name.Resolve(), 集结地 = x.Staging.Name.Resolve(),
-                持续 = IncursionInsights.FormatDuration(x), 结束时间 = x.EndedAt.LocalDateTime, 损失 = x.LossesTotal.Count }), "入侵历史");
-        });
-        var id = Field("入侵编号", width:85);
-        ActionButton("星系详情", async ct =>
-        {
-            if (!long.TryParse(id.Text, out var value) || value < 1) throw new InvalidDataException("请输入正整数编号。");
-            var detail = await api.Incursions.GetDetailAsync(value, ct);
-            Rows(detail.Systems.Select(x => new { 星系 = x.System.Name.Resolve(), 安全等级 = x.System.Security, 集结地 = x.Staging,
-                主权 = IncursionInsights.SovereigntyName(x.Sov), 近24小时损失 = x.Losses24h.Count }), $"入侵 #{value}");
-        });
-    }
-
-    private void ShowIncursions(IncursionListResponse list) =>
-        Rows(list.Items.Select(x => new { 编号 = x.Id, 星域 = x.Region.Name.Resolve(), 星座 = x.Constellation.Name.Resolve(),
-            集结地 = x.Staging.Name.Resolve(), 阶段 = IncursionInsights.StateLabel(x.State), 影响力 = IncursionInsights.FormatInfluence(x.Influence),
-            母舰 = x.HasBoss, 星系数 = x.InfestedCount }), $"当前入侵 · {list.UpdatedAt.LocalDateTime:g}");
-
-    private void Warfare()
-    {
-        status.Text = "查看势力控制、前线星系和争夺状态。";
-        ActionButton("战区总览", async ct =>
-        {
-            var data = await api.FactionWarfare.GetOverviewAsync(ct);
-            Rows(FactionWarfareInsights.OrderSummaries(data).Select(x => new {
-                势力 = FactionWarfareInsights.FactionName(data.Factions,x.FactionId), 控制 = x.Held, 前线 = x.Front,
-                争夺中 = x.Contested, 临界 = x.Critical, 近24小时占领 = x.Captured24h, 近24小时丢失 = x.Lost24h, 击毁 = x.Kills24h }),
-                $"战区总览 · {data.UpdatedAt.LocalDateTime:g}");
-        });
-        var search = Field("星系名或 ID", width:155);
-        FwSystemsResponse? results = null;
-        ActionButton("更新星系", async ct =>
-        {
-            results = await api.FactionWarfare.GetSystemsAsync(cancellationToken:ct);
-            ShowWarzone(results,search.Text.Trim());
-        });
-        search.TextChanged += (_,_) => { if(results != null) ShowWarzone(results, search.Text.Trim()); };
-    }
-
-    private void ShowWarzone(FwSystemsResponse data,string search) =>
-        Rows(data.Systems.Where(x => x.System.Id.ToString() == search || x.System.Name.Zh.Contains(search,StringComparison.OrdinalIgnoreCase)
-            || x.System.Name.En.Contains(search,StringComparison.OrdinalIgnoreCase)).OrderByDescending(x=>x.Kills24h).Select(x => new {
-            星系 = x.System.Name.Resolve(), 编号 = x.System.Id, 占领方 = FactionWarfareInsights.FactionName(data.Factions,x.OccupierFactionId),
-            战线 = FactionWarfareInsights.LineLabel(x.Line), 状态 = FactionWarfareInsights.StateLabel(x.Contested),
-            胜利点 = x.VictoryPoints, 近24小时击毁 = x.Kills24h }), $"战区星系 · {data.UpdatedAt.LocalDateTime:g}");
 
     private void Starmap()
     {
@@ -313,8 +258,6 @@ internal sealed class PortalView : UserControl
                 if(grid.Items.Count!=1 || !status.Text.Contains("2 个目标"))throw new InvalidDataException("D-Scan 本地分析");
                 DisplayScan(Sample<DscanCreateResponse>("dscan_create").Scan);
                 break;
-            case "萨沙入侵": ShowIncursions(Sample<IncursionListResponse>("incursions")); break;
-            case "势力战争": ShowWarzone(Sample<FwSystemsResponse>("fw_systems"),""); break;
             case "星图与跳跃":
                 SetMap(Sample<StarmapResponse>("starmap"));
                 if(plot.Source==null)throw new InvalidDataException("星图未绘制");
@@ -326,3 +269,4 @@ internal sealed class PortalView : UserControl
         if(grid.Items.Count==0)throw new InvalidDataException(route+" 样本为空");
     }
 }
+

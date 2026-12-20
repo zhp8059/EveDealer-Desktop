@@ -126,7 +126,7 @@ public sealed class DashboardView : UserControl
         };
         var titleText = new TextBlock
         {
-            Text = "我的工作台",
+            Text = "综合驾驶舱",
             FontSize = 16,
             FontWeight = FontWeights.Bold,
             VerticalAlignment = VerticalAlignment.Center
@@ -166,7 +166,7 @@ public sealed class DashboardView : UserControl
         [
             ("个人总估值 · ISK", "overview", Color.FromRgb(0x38, 0xc5, 0xb1)),
             ("已知钱包 · ISK", "asset-wealth", Color.FromRgb(0x6d, 0xb6, 0xfa)),
-            ("批次预计净利", "batch", Color.FromRgb(0xde, 0xae, 0xff)),
+            ("活跃个人订单", "routes", Color.FromRgb(0xde, 0xae, 0xff)),
             ("个人工业项目", "工业项目", Color.FromRgb(0xb3, 0xa1, 0xff)),
             ("待办与提醒", "overview", Color.FromRgb(0xec, 0xac, 0x53))
         ];
@@ -226,7 +226,7 @@ public sealed class DashboardView : UserControl
             ("生产规划", "生产规划"),
             ("批量采购", "batch"),
             ("跨星域机会", "routes"),
-            ("资产定位", "locations")
+            ("资产定位", "locations"), ("技能与槽位", "overview")
         ];
         foreach (var (text, routeKey) in quickLinks)
         {
@@ -234,6 +234,38 @@ public sealed class DashboardView : UserControl
             b.Click += (_, _) => _host.NavigateTo(routeKey);
             linksBar.Children.Add(b);
         }
+        var api=services.Portal;
+        void Feed<T>(string key,string label,string target,Func<Task<T>> load,Func<T,string> describe) where T:class
+        {
+            var button=new Button{Content=label+"  —",Margin=new(2)};
+            button.Click+=(_,_)=>host.NavigateTo(target);
+            linksBar.Children.Add(button);
+            async Task Update()
+            {
+                if(!IsVisible || Window.GetWindow(this)?.WindowState==WindowState.Minimized || PublicIntel.Testing)return;
+                try
+                {
+                    if(PublicIntel.Cached<T>(key)==null)
+                        try{await PublicIntel.Read<T>(key,diskOnly:true);}catch(FileNotFoundException){}
+                    if(PublicIntel.Cached<T>(key) is {} cache)button.Content=label+"  "+describe(cache.Value);
+                    if(!IsVisible)return;
+                    var data=await PublicIntel.Read(key,load);
+                    button.Content=label+"  "+describe(data);
+                    button.ToolTip="打开"+target;
+                }
+                catch(Exception e){button.ToolTip=e.Message;button.Content=label+"  "+(PublicIntel.Cached<T>(key) is {} old?describe(old.Value)+" · 缓存":"暂不可用");}
+            }
+            Loaded+=(_,_)=>_=Update();
+            pulse.Tick+=(_,_)=>_=Update();
+            refreshBtn.Click+=(_,_)=>_=Update();
+        }
+        Feed("fw_overview","24h 易手","势力战争",()=>api.FactionWarfare.GetOverviewAsync(),x=>$"{x.Fronts.Sum(f=>f.Flips24h)}  ·  {x.UpdatedAt.LocalDateTime:HH:mm}");
+        Feed("fw_insurgency","叛乱","叛乱",()=>api.FactionWarfare.GetInsurgencyAsync(),x=>$"{x.Campaigns.Count}  ·  {x.UpdatedAt.LocalDateTime:HH:mm}");
+        Feed("incursions","入侵","萨沙入侵",()=>api.Incursions.GetCurrentAsync(),x=>$"{x.Items.Count}  ·  {x.UpdatedAt.LocalDateTime:HH:mm}");
+        Loaded+=(_,_)=>{pulse.Start();ExpireSlots();};
+        pulse.Tick+=(_,_)=>ExpireSlots();
+        Unloaded+=(_,_)=>pulse.Stop();
+        linksBar.Children.Add(summary);
         Grid.SetRow(linksBar, 3);
         root.Children.Add(linksBar);
 
@@ -308,20 +340,37 @@ public sealed class DashboardView : UserControl
 
         ApplyPrefsToControls();
         Content = root;
-        RefreshStats();
     }
 
-    public void RefreshStats()
+    readonly System.Windows.Threading.DispatcherTimer pulse=new(){Interval=TimeSpan.FromMinutes(2)};
+    readonly TextBlock summary=new(){Margin=new(4),TextWrapping=TextWrapping.Wrap};
+    long expiry;
+    string staleSummary="";
+    void ExpireSlots()
     {
+        if(expiry>0 && DateTimeOffset.UtcNow.ToUnixTimeSeconds()>=expiry)
+        {
+            summary.Text=staleSummary;
+            expiry=0;
+        }
+    }
+    int version;
+    public async void RefreshStats()
+    {
+        var generation=++version;
+        expiry=0;summary.Text="正在读取本地快照…";
+        _tables["owners"].ItemsSource=null;
+        _tables["market"].ItemsSource=null;
+        _hints["market"].Text="";
         var hide = _prefs.HideMoney;
         string Money(double? value) => hide ? "••••" : (value.HasValue ? value.Value.ToString("N0") : "—");
 
         var stats = _services.Db.GetStats();
         var personalCount = stats.Tokens.Count;
-        var walletsKnown = 0; // 阶段 2 接入角色钱包同步后累加
+        var pilot=stats.Tokens.ElementAtOrDefault((_host as MainWindow)?.CharacterCombo.SelectedIndex??0)?.CharacterId??0;
 
         var sdeBuild = string.IsNullOrWhiteSpace(stats.SdeBuild) ? "未导入" : stats.SdeBuild;
-        _infoText.Text = $"SDE {sdeBuild}  ·  钱包 {walletsKnown}/{personalCount}  ·  {DateTime.Now:HH:mm}";
+        _infoText.Text = $"SDE {sdeBuild}  ·  已登录 {personalCount}";
 
         // 构建待办清单（对齐 app/dealer/dashboard.py summary）
         var originId = _services.Config.DefaultOriginRegion;
@@ -347,8 +396,7 @@ public sealed class DashboardView : UserControl
             Money(null),
             Money(null),
             Money(null),
-            "0",
-            rawTodos.Count.ToString()
+            "—", rawTodos.Count.ToString()
         ];
         for (var i = 0; i < _cards.Count && i < cardValues.Length; i++)
             _cards[i].ValueText.Text = cardValues[i];
@@ -389,7 +437,10 @@ public sealed class DashboardView : UserControl
         string marketHintSuffix;
         try
         {
-            var scan = _services.Trade.Scan(originId, destId, defaultParams);
+            if(hasOrigin && hasDest)
+            {
+            var scan = await Task.Run(()=>_services.Trade.Scan(originId, destId, defaultParams));
+            if(generation!=version)return;
             if (scan.Opportunities.Count > 0)
             {
                 marketRows = scan.Opportunities
@@ -408,29 +459,70 @@ public sealed class DashboardView : UserControl
             {
                 marketHintSuffix = " · " + scan.SummaryText;
             }
+            }else marketHintSuffix=" · 行情缺失";
         }
         catch (Exception ex)
         {
             marketHintSuffix = " · " + ex.Message;
         }
-        _hints["market"].Text = (hide ? "当前路线" : routeDesc) + marketHintSuffix;
+        if(generation!=version)return;
+        _hints["market"].Text = (marketStaleOrMissing?"行情待刷新 · ":"")+(hide ? "当前路线" : routeDesc) + marketHintSuffix;
         _tables["market"].ItemsSource = marketRows;
 
         // Tab 4: 资产与资金
         _hints["owners"].Text = "资金占用率 =（库存估值 + 在售估值）÷（库存估值 + 在售估值 + 钱包）。无余额记录时留空。";
-        var ownerRows = stats.Tokens
-            .Select(t => new OwnerAssetRow(
-                t.CharacterName,
-                Money(null),
-                Money(null),
-                Money(null),
-                "—",
-                "0",
-                "0",
-                "—"))
-            .ToList();
-        _tables["owners"].ItemsSource = ownerRows;
-
+        try
+        {
+            var store=_services.Characters;
+            var result=await Task.Run(()=>{
+                var times=store.SnapshotTimes();
+                var snapshot=OverviewView.BuildOverviewSnapshot(_services);
+                var jobs=store.GetIndustryJobs(pilot,"character");
+                var trend=showTrend?store.GetWealthSnapshots(days:_prefs.TrendDays):[];
+                return (times,snapshot,jobs,trend);
+            });
+            if(version!=generation)return;
+            var rows=result.snapshot.Rows;
+            var people=rows.Where(x=>!x.IsCorporation).ToList();
+            bool Known(long id,string kind)=>result.times.ContainsKey((id,kind));
+            var inventories=people.Where(x=>Known(x.OwnerId,"assets")||x.AssetsValue>0).ToList();
+            var wallets=people.Where(x=>x.KnownCash).ToList();
+            var orders=people.Where(x=>Known(x.OwnerId,"orders")||x.Orders>0).ToList();
+            var jobs=people.Where(x=>Known(x.OwnerId,"jobs")||x.RunningJobs>0).ToList();
+            _cards[0].ValueText.Text=Money(inventories.Count+wallets.Count+orders.Count==0?null:people.Sum(x=>x.TotalValue));
+            _cards[1].ValueText.Text=Money(wallets.Count==0?null:wallets.Sum(x=>x.Cash));
+            _cards[2].ValueText.Text=orders.Count==0?"—":orders.Sum(x=>x.Orders).ToString();
+            _cards[3].ValueText.Text=jobs.Count==0?"—":jobs.Sum(x=>x.RunningJobs).ToString();
+            _tables["owners"].ItemsSource=rows.Select(x=>new OwnerAssetRow(x.ScopeLabel+" · "+x.Name,Money(x.KnownCash?x.Cash:null),
+                Money(inventories.Contains(x)||x.AssetsValue>0?x.AssetsValue:null),Money(orders.Contains(x)?x.OrdersValue:null),
+                orders.Contains(x)?x.Orders.ToString():"—",jobs.Contains(x)||x.RunningJobs>0?x.RunningText:"—",x.FreeText,"—")).ToList();
+            var active=people.Find(x=>x.OwnerId==pilot);
+            var slots="技能与槽位未同步";
+            if(active!=null && active.Skills.Count>0)
+            {
+                var stamp=result.times.GetValueOrDefault((pilot,"jobs"));
+                var used=result.jobs.Where(x=>x.Status is "active" or "ready" or "paused").DistinctBy(x=>x.JobId).ToList();
+                bool fresh=DateTimeOffset.UtcNow.ToUnixTimeSeconds()-stamp is >=0 and <300 && used.All(x=>x.ActivityId is 1 or 3 or 4 or 5 or 7 or 8 or 9 or 11);
+                if(fresh)expiry=stamp+300;
+                string Free(int a,int b,params int[] types)
+                {
+                    var total=1+active.Skills.GetValueOrDefault(a)+active.Skills.GetValueOrDefault(b);
+                    return (fresh?Math.Max(0,total-used.Count(x=>types.Contains(x.ActivityId))).ToString():"?")+"/"+total;
+                }
+                slots=$"{active.Name}  工业 {active.IndustrySkillText}  ·  制造 {Free(3387,24625,1)}  科研 {Free(3406,24624,3,4,5,7,8)}  反应 {Free(45748,45749,9,11)}"+(fresh?"":"  ·  任务过期或未确认");
+            }
+            var latest=result.times.Where(x=>x.Key.Item2=="assets").Select(x=>x.Value).DefaultIfEmpty().Max();
+            var stampText=latest>0?DateTimeOffset.FromUnixTimeSeconds(latest).LocalDateTime.ToString("MM-dd HH:mm"):"时间未知";
+            summary.Text=$"库存 {Money(inventories.Count==0?null:inventories.Sum(x=>x.AssetsValue))} ISK · {inventories.Count}/{people.Count} 角色 · {stampText}   |   待核对交付 {result.snapshot.Notes.Count(x=>x.Event=="待核对交付")}   |   {slots}";
+            staleSummary=summary.Text.Replace(slots,"任务已过期 · 可用槽位未知");
+            if(showTrend && people.Count>0)
+            {
+                var ids=people.Select(x=>x.OwnerId).ToHashSet();
+                _trendSeries=result.trend.Where(x=>ids.Contains(x.CharacterId)).GroupBy(x=>x.DateUtc).Where(g=>g.Count()==ids.Count).OrderBy(g=>g.Key).Select(g=>(g.Key,g.Sum(x=>x.TotalWealth))).ToList();
+                RedrawTrendChart();
+            }
+        }
+        catch(Exception e){if(version==generation)summary.Text="汇总失败 · "+e.Message;else return;}
         // Tab 5: 积压观察
         _hints["stagnant"].Text = "自本版首次同步起，比较各次同步的库存总量。列出连续 30 天以上数量未变的前 500 项，期间交易可能未被观测。";
         _tables["stagnant"].ItemsSource = Array.Empty<StagnantRow>();
@@ -822,3 +914,6 @@ public sealed class DashboardView : UserControl
         }
     }
 }
+
+
+

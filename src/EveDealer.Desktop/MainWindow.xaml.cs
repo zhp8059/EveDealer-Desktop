@@ -37,6 +37,9 @@ public partial class MainWindow : Window, IHostNavigator
         RefreshDbStatus();
         UpdateRouteBadge(_services.Config.DefaultOriginRegion, _services.Config.DefaultDestinationRegion);
 
+        CharacterCombo.SelectionChanged+=(_,_)=>{
+            if(CharacterCombo.SelectedIndex>=0 && _viewCache.GetValueOrDefault("home") is DashboardView d) d.RefreshStats();
+        };
         _isInitializing = false;
         SelectNavByTag("home");
         NavigateTo("home", recordHistory: false, selectTreeItem: false, immediate: false);
@@ -49,6 +52,44 @@ public partial class MainWindow : Window, IHostNavigator
         var created = factory();
         _viewCache[key] = created;
         return created;
+    }
+
+    private readonly Dictionary<string,Window> _floating = new();
+    private bool _closing;
+    protected override void OnClosed(EventArgs e)
+    {
+        _closing = true;
+        foreach (var window in _floating.Values.ToArray()) window.Close();
+        base.OnClosed(e);
+    }
+
+    internal void Detach(object? sender, RoutedEventArgs e)
+    {
+        if (_currentRoute is not string route || PageHost.Content is not UserControl page) return;
+        if (route == "home") { StatusText.Text = "先打开要拆出的业务页面"; return; }
+        if (!_loadedRoutes.Contains(route)) NavigateToImmediate(route);
+        var window = new Window { Title = $"EVE  ·  {route}", Width=960, Height=760, MinWidth=460, MinHeight=420,
+            Background=Background, ShowInTaskbar=ShowInTaskbar, Opacity=Opacity };
+        var panel = new DockPanel();
+        var back = new Button { Content="↙  合回主窗", HorizontalAlignment=HorizontalAlignment.Right, Margin=new Thickness(6) };
+        DockPanel.SetDock(back,Dock.Top);
+        panel.Children.Add(back);
+        back.Click += (_,_) => window.Close();
+        window.Closed += (_,_) => {
+            panel.Children.Remove(page);
+            _floating.Remove(route);
+            if (_closing) return;
+            NavigateTo(route);
+            if (WindowState == WindowState.Minimized) WindowState=WindowState.Normal;
+            Activate();
+        };
+        _floating.Add(route,window);
+        PageHost.Content=null;
+        PageHost.UpdateLayout();
+        panel.Children.Add(page);
+        window.Content=panel;
+        window.Show();
+        NavigateTo("home",false);
     }
 
     private Dealer.Shell? _workbench;
@@ -165,7 +206,7 @@ public partial class MainWindow : Window, IHostNavigator
     {
         if (_history.Count == 0) return;
         var prev = _history.Pop();
-        SelectNavByTag(prev);
+
         NavigateTo(prev, recordHistory: false);
     }
 
@@ -207,6 +248,13 @@ public partial class MainWindow : Window, IHostNavigator
 
     private void NavigateTo(string routeKey, bool recordHistory, bool selectTreeItem = true, bool immediate = false)
     {
+        if (_floating.TryGetValue(routeKey, out var floating))
+        {
+            if (floating.WindowState == WindowState.Minimized) floating.WindowState = WindowState.Normal;
+            floating.Activate();
+            SelectNavByTag(_currentRoute ?? "home");
+            return;
+        }
         if (selectTreeItem)
             SelectNavByTag(routeKey);
 
@@ -221,16 +269,20 @@ public partial class MainWindow : Window, IHostNavigator
         void Schedule(Action refresh)
         {
             if (!needsRefresh) return;
-            _loadedRoutes.Add(routeKey);
-            if (immediate) refresh();
-            else deferredRefresh = refresh;
+            void Run() { refresh(); _loadedRoutes.Add(routeKey); }
+            if (immediate) Run();
+            else deferredRefresh = Run;
         }
 
         switch (routeKey)
         {
-            case "方向扫描":
+            case "叛乱":
             case "萨沙入侵":
             case "势力战争":
+                PageHost.Content = GetOrCreateView(routeKey, () => new CombatView(_services.Portal, this, routeKey));
+                StatusText.Text = $"星域情报 · {routeKey}   /   ESI + maosha.dpdns.org";
+                break;
+            case "方向扫描":
             case "星图与跳跃":
                 PageHost.Content = GetOrCreateView(routeKey, () => new PortalView(_services.Portal, this, routeKey));
                 StatusText.Text = $"星域情报 · {routeKey} · { _services.Portal.Http.BaseUri.Host }";
@@ -238,7 +290,7 @@ public partial class MainWindow : Window, IHostNavigator
             case "home":
                 var dash = GetOrCreateView("home", () => new DashboardView(_services, this));
                 PageHost.Content = dash;
-                StatusText.Text = "功能模块：首页概览";
+                StatusText.Text = "功能模块：综合驾驶舱";
                 Schedule(dash.RefreshStats);
                 break;
             case "物品":
@@ -510,3 +562,6 @@ public partial class MainWindow : Window, IHostNavigator
 
     private void OnCancelTask(object sender, RoutedEventArgs e) => _activeCts?.Cancel();
 }
+
+
+
