@@ -592,7 +592,7 @@ public sealed class BatchView : UserControl
 
         try
         {
-            var ch = chars[0];
+            var ch = SelectScheduleCharacter(chars, _host.ActiveCharacterId) ?? chars[0];
             var expanded = ExpandAllPlans(_plans, _services.Config.DefaultOriginRegion);
             var lines = BuildScheduleLines(expanded, ch);
             ShowReportWindow("排程建议", lines);
@@ -734,6 +734,13 @@ public sealed class BatchView : UserControl
         return lines;
     }
 
+    internal static CharacterProfileRecord? SelectScheduleCharacter(IReadOnlyList<CharacterProfileRecord> characters,long? activeCharacterId)
+    {
+        if(characters.Count==0)return null;
+        if(activeCharacterId is long id && characters.FirstOrDefault(c=>c.CharacterId==id) is {} active)return active;
+        return characters[0];
+    }
+
     private List<string> BuildScheduleLines(IReadOnlyList<ExpandedPlan> expanded, CharacterProfileRecord character)
     {
         var cid = character.CharacterId;
@@ -768,7 +775,7 @@ public sealed class BatchView : UserControl
 
         var lines = new List<string>
         {
-            $"按当前角色 {character.Name}（空闲制造槽 {freeSlots}/{totalSlots}）的技能、可用蓝图和原计划工时估算。单个计划按依赖顺序串行。",
+            $"按角色 {character.Name}（空闲制造槽 {freeSlots}/{totalSlots}）的技能、可用蓝图和原计划工时估算。单个计划按依赖顺序串行。",
             string.Empty
         };
 
