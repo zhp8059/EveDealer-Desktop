@@ -48,6 +48,8 @@ public sealed record HubOrderRow(
 
 public sealed record OrderLevel(double Price, int Remaining, int MinVolume);
 
+public sealed record LegacyMarketSnapshotImport(int RegionId, long StampUnix, int Pages, IReadOnlyList<HubOrderRow> Orders);
+
 public sealed record MarketHistoryRow(
     int RegionId,
     int TypeId,

@@ -102,4 +102,32 @@ public static class LegacyMarketInventoryReader
             }
         return new(tables,hubs);
     }
+
+    public static IReadOnlyList<EveDealer.Core.Models.HubOrderRow> ReadOrders(string path,int region,long expectedStamp,int expectedCount)
+    {
+        var builder=new SqliteConnectionStringBuilder{DataSource=Path.GetFullPath(path),Mode=SqliteOpenMode.ReadOnly,Pooling=false,DefaultTimeout=3};
+        using var db=new SqliteConnection(builder.ToString());db.Open();
+        using var tx=db.BeginTransaction(deferred:true);
+        using var cmd=db.CreateCommand();cmd.Transaction=tx;
+        cmd.Parameters.AddWithValue("$r",region);
+        cmd.CommandText="SELECT stamp,orders FROM hub_sync WHERE region=$r";
+        using(var sync=cmd.ExecuteReader())
+        {
+            if(!sync.Read() || sync.IsDBNull(0) || sync.IsDBNull(1) || sync.GetInt64(0)!=expectedStamp || sync.GetInt32(1)!=expectedCount)
+                throw new InvalidDataException("旧公开行情快照在盘点后发生变化，请重新盘点再导入；尚未写入主库。");
+        }
+        var rows=new List<EveDealer.Core.Models.HubOrderRow>(expectedCount);
+        cmd.CommandText="SELECT order_id,type_id,buy,price,qty,minimum FROM hub_orders WHERE region=$r ORDER BY order_id";
+        using(var r=cmd.ExecuteReader())
+            while(r.Read())
+            {
+                long id=r.GetInt64(0);int type=r.GetInt32(1);int buy=r.GetInt32(2);double price=r.GetDouble(3);long qty=r.GetInt64(4),min=r.GetInt64(5);
+                if(id<=0 || type<=0 || buy is not (0 or 1) || !double.IsFinite(price) || price<=0 || qty<=0 || qty>int.MaxValue || min<=0 || min>int.MaxValue)
+                    throw new InvalidDataException($"旧公开订单 #{id} 数值无效；拒绝导入，原文件未修改。");
+                rows.Add(new(region,id,type,buy==1,price,(int)qty,(int)min));
+            }
+        if(rows.Count!=expectedCount || rows.Select(x=>x.OrderId).Distinct().Count()!=rows.Count)
+            throw new InvalidDataException("旧公开订单数量或订单ID唯一性与盘点不符；拒绝导入。");
+        return rows;
+    }
 }

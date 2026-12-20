@@ -1,0 +1,67 @@
+using EveDealer.Core.Configuration;
+using EveDealer.Core.Models;
+using EveDealer.Core.Storage;
+
+namespace EveDealer.Core.Services;
+
+public sealed record LegacyMarketImportedHub(int RegionId,string Name,long StampUnix,int Pages,int Orders);
+public sealed record LegacyMarketImportReport(string? BackupPath,IReadOnlyList<LegacyMarketImportedHub> Imported,IReadOnlyList<string> Skipped,int TotalOrders);
+
+public static class LegacyMarketImporter
+{
+    public static LegacyMarketImportReport Import(string sourcePath,DealerDb main,string backupDirectory,DateTimeOffset? at=null)
+    {
+        ArgumentNullException.ThrowIfNull(main);
+        if(string.IsNullOrWhiteSpace(backupDirectory))throw new ArgumentException("必须为导入前备份指定目录。",nameof(backupDirectory));
+        var inventory=LegacyMarketInventoryReader.Read(sourcePath,at);
+        var existing=main.GetHubSyncInfos();
+        var skipped=new List<string>();
+        var pending=new List<(LegacyMarketHubInventory Inventory,LegacyMarketSnapshotImport Snapshot)>();
+        foreach(var hub in inventory.Hubs)
+        {
+            if(!AppConfig.Hubs.ContainsKey(hub.RegionId))
+            {
+                skipped.Add($"{hub.Name} #{hub.RegionId}：不是主程序已知贸易中心，未导入。");
+                continue;
+            }
+            if(hub.State is not (LegacyMarketSnapshotState.Fresh or LegacyMarketSnapshotState.Expired))
+            {
+                skipped.Add($"{hub.Name}：{hub.StateLabel}，未导入。");
+                continue;
+            }
+            if(existing.TryGetValue(hub.RegionId,out var current) && current.StampUnix>hub.StampUnix)
+            {
+                skipped.Add($"{hub.Name}：主库快照更新（{current.StampUnix} > {hub.StampUnix}），拒绝用旧快照覆盖。");
+                continue;
+            }
+            try
+            {
+                var orders=LegacyMarketInventoryReader.ReadOrders(sourcePath,hub.RegionId,hub.StampUnix,hub.ActualOrders);
+                pending.Add((hub,new(hub.RegionId,hub.StampUnix,hub.Pages,orders)));
+            }
+            catch(InvalidDataException ex)
+            {
+                skipped.Add($"{hub.Name}：{ex.Message}");
+            }
+        }
+        skipped.Add("成交历史与全服参考价本次不导入：旧历史缺少主库必填列，不伪造数据；仅导入完整的两边订单快照并保留原始时间戳。");
+        if(pending.Count==0)return new(null,[],skipped,0);
+        string backup=main.BackupToDirectory(backupDirectory,"before-legacy-market-import");
+        try
+        {
+            main.ImportLegacyPublicMarketSnapshots(pending.Select(p=>p.Snapshot).ToList());
+        }
+        catch(Exception ex) when(ex is not OutOfMemoryException)
+        {
+            throw new InvalidOperationException($"旧公开行情导入失败，主库事务未提交；导入前备份保存在 {backup}",ex);
+        }
+        var after=main.GetHubSyncInfos();
+        foreach(var (hub,expected) in pending)
+        {
+            if(!after.TryGetValue(hub.RegionId,out var actual) || actual.StampUnix!=expected.StampUnix || actual.OrderCount!=expected.Orders.Count || actual.StoredOrderCount!=expected.Orders.Count || actual.Pages!=expected.Pages)
+                throw new InvalidOperationException($"导入后校验 {hub.Name} 的原始时间戳/页数/订单数失败；请停止使用行情并由备份恢复：{backup}");
+        }
+        var imported=pending.Select(p=>new LegacyMarketImportedHub(p.Inventory.RegionId,p.Inventory.Name,p.Inventory.StampUnix,p.Inventory.Pages,p.Snapshot.Orders.Count)).ToList();
+        return new(backup,imported,skipped,pending.Sum(p=>p.Snapshot.Orders.Count));
+    }
+}

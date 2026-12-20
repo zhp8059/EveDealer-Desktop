@@ -638,6 +638,53 @@ public sealed class DealerDb : IDisposable
         tx.Commit();
     }
 
+    public void ImportLegacyPublicMarketSnapshots(IReadOnlyList<LegacyMarketSnapshotImport> snapshots)
+    {
+        ArgumentNullException.ThrowIfNull(snapshots);
+        if(snapshots.Count==0)throw new ArgumentException("没有可导入的公开行情快照。");
+        if(snapshots.Select(s=>s.RegionId).Distinct().Count()!=snapshots.Count)throw new ArgumentException("同一星域不能在一次导入中出现多次。");
+        foreach(var snapshot in snapshots)
+        {
+            if(snapshot.RegionId<=0 || snapshot.StampUnix<=0 || snapshot.Pages<=0 || snapshot.Orders.Count==0)
+                throw new InvalidDataException("旧公开行情快照的星域、时间、页数或订单为空，拒绝导入。");
+            if(snapshot.Orders.Any(o=>o.RegionId!=snapshot.RegionId || o.OrderId<=0 || o.TypeId<=0 || !double.IsFinite(o.Price) || o.Price<=0 || o.VolumeRemain<=0 || o.MinVolume<=0) || snapshot.Orders.Select(o=>o.OrderId).Distinct().Count()!=snapshot.Orders.Count)
+                throw new InvalidDataException("旧公开订单数据无效或订单ID重复，拒绝导入。");
+        }
+        using var conn=OpenConnection();
+        using var tx=conn.BeginTransaction();
+        using var del=conn.CreateCommand();del.Transaction=tx;
+        del.CommandText="DELETE FROM hub_orders WHERE region_id=$region;";
+        var delRegion=del.Parameters.Add("$region",SqliteType.Integer);
+        using var ins=conn.CreateCommand();ins.Transaction=tx;
+        ins.CommandText="INSERT INTO hub_orders(region_id,order_id,type_id,is_buy,price,qty,min_volume) VALUES($region,$oid,$tid,$buy,$price,$qty,$min);";
+        var pRegion=ins.Parameters.Add("$region",SqliteType.Integer);var pOid=ins.Parameters.Add("$oid",SqliteType.Integer);var pTid=ins.Parameters.Add("$tid",SqliteType.Integer);
+        var pBuy=ins.Parameters.Add("$buy",SqliteType.Integer);var pPrice=ins.Parameters.Add("$price",SqliteType.Real);var pQty=ins.Parameters.Add("$qty",SqliteType.Integer);var pMin=ins.Parameters.Add("$min",SqliteType.Integer);
+        using var sync=conn.CreateCommand();sync.Transaction=tx;
+        sync.CommandText="""
+            INSERT INTO hub_sync(region_id,stamp,pages,order_count) VALUES($region,$stamp,$pages,$cnt)
+            ON CONFLICT(region_id) DO UPDATE SET stamp=excluded.stamp,pages=excluded.pages,order_count=excluded.order_count;
+            """;
+        sync.Parameters.AddWithValue("$region",0);sync.Parameters.AddWithValue("$stamp",0L);sync.Parameters.AddWithValue("$pages",0);sync.Parameters.AddWithValue("$cnt",0);
+        using var verify=conn.CreateCommand();verify.Transaction=tx;
+        verify.CommandText="SELECT (SELECT stamp FROM hub_sync WHERE region_id=$region),(SELECT count(*) FROM hub_orders WHERE region_id=$region);";
+        verify.Parameters.AddWithValue("$region",0);
+        foreach(var snapshot in snapshots)
+        {
+            delRegion.Value=snapshot.RegionId;del.ExecuteNonQuery();
+            pRegion.Value=snapshot.RegionId;
+            foreach(var row in snapshot.Orders)
+            {
+                pOid.Value=row.OrderId;pTid.Value=row.TypeId;pBuy.Value=row.IsBuyOrder?1:0;pPrice.Value=row.Price;pQty.Value=row.VolumeRemain;pMin.Value=row.MinVolume;ins.ExecuteNonQuery();
+            }
+            sync.Parameters["$region"].Value=snapshot.RegionId;sync.Parameters["$stamp"].Value=snapshot.StampUnix;sync.Parameters["$pages"].Value=snapshot.Pages;sync.Parameters["$cnt"].Value=snapshot.Orders.Count;sync.ExecuteNonQuery();
+            verify.Parameters["$region"].Value=snapshot.RegionId;
+            using var r=verify.ExecuteReader();
+            if(!r.Read() || r.IsDBNull(0) || r.GetInt64(0)!=snapshot.StampUnix || r.GetInt64(1)!=snapshot.Orders.Count)
+                throw new InvalidDataException($"星域 {snapshot.RegionId} 导入后事务内校验失败，全部回滚。");
+        }
+        tx.Commit();
+    }
+
     public void UpsertMarketHistory(int regionId, int typeId, IReadOnlyList<MarketHistoryRow> rows,
         long? fetchedUnix = null, long? expiresUnix = null)
     {
