@@ -154,6 +154,34 @@ public sealed class PersonalReconciliationTests
     }
 
     [Fact]
+    public void Shared_skill_ids_are_compared_per_pilot_without_overwriting_or_duplicate_keys()
+    {
+        using var lab = new Lab();
+        lab.Store.ReplaceSkills(42, [new CoreSkill(42, 3327, 5, 5, 100), new CoreSkill(42, 3387, 5, 5, 1280000)]);
+        lab.Store.ReplaceSkills(43, [new CoreSkill(43, 3327, 4, 4, 200)]);
+        SaveSkill(lab.PersonalPath, 42, new SkillRow(3327, 5, 5, 100));
+        SaveSkill(lab.PersonalPath, 43, new SkillRow(3327, 4, 5, 250), new SkillRow(24625, 1, 1, 5));
+
+        var report = PersonalReconciliation.Compare(lab.MainPath, lab.PersonalPath);
+        var skills = report.Rows.Where(x => x.Module == "技能").ToList();
+        Assert.Equal(4, skills.Count);
+        Assert.Equal(ReconciliationChange.Same, skills.Single(x => x.Pilot == 42 && x.RecordId == 3327).Change);
+        var pilot43Shared = skills.Single(x => x.Pilot == 43 && x.RecordId == 3327);
+        Assert.Equal(ReconciliationChange.Different, pilot43Shared.Change);
+        Assert.Contains("trained_skill_level: 主库=4 / 工作台=5", pilot43Shared.Detail);
+        Assert.Contains("skillpoints: 主库=200 / 工作台=250", pilot43Shared.Detail);
+        Assert.Equal(ReconciliationChange.OnlyMain, skills.Single(x => x.Pilot == 42 && x.RecordId == 3387).Change);
+        Assert.Equal(ReconciliationChange.OnlyWorkbench, skills.Single(x => x.Pilot == 43 && x.RecordId == 24625).Change);
+
+        var pilot42 = Coverage(report, "技能", 42);
+        Assert.Equal((2, 1), (pilot42.MainRecords, pilot42.WorkbenchRecords));
+        var pilot43 = Coverage(report, "技能", 43);
+        Assert.Equal((1, 2), (pilot43.MainRecords, pilot43.WorkbenchRecords));
+        var summary = report.Summaries.Single(x => x.Module == "技能");
+        Assert.Equal((1, 0, 1, 1, 1), (summary.Same, summary.SameWithLimitations, summary.Different, summary.OnlyMain, summary.OnlyWorkbench));
+    }
+
+    [Fact]
     public void Coverage_distinguishes_not_synced_explicit_empty_and_record_presence_per_pilot_and_module()
     {
         using var lab = new Lab();

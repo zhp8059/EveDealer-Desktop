@@ -331,6 +331,65 @@ public sealed class WorkbenchAutomaticSyncTests
         });
     }
 
+    [Theory]
+    [InlineData("failure")]
+    [InlineData("cancel")]
+    public Task Real_new_unsuccessful_manual_attempt_invalidates_older_successful_handoff(string newAttempt)
+    {
+        return RunOnSta(async () =>
+        {
+            string folder = Directory.CreateTempSubdirectory("dealer-workbench-stale-" + newAttempt + "-").FullName;
+            string cacheRoot = Path.Combine(folder, "cache");
+            var config = AppConfig.Load(Path.Combine(folder, "config.json"));
+            var now = new DateTimeOffset(2026, 12, 21, 4, 0, 0, TimeSpan.Zero);
+            SyncContinuity.ResetForTests();
+            using var scope = Sync.UseRootForTests(cacheRoot);
+            Dealer.Shell? first = null, second = null, third = null;
+            try
+            {
+                var success = new OfflineSyncSource();
+                first = OpenShell(config, success, () => now, "isolated older success probe");
+                await WaitUntil(() => success.Factories == 1 && !first.SyncInProgress && first.SyncStatus.StartsWith("同步完成"), "older success");
+                first.Close();
+                first = null;
+
+                var unsuccessful = new OfflineSyncSource { FailPages = newAttempt == "failure", BlockTypes = newAttempt == "cancel" };
+                second = OpenShell(config, unsuccessful, () => now, "isolated next attempt probe");
+                await WaitUntil(() => !second.SyncInProgress && second.SyncStatus.Contains("近期已同步"), "handoff initially available before explicit attempt");
+                Assert.Equal(0, unsuccessful.Factories);
+                var manual = second.Synchronize(false);
+                if (newAttempt == "cancel")
+                {
+                    await WaitUntil(() => unsuccessful.TypeCalls == 1 && second.SyncInProgress, "new manual attempt blocked");
+                    second.Abort.RaiseEvent(new System.Windows.RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+                }
+                await manual.WaitAsync(TimeSpan.FromSeconds(15));
+                Assert.Equal(1, unsuccessful.Factories);
+                Assert.DoesNotContain("同步完成", second.SyncStatus);
+                Assert.Contains(newAttempt == "failure" ? "synthetic station provider failure" : "同步已取消", second.SyncStatus);
+                second.Close();
+                second = null;
+
+                var next = new OfflineSyncSource();
+                third = OpenShell(config, next, () => now, "isolated retry after stale handoff");
+                await WaitUntil(() => next.Factories == 1 && !third.SyncInProgress && third.SyncStatus.StartsWith("同步完成"), "automatic new attempt after old handoff invalidated");
+                Assert.Equal(1, next.TypeCalls);
+                Assert.Equal(0, next.PriceCalls);
+                Assert.Equal(0, next.PageCalls);
+                Assert.DoesNotContain("近期已同步", third.SyncStatus);
+            }
+            finally
+            {
+                third?.Close();
+                second?.Close();
+                first?.Close();
+                SyncContinuity.ResetForTests();
+                scope.Dispose();
+                Directory.Delete(folder, true);
+            }
+        });
+    }
+
     [Fact]
     public Task Real_user_cancel_does_not_create_handoff_and_next_shell_fetches_fresh()
     {

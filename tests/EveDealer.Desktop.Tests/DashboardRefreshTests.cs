@@ -48,6 +48,16 @@ public sealed class DashboardRefreshTests
     static T Field<T>(object target, string name) =>
         (T)target.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(target)!;
 
+    static async Task WaitUntil(Func<bool> condition, string what)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (!condition())
+        {
+            if (DateTime.UtcNow >= deadline) throw new TimeoutException(what);
+            await Task.Delay(10);
+        }
+    }
+
     static async Task WithDashboard(Func<DashboardView, DesktopServices, Task> body)
     {
         string folder = Directory.CreateTempSubdirectory("eve-desktop-dashboard-").FullName;
@@ -161,6 +171,86 @@ public sealed class DashboardRefreshTests
                 Assert.Equal(owners, after);
                 Assert.Contains("上次有效数据", view.InfoText);
                 Assert.Contains("simulated owner failure", view.InfoText);
+            });
+        });
+    }
+
+    [Fact]
+    public Task Privacy_toggle_during_inflight_refresh_uses_latest_preference_in_both_directions()
+    {
+        return RunOnSta(async () =>
+        {
+            await WithDashboard(async (view, _) =>
+            {
+                await view.RefreshStatsAsync();
+                var hide = Field<CheckBox>(view, "_hiddenCheck");
+                string clearValue = view.FirstCardText;
+                Assert.NotEqual("••••", clearValue);
+
+                var entered = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var release = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                async Task Gate(CancellationToken token)
+                {
+                    entered.TrySetResult(null);
+                    await release.Task.WaitAsync(token);
+                }
+                var maskedRefresh = view.RefreshStatsAsync(Gate);
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                hide.IsChecked = true;
+                Assert.Equal("••••", view.FirstCardText);
+                release.SetResult(null);
+                await maskedRefresh.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.Equal("••••", view.FirstCardText);
+
+                hide.IsChecked = false;
+                Assert.Equal(clearValue, view.FirstCardText);
+                hide.IsChecked = true;
+                Assert.Equal("••••", view.FirstCardText);
+                var unmaskEntered = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var unmaskRelease = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                async Task UnmaskGate(CancellationToken token)
+                {
+                    unmaskEntered.TrySetResult(null);
+                    await unmaskRelease.Task.WaitAsync(token);
+                }
+                var clearRefresh = view.RefreshStatsAsync(UnmaskGate);
+                await unmaskEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                hide.IsChecked = false;
+                Assert.Equal(clearValue, view.FirstCardText);
+                unmaskRelease.SetResult(null);
+                await clearRefresh.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.Equal(clearValue, view.FirstCardText);
+            });
+        });
+    }
+
+    [Fact]
+    public Task Unload_cancels_inflight_refresh_and_loaded_reattempts_automatically()
+    {
+        return RunOnSta(async () =>
+        {
+            await WithDashboard(async (view, _) =>
+            {
+                var entered = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var release = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                async Task Gate(CancellationToken token)
+                {
+                    entered.TrySetResult(null);
+                    await release.Task.WaitAsync(token);
+                }
+                var pending = view.RefreshStatsAsync(Gate);
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                view.RaiseEvent(new RoutedEventArgs(FrameworkElement.UnloadedEvent));
+                await pending.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.False(view.HasRendered);
+                Assert.Equal(0, view.OwnerLoadCount);
+                release.TrySetResult(null);
+
+                view.RaiseEvent(new RoutedEventArgs(FrameworkElement.LoadedEvent));
+                await WaitUntil(() => view.HasRendered && view.OwnerLoadCount == 1, "dashboard refresh restarted on reattach");
+                Assert.Equal(1, view.OwnerRenderCount);
+                Assert.DoesNotContain("正在读取", Field<TextBlock>(view, "summary").Text);
+                view.RaiseEvent(new RoutedEventArgs(FrameworkElement.UnloadedEvent));
             });
         });
     }

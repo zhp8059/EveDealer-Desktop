@@ -79,6 +79,7 @@ public sealed class DashboardView : UserControl
     private readonly List<Func<Task>> _feedUpdates = [];
     private Window? _observedWindow;
     private CancellationTokenSource? _refreshCts;
+    private bool _refreshInterrupted;
     private bool _hasRendered;
     private List<TodoRow> _rawTodos=[];
     private OwnerDashboardData? _lastOwners;
@@ -93,7 +94,7 @@ public sealed class DashboardView : UserControl
     internal bool TrendVisible=>_trendSection.Visibility==Visibility.Visible;
     internal string InfoText=>_infoText.Text;
     internal bool HasRendered=>_hasRendered;
-    internal void CancelPendingRefresh()=>CancelRefresh();
+    internal void CancelPendingRefresh()=>CancelRefresh(markInterrupted:false);
     private sealed record OwnerDashboardData(IReadOnlyDictionary<(long,string),long> Times,IReadOnlyList<OverviewView.OverviewRow> Rows,
         int HandoverChecks,IReadOnlyList<IndustryJobRow> Jobs,IReadOnlyList<WealthSnapshotRow> Trend);
 
@@ -282,9 +283,12 @@ public sealed class DashboardView : UserControl
         Feed("fw_overview","24h 易手","势力战争",()=>api.FactionWarfare.GetOverviewAsync(),x=>$"{x.Fronts.Sum(f=>f.Flips24h)}  ·  {x.UpdatedAt.LocalDateTime:HH:mm}");
         Feed("fw_insurgency","叛乱","叛乱",()=>api.FactionWarfare.GetInsurgencyAsync(),x=>$"{x.Campaigns.Count}  ·  {x.UpdatedAt.LocalDateTime:HH:mm}");
         Feed("incursions","入侵","萨沙入侵",()=>api.Incursions.GetCurrentAsync(),x=>$"{x.Items.Count}  ·  {x.UpdatedAt.LocalDateTime:HH:mm}");
-        Loaded+=(_,_)=>{AttachObservedWindow();pulse.Start();ExpireSlots();};
+        Loaded+=(_,_)=>{
+            AttachObservedWindow();pulse.Start();ExpireSlots();
+            if(_refreshInterrupted){_refreshInterrupted=false;_=RefreshStatsAsync();}
+        };
         pulse.Tick+=(_,_)=>{foreach(var update in _feedUpdates.ToArray())_=update();ExpireSlots();};
-        Unloaded+=(_,_)=>{pulse.Stop();CancelRefresh();DetachObservedWindow();};
+        Unloaded+=(_,_)=>{pulse.Stop();CancelRefresh(markInterrupted:true);DetachObservedWindow();};
         linksBar.Children.Add(summary);
         Grid.SetRow(linksBar, 3);
         root.Children.Add(linksBar);
@@ -383,11 +387,12 @@ public sealed class DashboardView : UserControl
         ExpireSlots();
         foreach(var update in _feedUpdates.ToArray())_=update();
     }
-    void CancelRefresh()
+    void CancelRefresh(bool markInterrupted)
     {
         version++;
         var previous=_refreshCts;
         _refreshCts=null;
+        if(previous!=null && markInterrupted)_refreshInterrupted=true;
         try{previous?.Cancel();}catch(ObjectDisposedException){}
     }
     long expiry;
@@ -408,6 +413,8 @@ public sealed class DashboardView : UserControl
         try{previous?.Cancel();}catch(ObjectDisposedException){}
         using var source=new CancellationTokenSource();
         _refreshCts=source;
+        _refreshInterrupted=false;
+        try{
         var cancel=source.Token;
         var generation=++version;
         expiry=0;
@@ -489,7 +496,7 @@ public sealed class DashboardView : UserControl
             _marketLoaded=true;_lastMarketRows=rawMarket;_lastMarketSuffix=suffix;_lastMarketStale=marketStaleOrMissing;_lastRouteDesc=routeDesc;
         }
         else if(!_marketLoaded){_lastRouteDesc=routeDesc;_lastMarketStale=true;}
-        RenderMarket(hide,marketError);
+        RenderMarket(_prefs.HideMoney,marketError);
 
         // Tab 4: 资产与资金
         _hints["owners"].Text = "资金占用率 =（库存估值 + 在售估值）÷（库存估值 + 在售估值 + 钱包）。个人估值不完整或总额不为正时不计算。军团只统计库存。";
@@ -512,7 +519,7 @@ public sealed class DashboardView : UserControl
             if(version!=generation||cancel.IsCancellationRequested)return;
             _lastOwners=owners;
             _infoText.ToolTip=null;
-            RenderOwnerData(hide);
+            RenderOwnerData();
             _hasRendered=true;
         }
         catch(OperationCanceledException) when(cancel.IsCancellationRequested){return;}
@@ -536,6 +543,7 @@ public sealed class DashboardView : UserControl
         _tables["favorites"].ItemsSource = Array.Empty<TypeRefRow>();
         _hints["recent"].Text = "在物品页收藏商品或打开蓝图计算，双击此处记录返回物品页";
         _tables["recent"].ItemsSource = Array.Empty<TypeRefRow>();
+        }finally{if(ReferenceEquals(_refreshCts,source))_refreshCts=null;}
     }
 
     private void RenderNotes(bool hide)
@@ -555,10 +563,11 @@ public sealed class DashboardView : UserControl
     }
 
     // Pure display changes reuse the last successful raw snapshot; no trade scan or owner aggregation runs here.
-    private void RenderOwnerData(bool hide)
+    private void RenderOwnerData()
     {
         if(_lastOwners is not {} data)return;
         OwnerRenderCount++;
+        var hide=_prefs.HideMoney;
         string Money(double? value)=>hide?"••••":(value.HasValue?value.Value.ToString("N0"):"—");
         var rows=data.Rows;
         var people=rows.Where(x=>!x.IsCorporation).ToList();
@@ -622,7 +631,7 @@ public sealed class DashboardView : UserControl
         var hide=_prefs.HideMoney;
         RenderNotes(hide);
         RenderMarket(hide,null);
-        RenderOwnerData(hide);
+        RenderOwnerData();
     }
 
     private (Button Button, TextBlock ValueText) CreateMetricCardButton(string label, string routeKey, Color accentColor)

@@ -45,7 +45,7 @@ internal static class PersonalReconciliation
         internal Dictionary<long,MainAsset> Assets=new();
         internal Dictionary<long,MainBlueprint> Blueprints=new();
         internal Dictionary<long,MainJob> Jobs=new();
-        internal Dictionary<long,MainSkill> Skills=new();
+        internal Dictionary<(long Pilot,int Skill),MainSkill> Skills=new();
     }
     sealed class WorkbenchData
     {
@@ -136,7 +136,7 @@ internal static class PersonalReconciliation
                     while(r.Read()){stop.ThrowIfCancellationRequested();var row=new MainJob(r.GetInt64(0),r.GetInt64(1),r.GetInt64(2),r.GetInt32(3),r.GetInt64(4),r.GetInt64(5),r.GetInt32(6),r.GetString(7),r.GetString(8));data.Pilots.Add(row.Pilot);data.Jobs[row.Job]=row;}
                 cmd.CommandText="SELECT character_id,skill_id,active_skill_level,trained_skill_level,skillpoints FROM character_skills ORDER BY character_id,skill_id";
                 using(var r=cmd.ExecuteReader())
-                    while(r.Read()){stop.ThrowIfCancellationRequested();var row=new MainSkill(r.GetInt64(0),r.GetInt32(1),r.GetInt32(2),r.GetInt32(3),r.GetInt64(4));data.Pilots.Add(row.Pilot);data.Skills[row.Skill]=row;}
+                    while(r.Read()){stop.ThrowIfCancellationRequested();var row=new MainSkill(r.GetInt64(0),r.GetInt32(1),r.GetInt32(2),r.GetInt32(3),r.GetInt64(4));data.Pilots.Add(row.Pilot);data.Skills[(row.Pilot,row.Skill)]=row;}
             }
             tx.Commit();
         }
@@ -230,13 +230,13 @@ internal static class PersonalReconciliation
         }
     }
 
-    static IEnumerable<ReconciliationRow> CompareSkills(Dictionary<long,MainSkill> main,Dictionary<long,PersonalSnapshot<SkillRow>> workbench)
+    static IEnumerable<ReconciliationRow> CompareSkills(Dictionary<(long Pilot,int Skill),MainSkill> main,Dictionary<long,PersonalSnapshot<SkillRow>> workbench)
     {
-        var wb=workbench.Values.SelectMany(s=>s.assets.Select(x=>(key:(long)x.skill_id,owner:s.character_id,data:x))).ToDictionary(x=>x.key,x=>x);
-        foreach(var id in main.Keys.Union(wb.Keys).Order())
+        var wb=workbench.Values.SelectMany(s=>s.assets.Select(x=>(key:(pilot:s.character_id,skill:(int)x.skill_id),owner:s.character_id,data:x))).ToDictionary(x=>x.key,x=>x);
+        foreach(var key in main.Keys.Union(wb.Keys).OrderBy(x=>x.Item1).ThenBy(x=>x.Item2))
         {
-            main.TryGetValue(id,out var m);wb.TryGetValue(id,out var wbItem);var w=wbItem.data;
-            long pilot=m?.Pilot??wbItem.owner;
+            main.TryGetValue(key,out var m);wb.TryGetValue(key,out var wbItem);var w=wbItem.data;
+            long pilot=key.Item1;int id=key.Item2;
             string mv=m==null?"—":$"active={m.Active} trained={m.Trained} skillpoints={m.Points}";
             string wv=w==null?"—":$"active={w.active_skill_level} trained={w.trained_skill_level} skillpoints={w.skillpoints_in_skill}";
             if(m==null){yield return new("技能",pilot,id,ReconciliationChange.OnlyWorkbench,mv,wv,"仅工作台个人技能快照含此技能。");continue;}

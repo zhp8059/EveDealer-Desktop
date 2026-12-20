@@ -127,7 +127,7 @@ public sealed class CombatRefreshTests
         }
         public Task<FwSystemsResponse> FetchSystemsAsync() { Count("fw_systems"); return Task.FromResult(Copy(Systems)); }
         public Task<FwFlipsResponse> FetchFlipsAsync(string range) { Count("flips:" + range); return Task.FromResult(Copy(FlipsData)); }
-        public Task<FwInsurgencyResponse> FetchInsurgencyAsync() { Count("fw_insurgency"); return Task.FromResult(Copy(Insurgency)); }
+        public Task<FwInsurgencyResponse> FetchInsurgencyAsync() { Count("fw_insurgency"); var data=Copy(Insurgency); data.UpdatedAt=clock(); return Task.FromResult(data); }
         public Task<IncursionListResponse> FetchIncursionsAsync() { Count("incursions"); return Task.FromResult(Copy(Incursions)); }
         public Task<IncursionHistoryResponse> FetchHistoryAsync(string? before) { Count(before==null?"incursion_history":"incursion_history:"+before); return Task.FromResult(Copy(History)); }
         public Task<IncursionDetail> FetchDetailAsync(long id) { Count("incursion_detail:"+id); return Task.FromResult(Copy(Detail)); }
@@ -337,14 +337,17 @@ public sealed class CombatRefreshTests
             lab.View.Tick();
             await WaitUntil(() => lab.Gateway.IncursionCalls == 1 && !lab.View.IsBusy, "first incursion refresh");
             Assert.Equal(1, lab.View.IncursionRenderCount);
+            string firstText = lab.View.FirstIncursionCardText;
+            Assert.NotEmpty(firstText);
 
-            lab.Now = lab.Now.AddMinutes(3);
+            lab.Now = lab.Now.AddHours(1);
             lab.View.Tick();
             await WaitUntil(() => lab.Gateway.IncursionCalls == 2 && !lab.View.IsBusy, "second incursion refresh");
             Assert.Equal(2, lab.Gateway.IncursionCalls);
             Assert.Equal(1, lab.View.IncursionRenderCount);
             await Task.Delay(50);
             Assert.Equal(1, lab.View.IncursionRenderCount);
+            Assert.NotEqual(firstText, lab.View.FirstIncursionCardText);
         });
     }
 
@@ -359,12 +362,15 @@ public sealed class CombatRefreshTests
             Assert.Equal(1, lab.View.CampaignRenderCount);
             int binds = lab.View.RowsRebindCount;
             Assert.True(binds >= 1);
+            string firstStatus = lab.View.StatusText;
 
             lab.Now = lab.Now.AddMinutes(3);
             lab.View.Tick();
             await WaitUntil(() => lab.Gateway.InsurgencyCalls == 2 && !lab.View.IsBusy, "second insurgency refresh");
             Assert.Equal(1, lab.View.CampaignRenderCount);
             Assert.Equal(binds, lab.View.RowsRebindCount);
+            Assert.NotEqual(firstStatus, lab.View.StatusText);
+            Assert.Contains(lab.Now.LocalDateTime.ToString("g"), lab.View.StatusText);
         });
     }
 }

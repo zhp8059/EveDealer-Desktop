@@ -169,6 +169,7 @@ public partial class Shell : Window
         if(syncing!=null || scan!=null) return;
         string a=(string)Origin.SelectedItem,b=(string)Destination.SelectedItem;
         if(archive==null && a==b){SyncLabel.Text="请选择不同的贸易中心";return;}
+        if(archive==null)SyncContinuity.Clear();
         using var source=syncing=new();
         Abort.IsEnabled=true;
         OpenButton.IsEnabled=Calculate.IsEnabled=Refresh.IsEnabled=Origin.IsEnabled=Destination.IsEnabled=Swap.IsEnabled=false;

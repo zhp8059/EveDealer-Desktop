@@ -41,15 +41,18 @@ internal sealed class CombatView : UserControl
     int detailVersion;
     Window? observedWindow;
     string? overviewSignature,campaignSignature,incursionSignature,flipsSignature;
+    readonly Dictionary<long,Action> incursionClockRefreshers=new();
     internal int OverviewRenderCount {get;private set;}
     internal int CampaignRenderCount {get;private set;}
     internal int IncursionRenderCount {get;private set;}
     internal int FlipsRenderCount {get;private set;}
     internal int RowsRebindCount {get;private set;}
     internal bool IsBusy=>busy;
+    internal string StatusText=>status.Text;
     internal string FilterQuery {get=>search.Text;set=>search.Text=value;}
     internal int VisibleRowCount=>grid.Items.Count;
     internal int DetailRowCount=>extra.Items.Count;
+    internal string FirstIncursionCardText=>cards.Children.Count>0 && cards.Children[0] is Button {Content:StackPanel panel} && panel.Children.Count>1 && panel.Children[1] is TextBlock text?text.Text:"";
     internal long? SelectedRowId
     {
         get
@@ -295,7 +298,7 @@ internal sealed class CombatView : UserControl
     void Campaigns(FwInsurgencyResponse data)
     {
         var signature=ContentSignature(data);
-        if(signature==campaignSignature)return;
+        if(signature==campaignSignature){rebellion=data;return;}
         campaignSignature=signature;
         CampaignRenderCount++;
         var index=campaign.SelectedIndex;
@@ -379,9 +382,14 @@ internal sealed class CombatView : UserControl
     void ShowIncursions(IncursionListResponse data)
     {
         var signature=ContentSignature(data);
-        if(signature==incursionSignature)return;
+        if(signature==incursionSignature)
+        {
+            foreach(var refresh in incursionClockRefreshers.Values)refresh();
+            return;
+        }
         incursionSignature=signature;
         IncursionRenderCount++;
+        incursionClockRefreshers.Clear();
         var version=++cardVersion;
         cards.Children.Clear();
         foreach(var x in data.Items)
@@ -391,8 +399,10 @@ internal sealed class CombatView : UserControl
             cards.Children.Add(button);
             void Render(string name,string? logo)
             {
-                button.Content=Card($"{x.Staging.Security:F1}   {x.Staging.Name}   {FormatInfluence(x.Influence)}",
-                    $"{x.Constellation.Name} / {x.Region.Name}\n{name}\n{MaoshaPort.Incursion.IncursionInsights.StateLabel(x.State)}   {(x.HasBoss?"◆ 母舰":"")}   {x.InfestedCount} 星系   {FormatDuration(x,runtime.Clock())}\n24h 损失 {x.Losses24h.Count}   {x.Losses24h.Value:N0} ISK",x.Influence*100,logo);
+                string Body()=>$"{x.Constellation.Name} / {x.Region.Name}\n{name}\n{MaoshaPort.Incursion.IncursionInsights.StateLabel(x.State)}   {(x.HasBoss?"◆ 母舰":"")}   {x.InfestedCount} 星系   {FormatDuration(x,runtime.Clock())}\n24h 损失 {x.Losses24h.Count}   {x.Losses24h.Value:N0} ISK";
+                var box=Card($"{x.Staging.Security:F1}   {x.Staging.Name}   {FormatInfluence(x.Influence)}",Body(),x.Influence*100,logo);
+                button.Content=box;
+                if(box.Children.Count>1 && box.Children[1] is TextBlock body)incursionClockRefreshers[x.Id]=()=>body.Text=Body();
             }
             Render("未知",null);
             _=Resolve();

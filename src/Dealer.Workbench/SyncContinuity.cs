@@ -28,8 +28,10 @@ internal static class SyncContinuity
         }
     }
 
-    internal static void ResetForTests()
+    internal static void Clear()
     {
         lock(Gate){lastRoute=null;lastCompleted=default;}
     }
+
+    internal static void ResetForTests()=>Clear();
 }
