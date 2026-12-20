@@ -37,7 +37,7 @@ public static class ManualSkillProfiles
         var stored=new Dictionary<long,StoredProfile>();
         foreach(var (pilot,profile) in profiles)
         {
-            if(pilot<=0 || profile.Skills.Any(skill=>skill.Key<=0 || skill.Value is <0 or >5))throw new ArgumentException("人工技能档含无效角色或技能等级。");
+            if(pilot<=0 || profile is null || profile.Skills is null || profile.Skills.Any(skill=>skill.Key<=0 || skill.Value is <0 or >5))throw new ArgumentException("人工技能档含无效角色、空档案或技能等级。");
             stored[pilot]=new(){UseEsiActiveSkills=profile.UseEsiActiveSkills,Skills=new(profile.Skills)};
         }
         string full=Path.GetFullPath(path),directory=Path.GetDirectoryName(full)!;

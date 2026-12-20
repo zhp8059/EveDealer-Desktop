@@ -21,6 +21,7 @@ public sealed class ManualSkillOverridesTests
         File.WriteAllText(path,"{\"1\":{\"UseEsiActiveSkills\":true,\"Skills\":{\"3380\":6}}}");Assert.Throws<InvalidDataException>(()=>ManualSkillProfiles.Read(path));
         File.WriteAllText(path,"not json");Assert.Throws<InvalidDataException>(()=>ManualSkillProfiles.Read(path));
         Assert.Throws<ArgumentException>(()=>ManualSkillProfiles.Write(path,new Dictionary<long,ManualSkillProfile>{[1]=new(true,new Dictionary<int,int>{{3380,-1}})}));
+        Assert.Throws<ArgumentException>(()=>ManualSkillProfiles.Write(path,new Dictionary<long,ManualSkillProfile>{[1]=null!}));
     }
 
     [Fact]

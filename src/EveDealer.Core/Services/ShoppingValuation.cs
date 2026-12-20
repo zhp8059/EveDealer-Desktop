@@ -14,12 +14,13 @@ public static class ShoppingValuationCalculator
         foreach(var row in rows)
         {
             ShoppingReferencePrice? reference=null;
-            bool priced=prices is not null && prices.TryGetValue(row.TypeId,out reference) && double.IsFinite(reference.Price) && reference.Price>0 && !string.IsNullOrWhiteSpace(reference.Source);
+            bool priced=prices is not null && prices.TryGetValue(row.TypeId,out reference) && reference is not null && double.IsFinite(reference.Price) && reference.Price>0 && !string.IsNullOrWhiteSpace(reference.Source);
             double? cost=null;
             if(priced)
             {
                 double candidate=reference!.Price*row.Buy;
-                if(double.IsFinite(candidate))cost=candidate;else priced=false;
+                if(!double.IsFinite(candidate))throw new OverflowException($"材料「{row.Name}」参考单价与仍需采购数量的金额溢出，无法估值。");
+                cost=candidate;
             }
             if(priced)
             {

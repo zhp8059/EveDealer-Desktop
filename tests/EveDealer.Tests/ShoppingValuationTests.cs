@@ -28,6 +28,16 @@ public sealed class ShoppingValuationTests
     }
 
     [Fact]
+    public void Null_price_entry_is_missing_but_finite_unit_price_times_quantity_overflow_is_reported_as_overflow()
+    {
+        var row=new ShoppingMaterial(34,"三钛合金",2,0,0,0);
+        var missing=ShoppingValuationCalculator.Value([row],new Dictionary<int,ShoppingReferencePrice>{[34]=null!});
+        Assert.Equal(1,missing.MissingPriceMaterials);Assert.Null(missing.Rows[0].UnitPrice);Assert.Equal("缺价",missing.Rows[0].PriceSource);
+        var overflow=Assert.Throws<OverflowException>(()=>ShoppingValuationCalculator.Value([row],new Dictionary<int,ShoppingReferencePrice>{[34]=new(double.MaxValue,"极大参考价")}));
+        Assert.Contains("金额溢出",overflow.Message);
+    }
+
+    [Fact]
     public void Missing_or_invalid_price_on_fully_covered_material_does_not_mark_purchase_valuation_incomplete()
     {
         var rows=new[] { new ShoppingMaterial(34,"三钛合金",15,10,5,0),new ShoppingMaterial(35,"已覆盖材料",10,10,0,0),new ShoppingMaterial(36,"零价材料",0,0,0,0) };

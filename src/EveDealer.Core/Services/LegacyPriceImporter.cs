@@ -40,6 +40,8 @@ public static class LegacyPriceImporter
         long? current=main.GetGlobalPricesUpdatedAt();
         if(current.HasValue && current.Value>fetched)
             return new(false,null,0,fetched,$"主库参考价快照时间 {current.Value} 比旧源 {fetched} 更新，未覆盖。");
+        if(current.HasValue && current.Value==fetched && main.HasAdjustedGlobalPrices())
+            return new(false,null,0,fetched,"主库同时间快照含官方调整价，不能用仅平均价的旧文件替换；未覆盖。");
         string backup=main.BackupToDirectory(backupDirectory,"before-legacy-price-import");
         try{main.ImportLegacyAveragePrices(rows,fetched);}
         catch(Exception ex) when(ex is not OutOfMemoryException){throw new InvalidOperationException($"旧参考价导入失败，主库事务未提交；导入前备份保存在 {backup}",ex);}

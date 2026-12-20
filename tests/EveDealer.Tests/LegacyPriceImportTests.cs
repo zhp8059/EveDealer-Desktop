@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using EveDealer.Core.Models;
 using EveDealer.Core.Services;
 using EveDealer.Core.Storage;
 using Microsoft.Data.Sqlite;
@@ -37,6 +38,16 @@ public sealed class LegacyPriceImportTests
         Assert.False(skipped.Imported);Assert.Null(skipped.BackupPath);Assert.Contains("比旧源",skipped.Status);Assert.Equal((fetched,10.5,true),ReadOne(main,10));
         long newer=fetched+500;string newPath=Source(Path.Combine(root,"newer.json"),newer,newer+3600,1000,100);var replaced=LegacyPriceImporter.Import(newPath,main,backup,Now);
         Assert.True(replaced.Imported);Assert.NotNull(replaced.BackupPath);Assert.NotEqual(report.BackupPath,replaced.BackupPath);Assert.Equal((newer,110.5,true),ReadOne(main,10));
+    }
+
+    [Fact]
+    public void Equal_timestamp_official_snapshot_with_adjusted_prices_is_not_downgraded_to_average_only_rows()
+    {
+        string root=Directory.CreateTempSubdirectory("eve-legacy-price-equal-").FullName,path=Path.Combine(root,"prices.json"),backup=Path.Combine(root,"backups");long fetched=Now.ToUnixTimeSeconds()-500;
+        Source(path,fetched,fetched+3600,1000,50);using var main=NewMain();main.ReplaceGlobalPrices([new GlobalPriceRow(34,10,9)]);
+        using(var conn=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=main.DbPath,Pooling=false}.ToString())){conn.Open();using var cmd=conn.CreateCommand();cmd.CommandText=$"UPDATE market_prices SET updated_at={fetched}";cmd.ExecuteNonQuery();}
+        var report=LegacyPriceImporter.Import(path,main,backup,Now);
+        Assert.False(report.Imported);Assert.Null(report.BackupPath);Assert.Contains("官方调整价",report.Status);Assert.Equal((fetched,9.0,false),ReadOne(main,34));Assert.False(Directory.Exists(backup));
     }
 
     [Fact]

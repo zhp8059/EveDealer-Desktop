@@ -582,6 +582,13 @@ public sealed class DealerDb : IDisposable
         object? value=cmd.ExecuteScalar();return value is null or DBNull?null:Convert.ToInt64(value);
     }
 
+    public bool HasAdjustedGlobalPrices()
+    {
+        using var conn=OpenConnection();using var cmd=conn.CreateCommand();
+        cmd.CommandText="SELECT EXISTS(SELECT 1 FROM market_prices WHERE adjusted_price IS NOT NULL);";
+        return Convert.ToInt64(cmd.ExecuteScalar())!=0;
+    }
+
     public void ImportLegacyAveragePrices(IReadOnlyList<GlobalPriceRow> rows,long fetchedUnix)
     {
         ArgumentNullException.ThrowIfNull(rows);
@@ -592,7 +599,16 @@ public sealed class DealerDb : IDisposable
         {
             current.Transaction=tx;current.CommandText="SELECT max(updated_at) FROM market_prices;";
             object? value=current.ExecuteScalar();
-            if(value is not null and not DBNull && Convert.ToInt64(value)>fetchedUnix)throw new InvalidOperationException("主库全服参考价比旧源更新，拒绝以旧文件覆盖。");
+            if(value is not null and not DBNull)
+            {
+                long existing=Convert.ToInt64(value);
+                if(existing>fetchedUnix)throw new InvalidOperationException("主库全服参考价比旧源更新，拒绝以旧文件覆盖。");
+                if(existing==fetchedUnix)
+                {
+                    current.CommandText="SELECT EXISTS(SELECT 1 FROM market_prices WHERE adjusted_price IS NOT NULL);";
+                    if(Convert.ToInt64(current.ExecuteScalar())!=0)throw new InvalidOperationException("主库同一时间为含官方调整价的快照，不能由仅平均价的旧源覆盖。");
+                }
+            }
         }
         using(var del=conn.CreateCommand()){del.Transaction=tx;del.CommandText="DELETE FROM market_prices;";del.ExecuteNonQuery();}
         using var ins=conn.CreateCommand();ins.Transaction=tx;

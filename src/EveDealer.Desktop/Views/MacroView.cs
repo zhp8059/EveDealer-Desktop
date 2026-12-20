@@ -450,7 +450,7 @@ public sealed class MacroView : UserControl
     {
         var ids = GetAllSampleTypeIds();
         var confirm = MessageBox.Show(
-            $"将按吉他查询 {ids.Length} 个样本的盘口与 30 天成交历史，请求可能较多，是否继续？",
+            $"将先按吉他整枢纽同步公开盘口（保持订单与同步头计数一致），再查询 {ids.Length} 个样本的 30 天成交历史，请求可能较多，是否继续？",
             "刷新指数样本",
             MessageBoxButton.YesNo,
             MessageBoxImage.Question);
@@ -484,29 +484,15 @@ public sealed class MacroView : UserControl
                 if (refreshSamples)
                 {
                     var sampleIds = GetAllSampleTypeIds();
-                    var stationId = AppConfig.Hubs.TryGetValue(MacroRegionId, out var hub)
-                        ? hub.StationId
-                        : 60003760L;
+                    progress.Report(("正在通过统一写租约同步整枢纽公开盘口，保持 hub_orders 与 hub_sync 一致…", 10));
+                    await _services.MarketSync.SyncHubOrdersAsync(MacroRegionId, 6, null, progress, ct);
 
                     for (var i = 0; i < sampleIds.Length; i++)
                     {
                         ct.ThrowIfCancellationRequested();
                         var tid = sampleIds[i];
-                        var pct = 10.0 + 70.0 * (i + 1) / Math.Max(1, sampleIds.Length);
-                        progress.Report(($"刷新样本 {i + 1}/{sampleIds.Length}（type_id={tid}）…", pct));
-
-                        try
-                        {
-                            await RefreshSampleOrdersAsync(MacroRegionId, stationId, tid, ct);
-                        }
-                        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                        {
-                            throw;
-                        }
-                        catch
-                        {
-                            // 单样本盘口失败不中断整体计算，与原版 macro.py 一致
-                        }
+                        var pct = 35.0 + 45.0 * (i + 1) / Math.Max(1, sampleIds.Length);
+                        progress.Report(($"刷新样本历史 {i + 1}/{sampleIds.Length}（type_id={tid}）…", pct));
 
                         try
                         {
@@ -550,75 +536,6 @@ public sealed class MacroView : UserControl
         {
             SetBusy(false);
         }
-    }
-
-    private async Task RefreshSampleOrdersAsync(int regionId, long stationId, int typeId, CancellationToken ct)
-    {
-        var collected = new List<(long OrderId, bool IsBuy, double Price, int Qty, int MinVol)>();
-        var page = 1;
-        var totalPages = 1;
-
-        while (page <= totalPages)
-        {
-            var resp = await _services.Esi.GetAsync(
-                $"/markets/{regionId}/orders/",
-                new Dictionary<string, string>
-                {
-                    ["order_type"] = "all",
-                    ["type_id"] = typeId.ToString(CultureInfo.InvariantCulture),
-                    ["page"] = page.ToString(CultureInfo.InvariantCulture)
-                },
-                ct: ct);
-
-            totalPages = Math.Clamp(resp.XPages ?? 1, 1, 20);
-            var list = JsonSerializer.Deserialize<List<EsiOrderItemDto>>(resp.Body, JsonOpts) ?? [];
-            foreach (var o in list)
-            {
-                if (o.LocationId != stationId || o.VolumeRemain <= 0 || o.Price <= 0 || !double.IsFinite(o.Price))
-                    continue;
-                collected.Add((o.OrderId, o.IsBuyOrder, o.Price, o.VolumeRemain, Math.Max(1, o.MinVolume)));
-            }
-            page++;
-        }
-
-        using var conn = OpenDbConnection();
-        using var tx = conn.BeginTransaction();
-        using (var del = conn.CreateCommand())
-        {
-            del.Transaction = tx;
-            del.CommandText = "DELETE FROM hub_orders WHERE region_id = $reg AND type_id = $tid;";
-            del.Parameters.AddWithValue("$reg", regionId);
-            del.Parameters.AddWithValue("$tid", typeId);
-            del.ExecuteNonQuery();
-        }
-        if (collected.Count > 0)
-        {
-            using var ins = conn.CreateCommand();
-            ins.Transaction = tx;
-            ins.CommandText = """
-                INSERT OR REPLACE INTO hub_orders (region_id, order_id, type_id, is_buy, price, qty, min_volume)
-                VALUES ($reg, $oid, $tid, $buy, $price, $qty, $min);
-                """;
-            var pReg = ins.Parameters.Add("$reg", SqliteType.Integer);
-            var pOid = ins.Parameters.Add("$oid", SqliteType.Integer);
-            var pTid = ins.Parameters.Add("$tid", SqliteType.Integer);
-            var pBuy = ins.Parameters.Add("$buy", SqliteType.Integer);
-            var pPrice = ins.Parameters.Add("$price", SqliteType.Real);
-            var pQty = ins.Parameters.Add("$qty", SqliteType.Integer);
-            var pMin = ins.Parameters.Add("$min", SqliteType.Integer);
-            pReg.Value = regionId;
-            pTid.Value = typeId;
-            foreach (var o in collected)
-            {
-                pOid.Value = o.OrderId;
-                pBuy.Value = o.IsBuy ? 1 : 0;
-                pPrice.Value = o.Price;
-                pQty.Value = o.Qty;
-                pMin.Value = o.MinVol;
-                ins.ExecuteNonQuery();
-            }
-        }
-        tx.Commit();
     }
 
     private void SetBusy(bool busy)
@@ -1692,14 +1609,4 @@ public sealed class MacroView : UserControl
     private sealed record SnapshotEntry(
         [property: JsonPropertyName("date")] string Date,
         [property: JsonPropertyName("value")] double Value);
-
-    private sealed class EsiOrderItemDto
-    {
-        [JsonPropertyName("order_id")] public long OrderId { get; set; }
-        [JsonPropertyName("location_id")] public long LocationId { get; set; }
-        [JsonPropertyName("is_buy_order")] public bool IsBuyOrder { get; set; }
-        [JsonPropertyName("price")] public double Price { get; set; }
-        [JsonPropertyName("volume_remain")] public int VolumeRemain { get; set; }
-        [JsonPropertyName("min_volume")] public int MinVolume { get; set; }
-    }
 }
