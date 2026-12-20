@@ -75,6 +75,9 @@ public sealed record TradeParams
     public int MinOrders { get; init; } = 0;
     public int MaxSellDays { get; init; } = 0;
     public bool ListingMode { get; init; } = false;
+    public bool LegacyListingCompatibility { get; init; } = false;
+    public int ListingPlanDays { get; init; } = 7;
+    public double ListingVolumeSharePercent { get; init; } = 10;
     public bool AllowStale { get; init; } = false;
     public bool AllowAbnormalPrice { get; init; } = false;
 }

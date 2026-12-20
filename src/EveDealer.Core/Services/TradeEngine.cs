@@ -27,6 +27,9 @@ public sealed class TradeEngine
         {
             throw new ArgumentException("请检查参数：金额与体积不能为负，费率总和与滑点须小于 100%。");
         }
+        if (p.ListingMode && p.LegacyListingCompatibility &&
+            (p.ListingPlanDays is < 1 or > 30 || !double.IsFinite(p.ListingVolumeSharePercent) || p.ListingVolumeSharePercent is <= 0 or > 100))
+            throw new ArgumentException("旧工作台挂单口径：计划天数须为 1 至 30，预计占星域成交量份额须大于 0 且不超过 100%。");
     }
 
     public static MatchResult? Match(
@@ -161,6 +164,7 @@ public sealed class TradeEngine
         void Inc(string k) => stats[k] = stats.TryGetValue(k, out var c) ? c + 1 : 1;
 
         var q = (query ?? "").Trim();
+        var legacyListing = p.ListingMode && p.LegacyListingCompatibility;
         var results = new List<TradeOpportunity>();
 
         foreach (var (tid, item) in items)
@@ -194,19 +198,41 @@ public sealed class TradeEngine
             double? avg30 = hasHist ? h.WeightedAvg : null;
 
             IReadOnlyList<OrderLevel> effectiveBids = rawBids;
+            long legacyMonthly = 0;
             if (p.ListingMode)
             {
-                if (!daily.HasValue || daily.Value < 1)
+                int capQty;
+                if (legacyListing)
                 {
-                    Inc("缺日均成交");
-                    continue;
+                    // The old workbench integrated only integer SUM(volume) over its 30-day window.
+                    legacyMonthly = daily.HasValue ? (long)Math.Round(daily.Value * 30.0, MidpointRounding.AwayFromZero) : 0;
+                    if (legacyMonthly < 30 || !avg30.HasValue || avg30.Value <= 0)
+                    {
+                        Inc("缺日均成交");
+                        continue;
+                    }
+                    var legacyCap = decimal.Floor((decimal)legacyMonthly * p.ListingPlanDays * (decimal)p.ListingVolumeSharePercent / 3000m);
+                    if (legacyCap < 1)
+                    {
+                        Inc("挂单容量不足");
+                        continue;
+                    }
+                    capQty = legacyCap > int.MaxValue ? int.MaxValue : (int)legacyCap;
                 }
-                var capDays = p.MaxSellDays > 0 ? Math.Min(30, p.MaxSellDays) : 30;
-                var capQty = (int)Math.Floor(daily.Value * capDays);
-                if (capQty <= 0)
+                else
                 {
-                    Inc("挂单容量不足");
-                    continue;
+                    if (!daily.HasValue || daily.Value < 1)
+                    {
+                        Inc("缺日均成交");
+                        continue;
+                    }
+                    var capDays = p.MaxSellDays > 0 ? Math.Min(30, p.MaxSellDays) : 30;
+                    capQty = (int)Math.Floor(daily.Value * capDays);
+                    if (capQty <= 0)
+                    {
+                        Inc("挂单容量不足");
+                        continue;
+                    }
                 }
                 effectiveBids = [new OrderLevel(rawBids[0].Price, capQty, 1)];
             }
@@ -218,7 +244,9 @@ public sealed class TradeEngine
                 continue;
             }
 
-            double? estDays = daily.HasValue && daily.Value > 0 ? matched.Quantity / daily.Value : null;
+            double? estDays = legacyListing
+                ? matched.Quantity * 3000.0 / legacyMonthly / p.ListingVolumeSharePercent
+                : daily.HasValue && daily.Value > 0 ? matched.Quantity / daily.Value : null;
             var abnormal = avg30.HasValue && avg30.Value > 0 && (matched.AvgBid / avg30.Value < 0.5 || matched.AvgBid / avg30.Value > 2.0);
 
             if (matched.NetProfit < p.MinProfit ||
@@ -227,7 +255,7 @@ public sealed class TradeEngine
                 (daily ?? 0) < p.MinDailyVolume ||
                 rawBids.Count < p.MinOrders ||
                 (p.MaxSellDays > 0 && (!estDays.HasValue || estDays.Value > p.MaxSellDays)) ||
-                (abnormal && !p.AllowAbnormalPrice))
+                (abnormal && (!p.AllowAbnormalPrice || legacyListing)))
             {
                 Inc("筛选排除");
                 continue;
@@ -265,6 +293,8 @@ public sealed class TradeEngine
         results.Sort((x, y) => y.NetProfit.CompareTo(x.NetProfit));
         var summary = $"命中 {results.Count:N0} 项" +
                       (stats.Count > 0 ? " | " + string.Join(" · ", stats.Select(kv => $"{kv.Key} {kv.Value:N0}")) : "");
+        if (legacyListing)
+            summary += $" | 旧工作台挂单口径：计划 {p.ListingPlanDays} 天，预计占星域成交量 {p.ListingVolumeSharePercent:0.##}%";
         return new TradeScanResult(results, summary, stale);
     }
 

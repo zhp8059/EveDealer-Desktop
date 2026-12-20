@@ -24,7 +24,7 @@ public sealed class TradeView : UserControl
     private readonly RadioButton _instantRadio = new() { Content = "即时成交", IsChecked = true, GroupName = "TradeMode", Margin = new Thickness(0, 0, 10, 0),
         ToolTip = "本页读取主程序自己的行情快照，即时成交按逐档买卖盘撮合。独立工作台另行计价，两个页面的数值不可直接互认。" };
     private readonly RadioButton _listingRadio = new() { Content = "挂单估算", GroupName = "TradeMode", Margin = new Thickness(0, 0, 10, 0),
-        ToolTip = "本页读取主程序自己的行情快照。挂单容量按最多30天估算；工作台默认计划7天并只取星域成交量的10%，两者默认结果可能不同。" };
+        ToolTip = "本页读取主程序自己的行情快照。默认按最多可售天数估算；需要复现旧工作台的7天/10%容量口径时，勾选下方“旧工作台挂单口径”。" };
     private readonly ComboBox _originCombo = new() { Width = 175 };
     private readonly ComboBox _destCombo = new() { Width = 175 };
     private readonly TextBox _queryBox = new() { Width = 140 };
@@ -40,6 +40,9 @@ public sealed class TradeView : UserControl
     private readonly TextBox _minDailyBox = new() { Width = 58, Text = "0" };
     private readonly TextBox _minOrdersBox = new() { Width = 48, Text = "0" };
     private readonly TextBox _maxDaysBox = new() { Width = 48, Text = "0" };
+    private readonly CheckBox _legacyListingCheck = new() { Content = "旧工作台挂单口径", Margin = new Thickness(6, 0, 0, 0), ToolTip = "启用后按旧工作台的计划天数×预计占星域成交量份额限制挂单量，并把中介费计入卖出费；默认7天、10%。不启用时保持主程序现有挂单算法。" };
+    private readonly TextBox _listingDaysBox = new() { Width = 42, Text = "7", ToolTip = "旧工作台兼容口径的计划销售天数，1至30天。" };
+    private readonly TextBox _listingShareBox = new() { Width = 42, Text = "10", ToolTip = "旧工作台兼容口径预计可占目的星域成交量的百分比，大于0且不超过100%。" };
     private readonly CheckBox _abnormalCheck = new() { Content = "异常价", Margin = new Thickness(6, 0, 0, 0) };
     private readonly CheckBox _staleCheck = new() { Content = "旧报价", Margin = new Thickness(6, 0, 0, 0) };
 
@@ -149,6 +152,9 @@ public sealed class TradeView : UserControl
         r3.Children.Add(Lbl("日均量 ")); r3.Children.Add(_minDailyBox);
         r3.Children.Add(Lbl("  目的订单数 ")); r3.Children.Add(_minOrdersBox);
         r3.Children.Add(Lbl("  最多天数 ")); r3.Children.Add(_maxDaysBox);
+        r3.Children.Add(_legacyListingCheck);
+        r3.Children.Add(Lbl(" 计划天 ")); r3.Children.Add(_listingDaysBox);
+        r3.Children.Add(Lbl(" 占星域量% ")); r3.Children.Add(_listingShareBox);
         r3.Children.Add(_abnormalCheck);
         r3.Children.Add(_staleCheck);
         var btnScan = new Button { Content = "扫描", Margin = new Thickness(10, 0, 0, 0) };
@@ -290,6 +296,9 @@ public sealed class TradeView : UserControl
         MinOrders = (int)ParseDouble(_minOrdersBox.Text, 0),
         MaxSellDays = (int)ParseDouble(_maxDaysBox.Text, 0),
         ListingMode = _listingRadio.IsChecked == true,
+        LegacyListingCompatibility = _legacyListingCheck.IsChecked == true,
+        ListingPlanDays = (int)ParseDouble(_listingDaysBox.Text, 7),
+        ListingVolumeSharePercent = ParseDouble(_listingShareBox.Text, 10),
         AllowAbnormalPrice = _abnormalCheck.IsChecked == true,
         AllowStale = _staleCheck.IsChecked == true
     };
