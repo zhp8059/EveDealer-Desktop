@@ -235,6 +235,28 @@ public sealed record AppraisalSummary(
     int MatchedItems,
     int UnmatchedItems);
 
+public sealed record RouteAppraisalLine(
+    string RawInput,
+    int? TypeId,
+    string DisplayName,
+    long Quantity,
+    double UnitVolume,
+    double? TotalVolume,
+    double? PurchaseCost,
+    double? SaleProceeds,
+    string Status);
+
+public sealed record RouteAppraisalSummary(
+    IReadOnlyList<RouteAppraisalLine> Lines,
+    double? TotalPurchase,
+    double? TotalSaleProceeds,
+    double? GrossProfit,
+    double? TotalVolume,
+    int MatchedItems,
+    int UnmatchedItems,
+    MarketDepthStation OriginStation,
+    MarketDepthStation DestinationStation);
+
 public sealed record AuthTokenRecord(
     long CharacterId,
     string CharacterName,

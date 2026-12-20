@@ -65,6 +65,8 @@ internal sealed class SyntheticMarket : IDisposable
     }
 
     internal TradeScanResult MainScan(TradeParams parameters, string query = "") => new TradeEngine(main).Scan(Jita, Amarr, parameters, query);
+    internal RouteAppraisalSummary MainRouteAppraisal(string text) => new AppraisalService(main).EvaluateRoute(text,Jita,Amarr);
+    internal Appraisal WorkbenchAppraisal(string text) => Appraisal.Calculate(items,text,workbench,Jita,Amarr,default);
 
     internal Snapshot WorkbenchScan(Limits limits, bool replay = false, int strategy = 0, ListingPlan? listing = null) =>
         Data.Scan(workbench, items, Jita, Amarr, limits, replay, default, strategy, listing);

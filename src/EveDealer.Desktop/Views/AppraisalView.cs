@@ -880,6 +880,10 @@ public sealed class AppraisalView : UserControl
         _refreshPricesBtn.Click += async (_, _) => await RefreshPricesAndAppraiseAsync();
         bar.Children.Add(_refreshPricesBtn);
 
+        var btnRouteAppraisal = new Button { Content = "跨星域快速估价", Margin = new Thickness(4, 0, 0, 0), ToolTip = "把当前清单按起点空间站卖单采购、终点空间站买单出售计算；只读本地缓存，不包含精炼或折扣设置。" };
+        btnRouteAppraisal.Click += (_, _) => ShowRouteAppraisalDialog();
+        bar.Children.Add(btnRouteAppraisal);
+
         Grid.SetRow(bar, 0);
         grid.Children.Add(bar);
 
@@ -942,6 +946,86 @@ public sealed class AppraisalView : UserControl
 
         _appraisalInputBox.Text = text ?? "";
         RunAppraisal();
+    }
+
+    private void ShowRouteAppraisalDialog()
+    {
+        var text = _appraisalInputBox.Text;
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            ShowInfo("物资估价", "请先在上方粘贴物品清单。");
+            return;
+        }
+        var hubs = AppConfig.Hubs.Values.ToList();
+        var win = new Window
+        {
+            Title = "跨星域快速估价 · 起点卖单 → 终点买单",
+            Width = 920,
+            Height = 540,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Owner = Window.GetWindow(this)
+        };
+        var panel = new DockPanel { Margin = new Thickness(12) };
+        var bar = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
+        bar.Children.Add(new TextBlock { Text = "采购起点 ", VerticalAlignment = VerticalAlignment.Center });
+        var originBox = new ComboBox { Width = 190, ItemsSource = hubs, DisplayMemberPath = nameof(HubInfo.Name) };
+        originBox.SelectedItem = hubs.FirstOrDefault(h => h.RegionId == _services.Config.DefaultOriginRegion) ?? hubs[0];
+        bar.Children.Add(originBox);
+        bar.Children.Add(new TextBlock { Text = "  出售终点 ", VerticalAlignment = VerticalAlignment.Center });
+        var destinationBox = new ComboBox { Width = 190, ItemsSource = hubs, DisplayMemberPath = nameof(HubInfo.Name) };
+        destinationBox.SelectedItem = hubs.FirstOrDefault(h => h.RegionId == _services.Config.DefaultDestinationRegion) ?? hubs.Last();
+        bar.Children.Add(destinationBox);
+        var refresh = new Button { Content = "计算", Margin = new Thickness(8, 0, 0, 0) };
+        bar.Children.Add(refresh);
+        DockPanel.SetDock(bar, Dock.Top);
+        panel.Children.Add(bar);
+        var summary = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 8) };
+        DockPanel.SetDock(summary, Dock.Top);
+        panel.Children.Add(summary);
+        var grid = new DataGrid { AutoGenerateColumns = false, IsReadOnly = true };
+        grid.Columns.Add(new DataGridTextColumn { Header = "物品", Binding = new Binding(nameof(RouteAppraisalLine.DisplayName)), Width = 190 });
+        grid.Columns.Add(new DataGridTextColumn { Header = "数量", Binding = new Binding(nameof(RouteAppraisalLine.Quantity)) { StringFormat = "N0" }, Width = 80 });
+        grid.Columns.Add(new DataGridTextColumn { Header = "体积 m³", Binding = new Binding(nameof(RouteAppraisalLine.TotalVolume)) { StringFormat = "N2", TargetNullValue = "—" }, Width = 94 });
+        grid.Columns.Add(new DataGridTextColumn { Header = "起点采购额 ISK", Binding = new Binding(nameof(RouteAppraisalLine.PurchaseCost)) { StringFormat = "N2", TargetNullValue = "—" }, Width = 130 });
+        grid.Columns.Add(new DataGridTextColumn { Header = "终点出售额 ISK", Binding = new Binding(nameof(RouteAppraisalLine.SaleProceeds)) { StringFormat = "N2", TargetNullValue = "—" }, Width = 130 });
+        grid.Columns.Add(new DataGridTextColumn { Header = "说明", Binding = new Binding(nameof(RouteAppraisalLine.Status)), Width = 170 });
+        panel.Children.Add(grid);
+        win.Content = panel;
+        string Station(MarketDepthStation station)
+        {
+            var state = station.Status switch
+            {
+                MarketDepthStatus.Expired => " · 已过期",
+                MarketDepthStatus.InvalidTime => " · 快照时间异常",
+                MarketDepthStatus.Missing => " · 无完整快照",
+                _ => ""
+            };
+            var time = station.StampUnix > 0 ? " · " + DateTimeOffset.FromUnixTimeSeconds(station.StampUnix).LocalDateTime.ToString("yyyy-MM-dd HH:mm") : "";
+            return station.Name + time + state;
+        }
+        string Amount(double? value) => value.HasValue ? value.Value.ToString("N2") + " ISK" : "数据不完整";
+        void Render()
+        {
+            if (originBox.SelectedItem is not HubInfo origin || destinationBox.SelectedItem is not HubInfo dest) return;
+            try
+            {
+                var result = _services.Appraisal.EvaluateRoute(text, origin.RegionId, dest.RegionId);
+                grid.ItemsSource = result.Lines;
+                summary.Text = $"起点 {Station(result.OriginStation)}    终点 {Station(result.DestinationStation)}\n" +
+                               $"采购 {Amount(result.TotalPurchase)}    出售 {Amount(result.TotalSaleProceeds)}    毛差价 {Amount(result.GrossProfit)}    体积 {(result.TotalVolume.HasValue ? result.TotalVolume.Value.ToString("N2") + " m³" : "数据不完整")}\n" +
+                               "仅按当前本地公开盘口逐档估算：采购用起点卖单、出售用终点买单，优先价优档并考虑各档起订；未扣税费、滑点和运费，不含精炼/折扣设置。";
+            }
+            catch (Exception ex)
+            {
+                grid.ItemsSource = null;
+                summary.Text = "估价失败：" + ex.Message;
+            }
+        }
+        refresh.Click += (_, _) => Render();
+        originBox.SelectionChanged += (_, _) => { if (win.IsLoaded) Render(); };
+        destinationBox.SelectionChanged += (_, _) => { if (win.IsLoaded) Render(); };
+        Render();
+        win.ShowDialog();
     }
 
     private void ClearAppraisal()
