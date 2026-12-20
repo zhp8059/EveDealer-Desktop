@@ -1,3 +1,4 @@
+using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -221,8 +222,22 @@ public partial class MainWindow : Window, IHostNavigator
     {
         var itemsView = GetOrCreateView("物品", () => new ItemsView(_services, this));
         itemsView.SearchWith(GlobalSearchBox.Text.Trim());
+        // SearchWith already populated the page. Mark it loaded so navigation does not schedule a second RefreshList query.
+        _loadedRoutes.Add("物品");
         SelectNavByTag("物品");
         NavigateTo("物品");
+    }
+
+    internal async Task<int> VerifyFirstGlobalSearchAsync(string query)
+    {
+        _viewCache.Remove("物品");
+        _loadedRoutes.Remove("物品");
+        GlobalSearchBox.Text=query;
+        ExecuteGlobalSearch();
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        await Task.Delay(80);
+        if(_viewCache.TryGetValue("物品",out var view) && view is ItemsView items)return items.SearchQueryCount;
+        throw new InvalidDataException("全局搜索未打开物品页");
     }
 
     private async void OnLoginEve(object sender, RoutedEventArgs e)

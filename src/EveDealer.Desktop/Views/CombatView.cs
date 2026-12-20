@@ -47,6 +47,20 @@ internal sealed class CombatView : UserControl
     internal int FlipsRenderCount {get;private set;}
     internal int RowsRebindCount {get;private set;}
     internal bool IsBusy=>busy;
+    internal string FilterQuery {get=>search.Text;set=>search.Text=value;}
+    internal int VisibleRowCount=>grid.Items.Count;
+    internal long? SelectedRowId
+    {
+        get
+        {
+            if(grid.SelectedItem is not {} item)return null;
+            var property=item.GetType().GetProperty("ID");
+            return property?.GetValue(item) is long id?id:null;
+        }
+    }
+    internal void SelectFirstVisibleRow()=>grid.SelectedIndex=0;
+    internal void SortRows(string property,System.ComponentModel.ListSortDirection direction)=>grid.Items.SortDescriptions.Add(new System.ComponentModel.SortDescription(property,direction));
+    internal (string Property,System.ComponentModel.ListSortDirection Direction)[] RowSorts=>grid.Items.SortDescriptions.Select(x=>(x.PropertyName,x.Direction)).ToArray();
     static string ContentSignature<T>(T data)
     {
         var node=JsonSerializer.SerializeToNode(data,JsonOptions.Default);

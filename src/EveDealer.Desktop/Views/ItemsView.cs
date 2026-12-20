@@ -30,6 +30,8 @@ public sealed class ItemsView : UserControl
     };
 
     // 右侧上方：搜索栏、标题栏、物品列表
+    int _searchQueryCount;
+    internal int SearchQueryCount=>_searchQueryCount;
     private readonly TextBox _searchBox = new() { Width = 280 };
     private readonly TextBlock _countText = new()
     {
@@ -462,6 +464,7 @@ public sealed class ItemsView : UserControl
             return;
         }
 
+        _searchQueryCount++;
         var items = QueryItemsBySearch(query, MaxRows);
         BindItems(items);
 

@@ -190,6 +190,10 @@ public partial class App : Application
             lines.Add("OK theme=dark");
 
             ApplyTheme(originalDark);
+            Step("global search first navigation");
+            var globalQueries=await main.VerifyFirstGlobalSearchAsync("691");
+            if(globalQueries!=1)throw new InvalidDataException($"全局搜索首次导航重复查询：{globalQueries} 次（期望 1 次）");
+            lines.Add($"PASS global search first navigation queries={globalQueries}");
             lines.Add($"VERIFY PASS total={routes.Length}");
         }
         catch (Exception ex)

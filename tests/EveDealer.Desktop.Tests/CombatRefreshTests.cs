@@ -212,6 +212,36 @@ public sealed class CombatRefreshTests
     }
 
     [Fact]
+    public Task Changed_war_rows_keep_search_filter_selection_and_sort_order()
+    {
+        return RunOnSta(async () =>
+        {
+            using var lab = new Lab("势力战争");
+            lab.View.Tick();
+            await WaitUntil(() => lab.Gateway.OverviewCalls == 1 && !lab.View.IsBusy, "initial war refresh");
+            long target = lab.Gateway.Systems.Systems[0].System.Id;
+            lab.View.FilterQuery = target.ToString();
+            Assert.Equal(1, lab.View.VisibleRowCount);
+            lab.View.SelectFirstVisibleRow();
+            Assert.Equal(target, lab.View.SelectedRowId);
+            lab.View.SortRows("安等", System.ComponentModel.ListSortDirection.Descending);
+            var expectedSort = ("安等", System.ComponentModel.ListSortDirection.Descending);
+            Assert.Equal([expectedSort], lab.View.RowSorts);
+            int binds = lab.View.RowsRebindCount;
+
+            lab.Gateway.Systems.Systems.First(x => x.System.Id == target).Progress += 1.25;
+            lab.Now = lab.Now.AddMinutes(3);
+            lab.View.Tick();
+            await WaitUntil(() => lab.Gateway.SystemCalls == 2 && !lab.View.IsBusy, "changed rows refresh");
+            Assert.True(lab.View.RowsRebindCount > binds);
+            Assert.Equal(1, lab.View.VisibleRowCount);
+            Assert.Equal(target.ToString(), lab.View.FilterQuery);
+            Assert.Equal(target, lab.View.SelectedRowId);
+            Assert.Equal([expectedSort], lab.View.RowSorts);
+        });
+    }
+
+    [Fact]
     public Task Insurgency_refresh_reuses_campaign_cards_and_rows_for_identical_new_payload()
     {
         return RunOnSta(async () =>
