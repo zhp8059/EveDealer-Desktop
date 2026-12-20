@@ -752,12 +752,30 @@ public sealed class BatchView : UserControl
         var manufacturing = jobs.Where(j => j.Activity.Equals("manufacturing", StringComparison.OrdinalIgnoreCase)).ToList();
         var notices = new List<string>();
         if (reactions > 0) notices.Add($"有 {reactions} 项反应工单未纳入本次仅制造排程。");
+        IReadOnlyDictionary<long, ManualSkillProfile> manualSkills = new Dictionary<long, ManualSkillProfile>();
+        string manualSkillsNote;
+        try
+        {
+            manualSkills = ManualSkillProfiles.Read(System.IO.Path.Combine(_services.Config.DataDirectory, "manual-skill-profiles.json"));
+            if (manualSkills.Count > 0)
+            {
+                manualSkillsNote = $"技能等级使用主程序人工档：{manualSkills.Count} 个角色覆盖，其中 {manualSkills.Values.Count(p => !p.UseEsiActiveSkills)} 个仅用人工等级、其余与主库 ESI 有效技能合并。";
+                notices.Add(manualSkillsNote + "人工档来自显式导入或本地配置，可能过期；仅用于试排，不改变角色实际技能。");
+            }
+            else manualSkillsNote = "仅按主库 ESI 有效技能试排；未配置主程序人工技能档。";
+        }
+        catch (Exception ex)
+        {
+            manualSkills = new Dictionary<long, ManualSkillProfile>();
+            manualSkillsNote = "主程序人工技能档无法读取，已回退为仅用主库 ESI 有效技能：" + ex.Message;
+            notices.Add(manualSkillsNote);
+        }
         var demands = manufacturing.Select(job => new MainScheduleDemand(
             $"{job.ProductName}（{job.Activity}）", job.BlueprintTypeId, job.Runs, (decimal)(1.0 - job.FacilityTimeBonusPercent / 100.0), (decimal)(1.0 - job.FacilityMaterialBonusPercent / 100.0))).ToList();
         MainScheduleAllocation allocation;
         try
         {
-            var inventory = MainScheduleSnapshotLoader.Load(_services.Db, [], allBlueprints: true);
+            var inventory = MainScheduleSnapshotLoader.Load(_services.Db, [], allBlueprints: true, manualSkills: manualSkills);
             allocation = MainScheduleAllocator.Allocate(inventory, demands);
         }
         catch (Exception ex)
@@ -886,7 +904,7 @@ public sealed class BatchView : UserControl
             try
             {
                 bool depend = linked.IsChecked == true;
-                var snapshot = MainScheduleSnapshotLoader.Load(_services.Db, orders, useStock: true);
+                var snapshot = MainScheduleSnapshotLoader.Load(_services.Db, orders, useStock: true, manualSkills: manualSkills);
                 var plan = ManufacturingScheduler.Build(snapshot, orders, dependencies: depend, useStock: depend);
                 grid.ItemsSource = plan;
                 string shoppingNote = "";
@@ -895,7 +913,7 @@ public sealed class BatchView : UserControl
                     try
                     {
                         long? destination = targetSite.SelectedItem is KeyValuePair<long?, string> option ? option.Key : null;
-                        var shopSnapshot = destination.HasValue ? MainScheduleSnapshotLoader.Load(_services.Db, orders, useStock: true, site: destination) : snapshot;
+                        var shopSnapshot = destination.HasValue ? MainScheduleSnapshotLoader.Load(_services.Db, orders, useStock: true, site: destination, manualSkills: manualSkills) : snapshot;
                         var result = ManufacturingShoppingCalculator.CalculateWithTransfers(shopSnapshot, orders.Select(o => new ShoppingOrder(o.Scope, o.InstanceId, o.BlueprintTypeId, o.Runs, o.MaterialFactor)).ToList(), useStock: true, usePlannedOutput: true, destination.HasValue ? stockLocations : null, destination);
                         var rows = result.Materials;
                         currentShopping = rows;
@@ -924,7 +942,7 @@ public sealed class BatchView : UserControl
                 else { shoppingGrid.ItemsSource = null; transferGrid.ItemsSource = null; currentShopping = []; currentTransfers = []; transferVolumes = new Dictionary<int, decimal>(); RefreshHaul(); }
                 status.Text = $"已排 {plan.Count}/{orders.Count} 项" + (plan.Count > 0 ? $" · 预计总历时 {plan.Max(x => x.Finish)}" : "") +
                               (depend ? " · 已核对计划内确定中间产物及主库库存，未扣外购/运输，未检查军团职位。" : " · 未启用排程依赖/库存等待，未检查外购或军团职位。") + shoppingNote +
-                              (notices.Count > 0 ? "\n" + string.Join("\n", notices) : "") + "\n仅按主库 ESI 有效技能试排，不读取旧工作台人工技能覆盖；不创建游戏内工业任务。";
+                              (notices.Count > 0 ? "\n" + string.Join("\n", notices) : "") + "\n" + manualSkillsNote + "\n试排不写库、不改变实际技能，不创建游戏内工业任务。";
             }
             catch (Exception ex)
             {

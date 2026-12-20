@@ -51,6 +51,14 @@ public sealed class MainScheduleAdapterTests
             Assert.Equal(new ScheduleMaterial(500,"中间件",3),Assert.Single(recipe.Materials));
             Assert.Equal(new ScheduleSkillRequirement(3389,3,"制造技能"),Assert.Single(recipe.RequiredSkills));
             Assert.Equal(14,all.StockByScope["char:1"][500]);
+            var overridden=MainScheduleSnapshotLoader.Load(db,Orders(),manualSkills:new Dictionary<long,ManualSkillProfile>
+            {
+                [1]=new(false,new Dictionary<int,int>{{3389,3},{3380,1},{3388,0},{3387,2}})
+            });
+            var manualPilot=overridden.Pilots.Single(p=>p.CharacterId==1);
+            Assert.False(manualPilot.SkillLevels.ContainsKey(24625));Assert.Equal(3,manualPilot.SkillLevels[3389]);Assert.Equal(1,manualPilot.SkillLevels[3380]);Assert.Equal(2,manualPilot.SkillLevels[3387]);Assert.Equal(2,manualPilot.FreeSlots.Count);
+            Assert.Equal(3,all.Pilots.Single(p=>p.CharacterId==1).SkillLevels[3389]);
+            Assert.Equal(1,all.Pilots.Single(p=>p.CharacterId==1).SkillLevels[3387]);
 
             var inventory=MainScheduleSnapshotLoader.Load(db,[],allBlueprints:true);
             Assert.Contains(new BlueprintKey("char:1",100,1),inventory.Blueprints.Keys);

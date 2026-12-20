@@ -76,6 +76,7 @@ public sealed class MaintenanceView : UserControl
         bar1.Children.Add(Btn("导入旧路线收藏", ImportLegacyRoutePresetsAsync));
         bar1.Children.Add(Btn("备份旧工作台个人库", BackupLegacyPrivateDatabaseAsync));
         bar1.Children.Add(Btn("导入旧工作台参考价", ImportLegacyPricesAsync));
+        bar1.Children.Add(Btn("导入人工技能档（试排）", ImportLegacySkillProfilesAsync));
         bar1.Children.Add(Btn("刷新列表", () => { RefreshList(); return Task.CompletedTask; }));
         bar1.Children.Add(Btn("打开目录", () =>
         {
@@ -252,6 +253,32 @@ public sealed class MaintenanceView : UserControl
         root.Children.Add(notes);
         window.Content = root;
         window.ShowDialog();
+    }
+
+    private async Task ImportLegacySkillProfilesAsync()
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = "选择旧工作台 SQLite 库以只读提取人工技能等级（不含令牌/资产）",
+            Filter = "SQLite 数据库 (*.db;*.sqlite;*.sqlite3)|*.db;*.sqlite;*.sqlite3|所有文件 (*.*)|*.*",
+            CheckFileExists = true, Multiselect = false
+        };
+        if (dialog.ShowDialog() != true) return;
+        string source = dialog.FileName;
+        string destination = Path.Combine(_services.Config.DataDirectory, "manual-skill-profiles.json");
+        LegacyManualSkillImportReport? report = null;
+        await _host.RunTaskAsync("导入人工技能档（仅试排）", async (p, ct) =>
+        {
+            p.Report(("只读提取旧 character_profiles 的人工等级与自动合并开关；原主档先备份…", 35));
+            report = await Task.Run(() => ManualSkillProfiles.ImportLegacy(source, destination, _backupDir), ct);
+            p.Report(($"导入完成：{report.Profiles} 个角色，{report.ManualLevels} 条人工等级。", 100));
+        });
+        if (report is null) return;
+        if (File.Exists(report.BackupPath ?? "")) RefreshList();
+        MessageBox.Show(
+            $"已写入主程序独立人工技能档：{report.Profiles} 个角色，{report.ManualLevels} 条人工等级；其中 {report.ManualOnlyProfiles} 个角色设为仅用人工等级，其余与主库 ESI 有效技能合并。\n" +
+            $"原主档备份：{report.BackupPath ?? "无旧主档或旧库无角色档，未写入"}\n\n仅用于多角色制造试排的工时/技能/槽位估算，不修改真实角色技能、不用于授权/财富/生产实际结果；人工等级可能过期。旧库只读，未复制令牌、钱包或资产到主库。",
+            "人工技能档导入结果", MessageBoxButton.OK, report.Profiles > 0 ? MessageBoxImage.Information : MessageBoxImage.Warning);
     }
 
     private async Task ImportLegacyPricesAsync()

@@ -8,7 +8,7 @@ public static class MainScheduleSnapshotLoader
     static string Scope(string ownerType,long ownerId)=>
         ownerType.StartsWith("corp",StringComparison.OrdinalIgnoreCase)?$"corp:{ownerId}":$"char:{ownerId}";
 
-    public static ScheduleSnapshot Load(DealerDb db,IReadOnlyList<ScheduleOrder> orders,bool useStock=false,long? site=null,bool allBlueprints=false)
+    public static ScheduleSnapshot Load(DealerDb db,IReadOnlyList<ScheduleOrder> orders,bool useStock=false,long? site=null,bool allBlueprints=false,IReadOnlyDictionary<long,ManualSkillProfile>? manualSkills=null)
     {
         ArgumentNullException.ThrowIfNull(db);ArgumentNullException.ThrowIfNull(orders);
         if(site is <=0)throw new ArgumentException("地点 ID 必须为正数。");
@@ -41,7 +41,12 @@ public static class MainScheduleSnapshotLoader
             }
         foreach(var (id,(name,corp)) in rows)
         {
-            var skills=skillsByPilot[id];
+            var skills=new Dictionary<int,int>(skillsByPilot[id]);
+            if(manualSkills is not null && manualSkills.TryGetValue(id,out var manual))
+            {
+                if(!manual.UseEsiActiveSkills)skills.Clear();
+                foreach(var (skill,level) in manual.Skills)skills[skill]=Math.Clamp(level,0,5);
+            }
             int slots=Math.Max(0,ManufacturingScheduler.ManufacturingSlots(skills)-occupied.GetValueOrDefault(id));
             pilots.Add(new(id,name,corp,skills,Enumerable.Repeat(0L,slots).ToArray()));
         }
