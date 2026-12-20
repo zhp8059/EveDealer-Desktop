@@ -1,7 +1,6 @@
 
 using System.Globalization;
 using System.IO;
-using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
@@ -16,27 +15,19 @@ internal record SavedRoute(string Origin,string Destination,string Avoid,bool Hi
 
     internal static List<SavedRoute> Read(string path)
     {
-        if(!File.Exists(path))return [];
-        var rows=JsonSerializer.Deserialize<List<SavedRoute>>(File.ReadAllBytes(path));
-        if(rows==null || rows.Any(r=>r==null || string.IsNullOrWhiteSpace(r.Origin) ||
-            string.IsNullOrWhiteSpace(r.Destination) || r.Avoid==null || r.Fee<0))
-            throw new InvalidDataException("常用路线格式错误，已保留原文件。");
-        return rows;
+        try{return LogisticsRoutePreset.Read(path).Select(ToSaved).ToList();}
+        catch(InvalidDataException ex){throw new InvalidDataException("常用路线格式错误，已保留原文件。",ex);}
     }
+
+    static SavedRoute ToSaved(LogisticsRoutePreset route)=>new(route.Origin,route.Destination,route.Avoid,route.High,route.Fee);
+    static LogisticsRoutePreset ToPreset(SavedRoute route)=>new(route.Origin,route.Destination,route.Avoid,route.High,route.Fee);
 
     internal List<SavedRoute> Update(string path,bool remove)
     {
         var rows=Read(path);
         rows.RemoveAll(r=>r==this);
         if(!remove)rows.Insert(0,this);
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        string temp=path+"."+Path.GetRandomFileName();
-        try
-        {
-            File.WriteAllBytes(temp,JsonSerializer.SerializeToUtf8Bytes(rows));
-            File.Move(temp,path,true);
-        }
-        finally{File.Delete(temp);}
+        LogisticsRoutePreset.Write(path,rows.Select(ToPreset).ToList());
         return rows;
     }
 }
