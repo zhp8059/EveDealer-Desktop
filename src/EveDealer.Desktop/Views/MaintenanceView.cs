@@ -78,6 +78,7 @@ public sealed class MaintenanceView : UserControl
         bar1.Children.Add(Btn("导入旧工作台参考价", ImportLegacyPricesAsync));
         bar1.Children.Add(Btn("导入人工技能档（试排）", ImportLegacySkillProfilesAsync));
         bar1.Children.Add(Btn("清除主程序人工技能档", DisableManualSkillProfiles));
+        bar1.Children.Add(Btn("恢复人工技能档备份", RestoreManualSkillProfilesAsync));
         bar1.Children.Add(Btn("刷新列表", () => { RefreshList(); return Task.CompletedTask; }));
         bar1.Children.Add(Btn("打开目录", () =>
         {
@@ -254,6 +255,32 @@ public sealed class MaintenanceView : UserControl
         root.Children.Add(notes);
         window.Content = root;
         window.ShowDialog();
+    }
+
+    private async Task RestoreManualSkillProfilesAsync()
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = "选择主程序人工技能档备份 JSON",
+            InitialDirectory = _backupDir,
+            Filter = "人工技能档备份 (manual-skill-profiles-*.json)|manual-skill-profiles-*.json|JSON 文件 (*.json)|*.json|所有文件 (*.*)|*.*",
+            CheckFileExists = true, Multiselect = false
+        };
+        if (dialog.ShowDialog() != true) return;
+        string source = dialog.FileName;
+        string destination = Path.Combine(_services.Config.DataDirectory, "manual-skill-profiles.json");
+        string? previous = null; string? error = null;
+        await _host.RunTaskAsync("恢复人工技能档备份", async (p, ct) =>
+        {
+            p.Report(("校验备份并先保存当前主档，再原子恢复人工技能等级…", 40));
+            try { previous = await Task.Run(() => ManualSkillProfiles.Restore(source, destination, _backupDir), ct); }
+            catch (Exception ex) { error = ex.Message; }
+            p.Report((error is null ? "人工技能档备份恢复完成。" : "未能恢复人工技能档备份。", 100));
+        });
+        MessageBox.Show(error is null
+            ? $"已从所选备份恢复主程序人工技能档；后续制造试排将使用恢复后的角色等级。\n恢复前主档备份：{previous ?? "无（此前无主档）"}\n旧工作台数据库/技能档和凭证未修改。"
+            : "未能恢复人工技能档备份：" + error + "\n原主档保持不变。",
+            "恢复人工技能档备份", MessageBoxButton.OK, error is null ? MessageBoxImage.Information : MessageBoxImage.Warning);
     }
 
     private Task DisableManualSkillProfiles()

@@ -68,6 +68,26 @@ public static class ManualSkillProfiles
         return backup;
     }
 
+    public static string? Restore(string backupPath,string destination,string backupDirectory)
+    {
+        if(string.IsNullOrWhiteSpace(backupPath)||string.IsNullOrWhiteSpace(destination))throw new ArgumentException("人工技能档备份与目标路径不能为空。");
+        string source=Path.GetFullPath(backupPath),target=Path.GetFullPath(destination);
+        if(source.Equals(target,StringComparison.OrdinalIgnoreCase))throw new ArgumentException("人工技能档备份与目标不能是同一文件。");
+        if(!File.Exists(source))throw new FileNotFoundException("找不到人工技能档备份。",source);
+        var profiles=Read(source);
+        _=Read(target);
+        string? previous=null;
+        if(File.Exists(target))
+        {
+            if(string.IsNullOrWhiteSpace(backupDirectory))throw new ArgumentException("恢复前备份当前人工技能档必须指定备份目录；未恢复。");
+            string folder=Path.GetFullPath(backupDirectory);Directory.CreateDirectory(folder);
+            previous=Path.Combine(folder,$"manual-skill-profiles-before-restore-{DateTime.Now:yyyyMMdd-HHmmss-fffffff}-{Guid.NewGuid():N}.json");
+            File.Copy(target,previous);
+        }
+        Write(target,profiles);
+        return previous;
+    }
+
     public static LegacyManualSkillImportReport ImportLegacy(string legacyDatabase,string destination,string backupDirectory)
     {
         if(string.IsNullOrWhiteSpace(legacyDatabase)||string.IsNullOrWhiteSpace(destination))throw new ArgumentException("旧库与主程序人工技能档路径不能为空。");

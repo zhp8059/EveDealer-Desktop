@@ -35,6 +35,20 @@ public sealed class ManualSkillOverridesTests
     }
 
     [Fact]
+    public void Restore_validates_backup_backs_up_current_profile_and_restores_exact_values()
+    {
+        string root=Directory.CreateTempSubdirectory("eve-manual-skills-restore-").FullName,path=Path.Combine(root,"main.json"),backups=Path.Combine(root,"backups");
+        var original=new Dictionary<long,ManualSkillProfile>{[1]=new(false,new Dictionary<int,int>{{3387,2},{3389,3}})};ManualSkillProfiles.Write(path,original);
+        string backup=ManualSkillProfiles.Disable(path,backups)!;
+        ManualSkillProfiles.Write(path,new Dictionary<long,ManualSkillProfile>{[2]=new(true,new Dictionary<int,int>{{3380,5}})});byte[] current=SHA256.HashData(File.ReadAllBytes(path));
+        string? previous=ManualSkillProfiles.Restore(backup,path,backups);Assert.NotNull(previous);Assert.Equal(current,SHA256.HashData(File.ReadAllBytes(previous!)));
+        var restored=ManualSkillProfiles.Read(path);Assert.False(restored.ContainsKey(2));Assert.False(restored[1].UseEsiActiveSkills);Assert.Equal(2,restored[1].Skills[3387]);Assert.Equal(3,restored[1].Skills[3389]);
+        string bad=Path.Combine(root,"bad.json");File.WriteAllText(bad,"not json");byte[] before=SHA256.HashData(File.ReadAllBytes(path));
+        Assert.Throws<InvalidDataException>(()=>ManualSkillProfiles.Restore(bad,path,backups));Assert.Equal(before,SHA256.HashData(File.ReadAllBytes(path)));
+        Assert.Throws<ArgumentException>(()=>ManualSkillProfiles.Restore(backup,backup,backups));Assert.Throws<FileNotFoundException>(()=>ManualSkillProfiles.Restore(Path.Combine(root,"missing.json"),path,backups));
+    }
+
+    [Fact]
     public void Legacy_import_reads_only_skill_profiles_clamps_merges_and_backs_up_main_profile()
     {
         string root=Directory.CreateTempSubdirectory("eve-manual-skills-import-").FullName;string source=Path.Combine(root,"personal.db"),destination=Path.Combine(root,"main","manual-skill-profiles.json"),backups=Path.Combine(root,"backups");
