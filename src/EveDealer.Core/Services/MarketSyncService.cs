@@ -29,6 +29,7 @@ public sealed class MarketSyncService
 
     public async Task<int> SyncGlobalPricesAsync(CancellationToken ct = default)
     {
+        using var lease = MarketWriterLease.Acquire();
         var resp = await _esi.GetAsync("/markets/prices/", ct: ct);
         var dto = EsiClient.Deserialize<List<EsiPriceDto>>(resp.Body);
         var rows = dto.Where(p => p.TypeId > 0)
@@ -51,6 +52,7 @@ public sealed class MarketSyncService
     {
         if (!AppConfig.Hubs.TryGetValue(regionId, out var hub))
             throw new ArgumentException($"未知贸易中心星域：{regionId}", nameof(regionId));
+        using var lease = MarketWriterLease.Acquire();
 
         var sw = Stopwatch.StartNew();
         var stationRows = new Dictionary<long, HubOrderRow>();
@@ -155,6 +157,12 @@ public sealed class MarketSyncService
 
     public async Task<IReadOnlyList<MarketHistoryRow>> SyncHistoryAsync(int regionId, int typeId, CancellationToken ct = default)
     {
+        using var lease = MarketWriterLease.Acquire();
+        return await FetchHistoryAsync(regionId, typeId, ct);
+    }
+
+    private async Task<IReadOnlyList<MarketHistoryRow>> FetchHistoryAsync(int regionId, int typeId, CancellationToken ct)
+    {
         var resp = await _esi.GetAsync(
             $"/markets/{regionId}/history/",
             new Dictionary<string, string> { ["type_id"] = typeId.ToString() },
@@ -171,6 +179,7 @@ public sealed class MarketSyncService
 
     public async Task<RegionalHistoryRefreshResult> SyncRegionalHistoriesAsync(int typeId, Action<string>? progress = null, CancellationToken ct = default)
     {
+        using var lease = MarketWriterLease.Acquire();
         var hubs = AppConfig.Hubs.Values.ToList();
         var states = new TradeEngine(_db).CompareRegionalHistory(typeId, 7);
         int updated = 0, skipped = 0, index = 0;
@@ -184,7 +193,7 @@ public sealed class MarketSyncService
                 skipped++;
                 continue;
             }
-            await SyncHistoryAsync(hub.RegionId, typeId, ct);
+            await FetchHistoryAsync(hub.RegionId, typeId, ct);
             updated++;
         }
         return new(hubs.Count, updated, skipped);

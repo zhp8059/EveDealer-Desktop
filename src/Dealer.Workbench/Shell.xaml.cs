@@ -1,5 +1,6 @@
 using System.IO;
 using System.Globalization;
+using EveDealer.Core.Services;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
@@ -196,6 +197,7 @@ public partial class Shell : Window
             catch(Exception ex) when(!source.IsCancellationRequested){errors.Add("SDE "+ex.Message);}
             finally { ShowImportResult(service); }
             source.Token.ThrowIfCancellationRequested();
+            using var marketWriteLease=MarketWriterLease.Acquire();
             try{await Task.Run(service.UpdatePrices);}
             catch(Exception ex) when(!source.IsCancellationRequested){errors.Add("市场均价 "+ex.Message);}
             foreach(string name in new[]{a,b})

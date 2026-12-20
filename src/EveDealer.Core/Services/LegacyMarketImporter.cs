@@ -15,6 +15,7 @@ public static class LegacyMarketImporter
         if(string.IsNullOrWhiteSpace(backupDirectory))throw new ArgumentException("必须为导入前备份指定目录。",nameof(backupDirectory));
         if(selectedRegions is not null && selectedRegions.Any(r=>!AppConfig.Hubs.ContainsKey(r)))
             throw new ArgumentException("导入选择中包含未知贸易中心；未执行任何写入。",nameof(selectedRegions));
+        using var lease=MarketWriterLease.Acquire();
         var inventory=LegacyMarketInventoryReader.Read(sourcePath,at);
         var existing=main.GetHubSyncInfos();
         var skipped=new List<string>();
