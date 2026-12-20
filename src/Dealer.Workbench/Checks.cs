@@ -555,6 +555,19 @@ internal static class Checks
                     (snapshotA with {fetched_at=201,assets=[]}).Save(assetDb);
                     var replaced=PersonalAssets.Read(assetDb);
                     Require(replaced[0].assets.Length==0 && replaced[1].assets.Length==1,"replace one snapshot");
+                    var vault=Backup.Inspect(assetDb);
+                    Require(vault.Kind==PersonalBackup.Kind && vault.Characters>=2 && vault.Types>=1 &&
+                        vault.ToString().Contains("未加密") && vault.ToString().Contains("资产") && vault.ToString().Contains("技能"),
+                        "verified personal backup inspection · "+vault);
+                    string vaultCopy=System.IO.Path.Combine(System.IO.Path.GetTempPath(),System.IO.Path.GetRandomFileName());
+                    try
+                    {
+                        var restoredVault=Backup.Copy(assetDb,vaultCopy,vault.Kind);
+                        Require(restoredVault.Kind==vault.Kind && restoredVault.Characters==vault.Characters && restoredVault.Types==vault.Types &&
+                            PersonalAssets.Read(vaultCopy).Count==2 && PersonalAssets.Read(vaultCopy).Single(x=>x.character_id==1).assets.Length==0,
+                            "verified personal backup restore drill · "+restoredVault);
+                    }
+                    finally{System.IO.File.Delete(vaultCopy);}
                 }
                 finally{System.IO.File.Delete(assetDb); }
                 Chain? sampleChain=null;

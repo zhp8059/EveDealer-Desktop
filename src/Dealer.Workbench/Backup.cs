@@ -6,9 +6,9 @@ using System.Windows.Controls;
 
 namespace Dealer;
 
-internal record DatabaseInfo(string Kind,long Types,long Orders,long Characters,long Bytes,long FreeBytes)
+internal record DatabaseInfo(string Kind,long Types,long Orders,long Characters,long Bytes,long FreeBytes,string? Detail=null)
 {
-    public override string ToString()=>$"{Kind}   ·   物品 {Types:N0}   ·   订单 {Orders:N0}   ·   角色 {Characters:N0}"+
+    public override string ToString()=>$"{Detail??$"{Kind}   ·   物品 {Types:N0}   ·   订单 {Orders:N0}   ·   角色 {Characters:N0}"}"+
         $"\n逻辑容量 {Bytes/1048576d:N2} MiB   ·   已分配使用 {(Bytes-FreeBytes)/1048576d:N2} MiB   ·   可复用空闲页 {FreeBytes/1048576d:N2} MiB（{(double)FreeBytes/Bytes:P1}）";
 }
 
@@ -32,8 +32,14 @@ internal static class Backup
             return (long)cmd.ExecuteScalar()!;
         }
         string kind;
+        PersonalVaultInspection? vault=null;
         if(tables.IsSupersetOf(["characters","types","groups","assets","blueprints"]))kind="旧版业务库";
         else if(tables.IsSupersetOf(["catalog","types","activity_materials","solar_systems","gates"]))kind="独立 SDE 库";
+        else if(PersonalBackup.IsPersonalDatabase(tables))
+        {
+            vault=PersonalBackup.Inspect(file,tables);
+            kind=PersonalBackup.Kind;
+        }
         else if(tables.Overlaps(["hub_orders","hub_sync","market_history","history_sync"]))
         {
             MarketCacheInspection market;
@@ -53,8 +59,8 @@ internal static class Backup
             return (long)cmd.ExecuteScalar()!;
         }
         long page=ReadSize("PRAGMA page_size");
-        return new(kind,Count("types","type_id"),Count("hub_orders","order_id"),Count("characters","character_id"),
-            page*ReadSize("PRAGMA page_count"),page*ReadSize("PRAGMA freelist_count"));
+        return new(kind,vault?.Records??Count("types","type_id"),vault==null?Count("hub_orders","order_id"):0,vault?.Pilots??Count("characters","character_id"),
+            page*ReadSize("PRAGMA page_count"),page*ReadSize("PRAGMA freelist_count"),vault?.Detail);
     }
 
     internal static string SaveStatic(string source,Action<string> report)
@@ -131,7 +137,7 @@ public partial class Shell
             return label;
         }
         Label("选择一个 SQLite 库进行完整性检查。备份和恢复均生成新文件，保留原库。容量按数据库快照统计，不含额外日志文件。空闲页可由 SQLite 复用，不等于磁盘剩余空间。");
-        Label("旧版库副本可能包含私人财务、角色和登录信息。请保存在私人目录，切勿上传。此操作不包含外部密钥、配置、图标及 JSON 缓存。");
+        Label("旧版库副本可能包含私人财务、角色和登录信息；工作台 personal.db 是未加密的资产、蓝图、任务和技能快照。请保存在私人目录，切勿上传。此操作不包含外部密钥、配置、图标及 JSON 缓存，也不会切换或覆盖原库。");
         var buttons=new WrapPanel();
         panel.Children.Add(buttons);
         Button ActionButton(string text)
@@ -140,13 +146,13 @@ public partial class Shell
             buttons.Children.Add(button);
             return button;
         }
-        var select=ActionButton("检查数据库或备份");
+        var select=ActionButton("检查/备份数据库（含个人库）");
         var automatic=ActionButton("查看 SDE 自动备份");
         var drill=ActionButton("恢复演练");
         var save=ActionButton("在线备份");
         var restore=ActionButton("恢复到新文件");
         drill.IsEnabled=save.IsEnabled=restore.IsEnabled=false;
-        var status=Label("可选择原版 industry.db 或 data/csharp 下的 sde.db、stations.db。");
+        var status=Label("可选择原版 industry.db，或 data/csharp 下的 sde.db、stations.db、personal.db。个人库会额外校验每个快照的归属、采集时间与字段；未加密，请只保存到私人目录。");
         string? source=null;
         DatabaseInfo? info=null;
         bool busy=false;
