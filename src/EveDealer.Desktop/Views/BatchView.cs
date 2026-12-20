@@ -820,8 +820,13 @@ public sealed class BatchView : UserControl
             ("目的地点（本地名称/ID）", nameof(ShoppingTransferRow.ToSite), "", 230), ("建议调拨数量", nameof(ShoppingTransferRow.Quantity), "N0", 120)
         })
             transferGrid.Columns.Add(new DataGridTextColumn { Header = header, Binding = new Binding(binding) { StringFormat = format }, Width = width });
+        IReadOnlyList<ShoppingMaterial> currentShopping = [];
         IReadOnlyList<ShoppingTransfer> currentTransfers = [];
         IReadOnlyDictionary<int, decimal> transferVolumes = new Dictionary<int, decimal>();
+        var trialActions = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
+        var copyTrial = new Button { Content = "复制缺口 EVE 多买", Margin = new Thickness(0, 0, 6, 0), ToolTip = "只复制仍需采购的净缺口：材料名 空格 数量；不含库存已抵扣、计划产出或拟调拨数量。" };
+        var exportTrial = new Button { Content = "导出缺口采购清单" };
+        trialActions.Children.Add(copyTrial); trialActions.Children.Add(exportTrial);
         var haulBar = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
         TextBox HaulField(string label, string value)
         {
@@ -839,9 +844,12 @@ public sealed class BatchView : UserControl
         DockPanel.SetDock(haulHint, Dock.Top); haulPanel.Children.Add(haulHint);
         DockPanel.SetDock(haulReport, Dock.Top); haulPanel.Children.Add(haulReport);
         haulPanel.Children.Add(transferGrid);
+        var shoppingPanel = new DockPanel();
+        DockPanel.SetDock(trialActions, Dock.Top); shoppingPanel.Children.Add(trialActions);
+        shoppingPanel.Children.Add(shoppingGrid);
         var tabs = new TabControl();
         tabs.Items.Add(new TabItem { Header = "多角色排程", Content = grid });
-        tabs.Items.Add(new TabItem { Header = "采购需求（试算）", Content = shoppingGrid });
+        tabs.Items.Add(new TabItem { Header = "采购需求（试算）", Content = shoppingPanel });
         tabs.Items.Add(new TabItem { Header = "调拨建议（试算）", Content = haulPanel });
         panel.Children.Add(tabs);
         window.Content = panel;
@@ -871,7 +879,7 @@ public sealed class BatchView : UserControl
         {
             if (orders.Count == 0)
             {
-                grid.ItemsSource = null; shoppingGrid.ItemsSource = null; transferGrid.ItemsSource = null;
+                grid.ItemsSource = null; shoppingGrid.ItemsSource = null; transferGrid.ItemsSource = null; currentShopping = []; currentTransfers = [];
                 status.Text = "没有可排的制造工单。" + (notices.Count > 0 ? "\n" + string.Join("\n", notices) : "");
                 return;
             }
@@ -890,6 +898,7 @@ public sealed class BatchView : UserControl
                         var shopSnapshot = destination.HasValue ? MainScheduleSnapshotLoader.Load(_services.Db, orders, useStock: true, site: destination) : snapshot;
                         var result = ManufacturingShoppingCalculator.CalculateWithTransfers(shopSnapshot, orders.Select(o => new ShoppingOrder(o.Scope, o.InstanceId, o.BlueprintTypeId, o.Runs, o.MaterialFactor)).ToList(), useStock: true, usePlannedOutput: true, destination.HasValue ? stockLocations : null, destination);
                         var rows = result.Materials;
+                        currentShopping = rows;
                         var priceInfo = LoadPriceAndSourceMap(_services.Config.DefaultOriginRegion, rows.Select(r => r.TypeId).ToList());
                         double estimatedPurchase = 0; int missingPrice = 0;
                         var trialRows = new List<ShoppingTrialRow>(rows.Count);
@@ -915,16 +924,16 @@ public sealed class BatchView : UserControl
                             ? $" · 采购试算（目的地 #{destination}）：{rows.Count} 种材料，{rows.Count(r => r.Buy > 0)} 种仍需采购，合计 {rows.Sum(r => r.Buy):N0} 件；仅扣目的地及容器内库存、再按同归属其他地点库存给出 {result.Transfers.Count} 条调拨建议共 {result.Transfers.Sum(t => t.Quantity):N0} 件；{valuation}；不含运费、在途或外购。"
                             : $" · 采购试算（全部地点）：{rows.Count} 种材料，{rows.Count(r => r.Buy > 0)} 种仍需采购，合计 {rows.Sum(r => r.Buy):N0} 件；按全部地点库存与计划内确定产出抵扣，未选择单一目的地故不提出调拨；{valuation}；不含运费或外购在途。";
                     }
-                    catch (Exception ex) { shoppingGrid.ItemsSource = null; transferGrid.ItemsSource = null; currentTransfers = []; transferVolumes = new Dictionary<int, decimal>(); RefreshHaul(); shoppingNote = " · 采购试算失败：" + ex.Message; }
+                    catch (Exception ex) { shoppingGrid.ItemsSource = null; transferGrid.ItemsSource = null; currentShopping = []; currentTransfers = []; transferVolumes = new Dictionary<int, decimal>(); RefreshHaul(); shoppingNote = " · 采购试算失败：" + ex.Message; }
                 }
-                else { shoppingGrid.ItemsSource = null; transferGrid.ItemsSource = null; currentTransfers = []; transferVolumes = new Dictionary<int, decimal>(); RefreshHaul(); }
+                else { shoppingGrid.ItemsSource = null; transferGrid.ItemsSource = null; currentShopping = []; currentTransfers = []; transferVolumes = new Dictionary<int, decimal>(); RefreshHaul(); }
                 status.Text = $"已排 {plan.Count}/{orders.Count} 项" + (plan.Count > 0 ? $" · 预计总历时 {plan.Max(x => x.Finish)}" : "") +
                               (depend ? " · 已核对计划内确定中间产物及主库库存，未扣外购/运输，未检查军团职位。" : " · 未启用排程依赖/库存等待，未检查外购或军团职位。") + shoppingNote +
                               (notices.Count > 0 ? "\n" + string.Join("\n", notices) : "") + "\n仅按主库 ESI 有效技能试排，不读取旧工作台人工技能覆盖；不创建游戏内工业任务。";
             }
             catch (Exception ex)
             {
-                grid.ItemsSource = null; shoppingGrid.ItemsSource = null; transferGrid.ItemsSource = null; currentTransfers = []; transferVolumes = new Dictionary<int, decimal>(); RefreshHaul();
+                grid.ItemsSource = null; shoppingGrid.ItemsSource = null; transferGrid.ItemsSource = null; currentShopping = []; currentTransfers = []; transferVolumes = new Dictionary<int, decimal>(); RefreshHaul();
                 status.Text = "无法排程：" + ex.Message + (notices.Count > 0 ? "\n" + string.Join("\n", notices) : "");
             }
         }
@@ -932,9 +941,28 @@ public sealed class BatchView : UserControl
         linked.Click += (_, _) => { status.Text = "条件改变，请重新计算。"; };
         shopping.Click += (_, _) => { status.Text = "条件改变，请重新计算。"; };
         targetSite.SelectionChanged += (_, _) => { status.Text = "库存目的地已改变，请重新计算。"; };
+        copyTrial.Click += (_, _) =>
+        {
+            var lines = BuildTrialMultibuyLines(currentShopping);
+            if (lines.Count == 0) { status.Text = "当前没有仍需采购的净缺口可供复制。"; return; }
+            try { Clipboard.SetText(string.Join(Environment.NewLine, lines)); status.Text = $"已复制 {lines.Count} 项仍需采购缺口（仅材料名与数量）。"; }
+            catch (System.Runtime.InteropServices.ExternalException ex) { status.Text = "剪贴板正忙，未能复制缺口采购项：" + ex.Message; }
+        };
+        exportTrial.Click += (_, _) =>
+        {
+            var lines = BuildTrialMultibuyLines(currentShopping);
+            if (lines.Count == 0) { status.Text = "当前没有仍需采购的净缺口可供导出。"; return; }
+            var dlg = new SaveFileDialog { DefaultExt = ".txt", Filter = "文本文件 (*.txt)|*.txt|所有文件 (*.*)|*.*", FileName = "排程采购缺口.txt" };
+            if (dlg.ShowDialog() != true) return;
+            try { File.WriteAllText(dlg.FileName, string.Join(Environment.NewLine, lines)); status.Text = $"已导出 {lines.Count} 项仍需采购净缺口：{dlg.FileName}"; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { status.Text = "无法导出采购缺口：" + ex.Message; }
+        };
         Run();
         window.ShowDialog();
     }
+
+    internal static List<string> BuildTrialMultibuyLines(IReadOnlyList<ShoppingMaterial> rows)
+        => rows.Where(row => row.Buy > 0).Select(row => $"{row.Name} {row.Buy.ToString(CultureInfo.InvariantCulture)}").ToList();
 
     internal static CharacterProfileRecord? SelectScheduleCharacter(IReadOnlyList<CharacterProfileRecord> characters,long? activeCharacterId)
     {
