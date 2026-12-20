@@ -73,6 +73,7 @@ public sealed class MaintenanceView : UserControl
         bar1.Children.Add(Btn("只读对账（与工作台个人库）", ShowReconciliationAsync));
         bar1.Children.Add(Btn("导入旧工作台公开行情", ImportLegacyPublicMarketAsync));
         bar1.Children.Add(Btn("旧工作台（兼容维护）", () => { _host.OpenLegacyWorkbench(); return Task.CompletedTask; }));
+        bar1.Children.Add(Btn("导入旧路线收藏", ImportLegacyRoutePresetsAsync));
         bar1.Children.Add(Btn("刷新列表", () => { RefreshList(); return Task.CompletedTask; }));
         bar1.Children.Add(Btn("打开目录", () =>
         {
@@ -246,6 +247,31 @@ public sealed class MaintenanceView : UserControl
         root.Children.Add(notes);
         window.Content = root;
         window.ShowDialog();
+    }
+
+    private async Task ImportLegacyRoutePresetsAsync()
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = "选择旧工作台常用路线 routes.json（只读合并）",
+            Filter = "旧路线收藏 (*.json)|*.json|所有文件 (*.*)|*.*",
+            CheckFileExists = true, Multiselect = false
+        };
+        if (dialog.ShowDialog() != true) return;
+        string source = dialog.FileName;
+        string destination = Path.Combine(_services.Config.DataDirectory, "logistics-routes.json");
+        LegacyRoutePresetImportReport? report = null;
+        await _host.RunTaskAsync("导入旧路线收藏", async (p, ct) =>
+        {
+            p.Report(("校验两边路线收藏；主收藏需新增时先备份再原子合并…", 40));
+            report = await Task.Run(() => LegacyRoutePresetImporter.Import(source, destination, _backupDir), ct);
+            p.Report(($"导入完成：新增 {report.Added} 条，重复 {report.AlreadyPresent} 条，主收藏共 {report.Total} 条。", 100));
+        });
+        if (report is null) return;
+        MessageBox.Show(
+            $"新增 {report.Added} 条，已有/源内重复未重复添加 {report.AlreadyPresent} 条；主程序收藏现有 {report.Total} 条。\n" +
+            $"旧源文件保持只读，未修改。\n原主收藏备份：{report.BackupPath ?? "未新增，无需备份/写入"}",
+            "旧路线收藏导入结果", MessageBoxButton.OK, MessageBoxImage.Information);
     }
 
     private async Task ImportLegacyPublicMarketAsync()
