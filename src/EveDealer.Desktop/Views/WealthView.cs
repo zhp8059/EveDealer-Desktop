@@ -1344,11 +1344,9 @@ public sealed class WealthView : UserControl
                 syncSummary = await _services.CharacterSync.SyncCharacterAsync(cid.Value, progress, ct);
                 if (syncSummary.Warnings.Count > 0)
                     warnings.AddRange(syncSummary.Warnings);
-            });
+            }, refreshSnapshots: true);
 
             if(SelectedCharacterId()!=cid)return;
-            PopulateCharacters();
-            LoadLocal();
 
             // 同步后把当前细分估值写入今日快照元数据，供历史记录 8 列完整展示
             if (syncSummary is { Warnings.Count: 0 })
@@ -1390,11 +1388,10 @@ public sealed class WealthView : UserControl
             await _host.RunTaskAsync("刷新订单历史", async (progress, ct) =>
             {
                 await _services.CharacterSync.SyncCharacterAsync(cid.Value, progress, ct);
-            });
+            }, refreshSnapshots: true);
 
             if(SelectedCharacterId()!=cid)return;
             var histCount = _services.Characters.GetCharacterOrders(cid.Value, activeOnly: false).Count;
-            LoadLocal();
             _statusText.Text = $"订单历史刷新完成：{histCount} 条。";
         }
         finally

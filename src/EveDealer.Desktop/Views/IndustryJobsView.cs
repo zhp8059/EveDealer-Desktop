@@ -141,7 +141,7 @@ public sealed class IndustryJobsView : UserControl
         _suppressFilters = true;
         try
         {
-            ScopeOption.Bind(_scopeCombo,_services,_host.ActiveCharacterId);
+
             _statusCombo.Items.Add(new FilterOption("all", "全部"));
             _statusCombo.Items.Add(new FilterOption("active", "进行中"));
             _statusCombo.Items.Add(new FilterOption("ready", "待交付"));
@@ -378,19 +378,16 @@ public sealed class IndustryJobsView : UserControl
         _grid.Columns.Add(column);
     }
 
-    internal void SelectActive()
+    internal void SelectActive() => ReloadJobs(false);
+    public void RefreshData() => ReloadJobs(true);
+
+    private void ReloadJobs(bool keepSelection)
     {
-        _suppressFilters=true;
-        try{ScopeOption.Bind(_scopeCombo,_services,_host.ActiveCharacterId);}
-        finally{_suppressFilters=false;}
+        _suppressFilters = true;
+        try { ScopeOption.Bind(_scopeCombo, _services, _host.ActiveCharacterId, keepSelection); }
+        finally { _suppressFilters = false; }
         LoadJobs();
     }
-
-    public void RefreshData()
-    {
-        LoadJobs();
-    }
-
     private void OnFilterChanged()
     {
         if (_suppressFilters)
@@ -715,9 +712,7 @@ public sealed class IndustryJobsView : UserControl
                     ? $"同步完成：{summary.CharacterName}（工业项目 {summary.JobsCount} 条）"
                     : $"同步完成（含 {summary.Warnings.Count} 项警告）：{string.Join("；", summary.Warnings.Take(3))}";
                 progress.Report((msg, 100));
-            });
-
-            LoadJobs();
+            }, refreshSnapshots: true);
         }
         finally
         {

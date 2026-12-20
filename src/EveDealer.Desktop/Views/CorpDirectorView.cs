@@ -531,14 +531,18 @@ public sealed class CorpDirectorView : UserControl
             var prevFuelId = (_fuelCombo.SelectedItem as FuelOption)?.TypeId;
 
             BuildCorpOptions();
-            if(pilot.HasValue)prevCorpId=_corpOptions.FirstOrDefault(x=>x.Viewers.Any(v=>v.CharacterId==pilot))?.CorporationId;
+            if (pilot.HasValue || prevViewerId.HasValue)
+                prevCorpId = _corpOptions.FirstOrDefault(x => x.Viewers.Any(v => v.CharacterId == prevViewerId))?.CorporationId;
             BuildFuelOptions(prevFuelId);
 
             _corpCombo.Items.Clear();
-            if (_corpOptions.Count == 0 || (pilot.HasValue && !prevCorpId.HasValue))
+            if (_corpOptions.Count == 0 || (prevViewerId.HasValue && !prevCorpId.HasValue))
             {
-                _corpCombo.Items.Add(new CorpOption(0, "（未加入军团）", []));
-                _corpCombo.SelectedIndex = 0;
+                if (_corpOptions.Count == 0)
+                {
+                    _corpCombo.Items.Add(new CorpOption(0, "（未加入军团）", []));
+                    _corpCombo.SelectedIndex = 0;
+                }
                 foreach (var option in _corpOptions) _corpCombo.Items.Add(option);
                 _corpId = null;
                 _viewerCharacterId = null;
@@ -1251,13 +1255,7 @@ public sealed class CorpDirectorView : UserControl
             await _host.RunTaskAsync("正在刷新军团数据…", async (progress, ct) =>
             {
                 syncResult = await _services.Extended.SyncCorpDirectorDataAsync(charId, corpId, progress, ct);
-            });
-
-            LoadOverview();
-            LoadJobs();
-            LoadStructures();
-            LoadMining();
-            LoadWallet();
+            }, refreshSnapshots: true);
 
             if (syncResult is { Warnings.Count: > 0 })
             {

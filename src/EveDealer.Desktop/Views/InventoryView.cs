@@ -735,10 +735,7 @@ public sealed class InventoryView : UserControl
                     ? $"同步完成：{summary.CharacterName}（资产 {summary.AssetsCount} 条）"
                     : $"同步完成（含 {summary.Warnings.Count} 项警告）：{string.Join("；", summary.Warnings.Take(3))}";
                 progress.Report((msg, 100));
-            });
-
-            LoadScopes();
-            LoadInventory(0);
+            }, refreshSnapshots: true);
         }
         finally
         {

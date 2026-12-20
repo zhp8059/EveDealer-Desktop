@@ -45,7 +45,7 @@ public sealed class AssetsLocationView : UserControl
     private int _page;
     private string? _sortKey;
     private bool _sortDesc;
-    private bool _isLoading;
+    private bool _isLoading, _reloadPending;
 
     private readonly IHostNavigator _host;
     public sealed class AssetLocationRow
@@ -233,7 +233,7 @@ public sealed class AssetsLocationView : UserControl
 
     private async Task ReloadAsync()
     {
-        if (_isLoading) return;
+        if (_isLoading) { _reloadPending = true; return; }
         _isLoading = true;
         _btnReload.IsEnabled = false;
         _statusText.Text = "正在定位资产...";
@@ -241,6 +241,8 @@ public sealed class AssetsLocationView : UserControl
         try
         {
             var rows = await Task.Run(LoadAssetLocations);
+            if (_reloadPending) return;
+            ScopeOption.Bind(_ownerFilterCombo, _services, _host.ActiveCharacterId, keepSelection: true);
             _allRows = rows;
             ApplyFilter();
             _statusText.Text = "数据来自本地 ESI 缓存。如需更新请先刷新角色数据，再重读缓存。";
@@ -253,6 +255,11 @@ public sealed class AssetsLocationView : UserControl
         {
             _isLoading = false;
             _btnReload.IsEnabled = true;
+            if (_reloadPending)
+            {
+                _reloadPending = false;
+                RefreshData();
+            }
         }
     }
 

@@ -12,7 +12,7 @@ namespace EveDealer.Desktop;
 public interface IHostNavigator
 {
     long? ActiveCharacterId { get; }
-    Task RunTaskAsync(string title, Func<IProgress<(string Message, double Percent)>, CancellationToken, Task> work);
+    Task RunTaskAsync(string title, Func<IProgress<(string Message, double Percent)>, CancellationToken, Task> work, bool refreshSnapshots = false);
     void NavigateTo(string routeKey);
     void PlanBlueprint(int typeId,string label,int me,int te);
     void UpdateRouteBadge(int originRegion, int destRegion);
@@ -234,7 +234,7 @@ public partial class MainWindow : Window, IHostNavigator
             {
                 p.Report(($"全服均价已刷新：{cnt:N0} 条（未登录角色）", 100));
             }
-        });
+        }, refreshSnapshots: true);
     }
 
     private void OnOpenSyncDetails(object sender, RoutedEventArgs e)
@@ -558,7 +558,7 @@ public partial class MainWindow : Window, IHostNavigator
         TrySelect(NavTree);
     }
 
-    public async Task RunTaskAsync(string title, Func<IProgress<(string Message, double Percent)>, CancellationToken, Task> work)
+    public async Task RunTaskAsync(string title, Func<IProgress<(string Message, double Percent)>, CancellationToken, Task> work, bool refreshSnapshots = false)
     {
         if (_activeCts is not null)
         {
@@ -600,6 +600,26 @@ public partial class MainWindow : Window, IHostNavigator
             RefreshDbStatus();
             RefreshCharactersDropdown();
             _loadedRoutes.Clear();
+            if (refreshSnapshots)
+            {
+                foreach (var (route, view) in _viewCache.ToArray())
+                {
+                    if (route != _currentRoute && !_floating.ContainsKey(route)) continue;
+                    switch (view)
+                    {
+                        case OverviewView overview: overview.RefreshData(); break;
+                        case InventoryView inventory: inventory.RefreshData(); break;
+                        case IndustryJobsView jobs: jobs.RefreshData(); break;
+                        case AssetsLocationView locations: locations.RefreshData(); break;
+                        case HoldingsView holdings: holdings.RefreshData(); break;
+                        case PlannerView planner: planner.RefreshData(); break;
+                        case WealthView wealth: wealth.RefreshData(); break;
+                        case CorpDirectorView corp: corp.RefreshData(); break;
+                        default: continue;
+                    }
+                    _loadedRoutes.Add(route);
+                }
+            }
             if (_currentRoute is not null) _loadedRoutes.Add(_currentRoute);
             if (_viewCache.TryGetValue("home", out var dv) && dv is DashboardView d) d.RefreshStats();
             if (_viewCache.TryGetValue("设置", out var sv) && sv is SettingsView s) s.RefreshStats();

@@ -664,6 +664,18 @@ public sealed class PlannerView : UserControl
             view._missing.IsChecked=true;
             view.FilterQuotes();
             if(view._shoppingGrid.Items.Count!=1)throw new System.IO.InvalidDataException("缺价筛选");
+            var owners = new ComboBox();
+            ScopeOption.Bind(owners, services, 101);
+            owners.SelectedItem = owners.Items.Cast<ScopeOption>().Single(o => o.Key == "corp:9001");
+            store.UpsertCharacter(new(102,"P102",9002,"Corp2",0,0,"[]",0,0,1));
+            ScopeOption.Bind(owners, services, 101, keepSelection: true);
+            if (owners.SelectedItem is not ScopeOption { Key: "corp:9001" } ||
+                !owners.Items.Cast<ScopeOption>().Any(o => o.Key == "corp:9002"))
+                throw new System.IO.InvalidDataException("新增军团或保留筛选失败");
+            store.UpsertCharacter(new(101,"P101",9002,"Corp2",0,0,"[]",0,0,1));
+            ScopeOption.Bind(owners, services, 101, keepSelection: true);
+            if (owners.SelectedItem is not ScopeOption { Key: "char:101" })
+                throw new System.IO.InvalidDataException("失效军团未切回当前角色");
         }
         finally
         {
