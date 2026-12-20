@@ -223,6 +223,10 @@ public sealed class TradeView : UserControl
         btnDepth.Click += (_, _) => ShowDepthAndBacktestDialog();
         r6.Children.Add(btnDepth);
 
+        var btnRegionalHistory = new Button { Content = "五枢纽历史", Margin = new Thickness(0, 0, 6, 0) };
+        btnRegionalHistory.Click += (_, _) => ShowRegionalHistoryDialog();
+        r6.Children.Add(btnRegionalHistory);
+
         var btnRoute = new Button { Content = "星门路线" };
         btnRoute.Click += (_, _) => ShowStargateRouteDialog();
         r6.Children.Add(btnRoute);
@@ -625,6 +629,82 @@ public sealed class TradeView : UserControl
         Grid.SetRow(bookPanel, 1); Grid.SetColumnSpan(bookPanel, 2);
         grid.Children.Add(bookPanel);
         win.Content = grid;
+        win.ShowDialog();
+    }
+
+    private void ShowRegionalHistoryDialog()
+    {
+        if (_grid.SelectedItem is not TradeOpportunity opp)
+        {
+            MessageBox.Show("请先在表格中选中一项商品。", "提示");
+            return;
+        }
+        var win = new Window
+        {
+            Title = $"五枢纽历史 · {opp.Name}",
+            Width = 820,
+            Height = 500,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Owner = Window.GetWindow(this)
+        };
+        var panel = new DockPanel { Margin = new Thickness(12) };
+        var controls = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
+        controls.Children.Add(Lbl("统计天数 "));
+        var period = new ComboBox { Width = 70, ItemsSource = new[] { 7, 30, 90 }, SelectedIndex = 1 };
+        controls.Children.Add(period);
+        var refresh = new Button { Content = "补齐缺失/过期枢纽", Margin = new Thickness(10, 0, 0, 0) };
+        controls.Children.Add(refresh);
+        var status = new TextBlock { Margin = new Thickness(10, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+        controls.Children.Add(status);
+        DockPanel.SetDock(controls, Dock.Top);
+        panel.Children.Add(controls);
+        var grid = new DataGrid { AutoGenerateColumns = false, IsReadOnly = true };
+        grid.Columns.Add(new DataGridTextColumn { Header = "中心所在星域", Binding = new Binding("Hub"), Width = 100 });
+        grid.Columns.Add(new DataGridTextColumn { Header = "成交数量", Binding = new Binding("Volume") { StringFormat = "N0", TargetNullValue = "—" }, Width = 130 });
+        grid.Columns.Add(new DataGridTextColumn { Header = "加权均价 ISK", Binding = new Binding("Price") { StringFormat = "N2", TargetNullValue = "—" }, Width = 145 });
+        grid.Columns.Add(new DataGridTextColumn { Header = "采集时间", Binding = new Binding("Fetched"), Width = 135 });
+        grid.Columns.Add(new DataGridTextColumn { Header = "缓存状态", Binding = new Binding("State"), Width = 100 });
+        panel.Children.Add(grid);
+        win.Content = panel;
+        var pending = default(CancellationTokenSource);
+        win.Closed += (_, _) => pending?.Cancel();
+        void Render()
+        {
+            int days = period.SelectedItem is int value ? value : 30;
+            var rows = _services.Trade.CompareRegionalHistory(opp.TypeId, days);
+            grid.ItemsSource = rows.Select(r => new
+            {
+                r.Hub,
+                Volume = r.Volume,
+                Price = r.WeightedAveragePrice,
+                Fetched = r.FetchedUnix.HasValue ? DateTimeOffset.FromUnixTimeSeconds(r.FetchedUnix.Value).LocalDateTime.ToString("MM-dd HH:mm") : "—",
+                State = r.StateLabel
+            }).ToList();
+            status.Text = $"有效 {rows.Count(r => r.State == RegionalHistoryState.Available)} · 无成交 {rows.Count(r => r.State == RegionalHistoryState.NoTrades)} · 待补齐 {rows.Count(r => r.State is RegionalHistoryState.NotCached or RegionalHistoryState.Expired or RegionalHistoryState.InvalidTime)}";
+        }
+        period.SelectionChanged += (_, _) => Render();
+        refresh.Click += async (_, _) =>
+        {
+            if (pending is not null) { pending.Cancel(); return; }
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+            pending = timeout;
+            refresh.Content = "取消补齐";
+            string? outcome = null;
+            try
+            {
+                var result = await _services.MarketSync.SyncRegionalHistoriesAsync(opp.TypeId, text => status.Text = text, timeout.Token);
+                outcome = $"五枢纽检查完成：共 {result.Requested} · 更新 {result.Updated} · 复用有效缓存 {result.Skipped}";
+            }
+            catch (OperationCanceledException) { outcome = "补齐已取消或超时；已完成的记录已保存。"; }
+            catch (Exception ex) { outcome = "补齐中断；已完成的记录已保存。" + ex.Message; }
+            finally
+            {
+                pending = null;
+                refresh.Content = "补齐缺失/过期枢纽";
+                if (win.IsVisible) { Render(); status.Text = outcome ?? status.Text; }
+            }
+        };
+        Render();
         win.ShowDialog();
     }
 

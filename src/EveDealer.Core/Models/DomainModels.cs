@@ -179,6 +179,37 @@ public sealed record MarketDepthSnapshot(
     double? ReturnSpread,
     string Risk);
 
+public enum RegionalHistoryState
+{
+    NotCached,
+    InvalidTime,
+    Expired,
+    NoTrades,
+    Available
+}
+
+public sealed record RegionalHistoryRow(
+    int RegionId,
+    string Hub,
+    string HubName,
+    int Days,
+    long? Volume,
+    double? WeightedAveragePrice,
+    long? FetchedUnix,
+    RegionalHistoryState State)
+{
+    public string StateLabel => State switch
+    {
+        RegionalHistoryState.NotCached => "未缓存",
+        RegionalHistoryState.InvalidTime => "时间异常",
+        RegionalHistoryState.Expired => "已过期",
+        RegionalHistoryState.NoTrades => "无成交",
+        _ => "有效"
+    };
+}
+
+public sealed record RegionalHistoryRefreshResult(int Requested, int Updated, int Skipped);
+
 public sealed record HistoryPeriodSummary(
     int Days,
     long TotalVolume,

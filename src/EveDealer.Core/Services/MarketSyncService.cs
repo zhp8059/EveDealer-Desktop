@@ -169,6 +169,27 @@ public sealed class MarketSyncService
         return rows;
     }
 
+    public async Task<RegionalHistoryRefreshResult> SyncRegionalHistoriesAsync(int typeId, Action<string>? progress = null, CancellationToken ct = default)
+    {
+        var hubs = AppConfig.Hubs.Values.ToList();
+        var states = new TradeEngine(_db).CompareRegionalHistory(typeId, 7);
+        int updated = 0, skipped = 0, index = 0;
+        foreach (var hub in hubs)
+        {
+            ct.ThrowIfCancellationRequested();
+            progress?.Invoke($"正在检查 {hub.ShortName} · {++index}/{hubs.Count}");
+            var state = states.First(row => row.RegionId == hub.RegionId).State;
+            if (state is RegionalHistoryState.Available or RegionalHistoryState.NoTrades)
+            {
+                skipped++;
+                continue;
+            }
+            await SyncHistoryAsync(hub.RegionId, typeId, ct);
+            updated++;
+        }
+        return new(hubs.Count, updated, skipped);
+    }
+
     private sealed class EsiPriceDto
     {
         [JsonPropertyName("type_id")] public int TypeId { get; set; }

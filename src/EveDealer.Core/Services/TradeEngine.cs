@@ -490,6 +490,39 @@ public sealed class TradeEngine
         return new(typeId,from,to,outbound,returning,risk);
     }
 
+    public IReadOnlyList<RegionalHistoryRow> CompareRegionalHistory(int typeId,int days,DateTimeOffset? at=null)
+    {
+        if(days<=0)throw new ArgumentOutOfRangeException(nameof(days),"历史比较天数必须大于零。");
+        var now=at??DateTimeOffset.UtcNow;
+        var today=DateOnly.FromDateTime(now.UtcDateTime);
+        var cutoff=today.AddDays(-days);
+        var rows=new List<RegionalHistoryRow>();
+        foreach(var hub in AppConfig.Hubs.Values)
+        {
+            var freshness=_db.LoadMarketHistoryFreshness(hub.RegionId);
+            if(!freshness.TryGetValue(typeId,out var provenance))
+            {
+                rows.Add(new(hub.RegionId,hub.ShortName,hub.Name,days,null,null,null,RegionalHistoryState.NotCached));
+                continue;
+            }
+            if(provenance.Fetched>now.ToUnixTimeSeconds() || provenance.Expires<provenance.Fetched)
+            {
+                rows.Add(new(hub.RegionId,hub.ShortName,hub.Name,days,null,null,null,RegionalHistoryState.InvalidTime));
+                continue;
+            }
+            long volume=0;double value=0;
+            foreach(var r in _db.GetTypeHistory(hub.RegionId,typeId))
+            {
+                if(!DateOnly.TryParse(r.Date,out var date) || date>today || date<=cutoff)continue;
+                volume+=r.Volume;value+=r.Volume*r.Average;
+            }
+            double? average=volume>0?value/volume:null;
+            var state=provenance.Expires<=now.ToUnixTimeSeconds()?RegionalHistoryState.Expired:average.HasValue?RegionalHistoryState.Available:RegionalHistoryState.NoTrades;
+            rows.Add(new(hub.RegionId,hub.ShortName,hub.Name,days,volume,average,provenance.Fetched,state));
+        }
+        return rows;
+    }
+
     public static IReadOnlyList<HistoryPeriodSummary> SummarizeHistory(IReadOnlyList<MarketHistoryRow> rows)
     {
         int[] windows = [7, 30, 90];

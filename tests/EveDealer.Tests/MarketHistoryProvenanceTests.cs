@@ -16,9 +16,13 @@ public sealed class MarketHistoryProvenanceTests
     {
         public string Body { get; set; } = "";
         public DateTimeOffset? Expires { get; set; }
+        public List<(string Path,string? TypeId)> Requests { get; } = [];
         public HttpClient RawHttpClient { get; } = new();
-        public Task<EsiResponse> GetAsync(string path, Dictionary<string, string>? query = null, string? bearerToken = null, int maxRetries = 2, CancellationToken ct = default) =>
-            Task.FromResult(new EsiResponse(HttpStatusCode.OK, Body, null, null, null, Expires, "\"synthetic\""));
+        public Task<EsiResponse> GetAsync(string path, Dictionary<string, string>? query = null, string? bearerToken = null, int maxRetries = 2, CancellationToken ct = default)
+        {
+            Requests.Add((path,query is not null && query.TryGetValue("type_id",out var type)?type:null));
+            return Task.FromResult(new EsiResponse(HttpStatusCode.OK, Body, null, null, null, Expires, "\"synthetic\""));
+        }
         public Task<EsiResponse> PostAsync(string path, object payload, Dictionary<string, string>? query = null, string? bearerToken = null, int maxRetries = 2, CancellationToken ct = default) =>
             throw new NotSupportedException();
         public void Dispose() => RawHttpClient.Dispose();
@@ -82,6 +86,79 @@ public sealed class MarketHistoryProvenanceTests
             Assert.Throws<ArgumentException>(() => db.UpsertMarketHistory(Region, Type, rows, now, now));
             Assert.Throws<InvalidDataException>(() => db.UpsertMarketHistory(Region, Type, [], now, now + 60));
             Assert.Empty(db.LoadMarketHistoryFreshness(Region));
+        }
+        finally { try { temp.Delete(true); } catch { } }
+    }
+
+    [Fact]
+    public void Five_hub_comparison_reports_states_and_window_weighted_average()
+    {
+        var temp = Directory.CreateTempSubdirectory("eve-regional-history-");
+        try
+        {
+            using var db = new DealerDb(Path.Combine(temp.FullName, "dealer.db"));
+            var at = DateTimeOffset.UtcNow;
+            long now = at.ToUnixTimeSeconds();
+            var today = DateOnly.FromDateTime(at.UtcDateTime);
+            MarketHistoryRow Row(int region,int daysAgo,double avg,long vol)=>new(region,Type,today.AddDays(-daysAgo).ToString("yyyy-MM-dd"),avg,avg,avg,1,vol);
+            db.UpsertMarketHistory(10000002,Type,[Row(10000002,0,100,10),Row(10000002,6,110,20),Row(10000002,7,999,100)],now-100,now+3600);
+            db.UpsertMarketHistory(10000043,Type,[Row(10000043,0,50,5)],now-7200,now-1);
+            db.UpsertMarketHistory(10000032,Type,[Row(10000032,0,1,0)],now-100,now+3600);
+            db.UpsertMarketHistory(10000030,Type,[Row(10000030,0,70,9)],now+3600,now+7200);
+
+            var rows = new TradeEngine(db).CompareRegionalHistory(Type,7,at);
+            Assert.Equal(["吉他","艾玛","多迪谢","伦斯","赫克"],rows.Select(r=>r.Hub));
+            var jita = rows[0];
+            Assert.Equal(RegionalHistoryState.Available,jita.State);
+            Assert.Equal(30,jita.Volume);
+            Assert.Equal((10*100.0+20*110.0)/30,jita.WeightedAveragePrice!.Value,8);
+            Assert.Equal(now-100,jita.FetchedUnix);
+            Assert.Equal(RegionalHistoryState.Expired,rows[1].State); Assert.Equal(5,rows[1].Volume); Assert.NotNull(rows[1].WeightedAveragePrice);
+            Assert.Equal(RegionalHistoryState.NoTrades,rows[2].State); Assert.Equal(0,rows[2].Volume); Assert.Null(rows[2].WeightedAveragePrice);
+            Assert.Equal(RegionalHistoryState.InvalidTime,rows[3].State); Assert.Null(rows[3].FetchedUnix); Assert.Null(rows[3].Volume);
+            Assert.Equal(RegionalHistoryState.NotCached,rows[4].State); Assert.Null(rows[4].FetchedUnix);
+            Assert.Equal("时间异常",rows[3].StateLabel);
+        }
+        finally { try { temp.Delete(true); } catch { } }
+    }
+
+    [Fact]
+    public async Task Regional_backfill_fetches_only_missing_expired_or_invalid_hubs_and_preserves_fresh_ones()
+    {
+        var temp = Directory.CreateTempSubdirectory("eve-regional-refresh-");
+        try
+        {
+            using var db = new DealerDb(Path.Combine(temp.FullName, "dealer.db"));
+            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var today = DateOnly.FromDateTime(DateTime.UtcNow);
+            MarketHistoryRow Row(int region,double avg,long vol)=>new(region,Type,today.ToString("yyyy-MM-dd"),avg,avg,avg,1,vol);
+            db.UpsertMarketHistory(10000002,Type,[Row(10000002,100,10)],now-100,now+3600);
+            db.UpsertMarketHistory(10000032,Type,[Row(10000032,1,0)],now-100,now+3600);
+            db.UpsertMarketHistory(10000043,Type,[Row(10000043,50,5)],now-7200,now-1);
+
+            using var esi = new HistoryEsi { Body=History(today.ToString("yyyy-MM-dd"),118,3000),Expires=DateTimeOffset.UtcNow.AddDays(3) };
+            var sync = new MarketSyncService(esi,db);
+            var progress=new List<string>();
+            var result=await sync.SyncRegionalHistoriesAsync(Type,progress.Add);
+            Assert.Equal(new RegionalHistoryRefreshResult(5,3,2),result);
+            Assert.Equal(5,progress.Count);
+            Assert.Equal(["10000043","10000030","10000042"],esi.Requests.Select(r=>r.Path.Split('/')[2]).ToArray());
+            Assert.All(esi.Requests,r=>Assert.Equal(Type.ToString(),r.TypeId));
+
+            var after=new TradeEngine(db).CompareRegionalHistory(Type,7);
+            Assert.Equal(10,after[0].Volume);
+            Assert.Equal(3000,after[1].Volume);
+            Assert.Equal(0,after[2].Volume);
+            Assert.Equal(RegionalHistoryState.NoTrades,after[2].State);
+            Assert.Null(after[2].WeightedAveragePrice);
+            Assert.Equal(3000,after[3].Volume);
+            Assert.Equal(3000,after[4].Volume);
+            Assert.Equal(RegionalHistoryState.Available,after[0].State);
+            Assert.Equal(RegionalHistoryState.Available,after[1].State);
+            Assert.Equal(RegionalHistoryState.Available,after[3].State);
+            Assert.Equal(RegionalHistoryState.Available,after[4].State);
+            Assert.Equal(100.0,after[0].WeightedAveragePrice!.Value,8);
+            foreach(int i in new[]{1,3,4})Assert.Equal(118.0,after[i].WeightedAveragePrice!.Value,8);
         }
         finally { try { temp.Delete(true); } catch { } }
     }
