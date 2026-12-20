@@ -33,6 +33,8 @@ public sealed class OverviewView : UserControl
     private IReadOnlyList<(string Date, double Value)> _chartPoints = [];
     private int _loadVersion;
     private int _detailVersion;
+    private bool _bindingOwners;
+    private string? _detailScope;
     private readonly TabControl _details=new();
     private readonly DataGrid _assets=new(){AutoGenerateColumns=true,IsReadOnly=true};
     private readonly DataGrid _jobs=new(){AutoGenerateColumns=true,IsReadOnly=true};
@@ -117,7 +119,7 @@ public sealed class OverviewView : UserControl
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "工业理论", Binding = new Binding(nameof(OverviewRow.IndustrySkillText)), Width = 76, ElementStyle = rightAlign });
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "批量生产学", Binding = new Binding(nameof(OverviewRow.MassProductionSkillText)), Width = 85, ElementStyle = rightAlign });
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "高级量产", Binding = new Binding(nameof(OverviewRow.AdvMassProductionSkillText)), Width = 76, ElementStyle = rightAlign });
-        _peopleGrid.SelectionChanged += (_, _) => UpdateSelectionDetail();
+        _peopleGrid.SelectionChanged += (_, _) => { if (!_bindingOwners) UpdateSelectionDetail(); };
         Grid.SetRow(_peopleGrid, 2);
         layout.Children.Add(_peopleGrid);
 
@@ -213,34 +215,38 @@ public sealed class OverviewView : UserControl
     {
         var prevScope = (_peopleGrid.SelectedItem as OverviewRow)?.Scope ?? $"char:{_host.ActiveCharacterId}";
 
-        _peopleGrid.ItemsSource = rows;
-        _todoGrid.ItemsSource = notes;
-        _chartPoints = [];
-        RedrawChart();
-        _skillLabel.Text = "";
-
-        if (rows.Count > 0)
+        _bindingOwners = true;
+        try
         {
-            var match = prevScope is not null
-                ? rows.FirstOrDefault(r => r.Scope == prevScope)
-                : null;
-            _peopleGrid.SelectedItem = match ?? (_host.ActiveCharacterId==null?rows[0]:null);
-            if(_peopleGrid.SelectedItem==null)_statusLabel.Text="当前角色尚无资料，请刷新数据。";
+            _peopleGrid.ItemsSource = rows;
+            _todoGrid.ItemsSource = notes;
+            _peopleGrid.SelectedItem = rows.FirstOrDefault(r => r.Scope == prevScope)
+                ?? (_host.ActiveCharacterId == null ? rows.FirstOrDefault() : null);
         }
-        else
-        {
-            _statusLabel.Text = "暂无账户数据，请登录并刷新角色数据";
-        }
+        finally { _bindingOwners = false; }
+        UpdateSelectionDetail();
+        if (_peopleGrid.SelectedItem == null)
+            _statusLabel.Text = rows.Count == 0 ? "暂无账户数据，请登录并刷新角色数据" : "当前角色尚无资料，请刷新数据。";
     }
 
     private async void LoadDetails()
     {
-        var version=++_detailVersion;
-        _assets.ItemsSource=_jobs.ItemsSource=_skills.ItemsSource=null;
-        var tab=_details.SelectedIndex;
-        if(tab<1 || _peopleGrid.SelectedItem is not OverviewRow owner){_statusLabel.Text=$"{_peopleGrid.Items.Count} 个对象 · {_todoGrid.Items.Count} 项待办";return;}
-        var grid=tab==1?_assets:tab==2?_jobs:_skills;
-        if(tab==3 && owner.IsCorporation){_statusLabel.Text="技能按角色记录，请选择个人角色。";return;}
+        var version = ++_detailVersion;
+        var tab = _details.SelectedIndex;
+        var owner = _peopleGrid.SelectedItem as OverviewRow;
+        if (_detailScope != owner?.Scope)
+        {
+            _assets.ItemsSource = _jobs.ItemsSource = _skills.ItemsSource = null;
+            _detailScope = owner?.Scope;
+        }
+        if (tab < 1 || owner == null)
+        {
+            _statusLabel.Text = $"{_peopleGrid.Items.Count} 个对象 · {_todoGrid.Items.Count} 项待办";
+            return;
+        }
+        var grid = tab == 1 ? _assets : tab == 2 ? _jobs : _skills;
+        if (tab == 3 && owner.IsCorporation) { _statusLabel.Text = "技能按角色记录，请选择个人角色。"; return; }
+        var previous = grid.ItemsSource as System.Collections.IList;
         var kind=owner.IsCorporation?"corporation":"character";
         var id=owner.OwnerId;
         _statusLabel.Text=$"正在读取 {owner.Name} 的本地数据…";
@@ -270,15 +276,17 @@ public sealed class OverviewView : UserControl
                     2=>jobs.Select(x=>new{蓝图=Name(x.BlueprintTypeId),活动=GetActivityName(x.ActivityId),状态=x.Status,流程=x.Runs,安装人=x.InstallerId,结束UTC=x.EndDate,任务ID=x.JobId}).ToList(),
                     _=>skills.Select(x=>new{技能=Name(x.SkillId),生效等级=x.ActiveLevel,训练等级=x.TrainedLevel,技能点=x.SkillPoints,技能ID=x.SkillId}).ToList()
                 };
-                return (rows,stamp);
+                bool unchanged = previous != null && previous.Count == rows.Count &&
+                    previous.Cast<object>().SequenceEqual(rows.Cast<object>());
+                return (rows,stamp,unchanged);
             });
             if(version!=_detailVersion)return;
-            grid.ItemsSource=result.rows;
+            if (!result.unchanged) grid.ItemsSource = result.rows;
             var time=result.stamp>0?DateTimeOffset.FromUnixTimeSeconds(result.stamp).LocalDateTime.ToString("g"):
                 result.rows.Count==0?"未同步":"时间未知";
             _statusLabel.Text=$"{owner.ScopeLabel} · {owner.Name}  #{id}   |   {result.rows.Count} 条   |   {time}";
         }
-        catch(Exception e){if(version==_detailVersion)_statusLabel.Text="明细加载失败 · "+e.Message;}
+        catch(Exception e){if(version==_detailVersion)_statusLabel.Text="明细刷新失败，请勿依赖旧数据 · "+e.Message;}
     }
 
     private void UpdateSelectionDetail()
