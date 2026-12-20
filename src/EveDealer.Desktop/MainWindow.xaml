@@ -23,6 +23,8 @@
                 <Border Width="1" Background="{DynamicResource BorderBrushMain}" Margin="12,2" DockPanel.Dock="Left"/>
 
                 <!-- 右侧：深色复选框 + 版本号 -->
+                <CheckBox x:Name="CompactRowsCheck" Content="紧凑" DockPanel.Dock="Right" Margin="10,0,0,0"
+                          VerticalAlignment="Center" ToolTip="主窗与浮窗的只读表格采用更紧凑行高；关闭恢复各表原始行高。" Checked="OnCompactRowsChanged" Unchecked="OnCompactRowsChanged"/>
                 <CheckBox x:Name="DarkThemeCheck" Content="深色" DockPanel.Dock="Right" Margin="10,0,0,0"
                           VerticalAlignment="Center" Checked="OnThemeCheckChanged" Unchecked="OnThemeCheckChanged"/>
                 <TextBlock Text="v3.5.1" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center"

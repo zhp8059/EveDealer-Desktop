@@ -14,6 +14,7 @@ public sealed class AppConfig
     public string UserAgent { get; set; } = "eve-dealer-csharp/3.1 (+https://developers.eveonline.com/)";
     public string DataDirectory { get; set; } = "data";
     public bool DarkTheme { get; set; } = true;
+    public bool CompactRows { get; set; } = false;
     public int DefaultOriginRegion { get; set; } = 10000002;      // Jita
     public int DefaultDestinationRegion { get; set; } = 10000043; // Amarr
 

@@ -39,6 +39,7 @@ public partial class MainWindow : Window, IHostNavigator
 
         if (services.RestoreStatus is string status) TaskLabel.Text = status;
         DarkThemeCheck.IsChecked = _services.Config.DarkTheme;
+        CompactRowsCheck.IsChecked = _services.Config.CompactRows;
         RefreshCharactersDropdown();
         RefreshDbStatus();
         UpdateRouteBadge(_services.Config.DefaultOriginRegion, _services.Config.DefaultDestinationRegion);
@@ -200,6 +201,12 @@ public partial class MainWindow : Window, IHostNavigator
     {
         var check = _services.Db.QuickCheck();
         DbStatusLabel.Text = check.Equals("ok", StringComparison.OrdinalIgnoreCase) ? "数据库正常" : $"数据库异常：{check}";
+    }
+
+    private void OnCompactRowsChanged(object sender, RoutedEventArgs e)
+    {
+        if (_isInitializing) return;
+        ((App)Application.Current).ApplyRowDensity(CompactRowsCheck.IsChecked == true);
     }
 
     private void OnThemeCheckChanged(object sender, RoutedEventArgs e)

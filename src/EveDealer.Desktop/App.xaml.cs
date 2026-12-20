@@ -1,4 +1,5 @@
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -219,9 +220,40 @@ public partial class App : Application
         }
     }
 
-    private static void ConfigureTable(object sender,RoutedEventArgs e)
+    sealed class RowHeightOrigin(double height) { public double Height { get; }=height; }
+    readonly ConditionalWeakTable<DataGrid,RowHeightOrigin> _rowHeightOrigins=new();
+
+    void ApplyDensityToGrid(DataGrid grid)
     {
-        if(sender is not DataGrid grid || grid.ContextMenu!=null || !grid.IsReadOnly ||
+        if(!_rowHeightOrigins.TryGetValue(grid,out var origin))
+        {
+            double baseline=double.IsNaN(grid.RowHeight)||grid.RowHeight<=0?28:grid.RowHeight;
+            origin=new RowHeightOrigin(baseline);
+            _rowHeightOrigins.Add(grid,origin);
+        }
+        grid.RowHeight=Services.Config.CompactRows?Math.Max(20,origin.Height-6):origin.Height;
+    }
+
+    public void ApplyRowDensity(bool compact)
+    {
+        Services.Config.CompactRows=compact;
+        foreach(Window window in Windows)
+        {
+            void Walk(DependencyObject node)
+            {
+                if(node is DataGrid grid)ApplyDensityToGrid(grid);
+                int count=System.Windows.Media.VisualTreeHelper.GetChildrenCount(node);
+                for(int i=0;i<count;i++)Walk(System.Windows.Media.VisualTreeHelper.GetChild(node,i));
+            }
+            Walk(window);
+        }
+    }
+
+    private void ConfigureTable(object sender,RoutedEventArgs e)
+    {
+        if(sender is not DataGrid grid)return;
+        ApplyDensityToGrid(grid);
+        if(grid.ContextMenu!=null || !grid.IsReadOnly ||
             Window.GetWindow(grid) is not EveDealer.Desktop.MainWindow && Window.GetWindow(grid)?.Tag is not EveDealer.Desktop.MainWindow)return;
         var menu=new ContextMenu();
         var widths=new Dictionary<string,DataGridLength>();
