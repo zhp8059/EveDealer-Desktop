@@ -77,6 +77,7 @@ public sealed class MaintenanceView : UserControl
         bar1.Children.Add(Btn("备份旧工作台个人库", BackupLegacyPrivateDatabaseAsync));
         bar1.Children.Add(Btn("导入旧工作台参考价", ImportLegacyPricesAsync));
         bar1.Children.Add(Btn("导入人工技能档（试排）", ImportLegacySkillProfilesAsync));
+        bar1.Children.Add(Btn("清除主程序人工技能档", DisableManualSkillProfiles));
         bar1.Children.Add(Btn("刷新列表", () => { RefreshList(); return Task.CompletedTask; }));
         bar1.Children.Add(Btn("打开目录", () =>
         {
@@ -253,6 +254,21 @@ public sealed class MaintenanceView : UserControl
         root.Children.Add(notes);
         window.Content = root;
         window.ShowDialog();
+    }
+
+    private Task DisableManualSkillProfiles()
+    {
+        string path = Path.Combine(_services.Config.DataDirectory, "manual-skill-profiles.json");
+        try
+        {
+            string? backup = ManualSkillProfiles.Disable(path, _backupDir);
+            MessageBox.Show(
+                backup is null ? "主程序当前没有人工技能档；制造试排继续仅使用主库 ESI 有效技能。" :
+                $"已备份并移除主程序人工技能档；后续多角色制造试排将恢复仅使用主库 ESI 有效技能。\n备份：{backup}\n旧工作台数据库、旧技能档与凭证均未修改。",
+                "主程序人工技能档", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        catch (Exception ex) { MessageBox.Show("未能清除人工技能档：" + ex.Message, "主程序人工技能档", MessageBoxButton.OK, MessageBoxImage.Warning); }
+        return Task.CompletedTask;
     }
 
     private async Task ImportLegacySkillProfilesAsync()

@@ -24,6 +24,16 @@ public sealed class ManualSkillOverridesTests
     }
 
     [Fact]
+    public void Disable_backs_up_valid_main_profile_then_removes_it_and_protects_missing_or_corrupt_files()
+    {
+        string root=Directory.CreateTempSubdirectory("eve-manual-skills-disable-").FullName,path=Path.Combine(root,"main.json"),backups=Path.Combine(root,"backups");
+        Assert.Null(ManualSkillProfiles.Disable(path,backups));Assert.False(Directory.Exists(backups));
+        ManualSkillProfiles.Write(path,new Dictionary<long,ManualSkillProfile>{[1]=new(false,new Dictionary<int,int>{{3387,2}})});byte[] bytes=SHA256.HashData(File.ReadAllBytes(path));
+        string? backup=ManualSkillProfiles.Disable(path,backups);Assert.NotNull(backup);Assert.True(File.Exists(backup));Assert.False(File.Exists(path));Assert.Equal(bytes,SHA256.HashData(File.ReadAllBytes(backup!)));Assert.Empty(ManualSkillProfiles.Read(path));
+        string bad=Path.Combine(root,"bad.json");File.WriteAllText(bad,"not json");Assert.Throws<InvalidDataException>(()=>ManualSkillProfiles.Disable(bad,backups));Assert.Equal("not json",File.ReadAllText(bad));Assert.Single(Directory.GetFiles(backups,"manual-skill-profiles-disabled-*.json"));
+    }
+
+    [Fact]
     public void Legacy_import_reads_only_skill_profiles_clamps_merges_and_backs_up_main_profile()
     {
         string root=Directory.CreateTempSubdirectory("eve-manual-skills-import-").FullName;string source=Path.Combine(root,"personal.db"),destination=Path.Combine(root,"main","manual-skill-profiles.json"),backups=Path.Combine(root,"backups");

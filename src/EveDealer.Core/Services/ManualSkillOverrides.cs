@@ -50,6 +50,24 @@ public static class ManualSkillProfiles
         finally{if(File.Exists(temp))File.Delete(temp);}
     }
 
+    public static string? Disable(string path,string backupDirectory)
+    {
+        if(string.IsNullOrWhiteSpace(path))throw new ArgumentException("主程序人工技能档路径不能为空。");
+        string full=Path.GetFullPath(path);
+        if(!File.Exists(full))return null;
+        _=Read(full);
+        if(string.IsNullOrWhiteSpace(backupDirectory))throw new ArgumentException("清除主程序人工技能档前必须指定本地备份目录。");
+        string folder=Path.GetFullPath(backupDirectory);Directory.CreateDirectory(folder);
+        string backup=Path.Combine(folder,$"manual-skill-profiles-disabled-{DateTime.Now:yyyyMMdd-HHmmss-fffffff}-{Guid.NewGuid():N}.json");
+        File.Copy(full,backup);
+        try{File.Delete(full);}
+        catch(Exception ex) when(ex is IOException or UnauthorizedAccessException)
+        {
+            throw new IOException($"无法移除主程序人工技能档；原文件仍在，备份保存在 {backup}",ex);
+        }
+        return backup;
+    }
+
     public static LegacyManualSkillImportReport ImportLegacy(string legacyDatabase,string destination,string backupDirectory)
     {
         if(string.IsNullOrWhiteSpace(legacyDatabase)||string.IsNullOrWhiteSpace(destination))throw new ArgumentException("旧库与主程序人工技能档路径不能为空。");
