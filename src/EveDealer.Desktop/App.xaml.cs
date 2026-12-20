@@ -194,6 +194,10 @@ public partial class App : Application
             var globalQueries=await main.VerifyFirstGlobalSearchAsync("691");
             if(globalQueries!=1)throw new InvalidDataException($"全局搜索首次导航重复查询：{globalQueries} 次（期望 1 次）");
             lines.Add($"PASS global search first navigation queries={globalQueries}");
+            Step("global search while items page is floating");
+            var floatingQueries=await main.VerifyFloatingItemsGlobalSearchAsync("691");
+            if(floatingQueries!=1)throw new InvalidDataException($"浮动物品全局搜索查询次数：{floatingQueries} 次（期望 1 次）");
+            lines.Add($"PASS floating global search queries={floatingQueries}");
             lines.Add($"VERIFY PASS total={routes.Length}");
         }
         catch (Exception ex)

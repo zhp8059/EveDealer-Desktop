@@ -16,6 +16,8 @@ public sealed class WorkbenchAutomaticSyncTests
         readonly string pricesJson;
         int factories, typesCalls, pricesCalls, pages;
         internal bool FailTypes {get;set;}
+        internal bool FailPrices {get;set;}
+        internal bool FailPages {get;set;}
         internal bool BlockTypes {get;set;}
         internal int Factories => Volatile.Read(ref factories);
         internal int TypeCalls => Volatile.Read(ref typesCalls);
@@ -38,6 +40,7 @@ public sealed class WorkbenchAutomaticSyncTests
         {
             stop.ThrowIfCancellationRequested();
             int call = Interlocked.Increment(ref pages) - 1;
+            if (FailPages) return Task.FromException<(int count, JsonElement data)>(new InvalidOperationException("synthetic station provider failure"));
             long location = call % 2 == 0 ? 60003760 : 60008494;
             long baseId = 1_000_000L + call * 10;
             string json = "["
@@ -60,6 +63,7 @@ public sealed class WorkbenchAutomaticSyncTests
         {
             stop.ThrowIfCancellationRequested();
             Interlocked.Increment(ref pricesCalls);
+            if (FailPrices) throw new InvalidOperationException("synthetic price provider failure");
             using var doc = JsonDocument.Parse(pricesJson);
             return Task.FromResult((doc.RootElement.Clone(), (DateTimeOffset?)null));
         }
@@ -267,6 +271,53 @@ public sealed class WorkbenchAutomaticSyncTests
                 Assert.Equal(1, next.TypeCalls);
                 Assert.Equal(0, next.PriceCalls);
                 Assert.Equal(0, next.PageCalls);
+                Assert.DoesNotContain("近期已同步", second.SyncStatus);
+            }
+            finally
+            {
+                second?.Close();
+                first?.Close();
+                SyncContinuity.ResetForTests();
+                scope.Dispose();
+                Directory.Delete(folder, true);
+            }
+        });
+    }
+
+    [Theory]
+    [InlineData("price")]
+    [InlineData("station")]
+    public Task Real_price_or_station_partial_failure_does_not_create_handoff(string failingStage)
+    {
+        return RunOnSta(async () =>
+        {
+            string folder = Directory.CreateTempSubdirectory("dealer-workbench-partial-" + failingStage + "-").FullName;
+            string cacheRoot = Path.Combine(folder, "cache");
+            var config = AppConfig.Load(Path.Combine(folder, "config.json"));
+            var now = new DateTimeOffset(2026, 12, 21, 4, 0, 0, TimeSpan.Zero);
+            SyncContinuity.ResetForTests();
+            using var scope = Sync.UseRootForTests(cacheRoot);
+            Dealer.Shell? first = null, second = null;
+            try
+            {
+                bool priceFailure = failingStage == "price";
+                var failed = new OfflineSyncSource { FailPrices = priceFailure, FailPages = !priceFailure };
+                first = OpenShell(config, failed, () => now, "isolated partial " + failingStage + " probe");
+                await WaitUntil(() => failed.Factories == 1 && failed.PageCalls == 2 && !first.SyncInProgress
+                    && first.SyncStatus.Contains(priceFailure ? "synthetic price provider failure" : "synthetic station provider failure"), "partial " + failingStage + " completion");
+                Assert.Equal(1, failed.TypeCalls);
+                Assert.Equal(1, failed.PriceCalls);
+                Assert.DoesNotContain("同步完成", first.SyncStatus);
+                if (priceFailure) Assert.True(File.Exists(Sync.Market)); else Assert.False(File.Exists(Sync.Market));
+                first.Close();
+                first = null;
+
+                var next = new OfflineSyncSource();
+                second = OpenShell(config, next, () => now, "isolated partial " + failingStage + " retry probe");
+                await WaitUntil(() => next.Factories == 1 && !second.SyncInProgress && second.SyncStatus.StartsWith("同步完成"), "retry after partial " + failingStage);
+                Assert.Equal(1, next.TypeCalls);
+                Assert.Equal(priceFailure ? 1 : 0, next.PriceCalls);
+                Assert.Equal(priceFailure ? 0 : 2, next.PageCalls);
                 Assert.DoesNotContain("近期已同步", second.SyncStatus);
             }
             finally

@@ -298,12 +298,18 @@ public sealed class CombatRefreshTests
             using var lab = new Lab("萨沙入侵");
             Assert.NotEmpty(lab.Gateway.History.Items);
             Assert.NotEmpty(lab.Gateway.Detail.Systems);
+            lab.Gateway.History.NextBefore = "cursor-2";
             long id = lab.Gateway.History.Items[0].Id;
             lab.View.Tick();
             await WaitUntil(() => lab.Gateway.IncursionCalls == 1 && lab.Gateway.HistoryCalls() == 1 && !lab.View.IsBusy, "initial incursion and history load");
             Assert.Equal(0, lab.Gateway.DetailCalls(id));
 
             await lab.View.Page(null);
+            Assert.Equal(1, lab.Gateway.HistoryCalls());
+            Assert.Equal(0, lab.Gateway.HistoryCalls("cursor-2"));
+            await lab.View.Page("cursor-2");
+            await lab.View.Page("cursor-2");
+            Assert.Equal(1, lab.Gateway.HistoryCalls("cursor-2"));
             Assert.Equal(1, lab.Gateway.HistoryCalls());
             await lab.View.Detail(id);
             await lab.View.Detail(id);
@@ -312,8 +318,10 @@ public sealed class CombatRefreshTests
 
             lab.Now = lab.Now.AddMinutes(3);
             await lab.View.Page(null);
+            await lab.View.Page("cursor-2");
             await lab.View.Detail(id);
             Assert.Equal(2, lab.Gateway.HistoryCalls());
+            Assert.Equal(2, lab.Gateway.HistoryCalls("cursor-2"));
             Assert.Equal(2, lab.Gateway.DetailCalls(id));
             Assert.Equal(lab.Gateway.Detail.Systems.Count, lab.View.DetailRowCount);
         });

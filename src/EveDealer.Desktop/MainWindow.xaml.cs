@@ -240,6 +240,28 @@ public partial class MainWindow : Window, IHostNavigator
         throw new InvalidDataException("全局搜索未打开物品页");
     }
 
+    internal async Task<int> VerifyFloatingItemsGlobalSearchAsync(string query)
+    {
+        if(_floating.ContainsKey("物品"))throw new InvalidDataException("浮动物品探针已存在");
+        NavigateToImmediate("物品");
+        if(PageHost.Content is not ItemsView items || !ReferenceEquals(items,_viewCache.GetValueOrDefault("物品")))
+            throw new InvalidDataException("浮动物品搜索验证前未打开物品页");
+        Detach(null,new RoutedEventArgs());
+        if(!_floating.TryGetValue("物品",out var floating) || floating.Content is not DockPanel panel || !panel.Children.Contains(items))
+            throw new InvalidDataException("物品页未进入独立浮窗");
+        int before=items.SearchQueryCount;
+        GlobalSearchBox.Text=query;
+        ExecuteGlobalSearch();
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        await Task.Delay(80);
+        int executed=items.SearchQueryCount-before;
+        if(!floating.IsVisible || !_floating.ContainsKey("物品"))throw new InvalidDataException("浮动物品窗口未保持打开");
+        floating.Close();
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        if(!ReferenceEquals(PageHost.Content,items))throw new InvalidDataException("浮动物品窗口关闭后未合回原实例");
+        return executed;
+    }
+
     private async void OnLoginEve(object sender, RoutedEventArgs e)
     {
         await RunTaskAsync("EVE SSO 登录", async (p, ct) =>
