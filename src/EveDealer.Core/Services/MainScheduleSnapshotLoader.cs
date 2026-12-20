@@ -1,0 +1,137 @@
+using EveDealer.Core.Storage;
+using Microsoft.Data.Sqlite;
+
+namespace EveDealer.Core.Services;
+
+public static class MainScheduleSnapshotLoader
+{
+    static string Scope(string ownerType,long ownerId)=>
+        ownerType.StartsWith("corp",StringComparison.OrdinalIgnoreCase)?$"corp:{ownerId}":$"char:{ownerId}";
+
+    public static ScheduleSnapshot Load(DealerDb db,IReadOnlyList<ScheduleOrder> orders,bool useStock=false,long? site=null)
+    {
+        ArgumentNullException.ThrowIfNull(db);ArgumentNullException.ThrowIfNull(orders);
+        if(site is <=0)throw new ArgumentException("地点 ID 必须为正数。");
+        using var conn=db.OpenConnection();
+        using var tx=conn.BeginTransaction(deferred:true);
+        using var cmd=conn.CreateCommand();cmd.Transaction=tx;
+
+        var occupied=new Dictionary<long,int>();
+        cmd.CommandText="""
+            SELECT installer_id,count(distinct job_id) FROM industry_jobs
+            WHERE status IN ('active','paused','ready') AND activity_id=1 GROUP BY installer_id
+            """;
+        using(var reader=cmd.ExecuteReader())
+            while(reader.Read())occupied[reader.GetInt64(0)]=reader.GetInt32(1);
+        var pilots=new List<SchedulePilot>();
+        var skillsByPilot=new Dictionary<long,Dictionary<int,int>>();
+        cmd.CommandText="""
+            SELECT c.character_id,c.name,coalesce(c.corporation_id,0),s.skill_id,s.active_skill_level
+            FROM characters c LEFT JOIN character_skills s ON s.character_id=c.character_id
+            ORDER BY c.character_id,s.skill_id
+            """;
+        var rows=new Dictionary<long,(string Name,long Corp)>();
+        using(var reader=cmd.ExecuteReader())
+            while(reader.Read())
+            {
+                long id=reader.GetInt64(0);
+                rows[id]=(reader.GetString(1),reader.GetInt64(2));
+                if(!skillsByPilot.TryGetValue(id,out var skills))skillsByPilot[id]=skills=new Dictionary<int,int>();
+                if(!reader.IsDBNull(3))skills[reader.GetInt32(3)]=reader.GetInt32(4);
+            }
+        foreach(var (id,(name,corp)) in rows)
+        {
+            var skills=skillsByPilot[id];
+            int slots=Math.Max(0,ManufacturingScheduler.ManufacturingSlots(skills)-occupied.GetValueOrDefault(id));
+            pilots.Add(new(id,name,corp,skills,Enumerable.Repeat(0L,slots).ToArray()));
+        }
+
+        var jobScopes=new HashSet<(string Scope,long BlueprintId)>();
+        cmd.CommandText="""
+            SELECT owner_id,owner_type,blueprint_id FROM industry_jobs
+            WHERE status IN ('active','ready','paused')
+            """;
+        using(var reader=cmd.ExecuteReader())
+            while(reader.Read())jobScopes.Add((Scope(reader.GetString(1),reader.GetInt64(0)),reader.GetInt64(2)));
+        var wanted=new HashSet<BlueprintKey>(orders.Select(o=>new BlueprintKey(o.Scope,o.BlueprintTypeId,o.InstanceId)));
+        var blueprints=new Dictionary<BlueprintKey,ScheduleBlueprint>();
+        cmd.CommandText="""
+            SELECT b.owner_id,b.owner_type,b.item_id,b.type_id,b.quantity,b.time_efficiency,b.material_efficiency,
+                   a.time_seconds
+            FROM blueprints b LEFT JOIN sde_blueprint_activities a
+              ON a.blueprint_type_id=b.type_id AND a.activity='manufacturing'
+            """;
+        using(var reader=cmd.ExecuteReader())
+            while(reader.Read())
+            {
+                string scope=Scope(reader.GetString(1),reader.GetInt64(0));long item=reader.GetInt64(2);int type=reader.GetInt32(3);
+                var key=new BlueprintKey(scope,type,item);
+                if(!wanted.Contains(key))continue;
+                blueprints[key]=new(item,type,reader.GetInt32(6),reader.GetInt32(5),reader.GetInt64(4),reader.GetInt64(4),
+                    jobScopes.Contains((scope,item)),reader.IsDBNull(7)?null:reader.GetInt64(7));
+            }
+
+        var recipes=new Dictionary<int,ScheduleRecipe>();
+        foreach(int type in orders.Select(o=>o.BlueprintTypeId).Distinct())
+        {
+            var products=new List<ScheduleProduct>();
+            cmd.Parameters.Clear();cmd.Parameters.AddWithValue("$type",type);
+            cmd.CommandText="""
+                SELECT product_type_id,coalesce(probability,1)=1,quantity FROM sde_activity_products
+                WHERE blueprint_type_id=$type AND activity='manufacturing' AND quantity>0 ORDER BY product_type_id
+                """;
+            using(var reader=cmd.ExecuteReader())
+                while(reader.Read())products.Add(new(reader.GetInt32(0),reader.GetBoolean(1),reader.GetInt64(2)));
+            var materials=new List<ScheduleMaterial>();
+            cmd.CommandText="""
+                SELECT m.material_type_id,coalesce(nullif(t.name_zh,''),nullif(t.name_en,''),'材料 #'||m.material_type_id),m.quantity
+                FROM sde_activity_materials m LEFT JOIN sde_types t ON t.type_id=m.material_type_id
+                WHERE m.blueprint_type_id=$type AND m.activity='manufacturing' ORDER BY m.material_type_id
+                """;
+            using(var reader=cmd.ExecuteReader())
+                while(reader.Read())materials.Add(new(reader.GetInt32(0),reader.GetString(1),reader.GetInt64(2)));
+            var skills=new List<ScheduleSkillRequirement>();
+            cmd.CommandText="""
+                SELECT s.skill_type_id,s.level,coalesce(nullif(t.name_zh,''),nullif(t.name_en,''),'技能 #'||s.skill_type_id)
+                FROM sde_activity_skills s LEFT JOIN sde_types t ON t.type_id=s.skill_type_id
+                WHERE s.blueprint_type_id=$type AND s.activity='manufacturing' ORDER BY s.skill_type_id
+                """;
+            using(var reader=cmd.ExecuteReader())
+                while(reader.Read())skills.Add(new(reader.GetInt32(0),reader.GetInt32(1),reader.GetString(2)));
+            if(products.Count>0 || materials.Count>0 || skills.Count>0)recipes[type]=new(type,products,materials,skills);
+        }
+
+        var stock=new Dictionary<string,IReadOnlyDictionary<int,long>>(StringComparer.Ordinal);
+        if(useStock)
+            foreach(var scope in orders.Select(o=>o.Scope).Distinct())
+            {
+                cmd.Parameters.Clear();
+                bool corporation=scope.StartsWith("corp:",StringComparison.Ordinal);
+                if(!long.TryParse(scope[(scope.IndexOf(':')+1)..],out long owner))continue;
+                cmd.Parameters.AddWithValue("$owner",owner);
+                cmd.Parameters.AddWithValue("$type",corporation?"corporation":"character");
+                if(site.HasValue)
+                {
+                    cmd.Parameters.AddWithValue("$site",site.Value);
+                    cmd.CommandText="""
+                        WITH RECURSIVE locations(id) AS (
+                            SELECT $site UNION
+                            SELECT a.item_id FROM assets a JOIN locations l ON a.location_id=l.id
+                            WHERE a.owner_id=$owner AND a.owner_type=$type
+                        )
+                        SELECT type_id,sum(quantity) FROM assets WHERE owner_id=$owner AND owner_type=$type AND quantity>0
+                        AND location_id IN (SELECT id FROM locations) GROUP BY type_id
+                        """;
+                }
+                else
+                {
+                    cmd.CommandText="SELECT type_id,sum(quantity) FROM assets WHERE owner_id=$owner AND owner_type=$type AND quantity>0 GROUP BY type_id";
+                }
+                var balances=new Dictionary<int,long>();
+                using var reader=cmd.ExecuteReader();
+                while(reader.Read())balances[reader.GetInt32(0)]=reader.GetInt64(1);
+                stock[scope]=balances;
+            }
+        return new() { Pilots=pilots,Blueprints=blueprints,Recipes=recipes,StockByScope=stock };
+    }
+}
