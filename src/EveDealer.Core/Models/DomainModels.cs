@@ -58,7 +58,10 @@ public sealed record MarketHistoryRow(
     long OrderCount,
     long Volume);
 
-public sealed record HubSyncInfo(int RegionId, long StampUnix, int Pages, int OrderCount);
+public sealed record HubSyncInfo(int RegionId, long StampUnix, int Pages, int OrderCount)
+{
+    public int StoredOrderCount { get; init; } = OrderCount;
+}
 
 public sealed record TradeParams
 {
@@ -149,7 +152,32 @@ public sealed record OrderDepthRow(
     int MinVolume,
     long CumulativeQty,
     double CumulativeValue,
-    double WeightedAveragePrice);
+    double WeightedAveragePrice,
+    int OrderCount = 0);
+
+public enum MarketDepthStatus
+{
+    Available,
+    Expired,
+    Missing,
+    InvalidTime
+}
+
+public sealed record MarketDepthStation(
+    int RegionId,
+    string Name,
+    MarketDepthStatus Status,
+    long StampUnix,
+    IReadOnlyList<OrderDepthRow> Asks,
+    IReadOnlyList<OrderDepthRow> Bids);
+
+public sealed record MarketDepthSnapshot(
+    int TypeId,
+    MarketDepthStation Origin,
+    MarketDepthStation Destination,
+    double? OutboundSpread,
+    double? ReturnSpread,
+    string Risk);
 
 public sealed record HistoryPeriodSummary(
     int Days,

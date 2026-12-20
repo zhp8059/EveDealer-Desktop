@@ -74,8 +74,11 @@ public sealed class CoreEngineTests
         var depth = TradeEngine.BuildOrderDepth(levels);
         Assert.Equal(2, depth.Count);
         Assert.Equal(7, depth[0].Quantity);
+        Assert.Equal(2, depth[0].OrderCount);
+        Assert.Equal(1, depth[0].MinVolume);
         Assert.Equal(14.0, depth[0].CumulativeValue, 6);
         Assert.Equal(17, depth[1].CumulativeQty);
+        Assert.Equal(1, depth[1].OrderCount);
         Assert.Equal(44.0, depth[1].CumulativeValue, 6);
         Assert.InRange(Math.Abs(depth[1].WeightedAveragePrice - (44.0 / 17.0)), 0, 1e-6);
     }

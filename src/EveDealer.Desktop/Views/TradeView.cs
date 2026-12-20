@@ -555,12 +555,29 @@ public sealed class TradeView : UserControl
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
         var hist = _services.Db.GetTypeHistory(dest.RegionId, opp.TypeId);
+        var depthSnapshot = _services.Trade.ReadMarketDepth(opp.TypeId, origin.RegionId, dest.RegionId);
         var histText = hist.Count > 0
             ? string.Join(" | ", TradeEngine.SummarizeHistory(hist).Select(s => $"{s.Days}天日均 {s.DailyAverageVolume:N0} / 均价 {s.WeightedAveragePrice:N2}"))
             : "暂无目的星域历史";
+        string StationText(MarketDepthStation station)
+        {
+            var time = station.StampUnix > 0 ? DateTimeOffset.FromUnixTimeSeconds(station.StampUnix).ToLocalTime().ToString("yyyy-MM-dd HH:mm") : "暂无完整快照";
+            var state = station.Status switch
+            {
+                MarketDepthStatus.Expired => " · 已过期",
+                MarketDepthStatus.InvalidTime => " · 快照时间异常，请检查系统时钟并重新同步",
+                MarketDepthStatus.Missing => " · 快照缺失或订单数不符，请同步",
+                _ => ""
+            };
+            return $"{station.Name} · {time}{state}";
+        }
+        string Spread(double? value) => value.HasValue ? value.Value.ToString("N2") : "—";
         var header = new TextBlock
         {
-            Text = $"采购均价 {opp.AvgAsk:N2} | 售出均价 {opp.AvgBid:N2} | 数量 {opp.Quantity:N0} | 净利 {opp.NetProfit:N0} ISK | ROI {opp.RoiPercent:N2}% | {histText}",
+            Text = $"采购均价 {opp.AvgAsk:N2} | 售出均价 {opp.AvgBid:N2} | 数量 {opp.Quantity:N0} | 净利 {opp.NetProfit:N0} ISK | ROI {opp.RoiPercent:N2}% | {histText}\n" +
+                   $"{StationText(depthSnapshot.Origin)}\n{StationText(depthSnapshot.Destination)}\n" +
+                   $"去程单件毛价差 {Spread(depthSnapshot.OutboundSpread)} ISK · 返程 {Spread(depthSnapshot.ReturnSpread)} ISK {(string.IsNullOrEmpty(depthSnapshot.Risk) ? "" : "· " + depthSnapshot.Risk)}\n" +
+                   "四侧盘口为所选两站全部公开买卖档；累计金额/加权均价按最优价向外逐档计算，未扣费用，不表示起订约束下的可成交利润。",
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 0, 0, 8)
         };
@@ -573,29 +590,40 @@ public sealed class TradeView : UserControl
             var dg = new DataGrid { AutoGenerateColumns = false, IsReadOnly = true, ItemsSource = rows };
             dg.Columns.Add(new DataGridTextColumn { Header = "单价 (ISK)", Binding = new Binding(nameof(OrderDepthRow.Price)) { StringFormat = "N2" }, Width = 100 });
             dg.Columns.Add(new DataGridTextColumn { Header = "档位量", Binding = new Binding(nameof(OrderDepthRow.Quantity)) { StringFormat = "N0" }, Width = 72 });
-            dg.Columns.Add(new DataGridTextColumn { Header = "起订", Binding = new Binding(nameof(OrderDepthRow.MinVolume)), Width = 48 });
+            dg.Columns.Add(new DataGridTextColumn { Header = "订单数", Binding = new Binding(nameof(OrderDepthRow.OrderCount)), Width = 58 });
+            dg.Columns.Add(new DataGridTextColumn { Header = "最低起订", Binding = new Binding(nameof(OrderDepthRow.MinVolume)), Width = 72 });
             dg.Columns.Add(new DataGridTextColumn { Header = "累计量", Binding = new Binding(nameof(OrderDepthRow.CumulativeQty)) { StringFormat = "N0" }, Width = 76 });
             dg.Columns.Add(new DataGridTextColumn { Header = "累计金额", Binding = new Binding(nameof(OrderDepthRow.CumulativeValue)) { StringFormat = "N0" }, Width = 102 });
             dg.Columns.Add(new DataGridTextColumn { Header = "加权均价", Binding = new Binding(nameof(OrderDepthRow.WeightedAveragePrice)) { StringFormat = "N2" }, Width = 92 });
             return dg;
         }
 
-        var leftGroup = new GroupBox
+        IReadOnlyList<OrderDepthRow>[] books =
+        [
+            depthSnapshot.Origin.Asks, depthSnapshot.Origin.Bids,
+            depthSnapshot.Destination.Asks, depthSnapshot.Destination.Bids
+        ];
+        var sidePicker = new ComboBox
         {
-            Header = $"卖单盘口（起点 · {origin.ShortName}）",
-            Margin = new Thickness(0, 0, 4, 0),
-            Content = MakeDepthGrid(TradeEngine.BuildOrderDepth(opp.Asks))
+            ItemsSource = new[]
+            {
+                $"{depthSnapshot.Origin.Name} · 卖单", $"{depthSnapshot.Origin.Name} · 买单",
+                $"{depthSnapshot.Destination.Name} · 卖单", $"{depthSnapshot.Destination.Name} · 买单"
+            },
+            Margin = new Thickness(0, 0, 0, 6)
         };
-        var rightGroup = new GroupBox
+        var depthGrid = MakeDepthGrid(books[0]);
+        sidePicker.SelectionChanged += (_, _) =>
         {
-            Header = $"买单盘口（终点 · {dest.ShortName}）",
-            Margin = new Thickness(4, 0, 0, 0),
-            Content = MakeDepthGrid(TradeEngine.BuildOrderDepth(opp.Bids))
+            if (sidePicker.SelectedIndex >= 0) depthGrid.ItemsSource = books[sidePicker.SelectedIndex];
         };
-        Grid.SetRow(leftGroup, 1); Grid.SetColumn(leftGroup, 0);
-        Grid.SetRow(rightGroup, 1); Grid.SetColumn(rightGroup, 1);
-        grid.Children.Add(leftGroup);
-        grid.Children.Add(rightGroup);
+        sidePicker.SelectedIndex = Math.Max(0, Array.FindIndex(books, b => b.Count > 0));
+        var bookPanel = new DockPanel();
+        DockPanel.SetDock(sidePicker, Dock.Top);
+        bookPanel.Children.Add(sidePicker);
+        bookPanel.Children.Add(depthGrid);
+        Grid.SetRow(bookPanel, 1); Grid.SetColumnSpan(bookPanel, 2);
+        grid.Children.Add(bookPanel);
         win.Content = grid;
         win.ShowDialog();
     }

@@ -732,6 +732,22 @@ public sealed class DealerDb : IDisposable
         return map;
     }
 
+    public Dictionary<int, HubSyncInfo> GetHubSyncInfos()
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT s.region_id, s.stamp, s.pages, s.order_count,
+                   (SELECT count(*) FROM hub_orders o WHERE o.region_id = s.region_id)
+            FROM hub_sync s;
+            """;
+        using var r = cmd.ExecuteReader();
+        var map = new Dictionary<int, HubSyncInfo>();
+        while (r.Read())
+            map[r.GetInt32(0)] = new HubSyncInfo(r.GetInt32(0), r.GetInt64(1), r.GetInt32(2), (int)r.GetInt64(4)) { StoredOrderCount = r.GetInt32(3) };
+        return map;
+    }
+
     public Dictionary<int, List<OrderLevel>> LoadOrderBookByType(int regionId, bool isBuy)
     {
         using var conn = OpenConnection();

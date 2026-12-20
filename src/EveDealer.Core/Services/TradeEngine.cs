@@ -439,30 +439,55 @@ public sealed class TradeEngine
 
     public static IReadOnlyList<OrderDepthRow> BuildOrderDepth(IReadOnlyList<OrderLevel> levels)
     {
-        var merged = new List<(double Price, long Qty, int MinVol)>();
+        var merged = new List<(double Price, long Qty, int MinVol, int Orders)>();
         foreach (var l in levels)
         {
+            var effectiveMinimum = (int)Math.Min(l.Remaining, l.MinVolume);
             if (merged.Count > 0 && Math.Abs(merged[^1].Price - l.Price) < 1e-9)
             {
                 var last = merged[^1];
-                merged[^1] = (last.Price, last.Qty + l.Remaining, Math.Min(last.MinVol, l.MinVolume));
+                merged[^1] = (last.Price, last.Qty + l.Remaining, Math.Min(last.MinVol, effectiveMinimum), last.Orders + 1);
             }
             else
             {
-                merged.Add((l.Price, l.Remaining, l.MinVolume));
+                merged.Add((l.Price, l.Remaining, effectiveMinimum, 1));
             }
         }
 
         var rows = new List<OrderDepthRow>(merged.Count);
         long cumQty = 0;
         double cumVal = 0;
-        foreach (var (price, qty, minVol) in merged)
+        foreach (var (price, qty, minVol, orders) in merged)
         {
             cumQty += qty;
             cumVal += price * qty;
-            rows.Add(new OrderDepthRow(price, qty, minVol, cumQty, cumVal, cumQty > 0 ? cumVal / cumQty : 0));
+            rows.Add(new OrderDepthRow(price, qty, minVol, cumQty, cumVal, cumQty > 0 ? cumVal / cumQty : 0, orders));
         }
         return rows;
+    }
+
+    public MarketDepthSnapshot ReadMarketDepth(int typeId,int originRegion,int destinationRegion,DateTimeOffset? at=null)
+    {
+        var now=at?.ToUnixTimeSeconds()??DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var sync=_db.GetHubSyncInfos();
+        var stamps=new List<long>();
+        MarketDepthStation Station(int region)
+        {
+            var name=AppConfig.Hubs.TryGetValue(region,out var hub)?hub.Name:region.ToString();
+            if(!sync.TryGetValue(region,out var info) || info.OrderCount<=0 || info.StoredOrderCount!=info.OrderCount)
+                return new(region,name,MarketDepthStatus.Missing,0,[],[]);
+            if(info.StampUnix<=0 || info.StampUnix>now)
+                return new(region,name,MarketDepthStatus.InvalidTime,info.StampUnix,[],[]);
+            stamps.Add(info.StampUnix);
+            var asks=BuildOrderDepth(_db.GetTypeOrders(region,typeId,false));
+            var bids=BuildOrderDepth(_db.GetTypeOrders(region,typeId,true));
+            return new(region,name,now-info.StampUnix>900?MarketDepthStatus.Expired:MarketDepthStatus.Available,info.StampUnix,asks,bids);
+        }
+        var from=Station(originRegion);var to=Station(destinationRegion);
+        var risk=stamps.Count<2?"快照缺失或订单数不符，请同步":stamps.Max()-stamps.Min()>300?"两站采集相差超过 5 分钟":"";
+        double? outbound=from.Asks.Count>0 && to.Bids.Count>0?to.Bids[0].Price-from.Asks[0].Price:null;
+        double? returning=to.Asks.Count>0 && from.Bids.Count>0?from.Bids[0].Price-to.Asks[0].Price:null;
+        return new(typeId,from,to,outbound,returning,risk);
     }
 
     public static IReadOnlyList<HistoryPeriodSummary> SummarizeHistory(IReadOnlyList<MarketHistoryRow> rows)

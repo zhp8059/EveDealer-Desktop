@@ -72,6 +72,7 @@ internal sealed class SyntheticMarket : IDisposable
     internal Depth WorkbenchDepth(int type) => Depth.Read(workbench, type, "吉他", Jita, "艾玛", Amarr);
 
     internal IReadOnlyList<OrderDepthRow> MainDepth(int type) => TradeEngine.BuildOrderDepth(main.GetTypeOrders(Jita, type, false));
+    internal MarketDepthSnapshot MainDepthSnapshot(int type) => new TradeEngine(main).ReadMarketDepth(type,Jita,Amarr);
 
     internal void ExpireWorkbenchHistory(int type)
     {
@@ -487,10 +488,28 @@ internal sealed class TradeParityReport
             [new(7001, 4001, false, 2, 3, 5), new(7002, 4001, false, 2, 4, 6), new(7003, 4001, false, 3, 10, 1)], [], []));
         var main = m.MainDepth(4001);
         var wb = m.WorkbenchDepth(4001);
+        var snapshot = m.MainDepthSnapshot(4001);
         var a = main[0]; var b = wb.Origin.Asks[0];
-        Assert.Equal(2, a.Price); Assert.Equal(7, a.Quantity); Assert.Equal(5, a.MinVolume); Assert.Equal(7, a.CumulativeQty); Near(14, a.CumulativeValue, "main depth cumulative value");
+        Assert.Equal(MarketDepthStatus.Available, snapshot.Origin.Status);
+        Assert.Equal(MarketDepthStatus.Available, snapshot.Destination.Status);
+        Assert.Equal("", snapshot.Risk);
+        Assert.Equal(wb.Origin.Asks.Count, snapshot.Origin.Asks.Count);
+        Assert.Equal(wb.Origin.Bids.Count, snapshot.Origin.Bids.Count);
+        Assert.Equal(wb.Destination.Asks.Count, snapshot.Destination.Asks.Count);
+        Assert.Equal(wb.Destination.Bids.Count, snapshot.Destination.Bids.Count);
+        foreach (var pair in wb.Origin.Asks.Zip(snapshot.Origin.Asks))
+        {
+            Assert.Equal((double)pair.First.Price, pair.Second.Price, 8);
+            Assert.Equal(pair.First.Quantity, pair.Second.Quantity);
+            Assert.Equal(pair.First.Cumulative, pair.Second.CumulativeQty);
+            Assert.Equal(pair.First.Orders, pair.Second.OrderCount);
+            Assert.Equal(pair.First.Minimum, pair.Second.MinVolume);
+            Assert.Equal((double)pair.First.Amount, pair.Second.CumulativeValue, 8);
+        }
+        Assert.Null(snapshot.OutboundSpread); Assert.Null(snapshot.ReturnSpread);
+        Assert.Equal(2, a.Price); Assert.Equal(7, a.Quantity); Assert.Equal(3, a.MinVolume); Assert.Equal(2, a.OrderCount); Assert.Equal(7, a.CumulativeQty); Near(14, a.CumulativeValue, "main depth cumulative value");
         Assert.Equal(2m, b.Price); Assert.Equal(7, b.Quantity); Assert.Equal(2, b.Orders); Assert.Equal(3, b.Minimum); Assert.Equal(7, b.Cumulative); Assert.Equal(14m, b.Amount);
-        lines.Add(new("盘口深度（商品分析）", "同价位合并：起点吉他卖单(价2,qty3,min5)、(价2,qty4,min6)、(价3,qty10,min1)，终点仅有合成哨兵单边不参与该商品；无网络深度请求", $"首档价{a.Price}, 合并qty={a.Quantity}, min_volume={a.MinVolume}, 累计qty={a.CumulativeQty}, 累计额={a.CumulativeValue}", $"首档价{b.Price}, 合并qty={b.Quantity}, 订单数={b.Orders}, 最低起订={b.Minimum}, 累计qty={b.Cumulative}, 累计额={b.Amount}", "同为站内静态盘口展示而非可成交利润：数量/金额一致，但最低成交门槛口径不同——主程序对本档各订单MinVolume取min=5，工作台对min(qty,min_volume)取min=3；且主程序只构建显式传入的一侧，工作台四侧、订单数、按站过期与>5分钟跨站风险分开呈现"));
+        lines.Add(new("盘口深度（商品分析）", "同价位合并：起点吉他卖单(价2,qty3,min5)、(价2,qty4,min6)、(价3,qty10,min1)，终点仅有合成哨兵单边不参与该商品；无网络深度请求", $"首档价{a.Price}, 合并qty={a.Quantity}, min_volume={a.MinVolume}, 累计qty={a.CumulativeQty}, 累计额={a.CumulativeValue}", $"首档价{b.Price}, 合并qty={b.Quantity}, 订单数={b.Orders}, 最低起订={b.Minimum}, 累计qty={b.Cumulative}, 累计额={b.Amount}", "同档聚合已对齐：两侧均按价位合并数量、订单数与累计金额，最低有效起订取min(每单qty,min_volume)再取最小=3；单侧BuildOrderDepth与旧Level一致，四侧与按站时效由主程序ReadMarketDepth另行对照。本构造仅用于静态盘口展示，不能当作可成交利润"));
         return lines;
     }
 
