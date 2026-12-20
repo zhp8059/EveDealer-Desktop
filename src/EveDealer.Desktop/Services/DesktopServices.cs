@@ -32,9 +32,9 @@ public sealed class DesktopServices : IDisposable
 
     private readonly ConcurrentDictionary<int, BitmapImage?> _iconCache = new();
 
-    public DesktopServices()
+    public DesktopServices(string? baseDir=null)
     {
-        var baseDir = AppContext.BaseDirectory;
+        baseDir ??= AppContext.BaseDirectory;
         ConfigPath = Path.Combine(baseDir, "dealer-config.json");
         Config = AppConfig.Load(ConfigPath);
 

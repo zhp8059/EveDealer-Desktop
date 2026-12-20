@@ -69,11 +69,6 @@ public sealed class BatchView : UserControl
     private readonly List<ProductionPlanItem> _plans = [];
     private readonly List<string> _multibuyLines = [];
 
-    private sealed record ScopeOption(string Key, string Label, long? OwnerId, string? OwnerType)
-    {
-        public override string ToString() => Label;
-    }
-
     private sealed record PlanListItem(ProductionPlanItem Plan)
     {
         public override string ToString() =>
@@ -311,32 +306,7 @@ public sealed class BatchView : UserControl
         try
         {
             var prevKey = (_scopeCombo.SelectedItem as ScopeOption)?.Key ?? "none";
-            var options = new List<ScopeOption>
-            {
-                new("none", "不抵扣", null, null)
-            };
-
-            var chars = _services.Characters.ListCharacters();
-            var seenChar = new HashSet<long>();
-            var seenCorp = new HashSet<long>();
-
-            if (chars.Count > 0)
-                options.Add(new("all", "全部已同步库存", null, "all"));
-
-            foreach (var ch in chars)
-            {
-                if (seenChar.Add(ch.CharacterId))
-                {
-                    var name = string.IsNullOrWhiteSpace(ch.Name) ? ch.CharacterId.ToString(CultureInfo.InvariantCulture) : ch.Name;
-                    options.Add(new($"char:{ch.CharacterId}", $"角色：{name}", ch.CharacterId, "character"));
-                }
-                if (ch.CorporationId > 0 && seenCorp.Add(ch.CorporationId))
-                {
-                    var corp = string.IsNullOrWhiteSpace(ch.CorporationName) ? ch.CorporationId.ToString(CultureInfo.InvariantCulture) : ch.CorporationName;
-                    options.Add(new($"corp:{ch.CorporationId}", $"军团：{corp}", ch.CorporationId, "corporation"));
-                }
-            }
-
+            var options = ScopeOption.List(_services.Characters);
             _scopeCombo.Items.Clear();
             foreach (var opt in options)
                 _scopeCombo.Items.Add(opt);
@@ -456,7 +426,7 @@ public sealed class BatchView : UserControl
                 }
             }
 
-            var stock = LoadStockMap(_scopeCombo.SelectedItem as ScopeOption, locationFilter);
+            var stock = ScopeOption.LoadStockMap(_services.Characters, _scopeCombo.SelectedItem as ScopeOption, locationFilter);
             var allIds = mergedBase.Keys.Concat(mergedProducts.Keys).Distinct().ToList();
             var names = LoadTypeNames(allIds);
             var priceInfo = LoadPriceAndSourceMap(regionId, allIds);
@@ -977,25 +947,6 @@ public sealed class BatchView : UserControl
         }
 
         return result;
-    }
-
-    private Dictionary<int, long> LoadStockMap(ScopeOption? scope, long? locationFilter)
-    {
-        var map = new Dictionary<int, long>();
-        if (scope is null || scope.Key == "none") return map;
-
-        IReadOnlyList<AssetRow> assets = scope.Key == "all"
-            ? _services.Characters.GetAssets()
-            : _services.Characters.GetAssets(scope.OwnerId, scope.OwnerType);
-
-        foreach (var a in assets)
-        {
-            if (locationFilter.HasValue && a.LocationId != locationFilter.Value)
-                continue;
-            map[a.TypeId] = map.GetValueOrDefault(a.TypeId) + a.Quantity;
-        }
-
-        return map;
     }
 
     private Dictionary<int, (int BlueprintTypeId, string Activity, long QuantityPerRun)> LoadProductBlueprintLookup()

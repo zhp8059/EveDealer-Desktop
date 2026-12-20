@@ -1,0 +1,64 @@
+using System.Globalization;
+using EveDealer.Core.Models;
+using EveDealer.Core.Storage;
+
+namespace EveDealer.Desktop.Views;
+
+internal sealed record ScopeOption(string Key, string Label, long? OwnerId, string? OwnerType)
+    {
+        public override string ToString() => Label;
+
+    internal static List<ScopeOption> List(CharacterStore store)
+    {
+            var options = new List<ScopeOption>
+            {
+                new("none", "不抵扣", null, null)
+            };
+
+            var chars = store.ListCharacters();
+            var seenChar = new HashSet<long>();
+            var seenCorp = new HashSet<long>();
+
+            if (chars.Count > 0)
+                options.Add(new("all", "全部已同步库存", null, "all"));
+
+            foreach (var ch in chars)
+            {
+                if (seenChar.Add(ch.CharacterId))
+                {
+                    var name = string.IsNullOrWhiteSpace(ch.Name) ? ch.CharacterId.ToString(CultureInfo.InvariantCulture) : ch.Name;
+                    options.Add(new($"char:{ch.CharacterId}", $"角色：{name}", ch.CharacterId, "character"));
+                }
+                if (ch.CorporationId > 0 && seenCorp.Add(ch.CorporationId))
+                {
+                    var corp = string.IsNullOrWhiteSpace(ch.CorporationName) ? ch.CorporationId.ToString(CultureInfo.InvariantCulture) : ch.CorporationName;
+                    options.Add(new($"corp:{ch.CorporationId}", $"军团：{corp}", ch.CorporationId, "corporation"));
+                }
+            }
+
+
+        return options;
+    }
+
+    internal static Dictionary<int, long> LoadStockMap(CharacterStore store, ScopeOption? scope, long? locationFilter)
+    {
+        var map = new Dictionary<int, long>();
+        if (scope is null || scope.Key == "none") return map;
+
+        IReadOnlyList<AssetRow> assets = scope.Key == "all"
+            ? store.GetAssets()
+            : store.GetAssets(scope.OwnerId, scope.OwnerType);
+
+        foreach (var a in assets)
+        {
+            if (a.Quantity <= 0) continue;
+            if (locationFilter.HasValue && a.LocationId != locationFilter.Value)
+                continue;
+            map[a.TypeId] = map.GetValueOrDefault(a.TypeId) + a.Quantity;
+        }
+
+        return map;
+    }
+
+
+}

@@ -63,7 +63,11 @@ public sealed record BlueprintCalcResult(
     double RoiPercent,
     double IskPerHour,
     IReadOnlyList<BlueprintMaterialLine> Materials,
-    IReadOnlyList<(int SkillId, string SkillName, int RequiredLevel)> Skills);
+    IReadOnlyList<(int SkillId, string SkillName, int RequiredLevel)> Skills)
+{
+    public bool MaterialsPriced => Materials.All(m=>m.UnitPrice>0);
+    public bool CanEstimateProfit => MaterialsPriced && UnitProductPrice>0;
+}
 
 public sealed record ResearchStepRow(
     int FromLevel,

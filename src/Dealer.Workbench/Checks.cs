@@ -607,7 +607,16 @@ internal static class Checks
                     try
                     {
                         Stage("SDE import");
-                        types=svc.Import(args[2],target);
+                        bool injected=false,verified=false;
+                        types=new Sync(message=>{
+                            Stage(message);
+                            if(message=="两次 SDE 构建内容一致")verified=true;
+                            if(args.Contains("--test-rebuild") && !injected && message.StartsWith("校验临时 SDE")){
+                                injected=true;
+                                throw new System.IO.InvalidDataException("测试首轮临时库校验失败");
+                            }
+                        },default).Import(args[2],target);
+                        Require(injected==args.Contains("--test-rebuild") && verified,"SDE rebuild and independent validation");
                         using var original=Data.Open(target);
                         using var version=original.CreateCommand();
                         version.CommandText="SELECT build FROM catalog";

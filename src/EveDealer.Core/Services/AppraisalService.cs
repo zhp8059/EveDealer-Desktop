@@ -117,7 +117,7 @@ public sealed partial class AppraisalService
         return new AppraisalSummary(lines, totalBuy, totalSell, totalVol, merged.Count, unmatched.Count);
     }
 
-    private static double? WalkDepth(IReadOnlyList<OrderLevel> levels, long qty)
+    public static double? WalkDepth(IReadOnlyList<OrderLevel> levels, long qty)
     {
         if (levels.Count == 0 || qty <= 0) return null;
         var need = qty;

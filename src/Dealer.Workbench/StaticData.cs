@@ -27,6 +27,7 @@ internal sealed partial class Sync
     internal Item[] Import(string file,string target,long build=0)
     {
         stop.ThrowIfCancellationRequested();
+        using var archiveLock=File.Open(file,FileMode.Open,FileAccess.Read,FileShare.Read);
         using(var zip=ZipFile.OpenRead(file))
         {
             using var meta=new StreamReader(zip.GetEntry("_sde.jsonl")?.Open()??throw new InvalidDataException("缺少 SDE 版本信息"));
@@ -35,17 +36,46 @@ internal sealed partial class Sync
             if(actual<=0 || build!=0 && actual!=build)throw new InvalidDataException("SDE 版本与下载清单不符，请稍后重试");
             build=actual;
         }
-        report("解析 SDE 物品与分组");
-        var items=Parse(file);
+        // Keep the archive stable until two independent imports agree byte for byte.
+
         string temp=target+"."+Path.GetRandomFileName();
         try
         {
-            WriteStatic(file,temp,build,items);
-            stop.ThrowIfCancellationRequested();
-            report("校验临时 SDE 库完整性与物品目录");
-            var info=Backup.Inspect(temp);
-            if(info.Kind!="独立 SDE 库" || info.Types!=items.Length || !ReadStatic(temp,build).SequenceEqual(items))
-                throw new InvalidDataException("SDE 物品回读不一致，已停止替换。");
+            byte[]? previous=null;
+            Item[] items=[];
+            for(int attempt=1;;attempt++)
+            {
+                stop.ThrowIfCancellationRequested();
+                File.Delete(temp);
+                report($"SDE 独立构建 {attempt}/4");
+                byte[] digest;
+                try
+                {
+                    items=Parse(file);
+                    WriteStatic(file,temp,build,items);
+                    stop.ThrowIfCancellationRequested();
+                    report("校验临时 SDE 库完整性与物品目录");
+                    var info=Backup.Inspect(temp);
+                    if(info.Kind!="独立 SDE 库" || info.Types!=items.Length || !ReadStatic(temp,build).SequenceEqual(items))
+                        throw new InvalidDataException("SDE 物品回读不一致。");
+                    using var input=File.OpenRead(temp);
+                    digest=System.Security.Cryptography.SHA256.HashData(input);
+                }
+                catch(Exception ex) when((ex is InvalidDataException or JsonException or KeyNotFoundException) &&
+                    attempt<(previous==null?3:4) && !stop.IsCancellationRequested)
+                {
+                    report($"SDE 构建失败，丢弃临时库并重建 · {ex.Message}");
+                    continue;
+                }
+                if(previous!=null)
+                {
+                    if(!digest.SequenceEqual(previous))
+                        throw new InvalidDataException("两次 SDE 构建内容不一致，已停止替换。");
+                    report("两次 SDE 构建内容一致");
+                    break;
+                }
+                previous=digest;
+            }
             stop.ThrowIfCancellationRequested();
             if(File.Exists(target) && new FileInfo(target).Length>0)
             {

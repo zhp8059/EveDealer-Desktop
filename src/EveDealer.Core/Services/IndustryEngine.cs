@@ -283,7 +283,7 @@ public sealed class IndustryEngine
         {
             if (!act.Equals("manufacturing", StringComparison.OrdinalIgnoreCase)) continue;
             var res = CalculateBlueprint(bpId, act, 1, me, te, 0, 0, 5.0, 0.25, 4.0, salesTaxPercent, brokerFeePercent, priceRegionId);
-            if (res is null || res.UnitProductPrice <= 0 || res.TotalCost <= 0) continue;
+            if (res is null || !res.CanEstimateProfit || res.TotalCost <= 0) continue;
             rows.Add(new ProfitRankRow(
                 bpId, res.ProductTypeId, res.ProductName, "",
                 res.ProductQuantity, res.MaterialCost, res.TotalCost,

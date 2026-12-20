@@ -86,6 +86,8 @@ public partial class App : Application
                 }
                 main.NavigateToImmediate("home");
             }
+            PlannerView.VerifyShopping(main);
+            lines.Add("PASS inventory scope / location / depth / shortfall");
             var visited = new HashSet<object>();
             foreach (var r in routes)
             {
@@ -168,6 +170,3 @@ public partial class App : Application
         base.OnExit(e);
     }
 }
-
-
-

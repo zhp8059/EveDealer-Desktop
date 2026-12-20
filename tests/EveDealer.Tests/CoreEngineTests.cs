@@ -332,7 +332,12 @@ public sealed class CoreEngineTests
             var calc = engine.CalculateBlueprint(683, "manufacturing", runs: 2, me: 10, te: 20);
             Assert.NotNull(calc);
             Assert.Equal(1800, calc!.Materials[0].RequiredQty);
-            Assert.True(calc.Profit > 0);
+            Assert.True(calc.CanEstimateProfit && calc.Profit > 0);
+            Assert.False((calc with {UnitProductPrice=0}).CanEstimateProfit);
+            Assert.False((calc with {Materials=[calc.Materials[0] with {UnitPrice=0}]}).CanEstimateProfit);
+            OrderLevel[] asks=[new(4,3,1),new(5,2,1)];
+            Assert.Equal(22.0,AppraisalService.WalkDepth(asks,5));
+            Assert.Null(AppraisalService.WalkDepth(asks,6));
 
             var resSim = engine.SimulateResearch(683, isTimeEfficiency: false, startLevel: 0, targetLevel: 5, timeMultiplier: 1.0, eiv: 10000);
             Assert.NotNull(resSim);
@@ -464,4 +469,3 @@ public sealed class CoreEngineTests
         sw.Write(content);
     }
 }
-

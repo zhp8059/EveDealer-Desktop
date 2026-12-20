@@ -129,8 +129,8 @@ public sealed class BlueprintCalcView : UserControl
         string Name,
         long BaseQtyPerRun,
         long RequiredQty,
-        double UnitPrice,
-        double TotalCost,
+        double? UnitPrice,
+        double? TotalCost,
         double TotalVolume,
         string SourceLabel);
 
@@ -634,6 +634,13 @@ public sealed class BlueprintCalcView : UserControl
         _valTime.Text = FormatDuration(res.TimeSeconds);
         _valVolume.Text = $"{totalVol:N2} m³";
 
+        if(!res.MaterialsPriced)
+        {
+            _valMatCost.Text=_valTotalCost.Text=_valUnitCost.Text="缺价";
+            _feeInfoText.Text="缺价材料 · "+string.Join("、",res.Materials.Where(m=>m.UnitPrice<=0).Select(m=>m.Name));
+        }
+        if(res.UnitProductPrice<=0) _valGrossRev.Text=_valNetRev.Text="—";
+        if(!res.CanEstimateProfit) _valProfit.Text=_valRoi.Text=_valIskPerHour.Text="—";
         var profitBrushKey = res.Profit >= 0 ? "PositiveBrush" : "DangerBrush";
         _valProfit.SetResourceReference(TextBlock.ForegroundProperty, profitBrushKey);
         _valRoi.SetResourceReference(TextBlock.ForegroundProperty, profitBrushKey);
@@ -646,8 +653,8 @@ public sealed class BlueprintCalcView : UserControl
             m.Name,
             m.BaseQtyPerRun,
             m.RequiredQty,
-            m.UnitPrice,
-            m.TotalCost,
+            m.UnitPrice>0?m.UnitPrice:null,
+            m.UnitPrice>0?m.TotalCost:null,
             m.TotalVolume,
             m.HasBlueprint ? "可自制" : "原料")).ToList();
         _materialsGrid.ItemsSource = matRows;
