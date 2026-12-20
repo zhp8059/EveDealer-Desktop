@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
+using System.Windows.Media;
 using EveDealer.Desktop.Services;
 using Microsoft.Win32;
 
@@ -65,9 +66,10 @@ public sealed class MaintenanceView : UserControl
         Grid.SetRow(desc, 1);
         layout.Children.Add(desc);
 
-        // 顶部 5 按钮（顺序与文案 1:1 对齐 maintenance.py）
+        // 顶部原有 5 按钮 + 本地只读对账入口
         var bar1 = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
         bar1.Children.Add(Btn("立即备份", CreateBackupAsync, primary: true));
+        bar1.Children.Add(Btn("只读对账（与工作台个人库）", ShowReconciliationAsync));
         bar1.Children.Add(Btn("刷新列表", () => { RefreshList(); return Task.CompletedTask; }));
         bar1.Children.Add(Btn("打开目录", () =>
         {
@@ -156,6 +158,91 @@ public sealed class MaintenanceView : UserControl
         {
             return (0, 0);
         }
+    }
+
+    private sealed record ReconciliationDisplayRow(string 模块, long 角色, long 记录ID, string 结论, string 主库快照, string 工作台快照, string 差异或限制);
+    private sealed record ReconciliationCoverageRow(string 模块, long 角色, string 主库覆盖, string 主库时间, int 主库条数, string 工作台覆盖, string 工作台时间, int 工作台条数);
+
+    private static string SnapshotTime(long? stamp) => stamp is > 0
+        ? DateTimeOffset.FromUnixTimeSeconds(stamp.Value).LocalDateTime.ToString("MM-dd HH:mm:ss")
+        : "—";
+
+    private async Task ShowReconciliationAsync()
+    {
+        var dlg = new OpenFileDialog
+        {
+            Title = "选择工作台 personal.db（只读核对，不会写入或迁移）",
+            Filter = "工作台个人快照库|personal.db;*.db;*.sqlite;*.sqlite3|SQLite|*.db;*.sqlite;*.sqlite3"
+        };
+        var workbenchData = Path.Combine(AppContext.BaseDirectory, "data", "csharp");
+        if (Directory.Exists(workbenchData)) dlg.InitialDirectory = workbenchData;
+        if (dlg.ShowDialog(Window.GetWindow(this)) != true) return;
+        try
+        {
+            _statsLabel.Text = "正在只读核对主库与工作台个人库，不写入、不迁移…";
+            var report = await Task.Run(() => Dealer.PersonalReconciliation.Compare(_services.Config.DbPath, dlg.FileName));
+            ShowReconciliation(report);
+            _statsLabel.Text = $"只读对账完成 · {report.Rows.Count} 条记录 · {report.Coverage.Count} 项角色×模块覆盖；未修改任一数据库。";
+        }
+        catch (Exception ex)
+        {
+            _statsLabel.Text = "只读对账未完成：" + ex.Message;
+            MessageBox.Show(ex.Message, "只读对账未完成（原库未修改）", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private void ShowReconciliation(Dealer.ReconciliationReport report)
+    {
+        var window = new Window
+        {
+            Title = "只读对账预览 · 主库 ↔ 工作台 personal.db · 不迁移",
+            Width = Math.Min(1280, SystemParameters.WorkArea.Width), Height = Math.Min(820, SystemParameters.WorkArea.Height),
+            MinWidth = 760, MinHeight = 520, WindowStartupLocation = WindowStartupLocation.CenterOwner
+        };
+        if (Window.GetWindow(this) is { } owner) window.Owner = owner;
+        window.SetResourceReference(Window.BackgroundProperty, "AppBgBrush");
+        var root = new Grid { Margin = new Thickness(14) };
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        var summary = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(2, 2, 2, 8) };
+        foreach (var s in report.Summaries)
+            summary.Text += $"{s.Module}：一致 {s.Same} · 共同字段一致但有限制 {s.SameWithLimitations} · 有差异 {s.Different} · 仅主库 {s.OnlyMain} · 仅工作台 {s.OnlyWorkbench}\n";
+        summary.Text += $"主库：{report.MainPath}\n工作台：{report.WorkbenchPath}";
+        root.Children.Add(summary);
+
+        var tabs = new TabControl { Margin = new Thickness(0, 0, 0, 8) };
+        var rows = new DataGrid
+        {
+            IsReadOnly = true, AutoGenerateColumns = true, CanUserAddRows = false, CanUserDeleteRows = false,
+            SelectionUnit = DataGridSelectionUnit.FullRow, RowHeight = 28,
+            ItemsSource = report.Rows.Select(x => new ReconciliationDisplayRow(x.Module, x.Pilot, x.RecordId,
+                Dealer.ReconciliationReport.ChangeLabel(x.Change), x.MainValue, x.WorkbenchValue, x.Detail)).ToList()
+        };
+        var coverage = new DataGrid
+        {
+            IsReadOnly = true, AutoGenerateColumns = true, CanUserAddRows = false, CanUserDeleteRows = false,
+            SelectionUnit = DataGridSelectionUnit.FullRow, RowHeight = 28,
+            ItemsSource = report.Coverage.Select(x => new ReconciliationCoverageRow(x.Module, x.Pilot,
+                Dealer.ReconciliationReport.CoverageLabel(x.Main), SnapshotTime(x.MainStamp), x.MainRecords,
+                Dealer.ReconciliationReport.CoverageLabel(x.Workbench), SnapshotTime(x.WorkbenchStamp), x.WorkbenchRecords)).ToList()
+        };
+        tabs.Items.Add(new TabItem { Header = $"逐记录对照（{report.Rows.Count}）", Content = rows });
+        tabs.Items.Add(new TabItem { Header = $"角色×模块覆盖（{report.Coverage.Count}）", Content = coverage });
+        Grid.SetRow(tabs, 1);
+        root.Children.Add(tabs);
+
+        var notes = new TextBox
+        {
+            IsReadOnly = true, TextWrapping = TextWrapping.Wrap, BorderThickness = new Thickness(0),
+            Background = Brushes.Transparent, MaxHeight = 125, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Text = string.Join("\n", report.Notes.Select(x => "• " + x)) + "\n• 结论为只读预览，不含迁移、合并、覆盖或自动修复按钮。"
+        };
+        notes.SetResourceReference(TextBox.ForegroundProperty, "TextMutedBrush");
+        Grid.SetRow(notes, 2);
+        root.Children.Add(notes);
+        window.Content = root;
+        window.ShowDialog();
     }
 
     private async Task CreateBackupAsync()
