@@ -16,44 +16,39 @@ internal record Transfer(string Owner,string Name,int Type,string From,long Dest
     internal static string Checklist(IEnumerable<Transfer> rows,Dictionary<int,decimal>? sizes=null,decimal capacity=0,decimal rate=0,
         decimal outbound=0,decimal inbound=0,bool returnLast=false)
     {
-        if(sizes!=null && (capacity<=0 || rate<0 || outbound<0 || inbound<0))throw new ArgumentException("货舱须大于零，运费不能为负。");
-        decimal volume=0,trips=0,returns=0;
-        string Estimate(decimal space,decimal count,decimal back)
+        var materialized=rows.ToList();
+        var lines=new List<string>();
+        if(sizes==null)
+        {
+            foreach(var route in materialized.GroupBy(x=>(x.Owner,x.From,x.Destination)))
+            {
+                if(lines.Count>0)lines.Add("");
+                lines.Add($"{route.Key.Owner} · {route.Key.From} → #{route.Key.Destination}");
+                foreach(var item in route.OrderBy(x=>x.Name).ThenBy(x=>x.Type))
+                    lines.Add($"{item.Name} × {item.Quantity}  [类型 {item.Type}]");
+            }
+            return string.Join(Environment.NewLine,lines);
+        }
+        var estimate=HaulEstimator.Estimate(
+            materialized.Select(x=>new HaulItem(x.Owner,x.Name,x.Type,x.From,x.Destination,x.Quantity)).ToList(),
+            sizes,new(capacity,rate,outbound,inbound,returnLast));
+        string Money(decimal space,decimal count,decimal back,decimal freight)
         {
             decimal byVolume=space*rate,goFee=count*outbound,backFee=back*inbound;
-            return $"{space:N3} m³ · {count:N0} 趟 · 运费 {byVolume+goFee+backFee:N2} ISK"+
+            return $"{space:N3} m³ · {count:N0} 趟 · 运费 {freight:N2} ISK"+
                 $" · 体积费 {byVolume:N2} + 去程固定费 {goFee:N2} + 返程 {back:N0} 趟 {backFee:N2}";
         }
-        bool complete=true;
-        var lines=new List<string>();
-        foreach(var route in rows.GroupBy(x=>(x.Owner,x.From,x.Destination)))
+        foreach(var route in estimate.Routes)
         {
             if(lines.Count>0)lines.Add("");
-            lines.Add($"{route.Key.Owner} · {route.Key.From} → #{route.Key.Destination}");
-            if(sizes!=null)
-            {
-                var invalid=route.FirstOrDefault(x=>sizes.GetValueOrDefault(x.Type)<=0 || sizes[x.Type]>capacity);
-                if(invalid!=null)
-                {
-                    complete=false;
-                    lines.Add(invalid.Name+(sizes.GetValueOrDefault(invalid.Type)<=0?" 缺少体积":" 单件超出货舱")+"，此路线无法估算");
-                }
-                else
-                {
-                    decimal space=route.Sum(x=>sizes[x.Type]*x.Quantity);
-                    decimal count=Trips(route.Select(x=>(sizes[x.Type],x.Quantity)),capacity);
-                    volume+=space;
-                    trips+=count;
-                    decimal back=returnLast?count:count-1;
-                    returns+=back;
-                    lines.Add(Estimate(space,count,back));
-                }
-            }
-            foreach(var item in route.OrderBy(x=>x.Name).ThenBy(x=>x.Type))
-                lines.Add($"{item.Name} × {item.Quantity}  [类型 {item.Type}]");
+            lines.Add($"{route.Owner} · {route.From} → #{route.Destination}");
+            if(!route.Estimated)lines.Add(route.Error??"此路线无法估算");
+            else lines.Add(Money(route.Volume,route.Trips,route.Returns,route.Cost??0));
+            foreach(var item in route.Items.OrderBy(x=>x.Name).ThenBy(x=>x.TypeId))
+                lines.Add($"{item.Name} × {item.Quantity}  [类型 {item.TypeId}]");
         }
-        if(sizes!=null)lines.Insert(0,complete
-            ?"合计 "+Estimate(volume,trips,returns)
+        lines.Insert(0,estimate.Complete
+            ?"合计 "+Money(estimate.TotalVolume,estimate.TotalTrips,estimate.TotalReturns,estimate.TotalCost??0)
             :"部分路线无法估算，暂不汇总。");
         return string.Join(Environment.NewLine,lines);
     }
