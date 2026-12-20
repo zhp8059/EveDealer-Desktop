@@ -606,6 +606,27 @@ internal static class Checks
                     Item[] types;
                     try
                     {
+                        if (args.Contains("--test-rebuild"))
+                        {
+                            Stage("SDE temporary file sharing");
+                            string scratch = Path.GetTempFileName();
+                            try
+                            {
+                                using (var held = File.OpenRead(scratch))
+                                {
+                                    bool refused = false;
+                                    try { Sync.DeleteTemporaryDatabase(scratch); }
+                                    catch (IOException ex) when (ex.HResult == unchecked((int)0x80070020)) { refused = true; }
+                                    Require(refused && File.Exists(scratch), "persistent sharing violation");
+                                }
+                                using var transient = File.OpenRead(scratch);
+                                var release = Task.Run(async () => { await Task.Delay(60); transient.Dispose(); });
+                                Sync.DeleteTemporaryDatabase(scratch);
+                                await release;
+                                Require(!File.Exists(scratch), "transient sharing violation");
+                            }
+                            finally { File.Delete(scratch); }
+                        }
                         Stage("SDE import");
                         bool injected=false,verified=false;
                         types=new Sync(message=>{

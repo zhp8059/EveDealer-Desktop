@@ -46,7 +46,7 @@ internal sealed partial class Sync
             for(int attempt=1;;attempt++)
             {
                 stop.ThrowIfCancellationRequested();
-                File.Delete(temp);
+                DeleteTemporaryDatabase(temp);
                 report($"SDE 独立构建 {attempt}/4");
                 byte[] digest;
                 try
@@ -86,7 +86,24 @@ internal sealed partial class Sync
             File.Move(temp,target,true);
             return items;
         }
-        finally {File.Delete(temp);}
+        finally
+        {
+            try { DeleteTemporaryDatabase(temp); }
+            catch (IOException ex) { report($"临时库清理失败，请稍后检查 {Path.GetFileName(temp)} · {ex.Message}"); }
+        }
+    }
+
+    internal static void DeleteTemporaryDatabase(string path)
+    {
+        for (int retry = 0; ; retry++)
+        {
+            try { File.Delete(path); return; }
+            catch (IOException ex) when (ex.HResult == unchecked((int)0x80070020) && retry < 5)
+            {
+                // Windows sharing violation after the last SQLite handle is closed.
+                System.Threading.Thread.Sleep(25 << retry);
+            }
+        }
     }
 
     internal sealed class StaticInsert : IDisposable
