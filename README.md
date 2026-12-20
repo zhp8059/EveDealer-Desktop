@@ -24,6 +24,7 @@
 ### 已知阻塞与验证范围
 
 - 本机反复出现间歇性原生 CLR、压缩库与 `System.Text.Json` 空引用/崩溃，真实 SDE 重复压力仍会随机失败；尚未定位根因。普通单测/EXE 自检一次通过不等于稳定签发条件。
+- 硬件事件证据（只读查询，2026-12-21）：Windows System 日志在本地时间2026-12-20 11:24:51与11:25:15记录两条 `Microsoft-Windows-WHEA-Logger` 19警告：“出现已更正的硬件错误”，组件均为处理器核心、错误源 Corrected Machine Check；分别为 Translation Lookaside Buffer Error（APIC ID 33，MciStat `0x8400008000060010`）与 Internal parity error（APIC ID 41，MciStat `0x8000004000050005`）。这支持先排查 CPU/缓存/内存或宿主虚拟化硬件，而不是继续用业务重试掩盖；事件只证明已报告的更正硬件错误，不能单独证明每次随机CLR故障均由它造成。另见HAL 21 RTC/ACPI错误为独立启动固件信号，不把它归因于本次崩溃。复验前应按设备/云平台维护流程做CPU/内存/虚拟化诊断并保留健康环境对照。
 - 运行时对照（2026-12-21）：系统 `Program Files\dotnet` 注册的共享运行时为 **10.0.1**（`coreclr.dll` 10.0.125.57005）；本机 SDK 10.0.405 私有共享运行时为 **10.0.16**（10.0.1626.57010）。此前 `--verify-all-views`/扩展自检由框架依赖 apphost 启动，WER 可见旧10.0.1。改用 SDK muxer `dotnet.exe EveDealer.Desktop.dll` 明确在10.0.16上运行旧工作台扩展自检：两次预探针中1次未处理异常（`Dealer.Sync.Parse`）、1次PASS；随后4次独立运行3次PASS、1次 `Fatal error. Internal CLR error (0x80131506)`（`Dealer.Checks.CheckSkillSync`）。即较新补丁运行时合计4 PASS/2失败，未消除故障；日志在 `returns/v3.6.0-preview.42/evidence/06…08`。未来压力复验应记录实际加载运行时并优先用自包含发布或明确 muxer，不要把10.0.1/10.0.16结果混为同一环境。
 - 主程序参考价/估值仍用 double 近似，旧工作台价格链用 decimal；缺价时仅报已估价部分、不报完整总额；不含税/运/折扣/滑点/市场冲击。运输为旧降序启发式，不保证最优，不含星门距离/舰船货柜/燃料/在途/游戏任务。
 - 多处新增按钮、模态弹窗、剪贴板/文件对话框、真实缓存名称、真实联网宏观整枢纽/双进程抢锁和真实旧库导入尚缺人工验收；自动测试使用合成/临时数据，不调用真实账户。
