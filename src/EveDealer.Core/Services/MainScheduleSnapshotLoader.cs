@@ -181,4 +181,43 @@ public static class MainScheduleSnapshotLoader
         }
         return volumes;
     }
+
+    public static IReadOnlyDictionary<long,string> LoadLocationLabels(DealerDb db,IEnumerable<long> locationIds)
+    {
+        ArgumentNullException.ThrowIfNull(db);ArgumentNullException.ThrowIfNull(locationIds);
+        var labels=new Dictionary<long,string>();
+        using var conn=db.OpenConnection();
+        var tables=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using(var list=conn.CreateCommand())
+        {
+            list.CommandText="SELECT name FROM sqlite_master WHERE type='table'";
+            using var r=list.ExecuteReader();while(r.Read())tables.Add(r.GetString(0));
+        }
+        foreach(var chunk in locationIds.Where(id=>id>0).Distinct().Chunk(400))
+        {
+            string marks=string.Join(",",Enumerable.Range(0,chunk.Length).Select(i=>$"$id{i}"));
+            using var cmd=conn.CreateCommand();
+            for(int i=0;i<chunk.Length;i++)cmd.Parameters.AddWithValue($"$id{i}",chunk[i]);
+            if(tables.Contains("universe_names"))
+            {
+                cmd.CommandText=$"SELECT id,name FROM universe_names WHERE id IN ({marks})";
+                using var r=cmd.ExecuteReader();while(r.Read()){string name=r.GetString(1).Trim();if(name.Length>0)labels.TryAdd(r.GetInt64(0),name);}
+            }
+            if(tables.Contains("corp_structures"))
+            {
+                cmd.CommandText=$"SELECT structure_id,name FROM corp_structures WHERE structure_id IN ({marks})";
+                using var r=cmd.ExecuteReader();while(r.Read()){string name=r.GetString(1).Trim();if(name.Length>0)labels.TryAdd(r.GetInt64(0),name);}
+            }
+            var systemIds=chunk.Where(id=>id<=int.MaxValue).Select(id=>(int)id).ToArray();
+            if(systemIds.Length>0)
+            {
+                cmd.Parameters.Clear();
+                string systemMarks=string.Join(",",systemIds.Select((_,i)=>$"$sys{i}"));
+                for(int i=0;i<systemIds.Length;i++)cmd.Parameters.AddWithValue($"$sys{i}",systemIds[i]);
+                cmd.CommandText=$"SELECT system_id,CASE WHEN trim(name_zh)<>'' THEN name_zh ELSE name_en END FROM sde_solar_systems WHERE system_id IN ({systemMarks})";
+                using var r=cmd.ExecuteReader();while(r.Read()){string name=r.GetString(1).Trim();if(name.Length>0)labels.TryAdd(r.GetInt32(0),name);}
+            }
+        }
+        return labels;
+    }
 }

@@ -11,7 +11,7 @@ public sealed class MainScheduleAdapterTests
     {
         string folder=Directory.CreateTempSubdirectory("eve-main-schedule-").FullName;
         var db=new DealerDb(Path.Combine(folder,"dealer.db"));
-        _=new CharacterStore(db);_=new IndustryStore(db);
+        _=new CharacterStore(db);_=new IndustryStore(db);_=new ExtendedStore(db);
         using var conn=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=db.DbPath,Pooling=false}.ToString());
         conn.Open();using var cmd=conn.CreateCommand();
         cmd.CommandText="""
@@ -67,6 +67,18 @@ public sealed class MainScheduleAdapterTests
             {conn.Open();using var cmd=conn.CreateCommand();cmd.CommandText="UPDATE sde_types SET volume=3,packaged_volume=7 WHERE type_id=500;UPDATE sde_types SET volume=2,packaged_volume=0 WHERE type_id=999;";cmd.ExecuteNonQuery();}
             var volumes=MainScheduleSnapshotLoader.LoadCargoVolumes(db,[500,999,500,-1]);
             Assert.Equal(7m,volumes[500]);Assert.Equal(2m,volumes[999]);Assert.False(volumes.ContainsKey(-1));
+            using(var conn=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=db.DbPath,Pooling=false}.ToString()))
+            {
+                conn.Open();using var cmd=conn.CreateCommand();
+                cmd.CommandText="""
+                    INSERT INTO universe_names(id,name,category) VALUES(100,'合成空间站','station'),(200,'   ','station');
+                    INSERT INTO corp_structures(structure_id,corporation_id,type_id,system_id,name,state,fuel_expires) VALUES(5002,10,1,5001,'合成星城','online','');
+                    INSERT INTO sde_solar_systems(system_id,region_id,name_zh,name_en,security) VALUES(5001,10,'合成星系','Synthetic System',0.9);
+                    """;cmd.ExecuteNonQuery();
+            }
+            var labels=MainScheduleSnapshotLoader.LoadLocationLabels(db,[100,200,5001,5002,999999,-1]);
+            Assert.Equal("合成空间站",labels[100]);Assert.Equal("合成星系",labels[5001]);Assert.Equal("合成星城",labels[5002]);
+            Assert.False(labels.ContainsKey(200));Assert.False(labels.ContainsKey(999999));Assert.False(labels.ContainsKey(-1));
 
             var site=MainScheduleSnapshotLoader.Load(db,Orders(),useStock:true,site:100);
             Assert.Equal(4,site.StockByScope["char:1"][500]);

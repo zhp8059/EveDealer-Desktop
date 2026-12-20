@@ -114,6 +114,7 @@ public sealed class BatchView : UserControl
     }
 
     public sealed record ShoppingTrialRow(ShoppingMaterial Material,string UnitPrice,string EstimatedPurchaseCost,string PriceSource);
+    public sealed record ShoppingTransferRow(string Scope,string MaterialName,string FromSite,string ToSite,long Quantity);
 
     public BatchView(DesktopServices services, IHostNavigator host)
     {
@@ -771,9 +772,13 @@ public sealed class BatchView : UserControl
             try { stockLocations = MainScheduleSnapshotLoader.LoadStockLocations(_services.Db, orders.Select(o => o.Scope)); }
             catch (Exception ex) { notices.Add("读取主库库存地点失败，无法做跨地点调入试算：" + ex.Message); }
         }
+        IReadOnlyDictionary<long, string> locationLabels = new Dictionary<long, string>();
+        try { locationLabels = MainScheduleSnapshotLoader.LoadLocationLabels(_services.Db, stockLocations.Select(x => x.SiteId)); }
+        catch (Exception ex) { notices.Add("读取本地地点名称失败，将仅显示地点 ID：" + ex.Message); }
+        string SiteLabel(long id) => locationLabels.TryGetValue(id, out var name) ? $"{name} (#{id})" : $"地点 #{id}";
         var siteOptions = new List<KeyValuePair<long?, string>> { new(null, "全部地点库存（不调拨）") };
         siteOptions.AddRange(stockLocations.Where(x => x.SiteId > 0).GroupBy(x => x.SiteId).OrderByDescending(g => g.Sum(x => x.Quantity)).ThenBy(g => g.Key)
-            .Select(g => new KeyValuePair<long?, string>(g.Key, $"采购目的地：地点 #{g.Key} · 现有 {g.Sum(x => x.Quantity):N0} 件")));
+            .Select(g => new KeyValuePair<long?, string>(g.Key, $"采购目的地：{SiteLabel(g.Key)} · 现有 {g.Sum(x => x.Quantity):N0} 件")));
 
         var window = new Window
         {
@@ -811,8 +816,8 @@ public sealed class BatchView : UserControl
         var transferGrid = new DataGrid { AutoGenerateColumns = false, IsReadOnly = true };
         foreach (var (header, binding, format, width) in new[]
         {
-            ("归属", nameof(ShoppingTransfer.Scope), "", 120), ("材料", nameof(ShoppingTransfer.MaterialName), "", 240), ("调出地点 ID", nameof(ShoppingTransfer.FromSiteId), "", 130),
-            ("目的地点 ID", nameof(ShoppingTransfer.ToSiteId), "", 130), ("建议调拨数量", nameof(ShoppingTransfer.Quantity), "N0", 120)
+            ("归属", nameof(ShoppingTransferRow.Scope), "", 110), ("材料", nameof(ShoppingTransferRow.MaterialName), "", 210), ("调出地点（本地名称/ID）", nameof(ShoppingTransferRow.FromSite), "", 230),
+            ("目的地点（本地名称/ID）", nameof(ShoppingTransferRow.ToSite), "", 230), ("建议调拨数量", nameof(ShoppingTransferRow.Quantity), "N0", 120)
         })
             transferGrid.Columns.Add(new DataGridTextColumn { Header = header, Binding = new Binding(binding) { StringFormat = format }, Width = width });
         IReadOnlyList<ShoppingTransfer> currentTransfers = [];
@@ -848,10 +853,10 @@ public sealed class BatchView : UserControl
             { haulReport.Text = "请填写正数货舱容量与非负运费。"; return; }
             try
             {
-                var estimate = HaulEstimator.Estimate(currentTransfers.Select(t => new HaulItem(t.Scope, t.MaterialName, t.TypeId, $"地点 #{t.FromSiteId}", t.ToSiteId, t.Quantity)).ToList(), transferVolumes, new(limit, cubic, go, back, haulReturnLast.IsChecked == true));
+                var estimate = HaulEstimator.Estimate(currentTransfers.Select(t => new HaulItem(t.Scope, t.MaterialName, t.TypeId, SiteLabel(t.FromSiteId), t.ToSiteId, t.Quantity)).ToList(), transferVolumes, new(limit, cubic, go, back, haulReturnLast.IsChecked == true));
                 var lines = estimate.Routes.Select(route => route.Estimated
-                    ? $"{route.Owner} · {route.From} → #{route.Destination}：{route.Volume:N3} m³ · {route.Trips:N0} 趟 · 返程 {route.Returns:N0} 趟 · 运费 {route.Cost:N2} ISK（{string.Join("；", route.Items.Select(i => $"{i.Name} × {i.Quantity:N0} [类型 {i.TypeId}]"))}）"
-                    : $"{route.Owner} · {route.From} → #{route.Destination}：{route.Error}");
+                    ? $"{route.Owner} · {route.From} → {SiteLabel(route.Destination)}：{route.Volume:N3} m³ · {route.Trips:N0} 趟 · 返程 {route.Returns:N0} 趟 · 运费 {route.Cost:N2} ISK（{string.Join("；", route.Items.Select(i => $"{i.Name} × {i.Quantity:N0} [类型 {i.TypeId}]"))}）"
+                    : $"{route.Owner} · {route.From} → {SiteLabel(route.Destination)}：{route.Error}");
                 haulReport.Text = estimate.Complete
                     ? $"合计 {estimate.TotalVolume:N3} m³ · {estimate.TotalTrips:N0} 趟 · 运费 {estimate.TotalCost:N2} ISK · 体积费 {estimate.TotalVolume * cubic:N2} + 去程固定费 {estimate.TotalTrips * go:N2} + 返程 {estimate.TotalReturns:N0} 趟 {estimate.TotalReturns * back:N2}\n" + string.Join("\n", lines)
                     : "部分路线无法估算，暂不汇总。\n" + string.Join("\n", lines);
@@ -898,7 +903,8 @@ public sealed class BatchView : UserControl
                                 priced ? (price.Price * row.Buy).ToString("N2", CultureInfo.InvariantCulture) : row.Buy == 0 ? "0.00" : "—",
                                 priced ? price.Source : "缺价"));
                         }
-                        shoppingGrid.ItemsSource = trialRows; transferGrid.ItemsSource = result.Transfers;
+                        shoppingGrid.ItemsSource = trialRows;
+                        transferGrid.ItemsSource = result.Transfers.Select(t => new ShoppingTransferRow(t.Scope, t.MaterialName, SiteLabel(t.FromSiteId), SiteLabel(t.ToSiteId), t.Quantity)).ToList();
                         currentTransfers = result.Transfers;
                         transferVolumes = currentTransfers.Count > 0 ? MainScheduleSnapshotLoader.LoadCargoVolumes(_services.Db, currentTransfers.Select(t => t.TypeId)) : new Dictionary<int, decimal>();
                         RefreshHaul();
