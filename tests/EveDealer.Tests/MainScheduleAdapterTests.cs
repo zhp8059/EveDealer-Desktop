@@ -63,6 +63,11 @@ public sealed class MainScheduleAdapterTests
             Assert.Equal(1,located.Single(x=>x.Scope=="char:1"&&x.TypeId==1234&&x.SiteId==100).Quantity);
             Assert.DoesNotContain(located,x=>x.Scope=="corp:10");
 
+            using(var conn=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=db.DbPath,Pooling=false}.ToString()))
+            {conn.Open();using var cmd=conn.CreateCommand();cmd.CommandText="UPDATE sde_types SET volume=3,packaged_volume=7 WHERE type_id=500;UPDATE sde_types SET volume=2,packaged_volume=0 WHERE type_id=999;";cmd.ExecuteNonQuery();}
+            var volumes=MainScheduleSnapshotLoader.LoadCargoVolumes(db,[500,999,500,-1]);
+            Assert.Equal(7m,volumes[500]);Assert.Equal(2m,volumes[999]);Assert.False(volumes.ContainsKey(-1));
+
             var site=MainScheduleSnapshotLoader.Load(db,Orders(),useStock:true,site:100);
             Assert.Equal(4,site.StockByScope["char:1"][500]);
             var plan=ManufacturingScheduler.Build(site,Orders(),dependencies:true,useStock:true);

@@ -812,12 +812,53 @@ public sealed class BatchView : UserControl
             ("目的地点 ID", nameof(ShoppingTransfer.ToSiteId), "", 130), ("建议调拨数量", nameof(ShoppingTransfer.Quantity), "N0", 120)
         })
             transferGrid.Columns.Add(new DataGridTextColumn { Header = header, Binding = new Binding(binding) { StringFormat = format }, Width = width });
+        IReadOnlyList<ShoppingTransfer> currentTransfers = [];
+        IReadOnlyDictionary<int, decimal> transferVolumes = new Dictionary<int, decimal>();
+        var haulBar = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
+        TextBox HaulField(string label, string value)
+        {
+            haulBar.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 3, 0) });
+            var box = new TextBox { Text = value, Width = 82, VerticalAlignment = VerticalAlignment.Center }; haulBar.Children.Add(box); return box;
+        }
+        var haulCapacity = HaulField("货舱 m³", "10000"); var haulRate = HaulField("运费 ISK/m³", "0");
+        var haulOutbound = HaulField("去程 ISK/趟", "0"); var haulInbound = HaulField("返程 ISK/趟", "0");
+        var haulReturnLast = new CheckBox { Content = "每条路线末趟也返回", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) };
+        haulBar.Children.Add(haulReturnLast);
+        var haulHint = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 6), Text = "仅对当前调拨建议试算：按归属与起终点路线分组，单件体积降序装舱，趟数可能高于最优值；使用主库物品体积（packaged_volume 优先，否则 volume）。报价已含往返时请将固定费填0。不检查航线可达性、货柜/舰船容量、燃料、在途或市场运费。" };
+        var haulReport = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 6) };
+        var haulPanel = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
+        DockPanel.SetDock(haulBar, Dock.Top); haulPanel.Children.Add(haulBar);
+        DockPanel.SetDock(haulHint, Dock.Top); haulPanel.Children.Add(haulHint);
+        DockPanel.SetDock(haulReport, Dock.Top); haulPanel.Children.Add(haulReport);
+        haulPanel.Children.Add(transferGrid);
         var tabs = new TabControl();
         tabs.Items.Add(new TabItem { Header = "多角色排程", Content = grid });
         tabs.Items.Add(new TabItem { Header = "采购需求（试算）", Content = shoppingGrid });
-        tabs.Items.Add(new TabItem { Header = "调拨建议（试算）", Content = transferGrid });
+        tabs.Items.Add(new TabItem { Header = "调拨建议（试算）", Content = haulPanel });
         panel.Children.Add(tabs);
         window.Content = panel;
+        void RefreshHaul()
+        {
+            if (currentTransfers.Count == 0) { haulReport.Text = "当前没有调拨建议可供运输试算。"; return; }
+            static bool ReadDecimal(string text, out decimal value) => decimal.TryParse(text.Trim(), NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out value);
+            if (!ReadDecimal(haulCapacity.Text, out decimal limit) || !ReadDecimal(haulRate.Text, out decimal cubic) || !ReadDecimal(haulOutbound.Text, out decimal go) || !ReadDecimal(haulInbound.Text, out decimal back) || limit <= 0 || cubic < 0 || go < 0 || back < 0)
+            { haulReport.Text = "请填写正数货舱容量与非负运费。"; return; }
+            try
+            {
+                var estimate = HaulEstimator.Estimate(currentTransfers.Select(t => new HaulItem(t.Scope, t.MaterialName, t.TypeId, $"地点 #{t.FromSiteId}", t.ToSiteId, t.Quantity)).ToList(), transferVolumes, new(limit, cubic, go, back, haulReturnLast.IsChecked == true));
+                var lines = estimate.Routes.Select(route => route.Estimated
+                    ? $"{route.Owner} · {route.From} → #{route.Destination}：{route.Volume:N3} m³ · {route.Trips:N0} 趟 · 返程 {route.Returns:N0} 趟 · 运费 {route.Cost:N2} ISK（{string.Join("；", route.Items.Select(i => $"{i.Name} × {i.Quantity:N0} [类型 {i.TypeId}]"))}）"
+                    : $"{route.Owner} · {route.From} → #{route.Destination}：{route.Error}");
+                haulReport.Text = estimate.Complete
+                    ? $"合计 {estimate.TotalVolume:N3} m³ · {estimate.TotalTrips:N0} 趟 · 运费 {estimate.TotalCost:N2} ISK · 体积费 {estimate.TotalVolume * cubic:N2} + 去程固定费 {estimate.TotalTrips * go:N2} + 返程 {estimate.TotalReturns:N0} 趟 {estimate.TotalReturns * back:N2}\n" + string.Join("\n", lines)
+                    : "部分路线无法估算，暂不汇总。\n" + string.Join("\n", lines);
+            }
+            catch (OverflowException) { haulReport.Text = "数值过大，请检查货舱和费率。"; }
+            catch (Exception ex) { haulReport.Text = "无法估算运输：" + ex.Message; }
+        }
+        foreach (var box in new[] { haulCapacity, haulRate, haulOutbound, haulInbound }) box.TextChanged += (_, _) => RefreshHaul();
+        haulReturnLast.Click += (_, _) => RefreshHaul();
+        RefreshHaul();
         void Run()
         {
             if (orders.Count == 0)
@@ -842,20 +883,23 @@ public sealed class BatchView : UserControl
                         var result = ManufacturingShoppingCalculator.CalculateWithTransfers(shopSnapshot, orders.Select(o => new ShoppingOrder(o.Scope, o.InstanceId, o.BlueprintTypeId, o.Runs, o.MaterialFactor)).ToList(), useStock: true, usePlannedOutput: true, destination.HasValue ? stockLocations : null, destination);
                         var rows = result.Materials;
                         shoppingGrid.ItemsSource = rows; transferGrid.ItemsSource = result.Transfers;
+                        currentTransfers = result.Transfers;
+                        transferVolumes = currentTransfers.Count > 0 ? MainScheduleSnapshotLoader.LoadCargoVolumes(_services.Db, currentTransfers.Select(t => t.TypeId)) : new Dictionary<int, decimal>();
+                        RefreshHaul();
                         shoppingNote = destination.HasValue
                             ? $" · 采购试算（目的地 #{destination}）：{rows.Count} 种材料，{rows.Count(r => r.Buy > 0)} 种仍需采购，合计 {rows.Sum(r => r.Buy):N0} 件；仅扣目的地及容器内库存、再按同归属其他地点库存给出 {result.Transfers.Count} 条调拨建议共 {result.Transfers.Sum(t => t.Quantity):N0} 件；未计价格、税费、运费、在途或外购。"
                             : $" · 采购试算（全部地点）：{rows.Count} 种材料，{rows.Count(r => r.Buy > 0)} 种仍需采购，合计 {rows.Sum(r => r.Buy):N0} 件；按全部地点库存与计划内确定产出抵扣，未选择单一目的地故不提出调拨；未计价格、税费、运费或外购在途。";
                     }
-                    catch (Exception ex) { shoppingGrid.ItemsSource = null; transferGrid.ItemsSource = null; shoppingNote = " · 采购试算失败：" + ex.Message; }
+                    catch (Exception ex) { shoppingGrid.ItemsSource = null; transferGrid.ItemsSource = null; currentTransfers = []; transferVolumes = new Dictionary<int, decimal>(); RefreshHaul(); shoppingNote = " · 采购试算失败：" + ex.Message; }
                 }
-                else { shoppingGrid.ItemsSource = null; transferGrid.ItemsSource = null; }
+                else { shoppingGrid.ItemsSource = null; transferGrid.ItemsSource = null; currentTransfers = []; transferVolumes = new Dictionary<int, decimal>(); RefreshHaul(); }
                 status.Text = $"已排 {plan.Count}/{orders.Count} 项" + (plan.Count > 0 ? $" · 预计总历时 {plan.Max(x => x.Finish)}" : "") +
                               (depend ? " · 已核对计划内确定中间产物及主库库存，未扣外购/运输，未检查军团职位。" : " · 未启用排程依赖/库存等待，未检查外购或军团职位。") + shoppingNote +
                               (notices.Count > 0 ? "\n" + string.Join("\n", notices) : "") + "\n仅按主库 ESI 有效技能试排，不读取旧工作台人工技能覆盖；不创建游戏内工业任务。";
             }
             catch (Exception ex)
             {
-                grid.ItemsSource = null; shoppingGrid.ItemsSource = null; transferGrid.ItemsSource = null;
+                grid.ItemsSource = null; shoppingGrid.ItemsSource = null; transferGrid.ItemsSource = null; currentTransfers = []; transferVolumes = new Dictionary<int, decimal>(); RefreshHaul();
                 status.Text = "无法排程：" + ex.Message + (notices.Count > 0 ? "\n" + string.Join("\n", notices) : "");
             }
         }

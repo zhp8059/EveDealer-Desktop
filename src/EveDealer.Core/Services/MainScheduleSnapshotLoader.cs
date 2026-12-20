@@ -166,4 +166,19 @@ public static class MainScheduleSnapshotLoader
         }
         return rows;
     }
+
+    public static IReadOnlyDictionary<int,decimal> LoadCargoVolumes(DealerDb db,IEnumerable<int> typeIds)
+    {
+        ArgumentNullException.ThrowIfNull(db);ArgumentNullException.ThrowIfNull(typeIds);
+        var volumes=new Dictionary<int,decimal>();
+        using var conn=db.OpenConnection();
+        foreach(var chunk in typeIds.Where(id=>id>0).Distinct().Chunk(400))
+        {
+            using var cmd=conn.CreateCommand();
+            for(int i=0;i<chunk.Length;i++)cmd.Parameters.AddWithValue($"$t{i}",chunk[i]);
+            cmd.CommandText=$"SELECT type_id,CASE WHEN packaged_volume>0 THEN packaged_volume ELSE volume END FROM sde_types WHERE type_id IN ({string.Join(",",chunk.Select((_,i)=>$"$t{i}"))})";
+            using var reader=cmd.ExecuteReader();while(reader.Read())volumes[reader.GetInt32(0)]=(decimal)reader.GetDouble(1);
+        }
+        return volumes;
+    }
 }
