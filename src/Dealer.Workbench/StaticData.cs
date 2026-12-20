@@ -220,7 +220,7 @@ internal sealed partial class Sync
             """;
         cmd.ExecuteNonQuery();
         using var buffer=new MemoryStream();
-        using(var gz=new GZipStream(buffer,CompressionLevel.Fastest,true)) JsonSerializer.Serialize(gz,items);
+        using(var gz=new GZipStream(buffer,CompressionLevel.Fastest,true)) Data.WriteCatalog(gz,items);
         cmd.CommandText="INSERT INTO catalog VALUES($build,$blob)";
         cmd.Parameters.AddWithValue("$build",build);
         var compressed = buffer.ToArray();

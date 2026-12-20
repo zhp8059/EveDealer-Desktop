@@ -1,6 +1,7 @@
 using Microsoft.Data.Sqlite;
 using System.IO;
 using System.IO.Compression;
+using System.Text;
 using System.Text.Json;
 using System.Windows.Media.Imaging;
 
@@ -62,17 +63,70 @@ internal static class Data
             if(json.Length+count>128L*1024*1024)throw new InvalidDataException("物品目录解压后超过 128 MiB");
             json.Write(chunk,0,count);
         }
+        byte[] raw=json.GetBuffer();int length=(int)json.Length;
         Item[]? items;
-        try { items=JsonSerializer.Deserialize<Item[]>(json.GetBuffer().AsSpan(0,(int)json.Length)); }
-        catch(NullReferenceException ex)
+        if(raw.AsSpan(0,length).StartsWith(CatalogBinaryMagic))
+            items=ReadBinaryCatalog(raw,length);
+        else
         {
-            // A rare runtime reader fault must enter the bounded verification/rebuild path instead of aborting the import.
-            throw new InvalidDataException("物品目录 JSON 读取遇到解析器内部异常，请重建并复核临时库。",ex);
+            try { items=JsonSerializer.Deserialize<Item[]>(raw.AsSpan(0,length)); }
+            catch(NullReferenceException ex)
+            {
+                // Legacy JSON catalogs remain readable; a rare runtime reader fault enters the bounded rebuild path.
+                throw new InvalidDataException("旧版物品目录 JSON 读取遇到解析器内部异常，请重建并复核临时库。",ex);
+            }
         }
         // Official SDE includes the system placeholder with type ID 0.
         if(items==null || items.Length==0 || items.Any(x=>x==null || x.Id<0))
             throw new InvalidDataException("物品目录为空或包含无效记录。");
         return items;
+    }
+
+    static readonly byte[] CatalogBinaryMagic=Encoding.ASCII.GetBytes("EVCATALOG2\n");
+    const int MaxCatalogItems=2_000_000;
+
+    internal static void WriteCatalog(Stream output,Item[] items)
+    {
+        ArgumentNullException.ThrowIfNull(output);ArgumentNullException.ThrowIfNull(items);
+        if(items.Length==0 || items.Length>MaxCatalogItems || items.Any(x=>x is null || x.Id<0 || x.Name is null || x.English is null || x.Group is null))
+            throw new InvalidDataException("物品目录为空或包含无效记录。");
+        output.Write(CatalogBinaryMagic);
+        using var writer=new BinaryWriter(output,new UTF8Encoding(false,true),leaveOpen:true);
+        writer.Write(items.Length);
+        foreach(var item in items)
+        {
+            writer.Write(item.Id);writer.Write(item.Name);writer.Write(item.English);writer.Write(item.Group);writer.Write(item.Size);
+            writer.Write(item.GroupId);writer.Write(item.CategoryId);writer.Write(item.Portion);
+        }
+        writer.Flush();
+    }
+
+    static Item[] ReadBinaryCatalog(byte[] raw,int length)
+    {
+        try
+        {
+            using var input=new MemoryStream(raw,CatalogBinaryMagic.Length,length-CatalogBinaryMagic.Length,writable:false,publiclyVisible:true);
+            using var reader=new BinaryReader(input,new UTF8Encoding(false,true),leaveOpen:true);
+            int count=reader.ReadInt32();
+            if(count<1 || count>MaxCatalogItems)throw new InvalidDataException($"物品目录条数无效：{count}。");
+            var items=new Item[count];
+            for(int i=0;i<count;i++)
+            {
+                int id=reader.ReadInt32();
+                string name=reader.ReadString(),english=reader.ReadString(),group=reader.ReadString();
+                decimal size=reader.ReadDecimal();
+                int groupId=reader.ReadInt32(),categoryId=reader.ReadInt32(),portion=reader.ReadInt32();
+                if(id<0)throw new InvalidDataException($"物品目录第 {i+1} 条记录编号无效。");
+                items[i]=new Item(id,name,english,group,size){GroupId=groupId,CategoryId=categoryId,Portion=portion};
+            }
+            if(input.Position!=input.Length)throw new InvalidDataException("物品目录二进制载荷包含尾随数据。");
+            return items;
+        }
+        catch(InvalidDataException){throw;}
+        catch(Exception ex) when(ex is IOException or DecoderFallbackException or ArgumentException or FormatException or OverflowException)
+        {
+            throw new InvalidDataException("物品目录二进制载荷损坏或截断："+ex.Message,ex);
+        }
     }
 
     public static Item[] Catalog(string? path)
