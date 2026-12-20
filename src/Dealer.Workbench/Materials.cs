@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.IO;
 using System.Windows;
+using EveDealer.Core.Services;
 using System.Windows.Controls;
 using System.Windows.Data;
 
@@ -10,24 +11,7 @@ namespace Dealer;
 internal record Transfer(string Owner,string Name,int Type,string From,long Destination,long Quantity)
 {
     internal static decimal Trips(IEnumerable<(decimal Size,long Quantity)> stacks,decimal capacity)
-    {
-        if(capacity<=0)throw new ArgumentException("货舱容量必须大于零。");
-        decimal trips=0,free=0;
-        foreach(var (size,quantity) in stacks.OrderByDescending(s=>s.Size))
-        {
-            if(quantity<=0 || size<=0 || size>capacity)throw new ArgumentException("请检查物品数量、体积与货舱。");
-            decimal remaining=quantity;
-            decimal take=Math.Min(remaining,decimal.Floor(free/size));
-            remaining-=take;
-            free-=take*size;
-            if(remaining==0)continue;
-            decimal perTrip=decimal.Floor(capacity/size);
-            decimal extra=decimal.Ceiling(remaining/perTrip);
-            trips+=extra;
-            free=capacity-(remaining-(extra-1)*perTrip)*size;
-        }
-        return trips;
-    }
+        =>HaulEstimator.Trips(stacks,capacity);
 
     internal static string Checklist(IEnumerable<Transfer> rows,Dictionary<int,decimal>? sizes=null,decimal capacity=0,decimal rate=0,
         decimal outbound=0,decimal inbound=0,bool returnLast=false)
@@ -143,9 +127,8 @@ internal static partial class Materials
     }
     internal static long Quantity(long units,int runs,int me,decimal factor,bool reaction)
     {
-        if(units<=0 || runs<=0 || me is <0 or >10 || factor is <=0 or >10)
-            throw new ArgumentException("流程必须为正整数，ME 为 0 到 10，设施倍率须大于 0 且不超过 10。");
-        return Math.Max(runs,checked((long)decimal.Ceiling((decimal)units*runs*(reaction?1m:1m-me/100m)*factor)));
+        if(me is <0 or >10)throw new ArgumentException("流程必须为正整数，ME 为 0 到 10，设施倍率须大于 0 且不超过 10。");
+        return ManufacturingScheduler.MaterialQuantity(units,runs,reaction?0:me,factor);
     }
 
     internal static Batch Read(string file,int blueprint,int runs,int me,decimal factor,bool reaction,Holding? instance,bool useStock=false,string? priceFile=null)
