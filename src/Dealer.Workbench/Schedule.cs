@@ -44,6 +44,20 @@ internal static class Schedule
 
     internal static List<Planned> Build(string file,IEnumerable<Work> orders,bool dependencies=false,decimal materialFactor=1,bool useStock=false,long? site=null,List<PilotOption>? options=null)
     {
+        var jobs=orders.ToList();
+        var existing=options?.Count??0;
+        var coreOptions=options?.Select(x=>new EveDealer.Core.Services.SchedulePilotOption(x.Pilot,x.Slots,x.Duration,x.Reason)).ToList();
+        var snapshot=ScheduleSnapshotAdapter.Load(file,jobs,dependencies,useStock,site);
+        var plan=EveDealer.Core.Services.ManufacturingScheduler.Build(snapshot,
+            jobs.Select(x=>new EveDealer.Core.Services.ScheduleOrder(x.Blueprint.Name,x.Blueprint.Scope,x.Blueprint.Id,x.Blueprint.Type,x.Runs,x.Facility)).ToList(),
+            dependencies,materialFactor,useStock,coreOptions);
+        if(options!=null && coreOptions!=null)
+            options.AddRange(coreOptions.Skip(existing).Select(x=>new PilotOption(x.Pilot,x.FreeSlots,x.Duration,x.Reason)));
+        return plan.Select(x=>new Planned(x.Pilot,x.Slot,x.BlueprintName,x.InstanceId,x.Runs,x.Start,x.Finish){Parents=x.Parents}).ToList();
+    }
+
+    internal static List<Planned> BuildLegacyReference(string file,IEnumerable<Work> orders,bool dependencies=false,decimal materialFactor=1,bool useStock=false,long? site=null,List<PilotOption>? options=null)
+    {
         using var db=Data.Open(file);
         using var tx=db.BeginTransaction(deferred:true);
         using var cmd=db.CreateCommand();
