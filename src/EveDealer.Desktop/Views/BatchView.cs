@@ -113,6 +113,8 @@ public sealed class BatchView : UserControl
         public BitmapImage? Icon=>IconLoader?.Invoke(IconTypeId);
     }
 
+    public sealed record ShoppingTrialRow(ShoppingMaterial Material,string UnitPrice,string EstimatedPurchaseCost,string PriceSource);
+
     public BatchView(DesktopServices services, IHostNavigator host)
     {
         _services = services;
@@ -799,12 +801,13 @@ public sealed class BatchView : UserControl
         })
             grid.Columns.Add(new DataGridTextColumn { Header = header, Binding = new Binding(binding) { StringFormat = format }, Width = width });
         var shoppingGrid = new DataGrid { AutoGenerateColumns = false, IsReadOnly = true };
-        foreach (var (header, binding, width) in new[]
+        foreach (var (header, binding, format, width) in new[]
         {
-            ("材料", nameof(ShoppingMaterial.Name), 240), ("总需求", nameof(ShoppingMaterial.Needed), 120), ("库存抵扣", nameof(ShoppingMaterial.Stock), 120),
-            ("计划产出抵扣", nameof(ShoppingMaterial.Planned), 120), ("仍需采购", nameof(ShoppingMaterial.Buy), 120)
+            ("材料", "Material.Name", "", 190), ("总需求", "Material.Needed", "N0", 90), ("库存抵扣", "Material.Stock", "N0", 90),
+            ("计划产出抵扣", "Material.Planned", "N0", 105), ("仍需采购", "Material.Buy", "N0", 90),
+            ("参考单价 ISK", nameof(ShoppingTrialRow.UnitPrice), "", 110), ("预计采购金额 ISK", nameof(ShoppingTrialRow.EstimatedPurchaseCost), "", 140), ("价源", nameof(ShoppingTrialRow.PriceSource), "", 110)
         })
-            shoppingGrid.Columns.Add(new DataGridTextColumn { Header = header, Binding = new Binding(binding) { StringFormat = "N0" }, Width = width });
+            shoppingGrid.Columns.Add(new DataGridTextColumn { Header = header, Binding = new Binding(binding) { StringFormat = format }, Width = width });
         var transferGrid = new DataGrid { AutoGenerateColumns = false, IsReadOnly = true };
         foreach (var (header, binding, format, width) in new[]
         {
@@ -882,13 +885,29 @@ public sealed class BatchView : UserControl
                         var shopSnapshot = destination.HasValue ? MainScheduleSnapshotLoader.Load(_services.Db, orders, useStock: true, site: destination) : snapshot;
                         var result = ManufacturingShoppingCalculator.CalculateWithTransfers(shopSnapshot, orders.Select(o => new ShoppingOrder(o.Scope, o.InstanceId, o.BlueprintTypeId, o.Runs, o.MaterialFactor)).ToList(), useStock: true, usePlannedOutput: true, destination.HasValue ? stockLocations : null, destination);
                         var rows = result.Materials;
-                        shoppingGrid.ItemsSource = rows; transferGrid.ItemsSource = result.Transfers;
+                        var priceInfo = LoadPriceAndSourceMap(_services.Config.DefaultOriginRegion, rows.Select(r => r.TypeId).ToList());
+                        double estimatedPurchase = 0; int missingPrice = 0;
+                        var trialRows = new List<ShoppingTrialRow>(rows.Count);
+                        foreach (var row in rows)
+                        {
+                            bool priced = priceInfo.TryGetValue(row.TypeId, out var price) && price.Price > 0;
+                            if (priced && row.Buy > 0) estimatedPurchase += price.Price * row.Buy;
+                            if (!priced && row.Buy > 0) missingPrice++;
+                            trialRows.Add(new ShoppingTrialRow(row,
+                                priced ? price.Price.ToString("N2", CultureInfo.InvariantCulture) : "缺价",
+                                priced ? (price.Price * row.Buy).ToString("N2", CultureInfo.InvariantCulture) : row.Buy == 0 ? "0.00" : "—",
+                                priced ? price.Source : "缺价"));
+                        }
+                        shoppingGrid.ItemsSource = trialRows; transferGrid.ItemsSource = result.Transfers;
                         currentTransfers = result.Transfers;
                         transferVolumes = currentTransfers.Count > 0 ? MainScheduleSnapshotLoader.LoadCargoVolumes(_services.Db, currentTransfers.Select(t => t.TypeId)) : new Dictionary<int, decimal>();
                         RefreshHaul();
+                        string valuation = missingPrice > 0
+                            ? $"其中 {missingPrice} 种需采购材料缺参考价，已估价部分 {estimatedPurchase.ToString("N2", CultureInfo.InvariantCulture)} ISK（不完整，不代表总采购额）"
+                            : $"预计采购金额参考 {estimatedPurchase.ToString("N2", CultureInfo.InvariantCulture)} ISK（仅按主库默认起运枢纽卖一优先/全服参考价，不含税费、运费、折扣或滑点）";
                         shoppingNote = destination.HasValue
-                            ? $" · 采购试算（目的地 #{destination}）：{rows.Count} 种材料，{rows.Count(r => r.Buy > 0)} 种仍需采购，合计 {rows.Sum(r => r.Buy):N0} 件；仅扣目的地及容器内库存、再按同归属其他地点库存给出 {result.Transfers.Count} 条调拨建议共 {result.Transfers.Sum(t => t.Quantity):N0} 件；未计价格、税费、运费、在途或外购。"
-                            : $" · 采购试算（全部地点）：{rows.Count} 种材料，{rows.Count(r => r.Buy > 0)} 种仍需采购，合计 {rows.Sum(r => r.Buy):N0} 件；按全部地点库存与计划内确定产出抵扣，未选择单一目的地故不提出调拨；未计价格、税费、运费或外购在途。";
+                            ? $" · 采购试算（目的地 #{destination}）：{rows.Count} 种材料，{rows.Count(r => r.Buy > 0)} 种仍需采购，合计 {rows.Sum(r => r.Buy):N0} 件；仅扣目的地及容器内库存、再按同归属其他地点库存给出 {result.Transfers.Count} 条调拨建议共 {result.Transfers.Sum(t => t.Quantity):N0} 件；{valuation}；不含运费、在途或外购。"
+                            : $" · 采购试算（全部地点）：{rows.Count} 种材料，{rows.Count(r => r.Buy > 0)} 种仍需采购，合计 {rows.Sum(r => r.Buy):N0} 件；按全部地点库存与计划内确定产出抵扣，未选择单一目的地故不提出调拨；{valuation}；不含运费或外购在途。";
                     }
                     catch (Exception ex) { shoppingGrid.ItemsSource = null; transferGrid.ItemsSource = null; currentTransfers = []; transferVolumes = new Dictionary<int, decimal>(); RefreshHaul(); shoppingNote = " · 采购试算失败：" + ex.Message; }
                 }
