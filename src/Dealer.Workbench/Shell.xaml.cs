@@ -119,7 +119,13 @@ public partial class Shell : Window
         catch(Exception ex){SyncLabel.Text=ex.Message;}
         localItems=items;
         Refresh.IsEnabled=OpenButton.IsEnabled=Calculate.IsEnabled=true;
-        if(Auto.IsChecked==true) await Synchronize(true);
+        if(Auto.IsChecked==true)
+        {
+            string a=(string)Origin.SelectedItem,b=(string)Destination.SelectedItem;
+            if(File.Exists(Sync.Market) && SyncContinuity.TryReuse(a,b,DateTimeOffset.UtcNow,out var completed))
+                SyncLabel.Text=$"同步完成   {completed.LocalDateTime:HH:mm} · 近期已同步，复用本地完整快照";
+            else await Synchronize(true);
+        }
     }
     async void RefreshClick(object sender,RoutedEventArgs e)=>await Synchronize(false);
     void AbortClick(object sender,RoutedEventArgs e)=>syncing?.Cancel();
@@ -199,7 +205,11 @@ public partial class Shell : Window
         {
             if (archive != null) ShowImportResult(service);
             if(archive!=null && !imported) DescribeSources();
-            else if(errors.Count==0 && !source.IsCancellationRequested) UsePublicCache();
+            else if(errors.Count==0 && !source.IsCancellationRequested)
+            {
+                UsePublicCache();
+                if(archive==null)SyncContinuity.Record(a,b,DateTimeOffset.UtcNow);
+            }
             else if(path==null || path==Sync.Market) UsePublicCache();
             else SyncLabel.Text+=" · 保留旧库行情";
             syncing=null;
