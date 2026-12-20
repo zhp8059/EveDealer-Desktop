@@ -763,6 +763,15 @@ public sealed class BatchView : UserControl
         }
         var orders = allocation.Orders.ToList();
         notices.AddRange(allocation.Notices);
+        IReadOnlyList<ShoppingStockLocation> stockLocations = [];
+        if (orders.Count > 0)
+        {
+            try { stockLocations = MainScheduleSnapshotLoader.LoadStockLocations(_services.Db, orders.Select(o => o.Scope)); }
+            catch (Exception ex) { notices.Add("读取主库库存地点失败，无法做跨地点调入试算：" + ex.Message); }
+        }
+        var siteOptions = new List<KeyValuePair<long?, string>> { new(null, "全部地点库存（不调拨）") };
+        siteOptions.AddRange(stockLocations.Where(x => x.SiteId > 0).GroupBy(x => x.SiteId).OrderByDescending(g => g.Sum(x => x.Quantity)).ThenBy(g => g.Key)
+            .Select(g => new KeyValuePair<long?, string>(g.Key, $"采购目的地：地点 #{g.Key} · 现有 {g.Sum(x => x.Quantity):N0} 件")));
 
         var window = new Window
         {
@@ -775,7 +784,8 @@ public sealed class BatchView : UserControl
         var shopping = new CheckBox { Content = "试算采购需求（库存+计划确定产出抵扣）", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) };
         var calculate = new Button { Content = "计算多角色排程" };
         calculate.SetResourceReference(FrameworkElement.StyleProperty, "PrimaryButtonStyle");
-        bar.Children.Add(linked); bar.Children.Add(shopping); bar.Children.Add(calculate);
+        var targetSite = new ComboBox { ItemsSource = siteOptions, DisplayMemberPath = "Value", SelectedIndex = 0, Width = 270, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0), ToolTip = "用于采购试算：选择单一目的地时只扣该地点及其容器内库存，再从同一归属其他地点按可用量提出调拨建议。排程依赖核对仍使用全部地点库存。" };
+        bar.Children.Add(linked); bar.Children.Add(shopping); bar.Children.Add(targetSite); bar.Children.Add(calculate);
         DockPanel.SetDock(bar, Dock.Top); panel.Children.Add(bar);
         var status = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0) };
         DockPanel.SetDock(status, Dock.Bottom); panel.Children.Add(status);
@@ -795,16 +805,24 @@ public sealed class BatchView : UserControl
             ("计划产出抵扣", nameof(ShoppingMaterial.Planned), 120), ("仍需采购", nameof(ShoppingMaterial.Buy), 120)
         })
             shoppingGrid.Columns.Add(new DataGridTextColumn { Header = header, Binding = new Binding(binding) { StringFormat = "N0" }, Width = width });
+        var transferGrid = new DataGrid { AutoGenerateColumns = false, IsReadOnly = true };
+        foreach (var (header, binding, format, width) in new[]
+        {
+            ("归属", nameof(ShoppingTransfer.Scope), "", 120), ("材料", nameof(ShoppingTransfer.MaterialName), "", 240), ("调出地点 ID", nameof(ShoppingTransfer.FromSiteId), "", 130),
+            ("目的地点 ID", nameof(ShoppingTransfer.ToSiteId), "", 130), ("建议调拨数量", nameof(ShoppingTransfer.Quantity), "N0", 120)
+        })
+            transferGrid.Columns.Add(new DataGridTextColumn { Header = header, Binding = new Binding(binding) { StringFormat = format }, Width = width });
         var tabs = new TabControl();
         tabs.Items.Add(new TabItem { Header = "多角色排程", Content = grid });
         tabs.Items.Add(new TabItem { Header = "采购需求（试算）", Content = shoppingGrid });
+        tabs.Items.Add(new TabItem { Header = "调拨建议（试算）", Content = transferGrid });
         panel.Children.Add(tabs);
         window.Content = panel;
         void Run()
         {
             if (orders.Count == 0)
             {
-                grid.ItemsSource = null; shoppingGrid.ItemsSource = null;
+                grid.ItemsSource = null; shoppingGrid.ItemsSource = null; transferGrid.ItemsSource = null;
                 status.Text = "没有可排的制造工单。" + (notices.Count > 0 ? "\n" + string.Join("\n", notices) : "");
                 return;
             }
@@ -819,26 +837,32 @@ public sealed class BatchView : UserControl
                 {
                     try
                     {
-                        var rows = ManufacturingShoppingCalculator.Calculate(snapshot, orders.Select(o => new ShoppingOrder(o.Scope, o.InstanceId, o.BlueprintTypeId, o.Runs, o.MaterialFactor)).ToList(), useStock: true, usePlannedOutput: true);
-                        shoppingGrid.ItemsSource = rows;
-                        shoppingNote = $" · 采购试算：{rows.Count} 种材料，{rows.Count(r => r.Buy > 0)} 种仍需采购，合计 {rows.Sum(r => r.Buy):N0} 件；按全部地点库存与计划内确定产出抵扣，未计价格、税费、运输、调拨或外购在途。";
+                        long? destination = targetSite.SelectedItem is KeyValuePair<long?, string> option ? option.Key : null;
+                        var shopSnapshot = destination.HasValue ? MainScheduleSnapshotLoader.Load(_services.Db, orders, useStock: true, site: destination) : snapshot;
+                        var result = ManufacturingShoppingCalculator.CalculateWithTransfers(shopSnapshot, orders.Select(o => new ShoppingOrder(o.Scope, o.InstanceId, o.BlueprintTypeId, o.Runs, o.MaterialFactor)).ToList(), useStock: true, usePlannedOutput: true, destination.HasValue ? stockLocations : null, destination);
+                        var rows = result.Materials;
+                        shoppingGrid.ItemsSource = rows; transferGrid.ItemsSource = result.Transfers;
+                        shoppingNote = destination.HasValue
+                            ? $" · 采购试算（目的地 #{destination}）：{rows.Count} 种材料，{rows.Count(r => r.Buy > 0)} 种仍需采购，合计 {rows.Sum(r => r.Buy):N0} 件；仅扣目的地及容器内库存、再按同归属其他地点库存给出 {result.Transfers.Count} 条调拨建议共 {result.Transfers.Sum(t => t.Quantity):N0} 件；未计价格、税费、运费、在途或外购。"
+                            : $" · 采购试算（全部地点）：{rows.Count} 种材料，{rows.Count(r => r.Buy > 0)} 种仍需采购，合计 {rows.Sum(r => r.Buy):N0} 件；按全部地点库存与计划内确定产出抵扣，未选择单一目的地故不提出调拨；未计价格、税费、运费或外购在途。";
                     }
-                    catch (Exception ex) { shoppingGrid.ItemsSource = null; shoppingNote = " · 采购试算失败：" + ex.Message; }
+                    catch (Exception ex) { shoppingGrid.ItemsSource = null; transferGrid.ItemsSource = null; shoppingNote = " · 采购试算失败：" + ex.Message; }
                 }
-                else shoppingGrid.ItemsSource = null;
+                else { shoppingGrid.ItemsSource = null; transferGrid.ItemsSource = null; }
                 status.Text = $"已排 {plan.Count}/{orders.Count} 项" + (plan.Count > 0 ? $" · 预计总历时 {plan.Max(x => x.Finish)}" : "") +
                               (depend ? " · 已核对计划内确定中间产物及主库库存，未扣外购/运输，未检查军团职位。" : " · 未启用排程依赖/库存等待，未检查外购或军团职位。") + shoppingNote +
                               (notices.Count > 0 ? "\n" + string.Join("\n", notices) : "") + "\n仅按主库 ESI 有效技能试排，不读取旧工作台人工技能覆盖；不创建游戏内工业任务。";
             }
             catch (Exception ex)
             {
-                grid.ItemsSource = null; shoppingGrid.ItemsSource = null;
+                grid.ItemsSource = null; shoppingGrid.ItemsSource = null; transferGrid.ItemsSource = null;
                 status.Text = "无法排程：" + ex.Message + (notices.Count > 0 ? "\n" + string.Join("\n", notices) : "");
             }
         }
         calculate.Click += (_, _) => Run();
         linked.Click += (_, _) => { status.Text = "条件改变，请重新计算。"; };
         shopping.Click += (_, _) => { status.Text = "条件改变，请重新计算。"; };
+        targetSite.SelectionChanged += (_, _) => { status.Text = "库存目的地已改变，请重新计算。"; };
         Run();
         window.ShowDialog();
     }

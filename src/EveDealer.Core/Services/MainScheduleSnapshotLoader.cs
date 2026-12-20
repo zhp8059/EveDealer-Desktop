@@ -136,4 +136,34 @@ public static class MainScheduleSnapshotLoader
             }
         return new() { Pilots=pilots,Blueprints=blueprints,Recipes=recipes,StockByScope=stock };
     }
+
+    public static IReadOnlyList<ShoppingStockLocation> LoadStockLocations(DealerDb db,IEnumerable<string> scopes)
+    {
+        ArgumentNullException.ThrowIfNull(db);ArgumentNullException.ThrowIfNull(scopes);
+        var rows=new List<ShoppingStockLocation>();
+        using var conn=db.OpenConnection();using var tx=conn.BeginTransaction(deferred:true);
+        foreach(var scope in scopes.Distinct(StringComparer.Ordinal))
+        {
+            bool corporation=scope.StartsWith("corp:",StringComparison.Ordinal);
+            if(!long.TryParse(scope[(scope.IndexOf(':')+1)..],out long owner))continue;
+            using var cmd=conn.CreateCommand();cmd.Transaction=tx;
+            cmd.Parameters.AddWithValue("$owner",owner);cmd.Parameters.AddWithValue("$type",corporation?"corporation":"character");
+            cmd.CommandText="""
+                WITH RECURSIVE up(owner_id,owner_type,item_id,type_id,quantity,site_id,depth) AS (
+                    SELECT a.owner_id,a.owner_type,a.item_id,a.type_id,a.quantity,a.location_id,0
+                    FROM assets a WHERE a.owner_id=$owner AND a.owner_type=$type AND a.quantity>0
+                    UNION ALL
+                    SELECT u.owner_id,u.owner_type,u.item_id,u.type_id,u.quantity,p.location_id,u.depth+1
+                    FROM up u JOIN assets p ON p.owner_id=u.owner_id AND p.owner_type=u.owner_type AND p.item_id=u.site_id
+                    WHERE u.depth<32 AND p.location_id<>u.site_id
+                )
+                SELECT u.type_id,u.site_id,sum(u.quantity) FROM up u
+                WHERE NOT EXISTS(SELECT 1 FROM assets parent WHERE parent.owner_id=u.owner_id AND parent.owner_type=u.owner_type AND parent.item_id=u.site_id)
+                GROUP BY u.type_id,u.site_id ORDER BY u.site_id,u.type_id
+                """;
+            using var reader=cmd.ExecuteReader();
+            while(reader.Read())rows.Add(new(scope,reader.GetInt32(0),reader.GetInt64(1),reader.GetInt64(2)));
+        }
+        return rows;
+    }
 }

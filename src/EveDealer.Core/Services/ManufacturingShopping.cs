@@ -6,12 +6,20 @@ public sealed record ShoppingMaterial(int TypeId,string Name,long Needed,long St
     public long Buy=>Needed-Stock-Planned-Incoming;
 }
 
+public sealed record ShoppingStockLocation(string Scope,int TypeId,long SiteId,long Quantity);
+public sealed record ShoppingTransfer(string Scope,string MaterialName,int TypeId,long FromSiteId,long ToSiteId,long Quantity);
+public sealed record ManufacturingShoppingResult(IReadOnlyList<ShoppingMaterial> Materials,IReadOnlyList<ShoppingTransfer> Transfers);
+
 public static class ManufacturingShoppingCalculator
 {
-    sealed class Demand(string name) { public string Name=name;public long Needed;public long Stock;public long Planned;public long Remaining=>Needed-Stock-Planned; }
+    sealed class Demand(string name) { public string Name=name;public long Needed;public long Stock;public long Planned;public long Incoming;public long Remaining=>Needed-Stock-Planned-Incoming; }
 
     public static List<ShoppingMaterial> Calculate(ScheduleSnapshot inventory,IReadOnlyList<ShoppingOrder> orders,bool useStock=false,bool usePlannedOutput=false)
+        =>CalculateWithTransfers(inventory,orders,useStock,usePlannedOutput).Materials.ToList();
+
+    public static ManufacturingShoppingResult CalculateWithTransfers(ScheduleSnapshot inventory,IReadOnlyList<ShoppingOrder> orders,bool useStock=false,bool usePlannedOutput=false,IReadOnlyList<ShoppingStockLocation>? otherLocations=null,long? targetSite=null)
     {
+        if(otherLocations is not null && (!useStock || targetSite is not >0))throw new ArgumentException("调拨模拟需要启用库存抵扣并指定正数库存目的地。");
         ArgumentNullException.ThrowIfNull(inventory);ArgumentNullException.ThrowIfNull(orders);
         var needs=new Dictionary<(string Scope,int TypeId),Demand>();
         var supply=new Dictionary<(string Scope,int TypeId),long>();
@@ -29,8 +37,8 @@ public static class ManufacturingShoppingCalculator
                 {
                     var key=(order.Scope,product.TypeId);
                     supply[key]=checked(supply.GetValueOrDefault(key)+checked(product.QuantityPerRun*order.Runs));
-                    if(!inputs.TryGetValue(key,out var materials))inputs[key]=materials=[];
-                    materials.UnionWith(required.Select(m=>m.TypeId));
+                    if(!inputs.TryGetValue(key,out var recipeInputs))inputs[key]=recipeInputs=[];
+                    recipeInputs.UnionWith(required.Select(m=>m.TypeId));
                 }
             foreach(var (type,name,quantity) in required)
             {
@@ -55,8 +63,25 @@ public static class ManufacturingShoppingCalculator
                 if(needs.TryGetValue(key,out var demand))demand.Planned=Math.Min(demand.Remaining,supply.GetValueOrDefault(key));
             }
         }
-        return needs.GroupBy(pair=>pair.Value).Select(group=>group.First()).GroupBy(pair=>pair.Key.TypeId)
-            .Select(group=>new ShoppingMaterial(group.Key,group.First().Value.Name,checked(group.Sum(p=>p.Value.Needed)),checked(group.Sum(p=>p.Value.Stock)),checked(group.Sum(p=>p.Value.Planned)),0))
+        var transfers=new List<ShoppingTransfer>();
+        if(otherLocations is not null)
+        {
+            var sources=otherLocations.Where(location=>location.Quantity>0 && location.SiteId>0 && location.SiteId!=targetSite && needs.ContainsKey((location.Scope,location.TypeId)))
+                .GroupBy(location=>(location.Scope,location.TypeId,location.SiteId))
+                .Select(group=>new {Scope=group.Key.Scope,TypeId=group.Key.TypeId,SiteId=group.Key.SiteId,Available=checked(group.Sum(x=>x.Quantity))})
+                .OrderByDescending(source=>source.Available).ThenBy(source=>source.SiteId).ToList();
+            foreach(var source in sources)
+            {
+                var demand=needs[(source.Scope,source.TypeId)];
+                long take=Math.Min(demand.Remaining,source.Available);
+                if(take<=0)continue;
+                demand.Incoming=checked(demand.Incoming+take);
+                transfers.Add(new(source.Scope,demand.Name,source.TypeId,source.SiteId,targetSite!.Value,take));
+            }
+        }
+        var materials=needs.GroupBy(pair=>pair.Value).Select(group=>group.First()).GroupBy(pair=>pair.Key.TypeId)
+            .Select(group=>new ShoppingMaterial(group.Key,group.First().Value.Name,checked(group.Sum(p=>p.Value.Needed)),checked(group.Sum(p=>p.Value.Stock)),checked(group.Sum(p=>p.Value.Planned)),checked(group.Sum(p=>p.Value.Incoming))))
             .OrderBy(row=>row.TypeId).ToList();
+        return new(materials,transfers);
     }
 }

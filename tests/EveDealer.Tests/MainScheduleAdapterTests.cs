@@ -57,6 +57,12 @@ public sealed class MainScheduleAdapterTests
             Assert.Contains(new BlueprintKey("char:1",101,2),inventory.Blueprints.Keys);
             Assert.True(inventory.Recipes.ContainsKey(100));Assert.True(inventory.Recipes.ContainsKey(101));
 
+            var located=MainScheduleSnapshotLoader.LoadStockLocations(db,["char:1","corp:10"]);
+            Assert.Equal(4,located.Single(x=>x.Scope=="char:1"&&x.TypeId==500&&x.SiteId==100).Quantity);
+            Assert.Equal(10,located.Single(x=>x.Scope=="char:1"&&x.TypeId==500&&x.SiteId==0).Quantity);
+            Assert.Equal(1,located.Single(x=>x.Scope=="char:1"&&x.TypeId==1234&&x.SiteId==100).Quantity);
+            Assert.DoesNotContain(located,x=>x.Scope=="corp:10");
+
             var site=MainScheduleSnapshotLoader.Load(db,Orders(),useStock:true,site:100);
             Assert.Equal(4,site.StockByScope["char:1"][500]);
             var plan=ManufacturingScheduler.Build(site,Orders(),dependencies:true,useStock:true);

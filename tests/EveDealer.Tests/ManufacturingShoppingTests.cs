@@ -53,6 +53,24 @@ public sealed class ManufacturingShoppingTests
     }
 
     [Fact]
+    public void Transfer_suggestions_only_fill_remaining_gap_from_other_sites_of_same_scope_largest_available_first()
+    {
+        var snapshot=Snapshot();var jobs=new[] { new ShoppingOrder("char:1",2,20,2),new ShoppingOrder("char:1",1,10,3) };
+        var locations=new[]
+        {
+            new ShoppingStockLocation("char:1",900,100,4),new ShoppingStockLocation("char:1",900,101,2),new ShoppingStockLocation("char:1",900,7,50),
+            new ShoppingStockLocation("char:2",900,100,99)
+        };
+        var result=ManufacturingShoppingCalculator.CalculateWithTransfers(snapshot,jobs,useStock:true,usePlannedOutput:true,locations,targetSite:7);
+        var raw=result.Materials.Single(r=>r.TypeId==900);Assert.Equal(5,raw.Stock);Assert.Equal(1,raw.Incoming);Assert.Equal(0,raw.Buy);
+        var move=Assert.Single(result.Transfers);Assert.Equal(("char:1",900,100L,7L,1L),(move.Scope,move.TypeId,move.FromSiteId,move.ToSiteId,move.Quantity));Assert.Equal("原料甲",move.MaterialName);
+        Assert.Equal(1,result.Materials.Single(r=>r.TypeId==901).Buy);
+        Assert.Throws<ArgumentException>(()=>ManufacturingShoppingCalculator.CalculateWithTransfers(snapshot,jobs,false,false,locations,7));
+        Assert.Throws<ArgumentException>(()=>ManufacturingShoppingCalculator.CalculateWithTransfers(snapshot,jobs,true,false,[],null));
+        var noTransfer=ManufacturingShoppingCalculator.CalculateWithTransfers(snapshot,jobs,true,false,[],7);Assert.Empty(noTransfer.Transfers);Assert.Equal(1,noTransfer.Materials.Single(r=>r.TypeId==900).Buy);
+    }
+
+    [Fact]
     public void Duplicate_instance_missing_me_or_cycles_are_rejected_without_partial_rows()
     {
         var snapshot=Snapshot();var duplicate=new ShoppingOrder("char:1",1,10,1);
