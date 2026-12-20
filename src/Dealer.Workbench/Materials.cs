@@ -169,69 +169,52 @@ internal static partial class Materials
     {
         using var db=Data.Open(file);
         using var tx=db.BeginTransaction(deferred:true);
-        Dictionary<string,Dictionary<int,long>> byOwner=[];
-        Dictionary<(string Scope,int Id),Material> needs=[];
-        Dictionary<(string Scope,int Id),long> supply=[];
-        Dictionary<(string Scope,int Id),HashSet<int>> inputs=[];
-        HashSet<(string,long)> seen=[];
+        if(transfers!=null && (!useStock || site is not >0))throw new ArgumentException("调拨模拟需要指定库存目的地。");
+        var recipes=new Dictionary<int,ScheduleRecipe>();
+        var blueprints=new Dictionary<BlueprintKey,ScheduleBlueprint>();
+        var orders=new List<ShoppingOrder>();
+        var references=new Dictionary<int,decimal?>();
+        var seen=new HashSet<(string Scope,long Id)>();
+        int syntheticType=-1;
         foreach(var (bp,runs,_) in jobs)
         {
             if(!seen.Add((bp.Scope,bp.Id)))throw new ArgumentException("同一蓝图实例请合并流程后计算。");
             if(bp.Me is not int me)throw new ArgumentException(bp.Name+" 缺少 ME。");
             var batch=Recipe(tx,file,bp.Type,runs,me,factor,false,bp,false,false,null);
-            if(useOutput && batch.Output>0)
-            {
-                var product=(bp.Scope,batch.ProductId);
-                supply[product]=checked(supply.GetValueOrDefault(product)+batch.Output);
-                if(!inputs.TryGetValue(product,out var materials))inputs[product]=materials=[];
-                materials.UnionWith(batch.Rows.Select(m=>m.Id));
-            }
-            foreach(var row in batch.Rows)
-            {
-                var key=(bp.Scope,row.Id);
-                if(!needs.TryGetValue(key,out var previous))needs[key]=row;
-                else needs[key]=row with {Needed=checked(previous.Needed+row.Needed),Stock=0};
-            }
+            int type=syntheticType--;
+            var products=batch.Output>0?new List<ScheduleProduct>{new(batch.ProductId,true,batch.Output)}:new List<ScheduleProduct>();
+            var materials=batch.Rows.Select(row=>(Row:row,Quantity:(long)row.Needed)).ToList();
+            if(materials.Any(m=>m.Quantity<=0))throw new ArgumentException($"旧工作台配方 {bp.Type} 返回了非正材料需求，无法委托Core。");
+            foreach(var (row,_) in materials)references.TryAdd(row.Id,row.Reference);
+            recipes[type]=new(type,products,materials.Select(m=>new ScheduleMaterial(m.Row.Id,m.Row.Name,m.Quantity)).ToList(),[]);
+            blueprints[new(bp.Scope,type,bp.Id)]=new(bp.Id,type,0,0,-1,-1,false,null);
+            orders.Add(new(bp.Scope,bp.Id,type,1));
         }
+        var stock=new Dictionary<string,IReadOnlyDictionary<int,long>>(StringComparer.Ordinal);
         if(useStock)
-            foreach(var key in needs.Keys.ToArray())
-            {
-                if(!byOwner.TryGetValue(key.Scope,out var stock))byOwner[key.Scope]=stock=StockAt(tx,key.Scope,site);
-                var row=needs[key];
-                needs[key]=row with {Stock=Math.Min(row.Needed,stock.GetValueOrDefault(key.Id))};
-            }
-        while(inputs.Count>0)
-        {
-            var ready=inputs.Keys.Where(k=>!inputs[k].Any(id=>inputs.ContainsKey((k.Scope,id)))).ToArray();
-            if(ready.Length==0)throw new InvalidOperationException("计划产出存在循环依赖，请调整工单或关闭计划抵扣。");
-            foreach(var key in ready)
-            {
-                inputs.Remove(key);
-                if(needs.TryGetValue(key,out var row))
-                    needs[key]=row with {Planned=Math.Min(row.Buy,supply[key])};
-            }
-        }
+            foreach(var scope in orders.Select(o=>o.Scope).Distinct())
+                stock[scope]=StockAt(tx,scope,site);
+        var snapshot=new ScheduleSnapshot{Pilots=[],Blueprints=blueprints,Recipes=recipes,StockByScope=stock};
+        IReadOnlyList<ShoppingStockLocation>? sources=null;
+        Dictionary<(string Scope,long Site),(string Owner,string SiteName)> labels=[];
         if(transfers!=null)
         {
-            if(!useStock || site is not >0)throw new ArgumentException("调拨模拟需要指定库存目的地。");
-            var sources=Holding.Read(tx).Where(h=>h.Kind=="资产" && h.Qty>0 && h.Site>0 && h.Site!=site &&
-                needs.ContainsKey((h.Scope,h.Type)))
-                .GroupBy(h=>(h.Scope,h.Type,h.Site))
-                .Select(g=>(Asset:g.First(),Available:g.Sum(h=>h.Qty)))
-                .OrderByDescending(x=>x.Available).ThenBy(x=>x.Asset.Site);
-            foreach(var (asset,available) in sources)
-            {
-                var key=(asset.Scope,asset.Type);
-                var row=needs[key];
-                long take=Math.Min(row.Buy,available);
-                if(take==0)continue;
-                transfers.Add(new($"{asset.Owner} · {asset.Scope}",row.Name,row.Id,
-                    $"{asset.SiteName} #{asset.Site}",site.Value,take));
-                needs[key]=row with {Incoming=row.Incoming+take};
-            }
+            var holdings=Holding.Read(tx);
+            foreach(var h in holdings.Where(h=>h.Kind=="资产" && h.Qty>0 && h.Site>0))
+                labels.TryAdd((h.Scope,h.Site),(h.Owner,h.SiteName));
+            sources=holdings.Where(h=>h.Kind=="资产" && h.Qty>0 && h.Site>0)
+                .Select(h=>new ShoppingStockLocation(h.Scope,h.Type,h.Site,h.Qty)).ToList();
         }
-        return needs.Values.GroupBy(m=>m.Id).Select(g=>g.First() with
-            {Base=0,Needed=g.Sum(m=>m.Needed),Stock=g.Sum(m=>m.Stock),Planned=g.Sum(m=>m.Planned),Incoming=g.Sum(m=>m.Incoming)}).OrderBy(m=>m.Id).ToList();
+        var result=ManufacturingShoppingCalculator.CalculateWithTransfers(snapshot,orders,useStock,useOutput,sources,site);
+        if(transfers!=null)
+            foreach(var move in result.Transfers)
+            {
+                var label=labels.GetValueOrDefault((move.Scope,move.FromSiteId));
+                transfers.Add(new($"{label.Owner ?? move.Scope} · {move.Scope}",move.MaterialName,move.TypeId,
+                    $"{label.SiteName ?? "未缓存地点"} #{move.FromSiteId}",move.ToSiteId,move.Quantity));
+            }
+        return result.Materials.Select(m=>new Material(m.TypeId,m.Name,0,m.Needed,references.GetValueOrDefault(m.TypeId),m.Stock)
+            {Planned=m.Planned,Incoming=m.Incoming}).OrderBy(m=>m.Id).ToList();
     }
 
     static Batch Recipe(Microsoft.Data.Sqlite.SqliteTransaction tx,string file,int blueprint,int runs,int me,
