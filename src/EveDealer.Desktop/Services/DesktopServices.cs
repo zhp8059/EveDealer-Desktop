@@ -13,6 +13,7 @@ public sealed class DesktopServices : IDisposable
 {
     public string ConfigPath { get; }
     public AppConfig Config { get; }
+    public string? RestoreStatus { get; }
     public DealerDb Db { get; }
     public CharacterStore Characters { get; }
     public IndustryStore IndustryStore { get; }
@@ -41,7 +42,10 @@ public sealed class DesktopServices : IDisposable
         if (!Path.IsPathRooted(Config.DataDirectory))
             Config.DataDirectory = Path.Combine(baseDir, Config.DataDirectory);
 
-        DealerDb.ApplyPendingRestoreIfAny(Config.DataDirectory, Config.DbPath);
+        if (File.Exists(Path.Combine(Config.DataDirectory, "backups", "pending.txt")))
+            RestoreStatus = DealerDb.ApplyPendingRestoreIfAny(Config.DataDirectory, Config.DbPath)
+                ? "已恢复主库备份"
+                : "未恢复，备份缺失、无法读取或与主库不兼容。原库未替换。";
         Db = new DealerDb(Config.DbPath);
         Characters = new CharacterStore(Db);
         IndustryStore = new IndustryStore(Db);

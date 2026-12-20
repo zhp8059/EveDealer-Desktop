@@ -120,6 +120,55 @@ public sealed class FunctionalVerificationTests
     }
 
     [Fact]
+    public void RestoreRejectsUnrelatedDatabaseAndKeepsIndependentSnapshots()
+    {
+        var dir = Directory.CreateTempSubdirectory("dealer-restore-");
+        try
+        {
+            var root = dir.FullName;
+            var path = Path.Combine(root, "dealer.db");
+            var backups = Path.Combine(root, "backups");
+            var pending = Path.Combine(backups, "pending.txt");
+            using var db = new DealerDb(path);
+            var store = new CharacterStore(db);
+            store.UpsertCharacter(new(101,"Pilot",9001,"Corp",0,0,"[]",0,0,1));
+            store.ReplaceSkills(101,[new(101,3380,2,5,100)]);
+            var first = db.BackupToDirectory(backups);
+            store.ReplaceSkills(101,[new(101,3380,4,5,200)]);
+            var second = db.BackupToDirectory(backups);
+            Assert.NotEqual(first, second);
+
+            using (var other = new Microsoft.Data.Sqlite.SqliteConnection(
+                $"Data Source={Path.Combine(backups, "unrelated.db")};Pooling=False"))
+            {
+                other.Open();
+                using var cmd = other.CreateCommand();
+                cmd.CommandText = "CREATE TABLE catalog(build INTEGER,items BLOB);";
+                cmd.ExecuteNonQuery();
+            }
+            var sibling = Directory.CreateDirectory(Path.Combine(root,"backups-other"));
+            File.Copy(first,Path.Combine(sibling.FullName,"outside.db"));
+            foreach (var value in new[]{"unrelated.db", "../backups-other/outside.db", first})
+            {
+                File.WriteAllText(pending,value);
+                Assert.False(DealerDb.ApplyPendingRestoreIfAny(root,path));
+                Assert.False(File.Exists(pending));
+                Assert.Equal(4, Assert.Single(store.GetSkills(101)).ActiveLevel);
+            }
+            Assert.Empty(Directory.GetFiles(backups,"*-before-restore.db"));
+            File.WriteAllText(pending,Path.GetFileName(first));
+            Assert.True(DealerDb.ApplyPendingRestoreIfAny(root,path));
+            Assert.Equal(2, Assert.Single(store.GetSkills(101)).ActiveLevel);
+            using var safety = new DealerDb(Assert.Single(Directory.GetFiles(backups,"*-before-restore.db")));
+            Assert.Equal(4, Assert.Single(new CharacterStore(safety).GetSkills(101)).ActiveLevel);
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            dir.Delete(true);
+        }
+    }
+    [Fact]
     public async Task RealOfficialSdeZip_FullImportAndMultiModuleQuery_Passes()
     {
         var sdeZip = FindLocalRealSdeZip();

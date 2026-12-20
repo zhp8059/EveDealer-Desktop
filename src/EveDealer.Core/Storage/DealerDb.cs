@@ -190,83 +190,70 @@ public sealed class DealerDb : IDisposable
             return false;
 
         var fileName = File.ReadAllText(pendingPath).Trim();
-        var srcPath = Path.Combine(backupDir, fileName);
-        if (string.IsNullOrWhiteSpace(fileName) || !File.Exists(srcPath) ||
-            !Path.GetFullPath(srcPath).StartsWith(Path.GetFullPath(backupDir), StringComparison.OrdinalIgnoreCase))
+        if (fileName != Path.GetFileName(fileName) || fileName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+            !fileName.EndsWith(".db", StringComparison.OrdinalIgnoreCase))
         {
             File.Delete(pendingPath);
             return false;
         }
 
-        // 校验待恢复备份完整性
+        var srcPath = Path.Combine(backupDir, fileName);
+        if (!File.Exists(srcPath) || File.GetAttributes(srcPath).HasFlag(FileAttributes.ReparsePoint))
+        {
+            File.Delete(pendingPath);
+            return false;
+        }
+
+        using var source = BackupConnection(srcPath, SqliteOpenMode.ReadOnly);
         try
         {
-            using var chkConn = new SqliteConnection(new SqliteConnectionStringBuilder
-            {
-                DataSource = srcPath,
-                Mode = SqliteOpenMode.ReadOnly,
-                Pooling = false
-            }.ToString());
-            chkConn.Open();
-            using var chkCmd = chkConn.CreateCommand();
-            chkCmd.CommandText = "PRAGMA quick_check;";
-            var ok = chkCmd.ExecuteScalar()?.ToString();
-            if (!string.Equals(ok, "ok", StringComparison.OrdinalIgnoreCase))
-            {
-                File.Delete(pendingPath);
-                return false;
-            }
+            source.Open();
+            ValidateMainBackup(source);
         }
-        catch
+        catch (Exception ex) when (ex is SqliteException or InvalidDataException)
         {
             File.Delete(pendingPath);
             return false;
         }
 
         var fullDbPath = Path.GetFullPath(dbPath);
-        var dbDir = Path.GetDirectoryName(fullDbPath);
-        if (!string.IsNullOrEmpty(dbDir))
-            Directory.CreateDirectory(dbDir);
-
-        // 若现有库存在，先做安全备份 before-restore.db
-        if (File.Exists(fullDbPath))
-        {
-            var safetyPath = Path.Combine(backupDir, $"dealer-{DateTime.Now:yyyyMMdd-HHmmss}-before-restore.db");
-            try
-            {
-                using var existing = new SqliteConnection(new SqliteConnectionStringBuilder
-                {
-                    DataSource = fullDbPath,
-                    Mode = SqliteOpenMode.ReadOnly,
-                    Pooling = false
-                }.ToString());
-                existing.Open();
-                using var safety = new SqliteConnection(new SqliteConnectionStringBuilder
-                {
-                    DataSource = safetyPath,
-                    Pooling = false
-                }.ToString());
-                safety.Open();
-                existing.BackupDatabase(safety);
-            }
-            catch
-            {
-                File.Copy(fullDbPath, safetyPath, overwrite: true);
-            }
-        }
-
+        Directory.CreateDirectory(Path.GetDirectoryName(fullDbPath)!);
         SqliteConnection.ClearAllPools();
-        foreach (var suffix in new[] { "-wal", "-shm" })
-        {
-            var side = fullDbPath + suffix;
-            if (File.Exists(side)) File.Delete(side);
-        }
+        bool existing = File.Exists(fullDbPath);
+        using var destination = BackupConnection(fullDbPath, SqliteOpenMode.ReadWriteCreate);
+        destination.Open();
+        if (existing)
+            SaveBackup(destination, backupDir, "before-restore");
 
-        File.Copy(srcPath, fullDbPath, overwrite: true);
+        // SQLite copies the committed snapshot transactionally, including WAL content.
+        source.BackupDatabase(destination);
         File.Delete(pendingPath);
         return true;
     }
 
+    private static SqliteConnection BackupConnection(string path, SqliteOpenMode mode) =>
+        new(new SqliteConnectionStringBuilder { DataSource = path, Mode = mode, Pooling = false, DefaultTimeout = 5 }.ToString());
+
+    private static void ValidateMainBackup(SqliteConnection db)
+    {
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "PRAGMA quick_check;";
+        if (!string.Equals(cmd.ExecuteScalar()?.ToString(), "ok", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("主库备份完整性校验失败。");
+        cmd.CommandText = """
+            SELECT COUNT(*) FROM sqlite_master WHERE type='table'
+                AND name IN ('sde_meta','sde_types','auth_tokens','hub_orders');
+            """;
+        if (Convert.ToInt32(cmd.ExecuteScalar()) != 4)
+            throw new InvalidDataException("该文件不是工具集主库备份。");
+        cmd.CommandText = """
+            SELECT key,value FROM sde_meta LIMIT 0;
+            SELECT character_id,protected_refresh_token FROM auth_tokens LIMIT 0;
+            SELECT type_id,name_zh,name_en FROM sde_types LIMIT 0;
+            SELECT order_id,region_id FROM hub_orders LIMIT 0;
+            """;
+        cmd.ExecuteNonQuery();
+    }
     public string QuickCheck()
     {
         using var conn = OpenConnection();
@@ -887,21 +874,31 @@ public sealed class DealerDb : IDisposable
 
     public string BackupToDirectory(string backupDir, string reason = "manual")
     {
-        Directory.CreateDirectory(backupDir);
-        var fileName = $"dealer-{DateTime.Now:yyyyMMdd-HHmmss}-{reason}.db";
-        var destPath = Path.Combine(backupDir, fileName);
         using var src = OpenConnection();
-        using var dst = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = destPath }.ToString());
-        dst.Open();
-        src.BackupDatabase(dst);
-        using var chk = dst.CreateCommand();
-        chk.CommandText = "PRAGMA quick_check;";
-        var ok = chk.ExecuteScalar()?.ToString();
-        if (!string.Equals(ok, "ok", StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException($"备份完整性校验失败：{ok}");
-        return destPath;
+        return SaveBackup(src, backupDir, reason);
     }
 
+    private static string SaveBackup(SqliteConnection source, string backupDir, string reason)
+    {
+        if (string.IsNullOrWhiteSpace(reason) || reason.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            throw new ArgumentException("无效的备份名称。", nameof(reason));
+        Directory.CreateDirectory(backupDir);
+        var destPath = Path.Combine(backupDir, $"dealer-{DateTime.Now:yyyyMMdd-HHmmss-fffffff}-{reason}.db");
+        var temp = Path.Combine(backupDir, Path.GetRandomFileName());
+        using (File.Open(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
+        try
+        {
+            using (var dst = BackupConnection(temp, SqliteOpenMode.ReadWrite))
+            {
+                dst.Open();
+                source.BackupDatabase(dst);
+                ValidateMainBackup(dst);
+            }
+            File.Move(temp, destPath);
+            return destPath;
+        }
+        finally { File.Delete(temp); }
+    }
     public IReadOnlyList<StargateHop> FindShortestStargateRoute(int fromSystemId, int toSystemId)
     {
         if (fromSystemId == toSystemId) return [];

@@ -23,6 +23,7 @@ public partial class MainWindow : Window, IHostNavigator
     private readonly DesktopServices _services;
     private readonly Dictionary<string, UserControl> _viewCache = new(StringComparer.Ordinal);
     private readonly HashSet<string> _loadedRoutes = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Action> _pendingPilot = new(StringComparer.Ordinal);
     private readonly Stack<string> _history = new();
     private string? _currentRoute;
     private bool _isInitializing = true;
@@ -34,6 +35,7 @@ public partial class MainWindow : Window, IHostNavigator
         _services = services;
         InitializeComponent();
 
+        if (services.RestoreStatus is string status) TaskLabel.Text = status;
         DarkThemeCheck.IsChecked = _services.Config.DarkTheme;
         RefreshCharactersDropdown();
         RefreshDbStatus();
@@ -140,20 +142,26 @@ public partial class MainWindow : Window, IHostNavigator
 
     private void CharacterChanged()
     {
-        foreach(var view in _viewCache.Values.ToArray())
+        foreach (var (route, view) in _viewCache.ToArray())
         {
-            switch(view)
+            Action? select = view switch
             {
-                case DashboardView dash: dash.RefreshStats(); break;
-                case OverviewView overview: overview.SelectActive(); break;
-                case ProfilesView profiles: profiles.SelectActive(); break;
-                case WealthView wealth: wealth.SelectActive(); break;
-                case InventoryView inventory: inventory.SelectActive(); break;
-                case CorpDirectorView corp: corp.SelectActive(); break;
-                case IndustryJobsView jobs: jobs.SelectActive(); break;
-                case AssetsLocationView locations: locations.SelectActive(); break;
-                case HoldingsView holdings: holdings.SelectActive(); break;
-            }
+                DashboardView dash => dash.RefreshStats,
+                OverviewView overview => overview.SelectActive,
+                ProfilesView profiles => profiles.SelectActive,
+                WealthView wealth => wealth.SelectActive,
+                InventoryView inventory => inventory.SelectActive,
+                CorpDirectorView corp => corp.SelectActive,
+                IndustryJobsView jobs => jobs.SelectActive,
+                AssetsLocationView locations => locations.SelectActive,
+                HoldingsView holdings => holdings.SelectActive,
+                _ => null
+            };
+            if (select == null) continue;
+            if (route == _currentRoute || _floating.ContainsKey(route))
+                select();
+            else
+                _pendingPilot[route] = select;
         }
     }
     private void RefreshDbStatus()
@@ -315,6 +323,16 @@ public partial class MainWindow : Window, IHostNavigator
 
         void Schedule(Action refresh)
         {
+            if (_pendingPilot.Remove(routeKey, out var select))
+            {
+                select();
+                // These two selectors only filter existing rows. Sync may have invalidated the rows too.
+                if (PageHost.Content is not (AssetsLocationView or HoldingsView))
+                {
+                    _loadedRoutes.Add(routeKey);
+                    return;
+                }
+            }
             if (!needsRefresh) return;
             void Run() { refresh(); _loadedRoutes.Add(routeKey); }
             if (immediate) Run();
@@ -621,7 +639,7 @@ public partial class MainWindow : Window, IHostNavigator
                 }
             }
             if (_currentRoute is not null) _loadedRoutes.Add(_currentRoute);
-            if (_viewCache.TryGetValue("home", out var dv) && dv is DashboardView d) d.RefreshStats();
+            if (_currentRoute == "home" && PageHost.Content is DashboardView d) d.RefreshStats();
             if (_viewCache.TryGetValue("设置", out var sv) && sv is SettingsView s) s.RefreshStats();
             if (_viewCache.TryGetValue("maintenance", out var mv) && mv is MaintenanceView m) m.RefreshList();
         }

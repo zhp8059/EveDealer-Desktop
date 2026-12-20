@@ -85,11 +85,11 @@ public sealed class OverviewView : UserControl
         layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 页内状态提示
 
         // Row 0: 顶部 4 按钮（顺序与文案 1:1 对齐 overview.py）
-        var bar = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
-        bar.Children.Add(MakeButton("重读缓存", () => RefreshData(), primary: true));
-        bar.Children.Add(MakeButton("记录所选对象今日快照", () => _ = SaveSelectedSnapshotAsync()));
-        bar.Children.Add(MakeButton("资产定位", () => _host.NavigateTo("locations")));
-        bar.Children.Add(MakeButton("军团明细", () => _host.NavigateTo("corp-director")));
+        var bar = new ToolBar { Background = Brushes.Transparent, Padding = new Thickness(0) };
+        bar.Items.Add(MakeButton("重读缓存", () => RefreshData(), primary: true));
+        bar.Items.Add(MakeButton("记录所选对象今日快照", () => _ = SaveSelectedSnapshotAsync()));
+        bar.Items.Add(MakeButton("资产定位", () => _host.NavigateTo("locations")));
+        bar.Items.Add(MakeButton("军团明细", () => _host.NavigateTo("corp-director")));
         Grid.SetRow(bar, 0);
         layout.Children.Add(bar);
 
@@ -164,6 +164,19 @@ public sealed class OverviewView : UserControl
         Grid.SetRow(_statusLabel, 7);
         layout.Children.Add(_statusLabel);
 
+        _skillLabel.TextTrimming = _statusLabel.TextTrimming = TextTrimming.CharacterEllipsis;
+        _skillLabel.SetBinding(ToolTipProperty, new Binding("Text") { Source = _skillLabel });
+        _statusLabel.SetBinding(ToolTipProperty, new Binding("Text") { Source = _statusLabel });
+        layout.SizeChanged += (_, e) =>
+        {
+            bool compact = e.NewSize.Height < 540;
+            chartBorder.Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
+            hint.Visibility = todoTitle.Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
+            _skillLabel.Visibility = e.NewSize.Height < 380 ? Visibility.Collapsed : Visibility.Visible;
+            layout.RowDefinitions[2].MinHeight = compact ? 72 : 120;
+            layout.RowDefinitions[6].MinHeight = compact ? 94 : 100;
+            _statusLabel.Margin = compact ? new Thickness(0) : new Thickness(2, 6, 0, 0);
+        };
         Content = layout;
     }
 
@@ -728,7 +741,7 @@ public sealed class OverviewView : UserControl
 
     private static Button MakeButton(string text, Action onClick, bool primary = false)
     {
-        var b = new Button { Content = text, Margin = new Thickness(0, 0, 6, 4) };
+        var b = new Button { Content = text, Margin = new Thickness(0, 0, 6, 0) };
         if (primary) b.SetResourceReference(FrameworkElement.StyleProperty, "PrimaryButtonStyle");
         b.Click += (_, _) => onClick();
         return b;

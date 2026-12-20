@@ -138,7 +138,7 @@ public sealed class MaintenanceView : UserControl
         var pendingText = File.Exists(pendingPath)
             ? "等待恢复 " + File.ReadAllText(pendingPath).Trim()
             : "未安排恢复";
-        _statsLabel.Text = $"HTTP 缓存 {cacheEntries} 条 · {cacheBytes / 1048576.0:F1} MB    {pendingText}";
+        _statsLabel.Text = $"{_services.RestoreStatus}  HTTP 缓存 {cacheEntries} 条 · {cacheBytes / 1048576.0:F1} MB    {pendingText}";
     }
 
     private (int Entries, long Bytes) ReadHttpCacheStats()
