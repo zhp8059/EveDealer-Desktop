@@ -76,6 +76,10 @@ public sealed class DashboardView : UserControl
     private DashboardPrefs _prefs = new();
     private bool _suppressPrefEvents;
     private IReadOnlyList<(string Date, double Value)> _trendSeries = [];
+    private readonly List<Func<Task>> _feedUpdates = [];
+    private Window? _observedWindow;
+    private CancellationTokenSource? _refreshCts;
+    private bool _hasRendered;
 
     private sealed class DashboardPrefs
     {
@@ -255,16 +259,16 @@ public sealed class DashboardView : UserControl
                 }
                 catch(Exception e){button.ToolTip=e.Message;button.Content=label+"  "+(PublicIntel.Cached<T>(key) is {} old?describe(old.Value)+" · 缓存":"暂不可用");}
             }
+            _feedUpdates.Add(Update);
             Loaded+=(_,_)=>_=Update();
-            pulse.Tick+=(_,_)=>_=Update();
             refreshBtn.Click+=(_,_)=>_=Update();
         }
         Feed("fw_overview","24h 易手","势力战争",()=>api.FactionWarfare.GetOverviewAsync(),x=>$"{x.Fronts.Sum(f=>f.Flips24h)}  ·  {x.UpdatedAt.LocalDateTime:HH:mm}");
         Feed("fw_insurgency","叛乱","叛乱",()=>api.FactionWarfare.GetInsurgencyAsync(),x=>$"{x.Campaigns.Count}  ·  {x.UpdatedAt.LocalDateTime:HH:mm}");
         Feed("incursions","入侵","萨沙入侵",()=>api.Incursions.GetCurrentAsync(),x=>$"{x.Items.Count}  ·  {x.UpdatedAt.LocalDateTime:HH:mm}");
-        Loaded+=(_,_)=>{pulse.Start();ExpireSlots();};
-        pulse.Tick+=(_,_)=>ExpireSlots();
-        Unloaded+=(_,_)=>pulse.Stop();
+        Loaded+=(_,_)=>{AttachObservedWindow();pulse.Start();ExpireSlots();};
+        pulse.Tick+=(_,_)=>{foreach(var update in _feedUpdates.ToArray())_=update();ExpireSlots();};
+        Unloaded+=(_,_)=>{pulse.Stop();CancelRefresh();DetachObservedWindow();};
         linksBar.Children.Add(summary);
         Grid.SetRow(linksBar, 3);
         root.Children.Add(linksBar);
@@ -344,6 +348,32 @@ public sealed class DashboardView : UserControl
 
     readonly System.Windows.Threading.DispatcherTimer pulse=new(){Interval=TimeSpan.FromMinutes(2)};
     readonly TextBlock summary=new(){Margin=new(4),TextWrapping=TextWrapping.Wrap};
+    void AttachObservedWindow()
+    {
+        var window=Window.GetWindow(this);
+        if(ReferenceEquals(window,_observedWindow))return;
+        DetachObservedWindow();
+        _observedWindow=window;
+        if(window!=null)window.StateChanged+=ObservedWindowStateChanged;
+    }
+    void DetachObservedWindow()
+    {
+        if(_observedWindow!=null)_observedWindow.StateChanged-=ObservedWindowStateChanged;
+        _observedWindow=null;
+    }
+    void ObservedWindowStateChanged(object? sender,EventArgs e)
+    {
+        if(PublicIntel.Testing || _observedWindow?.WindowState==WindowState.Minimized || !IsVisible)return;
+        ExpireSlots();
+        foreach(var update in _feedUpdates.ToArray())_=update();
+    }
+    void CancelRefresh()
+    {
+        version++;
+        var previous=_refreshCts;
+        _refreshCts=null;
+        try{previous?.Cancel();}catch(ObjectDisposedException){}
+    }
     long expiry;
     string staleSummary="";
     void ExpireSlots()
@@ -357,11 +387,14 @@ public sealed class DashboardView : UserControl
     int version;
     public async void RefreshStats()
     {
+        var previous=_refreshCts;
+        try{previous?.Cancel();}catch(ObjectDisposedException){}
+        using var source=new CancellationTokenSource();
+        _refreshCts=source;
+        var cancel=source.Token;
         var generation=++version;
-        expiry=0;summary.Text="正在读取本地快照…";
-        _tables["owners"].ItemsSource=null;
-        _tables["market"].ItemsSource=null;
-        _hints["market"].Text="";
+        expiry=0;
+        if(!_hasRendered)summary.Text="正在读取本地快照…";
         var hide = _prefs.HideMoney;
         string Money(double? value) => hide ? "••••" : (value.HasValue ? value.Value.ToString("N0") : "—");
 
@@ -390,25 +423,10 @@ public sealed class DashboardView : UserControl
         if (marketStaleOrMissing)
             rawTodos.Add(new TodoRow("数据中心", "路线行情待刷新", "跨星域机会", "—", "routes"));
 
-        // 更新 5 张指标卡
-        string[] cardValues =
-        [
-            Money(null),
-            Money(null),
-            Money(null),
-            "—", rawTodos.Count.ToString()
-        ];
-        for (var i = 0; i < _cards.Count && i < cardValues.Length; i++)
-            _cards[i].ValueText.Text = cardValues[i];
-
-        // 趋势区显隐与重绘
+        // 首次进入先显示占位；后续刷新保留上次成功指标，直到新结果就绪。
+        if(!_hasRendered)for(var i=0;i<_cards.Count && i<4;i++)_cards[i].ValueText.Text="—";
+        if(_cards.Count>4)_cards[4].ValueText.Text=rawTodos.Count.ToString();
         var showTrend = _prefs.ShowChart && !hide;
-        _trendSection.Visibility = showTrend ? Visibility.Visible : Visibility.Collapsed;
-        _trendSeries = []; // 阶段 2 接入 asset_snapshots 表后按所有角色共有快照日期汇总
-        if (showTrend)
-            RedrawTrendChart();
-        else
-            _trendCanvas.Children.Clear();
 
         // Tab 1: 待办
         _hints["notes"].Text = rawTodos.Count > 0
@@ -433,14 +451,14 @@ public sealed class DashboardView : UserControl
             routeDesc += $" · ESI {localDt:MM-dd HH:mm}";
         }
 
-        List<MarketCandidateRow> marketRows = [];
-        string marketHintSuffix;
+        List<MarketCandidateRow>? marketRows = null;
+        string marketHintSuffix="";
         try
         {
             if(hasOrigin && hasDest)
             {
-            var scan = await Task.Run(()=>_services.Trade.Scan(originId, destId, defaultParams));
-            if(generation!=version)return;
+            var scan = await Task.Run(()=>_services.Trade.Scan(originId,destId,defaultParams,"",cancel),cancel);
+            if(generation!=version||cancel.IsCancellationRequested)return;
             if (scan.Opportunities.Count > 0)
             {
                 marketRows = scan.Opportunities
@@ -459,29 +477,35 @@ public sealed class DashboardView : UserControl
             {
                 marketHintSuffix = " · " + scan.SummaryText;
             }
-            }else marketHintSuffix=" · 行情缺失";
+            }else{marketRows=[];marketHintSuffix=" · 行情缺失";}
         }
+        catch(OperationCanceledException) when(cancel.IsCancellationRequested){return;}
         catch (Exception ex)
         {
-            marketHintSuffix = " · " + ex.Message;
+            marketHintSuffix = " · 刷新失败：" + ex.Message;
         }
-        if(generation!=version)return;
+        if(generation!=version||cancel.IsCancellationRequested)return;
         _hints["market"].Text = (marketStaleOrMissing?"行情待刷新 · ":"")+(hide ? "当前路线" : routeDesc) + marketHintSuffix;
-        _tables["market"].ItemsSource = marketRows;
+        if(marketRows!=null)_tables["market"].ItemsSource = marketRows;
 
         // Tab 4: 资产与资金
         _hints["owners"].Text = "资金占用率 =（库存估值 + 在售估值）÷（库存估值 + 在售估值 + 钱包）。个人估值不完整或总额不为正时不计算。军团只统计库存。";
         try
         {
             var store=_services.Characters;
+            var trendDays=_prefs.TrendDays;
             var result=await Task.Run(()=>{
+                cancel.ThrowIfCancellationRequested();
                 var times=store.SnapshotTimes();
+                cancel.ThrowIfCancellationRequested();
                 var snapshot=OverviewView.BuildOverviewSnapshot(_services);
+                cancel.ThrowIfCancellationRequested();
                 var jobs=store.GetIndustryJobs(pilot,"character");
-                var trend=showTrend?store.GetWealthSnapshots(days:_prefs.TrendDays):[];
+                var trend=showTrend?store.GetWealthSnapshots(days:trendDays):[];
+                cancel.ThrowIfCancellationRequested();
                 return (times,snapshot,jobs,trend);
-            });
-            if(version!=generation)return;
+            },cancel);
+            if(version!=generation||cancel.IsCancellationRequested)return;
             var rows=result.snapshot.Rows;
             var people=rows.Where(x=>!x.IsCorporation).ToList();
             var inventories=people.Where(x=>x.HasAssetValue).ToList();
@@ -518,14 +542,33 @@ public sealed class DashboardView : UserControl
             var gap = missing > 0 ? $" · {missing} 条缺价" : "";
             summary.Text=$"库存 {Money(inventories.Count==0?null:inventories.Sum(x=>x.AssetsValue))} ISK · {inventories.Count}/{people.Count} 角色{gap} · {stampText}   |   待核对交付 {result.snapshot.Notes.Count(x=>x.Event=="待核对交付")}   |   {slots}";
             staleSummary=summary.Text.Replace(slots,"任务已过期 · 可用槽位未知");
-            if(showTrend && people.Count>0)
+            _trendSection.Visibility=showTrend?Visibility.Visible:Visibility.Collapsed;
+            if(showTrend)
             {
-                var ids=people.Select(x=>x.OwnerId).ToHashSet();
-                _trendSeries=result.trend.Where(x=>ids.Contains(x.CharacterId)).GroupBy(x=>x.DateUtc).Where(g=>g.Count()==ids.Count).OrderBy(g=>g.Key).Select(g=>(g.Key,g.Sum(x=>x.TotalWealth))).ToList();
+                if(people.Count>0)
+                {
+                    var ids=people.Select(x=>x.OwnerId).ToHashSet();
+                    _trendSeries=result.trend.Where(x=>ids.Contains(x.CharacterId)).GroupBy(x=>x.DateUtc).Where(g=>g.Count()==ids.Count).OrderBy(g=>g.Key).Select(g=>(g.Key,g.Sum(x=>x.TotalWealth))).ToList();
+                }
+                else _trendSeries=[];
                 RedrawTrendChart();
             }
+            else
+            {
+                _trendSeries=[];
+                _trendCanvas.Children.Clear();
+            }
+            _infoText.ToolTip=null;
+            _hasRendered=true;
         }
-        catch(Exception e){if(version==generation)summary.Text="汇总失败 · "+e.Message;else return;}
+        catch(OperationCanceledException) when(cancel.IsCancellationRequested){return;}
+        catch(Exception e)
+        {
+            if(version!=generation||cancel.IsCancellationRequested)return;
+            var failure="汇总刷新失败 · "+e.Message;
+            if(!_hasRendered)summary.Text=failure;
+            else{_infoText.Text="上次有效数据 · "+failure;_infoText.ToolTip=e.ToString();}
+        }
         // Tab 5: 积压观察
         _hints["stagnant"].Text = "自本版首次同步起，比较各次同步的库存总量。列出连续 30 天以上数量未变的前 500 项，期间交易可能未被观测。";
         _tables["stagnant"].ItemsSource = Array.Empty<StagnantRow>();

@@ -36,6 +36,7 @@ internal sealed class CombatView : UserControl
     bool busy,refreshAgain;
     DateTime next;
     int detailVersion;
+    Window? observedWindow;
     static DataGrid Table()=>new(){AutoGenerateColumns=true,IsReadOnly=true,CanUserAddRows=false,
         EnableRowVirtualization=true,EnableColumnVirtualization=true,RowHeight=30,Margin=new(0,5,0,0),SelectionMode=DataGridSelectionMode.Single};
     static Button Btn(string label,Action action)
@@ -117,12 +118,39 @@ internal sealed class CombatView : UserControl
         };
         root.Children.Add(grid);
         timer.Tick+=(_,_)=>Tick();
-        Loaded+=(_,_)=>{if(!Testing){timer.Start(); Tick();}};
-        Unloaded+=(_,_)=>timer.Stop();
+        Loaded+=(_,_)=>{if(!Testing){AttachWindow();timer.Start();Tick();}};
+        Unloaded+=(_,_)=>{timer.Stop();DetachWindow();};
     }
+    bool CanAutoRefresh()=>IsVisible && Window.GetWindow(this)?.WindowState!=WindowState.Minimized;
     void Tick()
     {
-        if(IsVisible && Window.GetWindow(this)?.WindowState!=WindowState.Minimized && DateTime.UtcNow>=next) _=Refresh();
+        if(!Testing && CanAutoRefresh() && DateTime.UtcNow>=next) _=Refresh();
+    }
+    void AttachWindow()
+    {
+        var window=Window.GetWindow(this);
+        if(ReferenceEquals(window,observedWindow))return;
+        DetachWindow();
+        observedWindow=window;
+        if(window!=null)window.StateChanged+=WindowStateChanged;
+    }
+    void DetachWindow()
+    {
+        if(observedWindow!=null)observedWindow.StateChanged-=WindowStateChanged;
+        observedWindow=null;
+    }
+    void WindowStateChanged(object? sender,EventArgs e)
+    {
+        if(!Testing && observedWindow?.WindowState!=WindowState.Minimized) Tick();
+    }
+    void ReleaseBusy(bool completedRefresh=true)
+    {
+        busy=false;
+        if(completedRefresh)next=DateTime.UtcNow.AddMinutes(2);
+        if(!refreshAgain)return;
+        refreshAgain=false;
+        next=DateTime.MinValue;
+        if(CanAutoRefresh())_=Refresh();
     }
     static string F(long id)=>Services.PublicIntel.FactionName(id);
     static string Logo(long id)=>$"https://images.evetech.net/corporations/{id}/logo?size=64";
@@ -198,24 +226,14 @@ internal sealed class CombatView : UserControl
             }
             await Task.WhenAll(tasks);
             owners=Cached<Occupation[]>("fw/systems")?.Value.ToDictionary(x=>x.solar_system_id)??new();
-            if(route=="萨沙入侵")
-            {
-                if(Cached<IncursionListResponse>("incursions") is {} list) ShowIncursions(list.Value);
-                if(history!=null)ShowHistory(history,historyStart);
-            }
-            else if(route=="势力战争")
-            {
-                if(Cached<FwOverview>("fw_overview") is {} summary)Overview(summary.Value);
-                if(Cached<FwFlipsResponse>("flips"+range) is {} flips)Flips(flips.Value);
-                Filter();
-            }
-            else if(rebellion!=null)Campaigns(rebellion);
+            // Each feed rendered its cached/fresh value once when it arrived. Reapply owner labels/filter after the shared owner lookup is ready.
+            if(route!="萨沙入侵")Filter();
             var time=war?.UpdatedAt??rebellion?.UpdatedAt??Cached<IncursionListResponse>("incursions")?.Value.UpdatedAt;
             status.ToolTip=string.Join(Environment.NewLine,errors);
             status.Text=(time==null?"暂无快照":$"快照  {time.Value.LocalDateTime:g}")+(errors.Count>0?$"    {errors.Count} 项更新失败 · 悬停查看详情":"");
         }
         catch(Exception e){status.Text=e.Message;}
-        finally{busy=false;next=DateTime.UtcNow.AddMinutes(2);if(refreshAgain){refreshAgain=false;_=Refresh();}}
+        finally{ReleaseBusy();}
     }
     void Overview(FwOverview data)
     {
@@ -353,7 +371,7 @@ internal sealed class CombatView : UserControl
         busy=true;
         try{ShowHistory(await api.Incursions.GetHistoryAsync(before:start),start);}
         catch(Exception e){status.Text=e.Message;}
-        finally{busy=false;}
+        finally{ReleaseBusy(false);}
     }
     async Task Detail(long id)
     {

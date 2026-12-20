@@ -132,8 +132,9 @@ public sealed class TradeEngine
             fills);
     }
 
-    public TradeScanResult Scan(int originRegion, int destinationRegion, TradeParams p, string query = "")
+    public TradeScanResult Scan(int originRegion, int destinationRegion, TradeParams p, string query = "", CancellationToken cancel = default)
     {
+        cancel.ThrowIfCancellationRequested();
         Validate(p);
         if (originRegion == destinationRegion || !AppConfig.Hubs.ContainsKey(originRegion) || !AppConfig.Hubs.ContainsKey(destinationRegion))
             throw new ArgumentException("请选择两个不同的贸易中心。");
@@ -164,6 +165,7 @@ public sealed class TradeEngine
 
         foreach (var (tid, item) in items)
         {
+            cancel.ThrowIfCancellationRequested();
             if (!string.IsNullOrEmpty(q))
             {
                 var hay = $"{tid} {item.NameZh} {item.NameEn} {item.GroupName}";
