@@ -2,6 +2,7 @@ using System.IO;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Windows;
 using System.Windows.Threading;
 using EveDealer.Desktop.Services;
 using EveDealer.Desktop.Views;
@@ -66,11 +67,13 @@ public sealed class CombatRefreshTests
         public int SystemCalls => Calls.GetValueOrDefault("fw_systems");
         public int FlipCalls => Calls.GetValueOrDefault("flips:24h");
         public int InsurgencyCalls => Calls.GetValueOrDefault("fw_insurgency");
+        public int IncursionCalls => Calls.GetValueOrDefault("incursions");
         public Func<Task<FwOverview>>? OverviewFetch { get; set; }
         public FwOverview Overview { get; }
         public FwSystemsResponse Systems { get; }
         public FwFlipsResponse FlipsData { get; }
         public FwInsurgencyResponse Insurgency { get; }
+        public IncursionListResponse Incursions { get; }
 
         public FakeCombatGateway(Func<DateTimeOffset> clock)
         {
@@ -81,6 +84,7 @@ public sealed class CombatRefreshTests
             Systems = Load<FwSystemsResponse>("fw_systems");
             FlipsData = Load<FwFlipsResponse>("fw_flips");
             Insurgency = Load<FwInsurgencyResponse>("fw_insurgency");
+            Incursions = Load<IncursionListResponse>("incursions");
         }
 
         public T Copy<T>(T value) => JsonSerializer.Deserialize<T>(JsonSerializer.Serialize(value, JsonOptions.Default), JsonOptions.Default)!;
@@ -103,6 +107,7 @@ public sealed class CombatRefreshTests
             {
                 "universe/factions" => Array.Empty<Faction>(),
                 "fw/systems" => Array.Empty<Occupation>(),
+                "sovereignty/systems" => new Map([]),
                 _ => throw new InvalidOperationException("unexpected default feed " + key)
             };
             var typed = (T)value;
@@ -117,7 +122,7 @@ public sealed class CombatRefreshTests
         public Task<FwSystemsResponse> FetchSystemsAsync() { Count("fw_systems"); return Task.FromResult(Copy(Systems)); }
         public Task<FwFlipsResponse> FetchFlipsAsync(string range) { Count("flips:" + range); return Task.FromResult(Copy(FlipsData)); }
         public Task<FwInsurgencyResponse> FetchInsurgencyAsync() { Count("fw_insurgency"); return Task.FromResult(Copy(Insurgency)); }
-        public Task<IncursionListResponse> FetchIncursionsAsync() { Count("incursions"); return Task.FromResult(new IncursionListResponse()); }
+        public Task<IncursionListResponse> FetchIncursionsAsync() { Count("incursions"); return Task.FromResult(Copy(Incursions)); }
         public Task<IncursionHistoryResponse> FetchHistoryAsync(string? before) { Count("incursion_history"); return Task.FromResult(new IncursionHistoryResponse()); }
         public Task<IncursionDetail> FetchDetailAsync(long id) { Count("incursion_detail"); return Task.FromException<IncursionDetail>(new NotSupportedException()); }
     }
@@ -238,6 +243,65 @@ public sealed class CombatRefreshTests
             Assert.Equal(target.ToString(), lab.View.FilterQuery);
             Assert.Equal(target, lab.View.SelectedRowId);
             Assert.Equal([expectedSort], lab.View.RowSorts);
+        });
+    }
+
+    [Fact]
+    public Task Real_window_minimize_pauses_then_state_restored_refreshes_due_combat_without_manual_tick()
+    {
+        return RunOnSta(async () =>
+        {
+            var now = new DateTimeOffset(2026, 12, 21, 4, 0, 0, TimeSpan.Zero);
+            var gateway = new FakeCombatGateway(() => now);
+            var runtime = new CombatRuntime(() => now, AutoVisible: null, AutomaticTimers: true, LoadLogos: false);
+            var view = new CombatView(gateway, new Host(), "势力战争", runtime);
+            var window = new Window
+            {
+                Content = view, Width = 820, Height = 600, ShowInTaskbar = false, Opacity = 0,
+                WindowStyle = WindowStyle.None, ShowActivated = false, Left = -32000, Top = -32000,
+                Title = "isolated combat lifecycle probe"
+            };
+            try
+            {
+                window.Show();
+                await WaitUntil(() => gateway.OverviewCalls == 1 && !view.IsBusy, "first automatic loaded refresh");
+                Assert.Equal(1, view.OverviewRenderCount);
+
+                window.WindowState = WindowState.Minimized;
+                now = now.AddMinutes(3);
+                await Task.Delay(100);
+                Assert.Equal(1, gateway.OverviewCalls);
+                Assert.Equal(1, gateway.SystemCalls);
+
+                window.WindowState = WindowState.Normal;
+                window.Activate();
+                await WaitUntil(() => gateway.OverviewCalls == 2 && !view.IsBusy, "state changed automatic due refresh");
+                Assert.Equal(2, gateway.SystemCalls);
+                Assert.Equal(1, view.OverviewRenderCount);
+                Assert.Equal(1, view.RowsRebindCount);
+            }
+            finally { window.Close(); }
+        });
+    }
+
+    [Fact]
+    public Task Incursion_refresh_reuses_cards_for_identical_new_payload_from_offline_fixture()
+    {
+        return RunOnSta(async () =>
+        {
+            using var lab = new Lab("萨沙入侵");
+            Assert.NotEmpty(lab.Gateway.Incursions.Items);
+            lab.View.Tick();
+            await WaitUntil(() => lab.Gateway.IncursionCalls == 1 && !lab.View.IsBusy, "first incursion refresh");
+            Assert.Equal(1, lab.View.IncursionRenderCount);
+
+            lab.Now = lab.Now.AddMinutes(3);
+            lab.View.Tick();
+            await WaitUntil(() => lab.Gateway.IncursionCalls == 2 && !lab.View.IsBusy, "second incursion refresh");
+            Assert.Equal(2, lab.Gateway.IncursionCalls);
+            Assert.Equal(1, lab.View.IncursionRenderCount);
+            await Task.Delay(50);
+            Assert.Equal(1, lab.View.IncursionRenderCount);
         });
     }
 
