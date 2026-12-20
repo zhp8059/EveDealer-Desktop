@@ -49,6 +49,7 @@ internal sealed class CombatView : UserControl
     internal bool IsBusy=>busy;
     internal string FilterQuery {get=>search.Text;set=>search.Text=value;}
     internal int VisibleRowCount=>grid.Items.Count;
+    internal int DetailRowCount=>extra.Items.Count;
     internal long? SelectedRowId
     {
         get
@@ -417,20 +418,24 @@ internal sealed class CombatView : UserControl
             if(version==historyVersion) SetRows(rows.ToList());
         }catch(Exception e){if(version==historyVersion)status.Text=e.Message;}
     }
-    async Task Page(string? start)
+    internal async Task Page(string? start)
     {
         if(busy)return;
         busy=true;
-        try{ShowHistory(await gateway.FetchHistoryAsync(start),start);}
+        try
+        {
+            string key=start==null?"incursion_history":"incursion_history:"+start;
+            ShowHistory(await gateway.Read(key,()=>gateway.FetchHistoryAsync(start)),start);
+        }
         catch(Exception e){status.Text=e.Message;}
         finally{ReleaseBusy(false);}
     }
-    async Task Detail(long id)
+    internal async Task Detail(long id)
     {
         var version=++detailVersion;
         try
         {
-            var data=await gateway.FetchDetailAsync(id);
+            var data=await gateway.Read("incursion_detail:"+id,()=>gateway.FetchDetailAsync(id));
             var rows=await Task.WhenAll(data.Systems.Select(async x=>new{编号=id,星系=x.System.Name.Resolve(),安等=x.System.Security,集结=x.Staging,当前主权=(await Sovereignty(x.System.Id)).Name,损失24h=x.Losses24h.Count,金额24h=x.Losses24h.Value}));
             if(version==detailVersion)extra.ItemsSource=rows;
         }

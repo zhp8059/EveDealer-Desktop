@@ -68,12 +68,16 @@ public sealed class CombatRefreshTests
         public int FlipCalls => Calls.GetValueOrDefault("flips:24h");
         public int InsurgencyCalls => Calls.GetValueOrDefault("fw_insurgency");
         public int IncursionCalls => Calls.GetValueOrDefault("incursions");
+        public int HistoryCalls(string? before = null) => Calls.GetValueOrDefault(before == null ? "incursion_history" : "incursion_history:" + before);
+        public int DetailCalls(long id) => Calls.GetValueOrDefault("incursion_detail:" + id);
         public Func<Task<FwOverview>>? OverviewFetch { get; set; }
         public FwOverview Overview { get; }
         public FwSystemsResponse Systems { get; }
         public FwFlipsResponse FlipsData { get; }
         public FwInsurgencyResponse Insurgency { get; }
         public IncursionListResponse Incursions { get; }
+        public IncursionHistoryResponse History { get; }
+        public IncursionDetail Detail { get; }
 
         public FakeCombatGateway(Func<DateTimeOffset> clock)
         {
@@ -85,6 +89,8 @@ public sealed class CombatRefreshTests
             FlipsData = Load<FwFlipsResponse>("fw_flips");
             Insurgency = Load<FwInsurgencyResponse>("fw_insurgency");
             Incursions = Load<IncursionListResponse>("incursions");
+            History = Load<IncursionHistoryResponse>("incursion_history");
+            Detail = Load<IncursionDetail>("incursion_detail_20");
         }
 
         public T Copy<T>(T value) => JsonSerializer.Deserialize<T>(JsonSerializer.Serialize(value, JsonOptions.Default), JsonOptions.Default)!;
@@ -123,8 +129,8 @@ public sealed class CombatRefreshTests
         public Task<FwFlipsResponse> FetchFlipsAsync(string range) { Count("flips:" + range); return Task.FromResult(Copy(FlipsData)); }
         public Task<FwInsurgencyResponse> FetchInsurgencyAsync() { Count("fw_insurgency"); return Task.FromResult(Copy(Insurgency)); }
         public Task<IncursionListResponse> FetchIncursionsAsync() { Count("incursions"); return Task.FromResult(Copy(Incursions)); }
-        public Task<IncursionHistoryResponse> FetchHistoryAsync(string? before) { Count("incursion_history"); return Task.FromResult(new IncursionHistoryResponse()); }
-        public Task<IncursionDetail> FetchDetailAsync(long id) { Count("incursion_detail"); return Task.FromException<IncursionDetail>(new NotSupportedException()); }
+        public Task<IncursionHistoryResponse> FetchHistoryAsync(string? before) { Count(before==null?"incursion_history":"incursion_history:"+before); return Task.FromResult(Copy(History)); }
+        public Task<IncursionDetail> FetchDetailAsync(long id) { Count("incursion_detail:"+id); return Task.FromResult(Copy(Detail)); }
     }
 
     sealed class Lab : IDisposable
@@ -281,6 +287,35 @@ public sealed class CombatRefreshTests
                 Assert.Equal(1, view.RowsRebindCount);
             }
             finally { window.Close(); }
+        });
+    }
+
+    [Fact]
+    public Task Incursion_history_page_and_detail_reuse_cache_then_refetch_after_ttl()
+    {
+        return RunOnSta(async () =>
+        {
+            using var lab = new Lab("萨沙入侵");
+            Assert.NotEmpty(lab.Gateway.History.Items);
+            Assert.NotEmpty(lab.Gateway.Detail.Systems);
+            long id = lab.Gateway.History.Items[0].Id;
+            lab.View.Tick();
+            await WaitUntil(() => lab.Gateway.IncursionCalls == 1 && lab.Gateway.HistoryCalls() == 1 && !lab.View.IsBusy, "initial incursion and history load");
+            Assert.Equal(0, lab.Gateway.DetailCalls(id));
+
+            await lab.View.Page(null);
+            Assert.Equal(1, lab.Gateway.HistoryCalls());
+            await lab.View.Detail(id);
+            await lab.View.Detail(id);
+            Assert.Equal(1, lab.Gateway.DetailCalls(id));
+            Assert.Equal(lab.Gateway.Detail.Systems.Count, lab.View.DetailRowCount);
+
+            lab.Now = lab.Now.AddMinutes(3);
+            await lab.View.Page(null);
+            await lab.View.Detail(id);
+            Assert.Equal(2, lab.Gateway.HistoryCalls());
+            Assert.Equal(2, lab.Gateway.DetailCalls(id));
+            Assert.Equal(lab.Gateway.Detail.Systems.Count, lab.View.DetailRowCount);
         });
     }
 
