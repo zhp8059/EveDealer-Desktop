@@ -9,10 +9,12 @@ public sealed record LegacyMarketImportReport(string? BackupPath,IReadOnlyList<L
 
 public static class LegacyMarketImporter
 {
-    public static LegacyMarketImportReport Import(string sourcePath,DealerDb main,string backupDirectory,DateTimeOffset? at=null)
+    public static LegacyMarketImportReport Import(string sourcePath,DealerDb main,string backupDirectory,DateTimeOffset? at=null,IReadOnlySet<int>? selectedRegions=null)
     {
         ArgumentNullException.ThrowIfNull(main);
         if(string.IsNullOrWhiteSpace(backupDirectory))throw new ArgumentException("必须为导入前备份指定目录。",nameof(backupDirectory));
+        if(selectedRegions is not null && selectedRegions.Any(r=>!AppConfig.Hubs.ContainsKey(r)))
+            throw new ArgumentException("导入选择中包含未知贸易中心；未执行任何写入。",nameof(selectedRegions));
         var inventory=LegacyMarketInventoryReader.Read(sourcePath,at);
         var existing=main.GetHubSyncInfos();
         var skipped=new List<string>();
@@ -22,6 +24,11 @@ public static class LegacyMarketImporter
             if(!AppConfig.Hubs.ContainsKey(hub.RegionId))
             {
                 skipped.Add($"{hub.Name} #{hub.RegionId}：不是主程序已知贸易中心，未导入。");
+                continue;
+            }
+            if(selectedRegions is not null && !selectedRegions.Contains(hub.RegionId))
+            {
+                skipped.Add($"{hub.Name}：本次未选择，未导入。");
                 continue;
             }
             if(hub.State is not (LegacyMarketSnapshotState.Fresh or LegacyMarketSnapshotState.Expired))

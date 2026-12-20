@@ -72,6 +72,21 @@ public sealed class LegacyMarketImportTests
     }
 
     [Fact]
+    public void Explicit_hub_selection_imports_only_chosen_valid_snapshots_and_rejects_unknown_choice_before_writing()
+    {
+        long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();string source=Source(now);
+        using var main=NewMain();
+        string backupDir=Path.Combine(Path.GetDirectoryName(main.DbPath)!,"selected-backups");
+        Assert.Throws<ArgumentException>(()=>LegacyMarketImporter.Import(source,main,backupDir,selectedRegions:new HashSet<int>{Jita,42}));
+        Assert.False(Directory.Exists(backupDir));
+        Assert.False(main.GetHubSyncInfos().ContainsKey(Jita));
+        var report=LegacyMarketImporter.Import(source,main,backupDir,selectedRegions:new HashSet<int>{Jita});
+        var imported=Assert.Single(report.Imported);Assert.Equal(Jita,imported.RegionId);Assert.Equal(2,report.TotalOrders);
+        var sync=main.GetHubSyncInfos();Assert.True(sync.ContainsKey(Jita));Assert.False(sync.ContainsKey(Amarr));
+        Assert.Contains(report.Skipped,s=>s.Contains("艾玛")&&s.Contains("本次未选择"));
+    }
+
+    [Fact]
     public void Invalid_source_orders_or_backup_failure_cannot_partially_change_main()
     {
         long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();string source=Source(now);

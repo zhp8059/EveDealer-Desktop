@@ -265,18 +265,63 @@ public sealed class MaintenanceView : UserControl
             p.Report(($"盘点完成：识别 {inventory.Hubs.Count} 个枢纽快照。", 100));
         });
         if (inventory is null) return;
-        var hubLines = inventory.Hubs.Select(h => $"· {h.Name}：{h.StateLabel}，订单 {h.ActualOrders:N0}/{h.RecordedOrders:N0}，历史种类 {h.HistoryTypes:N0}");
-        var eligible = inventory.Hubs.Count(h => h.State is LegacyMarketSnapshotState.Fresh or LegacyMarketSnapshotState.Expired);
-        string preview = $"旧库：{source}\n" + string.Join("\n", hubLines) +
-                         $"\n\n可候选导入 {eligible} 个有效/已过期且两边齐全的枢纽。\n" +
-                         "确认后将先备份整个主库到本地备份目录，再在事务内只替换候选枢纽的公开订单与同步头；保留旧源时间戳，不导入成交历史/全服参考价，不修改旧库或私人数据。\n" +
-                         "备份包含主库授权与个人数据，只保存在本机。请先停止旧工作台同步。是否继续导入？";
-        if (MessageBox.Show(preview, "旧公开行情导入预览", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
+        var previewWindow = new Window
+        {
+            Title = "旧公开行情导入预览 · 选择要承接的枢纽",
+            Width = 650, Height = 480, WindowStartupLocation = WindowStartupLocation.CenterOwner, Owner = Window.GetWindow(this)
+        };
+        var previewPanel = new DockPanel { Margin = new Thickness(14) };
+        var explanation = new TextBlock
+        {
+            TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 10),
+            Text = $"只读来源：{source}\n勾选要导入的枢纽。确认后先备份整个本地主库，再在单事务内只替换所选枢纽的公开订单与同步头；保留旧源时间戳。\n" +
+                   "不导入成交历史/全服参考价，不修改旧库或私人数据。备份含主库授权与个人数据，仅保存在本机。请先停止旧工作台同步。"
+        };
+        DockPanel.SetDock(explanation, Dock.Top);
+        previewPanel.Children.Add(explanation);
+        var previewButtons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 10, 0, 0) };
+        var accept = new Button { Content = "备份并导入所选枢纽", Padding = new Thickness(10, 4, 10, 4) };
+        accept.SetResourceReference(FrameworkElement.StyleProperty, "PrimaryButtonStyle");
+        var cancel = new Button { Content = "取消", Padding = new Thickness(10, 4, 10, 4), Margin = new Thickness(8, 0, 0, 0) };
+        previewButtons.Children.Add(accept); previewButtons.Children.Add(cancel);
+        DockPanel.SetDock(previewButtons, Dock.Bottom);
+        previewPanel.Children.Add(previewButtons);
+        var hubChoices = new StackPanel();
+        var selectedBoxes = new List<(int Region, CheckBox Box)>();
+        foreach (var hub in inventory.Hubs)
+        {
+            bool eligible = hub.State is LegacyMarketSnapshotState.Fresh or LegacyMarketSnapshotState.Expired;
+            var box = new CheckBox
+            {
+                IsChecked = eligible, IsEnabled = eligible, Margin = new Thickness(0, 0, 0, 6),
+                Content = $"{hub.Name} #{hub.RegionId} · {hub.StateLabel} · 订单 {hub.ActualOrders:N0}/{hub.RecordedOrders:N0} · 历史种类 {hub.HistoryTypes:N0}"
+            };
+            selectedBoxes.Add((hub.RegionId, box));
+            hubChoices.Children.Add(box);
+        }
+        if (selectedBoxes.Count == 0) hubChoices.Children.Add(new TextBlock { Text = "旧库中没有可供选择的枢纽快照。" });
+        previewPanel.Children.Add(new ScrollViewer { Content = hubChoices, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+        previewWindow.Content = previewPanel;
+        bool accepted = false;
+        accept.Click += (_, _) =>
+        {
+            if (!selectedBoxes.Any(x => x.Box.IsChecked == true))
+            {
+                MessageBox.Show("请至少勾选一个有效或已过期且状态完整的枢纽；没有选择时不会写入或备份。", "旧公开行情导入", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            accepted = true;
+            previewWindow.DialogResult = true;
+        };
+        cancel.Click += (_, _) => previewWindow.DialogResult = false;
+        previewWindow.ShowDialog();
+        if (!accepted) return;
+        var selectedRegions = selectedBoxes.Where(x => x.Box.IsChecked == true).Select(x => x.Region).ToHashSet();
         LegacyMarketImportReport? report = null;
         await _host.RunTaskAsync("导入旧公开行情", async (p, ct) =>
         {
-            p.Report(("正在创建导入前主库备份，随后事务替换公开订单…", 30));
-            report = await Task.Run(() => LegacyMarketImporter.Import(source, _services.Db, _backupDir), ct);
+            p.Report(($"正在备份主库，随后事务导入所选 {selectedRegions.Count} 个枢纽的公开订单…", 30));
+            report = await Task.Run(() => LegacyMarketImporter.Import(source, _services.Db, _backupDir, selectedRegions: selectedRegions), ct);
             p.Report(($"导入结束：{report.Imported.Count} 个枢纽，共 {report.TotalOrders:N0} 单。", 100));
         });
         if (report is null) return;
