@@ -49,7 +49,8 @@ internal sealed class SyntheticMarket : IDisposable
         {
             var today = DateOnly.FromDateTime(DateTime.UtcNow);
             var rows = group.Select(h => new MarketHistoryRow(Amarr, h.Type, today.AddDays(-h.DaysAgo).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), h.Average, h.Average, h.Average, 1, h.Volume)).ToArray();
-            main.UpsertMarketHistory(Amarr, group.Key, rows);
+            long nextUtcDay = new DateTimeOffset(DateTimeOffset.UtcNow.UtcDateTime.Date.AddDays(1), TimeSpan.Zero).ToUnixTimeSeconds();
+            main.UpsertMarketHistory(Amarr, group.Key, rows, now, nextUtcDay);
             using var json = JsonDocument.Parse(JsonSerializer.Serialize(group.Select(h => new { date = today.AddDays(-h.DaysAgo).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), average = h.Average, volume = h.Volume })));
             sync.SaveHistory(workbench, Amarr, group.Key, json.RootElement, null);
         }
@@ -80,6 +81,31 @@ internal sealed class SyntheticMarket : IDisposable
         long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         cmd.CommandText = $"UPDATE history_sync SET fetched={now - 3600},expires={now - 1} WHERE region={Amarr} AND type_id={type}";
         cmd.ExecuteNonQuery();
+    }
+
+    internal void SetMainHistoryMetadata(int type,long? fetched,long? expires)
+    {
+        using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = main.DbPath, Pooling = false }.ToString());
+        db.Open();
+        using var cmd = db.CreateCommand();
+        cmd.Parameters.AddWithValue("$t", type);
+        if (fetched.HasValue && expires.HasValue)
+        {
+            cmd.CommandText = $"INSERT INTO market_history_sync(region_id,type_id,fetched,expires) VALUES({Amarr},$t,$f,$e) ON CONFLICT(region_id,type_id) DO UPDATE SET fetched=excluded.fetched,expires=excluded.expires";
+            cmd.Parameters.AddWithValue("$f", fetched.Value);
+            cmd.Parameters.AddWithValue("$e", expires.Value);
+        }
+        else
+        {
+            cmd.CommandText = $"DELETE FROM market_history_sync WHERE region_id={Amarr} AND type_id=$t";
+        }
+        cmd.ExecuteNonQuery();
+    }
+
+    internal void ExpireMainHistory(int type)
+    {
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        SetMainHistoryMetadata(type, now - 3600, now - 1);
     }
 
     internal void MakeQuotesStaleForReplay()

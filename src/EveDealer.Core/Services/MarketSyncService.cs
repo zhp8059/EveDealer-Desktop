@@ -162,7 +162,10 @@ public sealed class MarketSyncService
         var dto = EsiClient.Deserialize<List<EsiHistoryDto>>(resp.Body);
         var rows = dto.Select(h => new MarketHistoryRow(
             regionId, typeId, h.Date, h.Average, h.Highest, h.Lowest, h.OrderCount, h.Volume)).ToList();
-        _db.UpsertMarketHistory(regionId, typeId, rows);
+        var now = DateTimeOffset.UtcNow;
+        var nextUtcDay = new DateTimeOffset(now.UtcDateTime.Date.AddDays(1), TimeSpan.Zero);
+        var expires = resp.Expires.HasValue && resp.Expires.Value > nextUtcDay ? resp.Expires.Value : nextUtcDay;
+        _db.UpsertMarketHistory(regionId, typeId, rows, now.ToUnixTimeSeconds(), expires.ToUnixTimeSeconds());
         return rows;
     }
 

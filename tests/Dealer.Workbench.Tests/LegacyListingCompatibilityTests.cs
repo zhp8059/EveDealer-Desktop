@@ -97,6 +97,89 @@ public sealed class LegacyListingCompatibilityTests
         Assert.Empty(market.WorkbenchScan(new Limits(100_000, 1000, 1.5m, 1, 0), listing: new ListingPlan(1, 7, 10)).Deals);
     }
 
+    [Fact]
+    public void Expired_history_metadata_blocks_only_compat_listing_and_replay_restores_legacy_result()
+    {
+        using var market = Market(3000);
+        market.ExpireMainHistory(2001);
+        market.ExpireWorkbenchHistory(2001);
+
+        Assert.Empty(market.MainScan(Compat()).Opportunities);
+        Assert.Empty(market.WorkbenchScan(new Limits(100_000, 1000, 1.5m, 1, 0), listing: new ListingPlan(1, 7, 10)).Deals);
+
+        var replay = market.MainScan(Compat() with { AllowStale = true });
+        var main = Assert.Single(replay.Opportunities);
+        var legacy = Assert.Single(market.WorkbenchScan(new Limits(100_000, 1000, 1.5m, 1, 0), replay: true, listing: new ListingPlan(1, 7, 10)).Deals);
+        SameAsLegacy(legacy, main);
+
+        var normal = Assert.Single(market.MainScan(new TradeParams
+        {
+            Cash = 100_000, Cargo = 1000, SalesTaxPercent = 1.5, BrokerFeePercent = 1,
+            SlippagePercent = 1, ListingMode = true
+        }).Opportunities);
+        Assert.Equal(1000, normal.Quantity);
+        Assert.NotEmpty(market.MainScan(new TradeParams
+        {
+            Cash = 100_000, Cargo = 1000, SalesTaxPercent = 1.5, BrokerFeePercent = 1, SlippagePercent = 1
+        }).Opportunities);
+    }
+
+    [Fact]
+    public void Compatibility_requires_provenance_while_default_main_listing_keeps_existing_rows()
+    {
+        using var market = Market(3000);
+        market.SetMainHistoryMetadata(2001, null, null);
+        Assert.Empty(market.MainScan(Compat()).Opportunities);
+        Assert.Empty(market.MainScan(Compat() with { AllowStale = true }).Opportunities);
+
+        var normal = Assert.Single(market.MainScan(new TradeParams
+        {
+            Cash = 100_000, Cargo = 1000, SalesTaxPercent = 1.5, BrokerFeePercent = 1,
+            SlippagePercent = 1, ListingMode = true
+        }).Opportunities);
+        Assert.Equal(1000, normal.Quantity);
+        Assert.NotEmpty(market.MainScan(new TradeParams
+        {
+            Cash = 100_000, Cargo = 1000, SalesTaxPercent = 1.5, BrokerFeePercent = 1, SlippagePercent = 1
+        }).Opportunities);
+    }
+
+    [Fact]
+    public void Invalid_history_metadata_is_rejected_even_for_replay_but_does_not_change_default_listing()
+    {
+        using var market = Market(3000);
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        foreach (var (fetched, expires) in new[] { (0L, now + 3600), (now + 3600, now + 7200), (now - 3600, now - 3600) })
+        {
+            market.SetMainHistoryMetadata(2001, fetched, expires);
+            Assert.Empty(market.MainScan(Compat()).Opportunities);
+            Assert.Empty(market.MainScan(Compat() with { AllowStale = true }).Opportunities);
+            var normal = Assert.Single(market.MainScan(new TradeParams
+            {
+                Cash = 100_000, Cargo = 1000, SalesTaxPercent = 1.5, BrokerFeePercent = 1,
+                SlippagePercent = 1, ListingMode = true
+            }).Opportunities);
+            Assert.Equal(1000, normal.Quantity);
+        }
+    }
+
+    [Fact]
+    public void Compatibility_ignores_main_only_filters_and_replayed_stale_quotes_keep_legacy_note()
+    {
+        using var market = Market(3000);
+        var limits = new Limits(100_000, 1000, 1.5m, 1, 0);
+        var strictMainOnly = Compat() with { MinOrders = 999, MaxSellDays = 1, MinDailyVolume = 999 };
+        var normal = Assert.Single(market.MainScan(strictMainOnly).Opportunities);
+        var expected = Assert.Single(market.WorkbenchScan(limits, listing: new ListingPlan(1, 7, 10)).Deals);
+        SameAsLegacy(expected, normal);
+
+        market.MakeQuotesStaleForReplay();
+        var replay = Assert.Single(market.MainScan(Compat() with { AllowStale = true, MinOrders = 999, MaxSellDays = 1, MinDailyVolume = 999 }).Opportunities);
+        var legacyReplay = Assert.Single(market.WorkbenchScan(limits, replay: true, listing: new ListingPlan(1, 7, 10)).Deals);
+        SameAsLegacy(legacyReplay, replay);
+        Assert.Equal("挂单估算", replay.Note);
+    }
+
     [Theory]
     [InlineData(0, 10)]
     [InlineData(31, 10)]

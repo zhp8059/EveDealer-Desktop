@@ -154,17 +154,18 @@ public sealed class TradeEngine
         var stale = now - stamp > 900;
         if (stale && !p.AllowStale)
             return new TradeScanResult([], "报价超过 15 分钟，请重新同步路线或勾选「允许过期回放」。", true);
+        var legacyListing = p.ListingMode && p.LegacyListingCompatibility;
 
         var askBook = _db.LoadOrderBookByType(originRegion, isBuy: false);
         var bidBook = _db.LoadOrderBookByType(destinationRegion, isBuy: !p.ListingMode);
         var hist = _db.LoadRecent30DayHistory(destinationRegion);
+        var historyFreshness = legacyListing ? _db.LoadMarketHistoryFreshness(destinationRegion) : null;
         var items = _db.LoadActiveMarketItems(originRegion, destinationRegion);
 
         var stats = new Dictionary<string, int>();
         void Inc(string k) => stats[k] = stats.TryGetValue(k, out var c) ? c + 1 : 1;
 
         var q = (query ?? "").Trim();
-        var legacyListing = p.ListingMode && p.LegacyListingCompatibility;
         var results = new List<TradeOpportunity>();
 
         foreach (var (tid, item) in items)
@@ -204,6 +205,17 @@ public sealed class TradeEngine
                 int capQty;
                 if (legacyListing)
                 {
+                    if (!historyFreshness!.TryGetValue(tid, out var provenance))
+                    {
+                        Inc("成交历史未核验");
+                        continue;
+                    }
+                    var validProvenance = provenance.Fetched > 0 && provenance.Fetched <= now && provenance.Expires > provenance.Fetched;
+                    if (!validProvenance || provenance.Expires <= now && !p.AllowStale)
+                    {
+                        Inc(provenance.Expires <= now && validProvenance ? "成交历史过期" : "成交历史时间异常");
+                        continue;
+                    }
                     // The old workbench integrated only integer SUM(volume) over its 30-day window.
                     legacyMonthly = daily.HasValue ? (long)Math.Round(daily.Value * 30.0, MidpointRounding.AwayFromZero) : 0;
                     if (legacyMonthly < 30 || !avg30.HasValue || avg30.Value <= 0)
@@ -252,9 +264,9 @@ public sealed class TradeEngine
             if (matched.NetProfit < p.MinProfit ||
                 matched.RoiPercent < p.MinRoiPercent ||
                 matched.ProfitPerM3 < p.MinDensity ||
-                (daily ?? 0) < p.MinDailyVolume ||
-                rawBids.Count < p.MinOrders ||
-                (p.MaxSellDays > 0 && (!estDays.HasValue || estDays.Value > p.MaxSellDays)) ||
+                (!legacyListing && (daily ?? 0) < p.MinDailyVolume) ||
+                (!legacyListing && rawBids.Count < p.MinOrders) ||
+                (!legacyListing && p.MaxSellDays > 0 && (!estDays.HasValue || estDays.Value > p.MaxSellDays)) ||
                 (abnormal && (!p.AllowAbnormalPrice || legacyListing)))
             {
                 Inc("筛选排除");
@@ -263,9 +275,9 @@ public sealed class TradeEngine
 
             var notes = new List<string>();
             if (p.ListingMode) notes.Add("挂单估算");
-            if (stale) notes.Add("过期");
-            if (abnormal) notes.Add("异常价");
-            if (!daily.HasValue) notes.Add("缺历史");
+            if (stale && !legacyListing) notes.Add("过期");
+            if (abnormal && !legacyListing) notes.Add("异常价");
+            if (!daily.HasValue && !legacyListing) notes.Add("缺历史");
 
             results.Add(new TradeOpportunity(
                 tid,

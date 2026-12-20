@@ -132,6 +132,14 @@ public sealed class DealerDb : IDisposable
                 PRIMARY KEY (region_id, type_id, date)
             );
 
+            CREATE TABLE IF NOT EXISTS market_history_sync (
+                region_id INTEGER NOT NULL,
+                type_id   INTEGER NOT NULL,
+                fetched   INTEGER NOT NULL,
+                expires   INTEGER NOT NULL,
+                PRIMARY KEY (region_id, type_id)
+            );
+
             CREATE TABLE IF NOT EXISTS auth_tokens (
                 character_id            INTEGER PRIMARY KEY,
                 character_name          TEXT    NOT NULL,
@@ -630,10 +638,26 @@ public sealed class DealerDb : IDisposable
         tx.Commit();
     }
 
-    public void UpsertMarketHistory(int regionId, int typeId, IReadOnlyList<MarketHistoryRow> rows)
+    public void UpsertMarketHistory(int regionId, int typeId, IReadOnlyList<MarketHistoryRow> rows,
+        long? fetchedUnix = null, long? expiresUnix = null)
     {
+        if (fetchedUnix.HasValue != expiresUnix.HasValue)
+            throw new ArgumentException("历史抓取时间与过期时间必须同时提供。");
+        if (fetchedUnix is <= 0 || fetchedUnix.HasValue && expiresUnix!.Value <= fetchedUnix.Value)
+            throw new ArgumentException("历史抓取时间必须为正，过期时间必须晚于抓取时间。");
+        if (fetchedUnix.HasValue && rows.Count == 0)
+            throw new InvalidDataException("历史抓取结果为空，不能标记为已同步。");
         using var conn = OpenConnection();
         using var tx = conn.BeginTransaction();
+        if (fetchedUnix.HasValue)
+        {
+            using var replace = conn.CreateCommand();
+            replace.Transaction = tx;
+            replace.CommandText = "DELETE FROM market_history WHERE region_id = $region AND type_id = $tid;";
+            replace.Parameters.AddWithValue("$region", regionId);
+            replace.Parameters.AddWithValue("$tid", typeId);
+            replace.ExecuteNonQuery();
+        }
         using var ins = conn.CreateCommand();
         ins.Transaction = tx;
         ins.CommandText = """
@@ -667,7 +691,34 @@ public sealed class DealerDb : IDisposable
             pVol.Value = r.Volume;
             ins.ExecuteNonQuery();
         }
+        if (fetchedUnix.HasValue)
+        {
+            using var sync = conn.CreateCommand();
+            sync.Transaction = tx;
+            sync.CommandText = """
+                INSERT INTO market_history_sync (region_id, type_id, fetched, expires)
+                VALUES ($region, $tid, $fetched, $expires)
+                ON CONFLICT(region_id, type_id) DO UPDATE SET fetched = excluded.fetched, expires = excluded.expires;
+                """;
+            sync.Parameters.AddWithValue("$region", regionId);
+            sync.Parameters.AddWithValue("$tid", typeId);
+            sync.Parameters.AddWithValue("$fetched", fetchedUnix.Value);
+            sync.Parameters.AddWithValue("$expires", expiresUnix!.Value);
+            sync.ExecuteNonQuery();
+        }
         tx.Commit();
+    }
+
+    public Dictionary<int, (long Fetched, long Expires)> LoadMarketHistoryFreshness(int regionId)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT type_id, fetched, expires FROM market_history_sync WHERE region_id = $region;";
+        cmd.Parameters.AddWithValue("$region", regionId);
+        using var r = cmd.ExecuteReader();
+        var map = new Dictionary<int, (long, long)>();
+        while (r.Read()) map[r.GetInt32(0)] = (r.GetInt64(1), r.GetInt64(2));
+        return map;
     }
 
     public Dictionary<int, long> GetHubStamps()
