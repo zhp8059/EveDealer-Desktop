@@ -900,18 +900,13 @@ public sealed class BatchView : UserControl
                         var rows = result.Materials;
                         currentShopping = rows;
                         var priceInfo = LoadPriceAndSourceMap(_services.Config.DefaultOriginRegion, rows.Select(r => r.TypeId).ToList());
-                        double estimatedPurchase = 0; int missingPrice = 0;
-                        var trialRows = new List<ShoppingTrialRow>(rows.Count);
-                        foreach (var row in rows)
-                        {
-                            bool priced = priceInfo.TryGetValue(row.TypeId, out var price) && price.Price > 0;
-                            if (priced && row.Buy > 0) estimatedPurchase += price.Price * row.Buy;
-                            if (!priced && row.Buy > 0) missingPrice++;
-                            trialRows.Add(new ShoppingTrialRow(row,
-                                priced ? price.Price.ToString("N2", CultureInfo.InvariantCulture) : "缺价",
-                                priced ? (price.Price * row.Buy).ToString("N2", CultureInfo.InvariantCulture) : row.Buy == 0 ? "0.00" : "—",
-                                priced ? price.Source : "缺价"));
-                        }
+                        var referencePrices = priceInfo.ToDictionary(pair => pair.Key, pair => new ShoppingReferencePrice(pair.Value.Price, pair.Value.Source));
+                        var valued = ShoppingValuationCalculator.Value(rows, referencePrices);
+                        double estimatedPurchase = valued.EstimatedPurchase; int missingPrice = valued.MissingPriceMaterials;
+                        var trialRows = valued.Rows.Select(item => new ShoppingTrialRow(item.Material,
+                            item.UnitPrice.HasValue ? item.UnitPrice.Value.ToString("N2", CultureInfo.InvariantCulture) : "缺价",
+                            item.EstimatedPurchaseCost.HasValue ? item.EstimatedPurchaseCost.Value.ToString("N2", CultureInfo.InvariantCulture) : item.Material.Buy == 0 ? "0.00" : "—",
+                            item.PriceSource)).ToList();
                         shoppingGrid.ItemsSource = trialRows;
                         transferGrid.ItemsSource = result.Transfers.Select(t => new ShoppingTransferRow(t.Scope, t.MaterialName, SiteLabel(t.FromSiteId), SiteLabel(t.ToSiteId), t.Quantity)).ToList();
                         currentTransfers = result.Transfers;
