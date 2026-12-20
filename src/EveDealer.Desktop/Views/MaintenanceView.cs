@@ -5,6 +5,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
 using System.Windows.Media;
+using EveDealer.Core.Services;
 using EveDealer.Desktop.Services;
 using Microsoft.Win32;
 
@@ -70,6 +71,7 @@ public sealed class MaintenanceView : UserControl
         var bar1 = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
         bar1.Children.Add(Btn("立即备份", CreateBackupAsync, primary: true));
         bar1.Children.Add(Btn("只读对账（与工作台个人库）", ShowReconciliationAsync));
+        bar1.Children.Add(Btn("导入旧工作台公开行情", ImportLegacyPublicMarketAsync));
         bar1.Children.Add(Btn("刷新列表", () => { RefreshList(); return Task.CompletedTask; }));
         bar1.Children.Add(Btn("打开目录", () =>
         {
@@ -243,6 +245,47 @@ public sealed class MaintenanceView : UserControl
         root.Children.Add(notes);
         window.Content = root;
         window.ShowDialog();
+    }
+
+    private async Task ImportLegacyPublicMarketAsync()
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = "选择旧工作台公开行情缓存 stations.db（只读盘点）",
+            Filter = "旧公开行情缓存 (*.db;*.sqlite;*.sqlite3)|*.db;*.sqlite;*.sqlite3|所有文件 (*.*)|*.*",
+            CheckFileExists = true, Multiselect = false
+        };
+        if (dialog.ShowDialog() != true) return;
+        string source = dialog.FileName;
+        LegacyMarketInventory? inventory = null;
+        await _host.RunTaskAsync("只读盘点旧公开行情", async (p, ct) =>
+        {
+            p.Report(("仅以只读方式识别公开行情表，不读取私人数据…", 30));
+            inventory = await Task.Run(() => LegacyMarketInventoryReader.Read(source), ct);
+            p.Report(($"盘点完成：识别 {inventory.Hubs.Count} 个枢纽快照。", 100));
+        });
+        if (inventory is null) return;
+        var hubLines = inventory.Hubs.Select(h => $"· {h.Name}：{h.StateLabel}，订单 {h.ActualOrders:N0}/{h.RecordedOrders:N0}，历史种类 {h.HistoryTypes:N0}");
+        var eligible = inventory.Hubs.Count(h => h.State is LegacyMarketSnapshotState.Fresh or LegacyMarketSnapshotState.Expired);
+        string preview = $"旧库：{source}\n" + string.Join("\n", hubLines) +
+                         $"\n\n可候选导入 {eligible} 个有效/已过期且两边齐全的枢纽。\n" +
+                         "确认后将先备份整个主库到本地备份目录，再在事务内只替换候选枢纽的公开订单与同步头；保留旧源时间戳，不导入成交历史/全服参考价，不修改旧库或私人数据。\n" +
+                         "备份包含主库授权与个人数据，只保存在本机。请先停止旧工作台同步。是否继续导入？";
+        if (MessageBox.Show(preview, "旧公开行情导入预览", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
+        LegacyMarketImportReport? report = null;
+        await _host.RunTaskAsync("导入旧公开行情", async (p, ct) =>
+        {
+            p.Report(("正在创建导入前主库备份，随后事务替换公开订单…", 30));
+            report = await Task.Run(() => LegacyMarketImporter.Import(source, _services.Db, _backupDir), ct);
+            p.Report(($"导入结束：{report.Imported.Count} 个枢纽，共 {report.TotalOrders:N0} 单。", 100));
+        });
+        if (report is null) return;
+        RefreshList();
+        string imported = report.Imported.Count == 0 ? "没有写入任何枢纽。" :
+            string.Join("\n", report.Imported.Select(h => $"· {h.Name}：{h.Orders:N0} 单，原始快照时间 {DateTimeOffset.FromUnixTimeSeconds(h.StampUnix).LocalDateTime:yyyy-MM-dd HH:mm:ss}"));
+        MessageBox.Show(
+            $"导入枢纽：\n{imported}\n\n备份：{(report.BackupPath is null ? "未创建（未写入）" : report.BackupPath)}\n\n跳过/说明：\n{string.Join("\n", report.Skipped)}",
+            "旧公开行情导入结果", MessageBoxButton.OK, report.Imported.Count > 0 ? MessageBoxImage.Information : MessageBoxImage.Warning);
     }
 
     private async Task CreateBackupAsync()
