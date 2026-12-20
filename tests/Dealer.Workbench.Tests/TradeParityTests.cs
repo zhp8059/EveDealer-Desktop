@@ -410,7 +410,11 @@ internal sealed class TradeParityReport
         lines.Add(new("装货清单/多买", "共享预算货舱装货·单位体积优先：上一行三物品，主程序CargoDensityFirst vs 工作台策略2", ManifestResult(mainDensity), WorkbenchResult(wbDensity), "实际分配结果见两侧；工作台净利优先/体积优先为整项重报价的贪心装货，主程序清单是另一步可选动作且只处理已通过阈值的候选"));
 
         var wbRoi = m.WorkbenchScan(limits, strategy: 3);
-        lines.Add(new("装货清单/多买", "工作台独有·回报率优先装货：上一行三物品，工作台策略3", "主程序未实现独立ROI优先装货（ManifestStrategy只有利润优先、货舱优先、稳健优先）", WorkbenchResult(wbRoi), "未实现项不对称：工作台有ROI优先，主程序无同名策略；保留工作台入口，不将策略名直接等同"));
+        var mainRoi = TradeEngine.BuildManifest(scan.Opportunities, p, ManifestStrategy.RoiFirst);
+        Assert.Equal(wbRoi.Deals.Select(d => (d.Item.Id, (int)d.Qty)), mainRoi.Select(i => (i.TypeId, i.Quantity)));
+        Assert.Equal(wbRoi.Deals.Sum(d => (double)d.Cost), mainRoi.Sum(i => i.TotalCost), 8);
+        Assert.Equal(wbRoi.Deals.Sum(d => (double)d.Net), mainRoi.Sum(i => i.NetProfit), 8);
+        lines.Add(new("装货清单/多买", "回报率优先装货：上一行三物品，主程序ManifestStrategy.RoiFirst vs 工作台策略3", ManifestResult(mainRoi), WorkbenchResult(wbRoi), "已对齐：两者按单品ROI降序、同ROI按物品ID，再共享预算/货舱整项重报价；输出与旧工作台策略3一致"));
 
         var wbSafe = m.WorkbenchScan(limits, strategy: 4);
         var mainSafe = TradeEngine.BuildManifest(scan.Opportunities, p, ManifestStrategy.SafeLiquidityFirst);
@@ -432,14 +436,17 @@ internal sealed class TradeParityReport
             var mainDensityMarg = TradeEngine.BuildManifest(candidates.Opportunities, pm, ManifestStrategy.CargoDensityFirst);
             var wbDensityMarg = marginalMarket.WorkbenchScan(limits, strategy: 2);
             var wbMarginal = marginalMarket.WorkbenchScan(limits, strategy: 4);
+            var mainMarginal = TradeEngine.BuildManifest(candidates.Opportunities, pm, ManifestStrategy.MarginalDensityFirst);
             var mainSafeMarg = TradeEngine.BuildManifest(candidates.Opportunities, pm, ManifestStrategy.SafeLiquidityFirst);
             Assert.Equal([(3102, 10)], mainDensityMarg.Select(i => (i.TypeId, i.Quantity)));
             Assert.Equal([(3102, 10)], wbDensityMarg.Deals.Select(d => (d.Item.Id, (int)d.Qty)));
             var takenX = wbMarginal.Deals.Single(d => d.Item.Id == 3101); var takenY = wbMarginal.Deals.Single(d => d.Item.Id == 3102);
             Assert.Equal(1, takenX.Qty); Assert.Equal(10, takenX.Cost); Assert.Equal(290, takenX.Net); Assert.Equal(9, takenY.Qty); Assert.Equal(900, takenY.Cost); Assert.Equal(900, takenY.Net);
             Assert.Equal(910, wbMarginal.Deals.Sum(d => d.Cost)); Assert.Equal(1190, wbMarginal.Deals.Sum(d => d.Net));
+            Assert.Equal(wbMarginal.Deals.Select(d => (d.Item.Id, (int)d.Qty)), mainMarginal.Select(i => (i.TypeId, i.Quantity)));
+            Assert.Equal(910, mainMarginal.Sum(i => i.TotalCost), 8); Assert.Equal(1190, mainMarginal.Sum(i => i.NetProfit), 8);
             Assert.Empty(mainSafeMarg);
-            lines.Add(new("装货清单/多买", "反例·边际优先 vs 整项密度贪心：X体积1，起点卖10×1再290×20，终点买300×11；Y体积1，起点卖100×10，终点买200×10；历史均价=买价、月量均3000；现金1000、货舱100 m³，税费滑点运费0", $"单品独立: {MainResult(candidates)}；工作台无可比边际策略。主程序CargoDensityFirst: {ManifestResult(mainDensityMarg)}；SafeLiquidityFirst: {ManifestResult(mainSafeMarg)}（两者终点仅1张买单，稳健优先要求至少2张而全部跳过）", $"单品独立一致。策略2密度优先: {WorkbenchResult(wbDensityMarg)}；策略4边际: {WorkbenchResult(wbMarginal)}", "实测分配不同：整项密度优先两边均只装Y10（成本1000、净利1000、10 m³）；工作台边际先装X1再追加Y9，总成本910、净利1190、10 m³（比Y10多花90但净利+190 ISK）。原因是逐档新增净利/m³：先拿X低价1件，再用剩余预算装Y9。主程序没有该边际策略，稳健优先又因订单数不足为空，不能把其三种装货名当作替代"));
+            lines.Add(new("装货清单/多买", "反例·边际优先 vs 整项密度贪心：X体积1，起点卖10×1再290×20，终点买300×11；Y体积1，起点卖100×10，终点买200×10；历史均价=买价、月量均3000；现金1000、货舱100 m³，税费滑点运费0", $"单品独立: {MainResult(candidates)}；主程序CargoDensityFirst: {ManifestResult(mainDensityMarg)}；MarginalDensityFirst: {ManifestResult(mainMarginal)}；SafeLiquidityFirst: {ManifestResult(mainSafeMarg)}（终点仅1张买单，稳健优先要求至少2张而全部跳过）", $"单品独立一致。策略2密度优先: {WorkbenchResult(wbDensityMarg)}；策略4边际: {WorkbenchResult(wbMarginal)}", "已对齐旧边际策略并保留策略差异：整项密度优先两边均只装Y10（成本1000、净利1000、10 m³）；主程序显式选择MarginalDensityFirst与旧工作台策略4均先装X1再追加Y9，总成本910、净利1190、10 m³。原因是逐档新增净利/m³：先拿X低价1件，再用剩余预算装Y9。默认利润优先未改，主程序稳健优先仍为独有；边际为显式可选策略，不宣称为全局最优"));
         }
 
         var r = new SyntheticItem(3105, "合成回报 R", "Synthetic Return R", "测试", 10);
@@ -457,13 +464,16 @@ internal sealed class TradeParityReport
             var mainProfitR = TradeEngine.BuildManifest(scanR.Opportunities, pr, ManifestStrategy.ProfitFirst);
             var mainDensityR = TradeEngine.BuildManifest(scanR.Opportunities, pr, ManifestStrategy.CargoDensityFirst);
             var mainSafeR = TradeEngine.BuildManifest(scanR.Opportunities, pr, ManifestStrategy.SafeLiquidityFirst);
+            var mainRoiR = TradeEngine.BuildManifest(scanR.Opportunities, pr, ManifestStrategy.RoiFirst);
             var wbProfitR = roiMarket.WorkbenchScan(limitsR, strategy: 1); var wbDensityR = roiMarket.WorkbenchScan(limitsR, strategy: 2); var wbRoiR = roiMarket.WorkbenchScan(limitsR, strategy: 3);
             Assert.Equal([(3106, 5)], mainProfitR.Select(i => (i.TypeId, i.Quantity))); Assert.Equal([(3106, 5)], mainDensityR.Select(i => (i.TypeId, i.Quantity)));
             Assert.Empty(mainSafeR);
+            Assert.Equal(wbRoiR.Deals.Select(d => (d.Item.Id, (int)d.Qty)), mainRoiR.Select(i => (i.TypeId, i.Quantity)));
+            Assert.Equal(500, mainRoiR.Sum(i => i.TotalCost), 8); Assert.Equal(220, mainRoiR.Sum(i => i.NetProfit), 8);
             Assert.Equal([(3106, 5)], wbProfitR.Deals.Select(d => (d.Item.Id, (int)d.Qty))); Assert.Equal([(3106, 5)], wbDensityR.Deals.Select(d => (d.Item.Id, (int)d.Qty)));
             Assert.Equal([(3105, 1), (3106, 4)], wbRoiR.Deals.Select(d => (d.Item.Id, (int)d.Qty)));
             Assert.Equal(500, wbRoiR.Deals.Sum(d => d.Cost)); Assert.Equal(220, wbRoiR.Deals.Sum(d => d.Net));
-            lines.Add(new("装货清单/多买", "反例·回报率优先：R体积10，卖单100×1、买单200×1，历史均价200、月量3000；D体积1，卖单100×5、买单130×5，历史均价130、月量1500；现金550、货舱50 m³，税费滑点运费0", $"单品独立: R ROI=100%,净利100,密度10；D ROI=30%,净利150,密度30。ProfitFirst: {ManifestResult(mainProfitR)}；CargoDensityFirst: {ManifestResult(mainDensityR)}；SafeLiquidityFirst: {ManifestResult(mainSafeR)}（两者终点各仅1张买单，稳健优先要求至少2张而全部跳过）", $"策略1净利优先: {WorkbenchResult(wbProfitR)}；策略2密度优先: {WorkbenchResult(wbDensityR)}；策略3 ROI优先: {WorkbenchResult(wbRoiR)}", "实测不同：主程序只有利润/体积/稳健三种策略，利润优先与密度优先均只装D5，成本500、净利150；稳健优先因订单数不足为空。工作台按ROI优先先装R1（100成本/100净利/100%回报），再用余下450预算装D4，共成本500、净利220，比主程序利润/密度清单多70 ISK。工作台并无主程序的稳健优先，两边策略不可直接互认"));
+            lines.Add(new("装货清单/多买", "反例·回报率优先：R体积10，卖单100×1、买单200×1，历史均价200、月量3000；D体积1，卖单100×5、买单130×5，历史均价130、月量1500；现金550、货舱50 m³，税费滑点运费0", $"单品独立: R ROI=100%,净利100,密度10；D ROI=30%,净利150,密度30。ProfitFirst: {ManifestResult(mainProfitR)}；CargoDensityFirst: {ManifestResult(mainDensityR)}；SafeLiquidityFirst: {ManifestResult(mainSafeR)}（终点各仅1张买单，稳健优先要求至少2张而全部跳过）；主程序RoiFirst: {ManifestResult(mainRoiR)}", $"策略1净利优先: {WorkbenchResult(wbProfitR)}；策略2密度优先: {WorkbenchResult(wbDensityR)}；策略3 ROI优先: {WorkbenchResult(wbRoiR)}", "策略差异仍保留：利润优先与密度优先均只装D5，成本500、净利150；稳健优先因订单数不足为空。主程序RoiFirst与旧工作台策略3均先装R1（100成本/100净利/100%回报），再用余下450预算装D4，共成本500、净利220；默认策略未改，稳健优先仍是主程序独有，旧边际策略另见下一反例"));
         }
         return lines;
     }

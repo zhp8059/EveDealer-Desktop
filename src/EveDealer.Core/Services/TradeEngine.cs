@@ -315,11 +315,13 @@ public sealed class TradeEngine
         TradeParams p,
         ManifestStrategy strategy)
     {
+        if (strategy == ManifestStrategy.MarginalDensityFirst) return BuildMarginalManifest(candidates, p);
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var ordered = strategy switch
         {
             ManifestStrategy.ProfitFirst => candidates.OrderByDescending(c => c.NetProfit).ThenBy(c => c.TypeId),
             ManifestStrategy.CargoDensityFirst => candidates.OrderByDescending(c => c.ProfitPerM3).ThenBy(c => c.TypeId),
+            ManifestStrategy.RoiFirst => candidates.OrderByDescending(c => c.RoiPercent).ThenBy(c => c.TypeId),
             ManifestStrategy.SafeLiquidityFirst => candidates.OrderByDescending(c => c.DailyVolume ?? 0).ThenBy(c => c.TypeId),
             _ => candidates.OrderByDescending(c => c.NetProfit)
         };
@@ -351,6 +353,88 @@ public sealed class TradeEngine
         }
 
         return manifest;
+    }
+
+    static IReadOnlyList<ManifestItem> BuildMarginalManifest(IReadOnlyList<TradeOpportunity> candidates,TradeParams p)
+    {
+        var now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var loaded=new Dictionary<int,(TradeOpportunity Candidate,MatchResult Match)>();
+        var queue=new PriorityQueue<(TradeOpportunity Candidate,MatchResult Match),(double Priority,int TypeId)>();
+        foreach(var c in candidates)
+        {
+            if(c.ListingMode || now-c.SnapshotStampUnix>900 || c.Note.Contains("异常价",StringComparison.Ordinal))continue;
+            var first=MatchPrefix(c.Asks,c.Bids,c.UnitVolume,p,0);
+            if(first is null || !MeetsMarginalThreshold(first,p))continue;
+            queue.Enqueue((c,first),(-(first.NetProfit/first.TotalVolume),c.TypeId));
+        }
+        double remainingCash=p.Cash,remainingCargo=p.Cargo;
+        while(remainingCash>0 && remainingCargo>0 && queue.TryDequeue(out var row,out _))
+        {
+            int id=row.Candidate.TypeId;
+            MatchResult? prior=loaded.TryGetValue(id,out var held)?held.Match:null;
+            double cash=remainingCash+(prior?.TotalCost??0),room=remainingCargo+(prior?.TotalVolume??0);
+            if(row.Match.TotalCost<=cash && row.Match.TotalVolume<=room)
+            {
+                loaded[id]=row;
+                prior=row.Match;
+                remainingCash=cash-row.Match.TotalCost;
+                remainingCargo=room-row.Match.TotalVolume;
+                if(remainingCash<=0 || remainingCargo<=0)break;
+            }
+            int priorQuantity=prior?.Quantity??0;
+            double priorNet=prior?.NetProfit??0,priorSpace=prior?.TotalVolume??0;
+            var next=MatchPrefix(row.Candidate.Asks,row.Candidate.Bids,row.Candidate.UnitVolume,
+                p with {Cash=cash,Cargo=room,ListingMode=false},priorQuantity);
+            if(next is null || next.Quantity<=priorQuantity || next.NetProfit<=priorNet || !MeetsMarginalThreshold(next,p))continue;
+            double gain=(next.NetProfit-priorNet)/(next.TotalVolume-priorSpace);
+            queue.Enqueue((row.Candidate,next),(-gain,id));
+        }
+        return loaded.Values.Select(x=>new ManifestItem(
+            x.Candidate.TypeId,x.Candidate.Name,x.Match.Quantity,x.Match.AvgAsk,x.Match.AvgBid,
+            x.Match.TotalCost,x.Match.NetProfit,x.Match.RoiPercent,x.Match.ProfitPerM3,x.Match.TotalVolume)).ToList();
+    }
+
+    static bool MeetsMarginalThreshold(MatchResult result,TradeParams p)=>
+        result.NetProfit>=p.MinProfit && result.RoiPercent>=p.MinRoiPercent && result.ProfitPerM3>=p.MinDensity;
+
+    // Marginal loading requotes a growing prefix; afterQuantity<=0 returns the first bid-qualified prefix, -1 the full match.
+    static MatchResult? MatchPrefix(IReadOnlyList<OrderLevel> asks,IReadOnlyList<OrderLevel> bids,double unitVolume,TradeParams p,int afterQuantity)
+    {
+        if(asks.Count==0 || bids.Count==0 || unitVolume<=0 || !double.IsFinite(unitVolume))return null;
+        double slip=p.SlippagePercent/100.0,tax=p.SalesTaxPercent/100.0;
+        double room=Math.Floor(p.Cargo/unitVolume);
+        if(room<=0 || p.Cash<=0)return null;
+        double cost=0,net=0,purchases=0,sales=0;
+        long quantity=0,left=asks[0].Remaining;
+        int i=0;
+        foreach(var bid in bids)
+        {
+            var before=(i,left,quantity,cost,net,purchases,sales);
+            long need=bid.Remaining;
+            while(need>0 && room>quantity && i<asks.Count)
+            {
+                var ask=asks[i];
+                double unit=ask.Price*(1+slip)+unitVolume*p.FreightPerM3;
+                double gain=bid.Price*(1-slip)*(1-tax)-unit;
+                if(gain<=0)break;
+                double paid=Math.Min(Math.Floor((p.Cash-cost)/unit),room-quantity);
+                long n=(long)Math.Min(Math.Min(need,left),(long)Math.Min(paid,long.MaxValue));
+                if(n<=0 || n<Math.Min(left,ask.MinVolume))break;
+                quantity+=n;need-=n;cost+=n*unit;net+=n*gain;purchases+=n*ask.Price;sales+=n*bid.Price;left-=n;
+                if(left==0 && ++i<asks.Count)left=asks[i].Remaining;
+                if(afterQuantity>=0 && quantity>afterQuantity && quantity-before.quantity>=Math.Min(bid.Remaining,bid.MinVolume) && net>=p.MinProfit)
+                    return Result();
+            }
+            if(quantity-before.quantity<Math.Min(bid.Remaining,bid.MinVolume))
+                (i,left,quantity,cost,net,purchases,sales)=before;
+            if(room<=quantity || i==asks.Count)break;
+        }
+        return quantity==0?null:Result();
+        MatchResult Result()
+        {
+            double space=quantity*unitVolume;
+            return new((int)quantity,purchases/quantity,sales/quantity,cost,net,net/cost*100.0,net/space,space,[]);
+        }
     }
 
     public static IReadOnlyList<OrderDepthRow> BuildOrderDepth(IReadOnlyList<OrderLevel> levels)

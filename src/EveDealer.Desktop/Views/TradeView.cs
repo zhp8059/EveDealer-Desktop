@@ -94,6 +94,8 @@ public sealed class TradeView : UserControl
         _strategyCombo.Items.Add("利润优先");
         _strategyCombo.Items.Add("货舱优先");
         _strategyCombo.Items.Add("稳健优先");
+        _strategyCombo.Items.Add("回报率优先");
+        _strategyCombo.Items.Add("边际净利优先");
         _strategyCombo.SelectedIndex = 0;
 
         var layout = new Grid();
@@ -679,6 +681,8 @@ public sealed class TradeView : UserControl
         {
             1 => ManifestStrategy.CargoDensityFirst,
             2 => ManifestStrategy.SafeLiquidityFirst,
+            3 => ManifestStrategy.RoiFirst,
+            4 => ManifestStrategy.MarginalDensityFirst,
             _ => ManifestStrategy.ProfitFirst
         };
         _lastManifest = TradeEngine.BuildManifest(_allRows, ReadParams(), strategy);

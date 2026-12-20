@@ -126,7 +126,9 @@ public enum ManifestStrategy
 {
     ProfitFirst,
     CargoDensityFirst,
-    SafeLiquidityFirst
+    SafeLiquidityFirst,
+    RoiFirst,
+    MarginalDensityFirst
 }
 
 public sealed record ManifestItem(
