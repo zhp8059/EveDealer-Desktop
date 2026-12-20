@@ -38,12 +38,15 @@ public sealed class CharacterSyncService
 
         // 1. 角色公开信息与军团名
         progress?.Report(($"正在同步角色资料 ({tokenRec.CharacterName})...", 10));
-        long corpId = 0, allyId = 0;
-        var corpName = "";
+        var prior=_chars.ListCharacters().FirstOrDefault(x=>x.CharacterId==characterId);
+        long corpId = prior?.CorporationId??0, allyId = prior?.AllianceId??0;
+        var corpName = prior?.CorporationName??"";
         try
         {
             var resp = await _esi.GetAsync($"/characters/{characterId}/", ct: ct);
             var info = EsiClient.Deserialize<CharPublicDto>(resp.Body);
+            if(info.CorporationId<=0)throw new InvalidDataException("角色资料缺少军团 ID");
+            if(corpId!=info.CorporationId)corpName="";
             corpId = info.CorporationId;
             allyId = info.AllianceId ?? 0;
             if (corpId > 0)
@@ -57,11 +60,11 @@ public sealed class CharacterSyncService
                 catch { }
             }
         }
-        catch (Exception ex) { warnings.Add($"公开资料：{ex.Message}"); }
+        catch (Exception ex) when(!ct.IsCancellationRequested) { warnings.Add($"公开资料：{ex.Message}"); }
 
         // 2. 位置与职位
-        long sysId = 0, staId = 0;
-        var rolesJson = "[]";
+        long sysId = prior?.SolarSystemId??0, staId = prior?.StationId??0;
+        var rolesJson = prior?.CorporationId==corpId?prior.RolesJson:"[]";
         try
         {
             var locResp = await _esi.GetAsync($"/characters/{characterId}/location/", bearerToken: accessToken, ct: ct);
@@ -69,14 +72,14 @@ public sealed class CharacterSyncService
             sysId = loc.SolarSystemId;
             staId = loc.StationId ?? loc.StructureId ?? 0;
         }
-        catch (Exception ex) { warnings.Add($"位置：{ex.Message}"); }
+        catch (Exception ex) when(!ct.IsCancellationRequested) { warnings.Add($"位置：{ex.Message}"); }
 
         try
         {
             var rResp = await _esi.GetAsync($"/characters/{characterId}/roles/", bearerToken: accessToken, ct: ct);
             rolesJson = rResp.Body;
         }
-        catch (Exception ex) { warnings.Add($"职位：{ex.Message}"); }
+        catch (Exception ex) when(!ct.IsCancellationRequested) { warnings.Add($"职位：{ex.Message}"); }
 
         // 3. 技能
         progress?.Report(("正在同步角色技能...", 25));
@@ -85,47 +88,31 @@ public sealed class CharacterSyncService
         {
             var sResp = await _esi.GetAsync($"/characters/{characterId}/skills/", bearerToken: accessToken, ct: ct);
             var sDto = EsiClient.Deserialize<CharSkillsRespDto>(sResp.Body);
-            foreach (var sk in sDto.Skills ?? [])
+            foreach (var sk in sDto.Skills ?? throw new InvalidDataException("缺少技能列表"))
                 skills.Add(new CharacterSkillRow(characterId, sk.SkillId, sk.ActiveSkillLevel, sk.TrainedSkillLevel, sk.SkillpointsInSkill));
             _chars.ReplaceSkills(characterId, skills);
         }
-        catch (Exception ex) { warnings.Add($"技能：{ex.Message}"); }
+        catch (Exception ex) when(!ct.IsCancellationRequested) { warnings.Add($"技能：{ex.Message}"); }
 
         // 4. 个人资产（支持多页）
         progress?.Report(("正在同步个人资产...", 45));
         var assets = new List<AssetRow>();
         try
         {
-            var first = await _esi.GetAsync($"/characters/{characterId}/assets/", new Dictionary<string, string> { ["page"] = "1" }, accessToken, ct: ct);
-            var totalPages = first.XPages ?? 1;
-            AppendAssets(assets, characterId, EsiClient.Deserialize<List<EsiAssetDto>>(first.Body));
-            for (var p = 2; p <= totalPages; p++)
-            {
-                ct.ThrowIfCancellationRequested();
-                var resp = await _esi.GetAsync($"/characters/{characterId}/assets/", new Dictionary<string, string> { ["page"] = p.ToString() }, accessToken, ct: ct);
-                AppendAssets(assets, characterId, EsiClient.Deserialize<List<EsiAssetDto>>(resp.Body));
-            }
+            assets = await ReadAssetsAsync(_esi,characterId,false,accessToken,ct);
             _chars.ReplaceAssets(characterId, "character", assets);
         }
-        catch (Exception ex) { warnings.Add($"资产：{ex.Message}"); }
+        catch (Exception ex) when(!ct.IsCancellationRequested) { warnings.Add($"资产：{ex.Message}"); }
 
         // 5. 个人蓝图（支持多页）
         progress?.Report(("正在同步个人蓝图...", 65));
         var blueprints = new List<BlueprintInstanceRow>();
         try
         {
-            var first = await _esi.GetAsync($"/characters/{characterId}/blueprints/", new Dictionary<string, string> { ["page"] = "1" }, accessToken, ct: ct);
-            var totalPages = first.XPages ?? 1;
-            AppendBlueprints(blueprints, characterId, EsiClient.Deserialize<List<EsiBlueprintDto>>(first.Body));
-            for (var p = 2; p <= totalPages; p++)
-            {
-                ct.ThrowIfCancellationRequested();
-                var resp = await _esi.GetAsync($"/characters/{characterId}/blueprints/", new Dictionary<string, string> { ["page"] = p.ToString() }, accessToken, ct: ct);
-                AppendBlueprints(blueprints, characterId, EsiClient.Deserialize<List<EsiBlueprintDto>>(resp.Body));
-            }
+            blueprints = await ReadBlueprintsAsync(_esi,characterId,false,accessToken,ct);
             _chars.ReplaceBlueprints(characterId, "character", blueprints);
         }
-        catch (Exception ex) { warnings.Add($"蓝图：{ex.Message}"); }
+        catch (Exception ex) when(!ct.IsCancellationRequested) { warnings.Add($"蓝图：{ex.Message}"); }
 
         // 6. 个人工业任务
         progress?.Report(("正在同步工业任务...", 78));
@@ -143,7 +130,7 @@ public sealed class CharacterSyncService
             }
             _chars.ReplaceIndustryJobs(characterId, "character", jobs);
         }
-        catch (Exception ex) { warnings.Add($"工业任务：{ex.Message}"); }
+        catch (Exception ex) when(!ct.IsCancellationRequested) { warnings.Add($"工业任务：{ex.Message}"); }
 
         // 7. 个人市场挂单（活跃 + 历史）
         progress?.Report(("正在同步个人市场挂单...", 88));
@@ -159,22 +146,25 @@ public sealed class CharacterSyncService
             var histOrders = EsiClient.Deserialize<List<EsiOrderDto>>(hResp.Body).Select(o => NormalizeOrder(characterId, o, false)).ToList();
             _chars.ReplaceCharacterOrders(characterId, false, histOrders);
         }
-        catch (Exception ex) { warnings.Add($"个人挂单：{ex.Message}"); }
+        catch (Exception ex) when(!ct.IsCancellationRequested) { warnings.Add($"个人挂单：{ex.Message}"); }
 
         // 8. 钱包余额（可选，若 scope 未含 wallet 则静默忽略）
-        double wallet = 0;
+        double wallet = prior?.WalletBalance??0;
         try
         {
             var wResp = await _esi.GetAsync($"/characters/{characterId}/wallet/", bearerToken: accessToken, ct: ct);
-            if (double.TryParse(wResp.Body.Trim(), out var w)) wallet = w;
+            wallet=EsiClient.Deserialize<double>(wResp.Body);
         }
-        catch { /* 缺 wallet scope 时不报错 */ }
+        catch(Exception ex) when(!ct.IsCancellationRequested){if(tokenRec.Scopes.Contains("esi-wallet."))warnings.Add($"钱包：{ex.Message}");}
+        ct.ThrowIfCancellationRequested();
 
         // 9. 保存角色资料与当日财富快照
         _chars.UpsertCharacter(new CharacterProfileRecord(
             characterId, tokenRec.CharacterName, corpId, corpName, allyId,
             wallet, rolesJson, sysId, staId, DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
 
+        assets=_chars.GetAssets(characterId,"character").ToList();
+        activeOrders=_chars.GetCharacterOrders(characterId,true).Where(o=>!o.IsCorporation).ToList();
         var assetsVal = EstimateAssetsValue(assets);
         var sellVal = activeOrders.Where(o => !o.IsBuyOrder).Sum(o => o.Price * o.VolumeRemain);
         var escrowVal = activeOrders.Where(o => o.IsBuyOrder).Sum(o => o.Price * o.VolumeRemain);
@@ -229,26 +219,47 @@ public sealed class CharacterSyncService
         return assets.Sum(a => priceMap.TryGetValue(a.TypeId, out var p) ? p * a.Quantity : 0);
     }
 
-    private static void AppendAssets(List<AssetRow> target, long ownerId, List<EsiAssetDto> dtos)
+    internal static async Task<List<T>> ReadPagesAsync<T>(IEsiClient esi,string path,string token,CancellationToken ct,bool completed=false)
     {
-        foreach (var a in dtos)
+        List<T> result=[];
+        int pages=1;
+        for(int page=1;page<=pages;page++)
         {
-            target.Add(new AssetRow(
-                ownerId, "character", a.ItemId, a.TypeId, a.LocationId,
-                a.LocationType ?? "", a.LocationFlag ?? "", a.Quantity, a.IsSingleton, a.IsBlueprintCopy ?? false));
+            ct.ThrowIfCancellationRequested();
+            var query=new Dictionary<string,string>{{"page",page.ToString()}};
+            if(completed)query["include_completed"]="true";
+            var response=await esi.GetAsync(path,query,token,ct:ct);
+            var total=response.XPages??1;
+            if(total<1 || total>10000 || (page>1 && total!=pages))
+                throw new InvalidDataException("分页总数异常或发生变化，保留上次快照");
+            pages=total;
+            var rows=EsiClient.Deserialize<List<T>>(response.Body);
+            if(pages>1 && rows.Count==0)throw new InvalidDataException("分页内容为空，保留上次快照");
+            result.AddRange(rows);
         }
+        ct.ThrowIfCancellationRequested();
+        return result;
     }
 
-    private static void AppendBlueprints(List<BlueprintInstanceRow> target, long ownerId, List<EsiBlueprintDto> dtos)
+    internal static async Task<List<AssetRow>> ReadAssetsAsync(IEsiClient esi,long id,bool corp,string token,CancellationToken ct)
     {
-        foreach (var b in dtos)
-        {
-            target.Add(new BlueprintInstanceRow(
-                ownerId, "character", b.ItemId, b.TypeId, b.LocationId,
-                b.LocationFlag ?? "", b.Quantity, b.TimeEfficiency, b.MaterialEfficiency, b.Runs));
-        }
+        var owner=corp?"corporation":"character";
+        var rows=await ReadPagesAsync<EsiAssetDto>(esi,$"/{owner}s/{id}/assets/",token,ct);
+        if(rows.Any(a=>a.ItemId<=0 || a.TypeId<=0 || a.Quantity<=0 || a.LocationId<=0))
+            throw new InvalidDataException("资产记录不完整");
+        return rows.Select(a=>new AssetRow(id,owner,a.ItemId,a.TypeId,a.LocationId,a.LocationType??"",
+            a.LocationFlag??"",a.Quantity,a.IsSingleton,a.IsBlueprintCopy??false)).ToList();
     }
 
+    internal static async Task<List<BlueprintInstanceRow>> ReadBlueprintsAsync(IEsiClient esi,long id,bool corp,string token,CancellationToken ct)
+    {
+        var owner=corp?"corporation":"character";
+        var rows=await ReadPagesAsync<EsiBlueprintDto>(esi,$"/{owner}s/{id}/blueprints/",token,ct);
+        if(rows.Any(b=>b.ItemId<=0 || b.TypeId<=0 || b.LocationId<=0 || b.Quantity==0))
+            throw new InvalidDataException("蓝图记录不完整");
+        return rows.Select(b=>new BlueprintInstanceRow(id,owner,b.ItemId,b.TypeId,b.LocationId,
+            b.LocationFlag??"",b.Quantity,b.TimeEfficiency,b.MaterialEfficiency,b.Runs)).ToList();
+    }
     private static CharacterOrderRow NormalizeOrder(long characterId, EsiOrderDto o, bool active) =>
         new(characterId, o.OrderId, o.TypeId, o.RegionId, o.LocationId, o.IsBuyOrder, o.IsCorporation,
             o.Price, o.VolumeTotal, o.VolumeRemain, Math.Max(1, o.MinVolume), o.Issued ?? "", o.Duration,

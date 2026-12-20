@@ -432,6 +432,11 @@ public sealed class PlannerView : UserControl
     /// </summary>
     public void SelectBlueprintInstance(int blueprintTypeId, string label, int me, int te)
     {
+        _currentPlan=null;
+        _shown=[];
+        _shoppingGrid.ItemsSource=null;
+        _multibuyLines.Clear();
+        _summaryText.Text="已带入实物蓝图，请核对库存范围与流程数后生成计划。";
         _selectedInstanceBpTypeId = blueprintTypeId;
         _selectedInstanceNote = label;
         _selectedInstanceMe = me;
@@ -634,6 +639,14 @@ public sealed class PlannerView : UserControl
                 store.UpsertCharacter(new(pilot,"P"+pilot,9001,"Corp",0,0,"[]",0,0,1));
             store.ReplaceAssets(101,"character",[new(101,"character",1,34,55,"station","Hangar",3,false,false)]);
             store.ReplaceAssets(9001,"corporation",[new(9001,"corporation",2,34,56,"station","Hangar",6,false,false)]);
+            services.Db.ReplaceGlobalPrices([new(34,4,4)]);
+            store.ReplaceSkills(101,[new(101,3380,2,5,0)]);
+            store.ReplaceSkills(102,[new(102,3380,4,5,0)]);
+            var rows = OverviewView.BuildOverviewSnapshot(services).Rows;
+            if (rows.Count != 3 || rows.Single(x => x.IsCorporation).AssetsValue != 24 ||
+                rows.Single(x => x.OwnerId == 101) is not { AssetsValue: 12 } a || a.Skills[3380] != 2 ||
+                rows.Single(x => x.OwnerId == 102) is not { AssetsValue: 0 } b || b.Skills[3380] != 4)
+                throw new System.IO.InvalidDataException("角色或军团汇总错误");
             services.Db.ReplaceHubOrders(10000002,1,[new(10000002,1,34,false,4,3,1),new(10000002,2,34,false,5,5,1)]);
             services.Db.ReplaceHubOrders(10000043,1,[new(10000043,3,34,false,3,4,1)]);
             var view=new PlannerView(services,host);

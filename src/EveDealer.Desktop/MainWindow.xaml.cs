@@ -11,8 +11,10 @@ namespace EveDealer.Desktop;
 
 public interface IHostNavigator
 {
+    long? ActiveCharacterId { get; }
     Task RunTaskAsync(string title, Func<IProgress<(string Message, double Percent)>, CancellationToken, Task> work);
     void NavigateTo(string routeKey);
+    void PlanBlueprint(int typeId,string label,int me,int te);
     void UpdateRouteBadge(int originRegion, int destRegion);
 }
 
@@ -38,7 +40,7 @@ public partial class MainWindow : Window, IHostNavigator
         UpdateRouteBadge(_services.Config.DefaultOriginRegion, _services.Config.DefaultDestinationRegion);
 
         CharacterCombo.SelectionChanged+=(_,_)=>{
-            if(CharacterCombo.SelectedIndex>=0 && _viewCache.GetValueOrDefault("home") is DashboardView d) d.RefreshStats();
+            if(!_bindingCharacters && CharacterCombo.SelectedIndex>=0) CharacterChanged();
         };
         _isInitializing = false;
         SelectNavByTag("home");
@@ -69,7 +71,7 @@ public partial class MainWindow : Window, IHostNavigator
         if (route == "home") { StatusText.Text = "先打开要拆出的业务页面"; return; }
         if (!_loadedRoutes.Contains(route)) NavigateToImmediate(route);
         var window = new Window { Title = $"EVE  ·  {route}", Width=960, Height=760, MinWidth=460, MinHeight=420,
-            Background=Background, ShowInTaskbar=ShowInTaskbar, Opacity=Opacity };
+            Tag=this, Background=Background, ShowInTaskbar=ShowInTaskbar, Opacity=Opacity };
         var panel = new DockPanel();
         var back = new Button { Content="↙  合回主窗", HorizontalAlignment=HorizontalAlignment.Right, Margin=new Thickness(6) };
         DockPanel.SetDock(back,Dock.Top);
@@ -88,6 +90,10 @@ public partial class MainWindow : Window, IHostNavigator
         PageHost.UpdateLayout();
         panel.Children.Add(page);
         window.Content=panel;
+        window.PreviewKeyDown+=(_,key)=>{
+            if(key.Key==Key.D && Keyboard.Modifiers==(ModifierKeys.Control|ModifierKeys.Shift))
+            {key.Handled=true;window.Close();}
+        };
         window.Show();
         NavigateTo("home",false);
     }
@@ -110,23 +116,46 @@ public partial class MainWindow : Window, IHostNavigator
         }
     }
 
-    private void RefreshCharactersDropdown()
+    private sealed record Pilot(long? Id,string Label)
     {
-        CharacterCombo.Items.Clear();
-        var tokens = _services.Db.GetStats().Tokens;
-        if (tokens.Count == 0)
+        public override string ToString()=>Label;
+    }
+    private bool _bindingCharacters;
+    public long? ActiveCharacterId => (CharacterCombo.SelectedItem as Pilot)?.Id;
+
+    internal void RefreshCharactersDropdown(long? preferred=null)
+    {
+        var old=ActiveCharacterId;
+        var pilots=_services.Db.GetStats().Tokens.Select(t=>new Pilot(t.CharacterId,$"{t.CharacterName} ({t.CharacterId})")).ToList();
+        if(pilots.Count==0)pilots.Add(new(null,"（未登录）"));
+        _bindingCharacters=true;
+        try
         {
-            CharacterCombo.Items.Add("（未登录）");
-            CharacterCombo.SelectedIndex = 0;
+            CharacterCombo.ItemsSource=pilots;
+            CharacterCombo.SelectedItem=pilots.Find(x=>x.Id==(preferred??old))??pilots[0];
         }
-        else
-        {
-            foreach (var t in tokens)
-                CharacterCombo.Items.Add($"{t.CharacterName} ({t.CharacterId})");
-            CharacterCombo.SelectedIndex = 0;
-        }
+        finally{_bindingCharacters=false;}
+        if(!_isInitializing && old!=ActiveCharacterId) CharacterChanged();
     }
 
+    private void CharacterChanged()
+    {
+        foreach(var view in _viewCache.Values.ToArray())
+        {
+            switch(view)
+            {
+                case DashboardView dash: dash.RefreshStats(); break;
+                case OverviewView overview: overview.SelectActive(); break;
+                case ProfilesView profiles: profiles.SelectActive(); break;
+                case WealthView wealth: wealth.SelectActive(); break;
+                case InventoryView inventory: inventory.SelectActive(); break;
+                case CorpDirectorView corp: corp.SelectActive(); break;
+                case IndustryJobsView jobs: jobs.SelectActive(); break;
+                case AssetsLocationView locations: locations.SelectActive(); break;
+                case HoldingsView holdings: holdings.SelectActive(); break;
+            }
+        }
+    }
     private void RefreshDbStatus()
     {
         var check = _services.Db.QuickCheck();
@@ -141,7 +170,20 @@ public partial class MainWindow : Window, IHostNavigator
 
     private void OnWindowKeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key == Key.Left && (Keyboard.Modifiers & ModifierKeys.Alt) == ModifierKeys.Alt)
+        if(e.Key==Key.L && Keyboard.Modifiers==ModifierKeys.Control)
+        {
+            GlobalSearchBox.Focus(); GlobalSearchBox.SelectAll(); e.Handled=true;
+        }
+        else if(e.Key==Key.D && Keyboard.Modifiers==(ModifierKeys.Control|ModifierKeys.Shift))
+        {
+            if(!e.IsRepeat)Detach(sender,e);
+            e.Handled=true;
+        }
+        else if(e.SystemKey==Key.Home && Keyboard.Modifiers==ModifierKeys.Alt)
+        {
+            NavigateTo("home");e.Handled=true;
+        }
+        else if ((e.Key==Key.System?e.SystemKey:e.Key) == Key.Left && (Keyboard.Modifiers & ModifierKeys.Alt) == ModifierKeys.Alt)
         {
             OnNavigateBack(sender, e);
             e.Handled = true;
@@ -170,23 +212,22 @@ public partial class MainWindow : Window, IHostNavigator
             p.Report(("正在打开系统浏览器等待 EVE SSO 授权...", 30));
             var rec = await _services.Sso.LoginInteractiveAsync(AppConfig.CharacterScopes, ct: ct);
             p.Report(($"已登录：{rec.CharacterName} ({rec.CharacterId})", 100));
-            RefreshCharactersDropdown();
+            RefreshCharactersDropdown(rec.CharacterId);
         });
     }
 
     private async void OnRefreshData(object sender, RoutedEventArgs e)
     {
+        var target=ActiveCharacterId;
         await RunTaskAsync("刷新数据", async (p, ct) =>
         {
             p.Report(("正在拉取全服均价 /markets/prices/ ...", 20));
             var cnt = await _services.MarketSync.SyncGlobalPricesAsync(ct);
 
-            var tokens = _services.Db.GetStats().Tokens;
-            if (tokens.Count > 0)
+            if (target is long pilot)
             {
-                var targetChar = tokens[Math.Clamp(CharacterCombo.SelectedIndex, 0, tokens.Count - 1)];
                 var pChar = new Progress<(string Message, double Percent)>(x => p.Report((x.Message, 25 + x.Percent * 0.75)));
-                var sum = await _services.CharacterSync.SyncCharacterAsync(targetChar.CharacterId, pChar, ct);
+                var sum = await _services.CharacterSync.SyncCharacterAsync(pilot, pChar, ct);
                 p.Report(($"已刷新均价 {cnt:N0} 条，同步 {sum.CharacterName}（资产 {sum.AssetsCount} / 蓝图 {sum.BlueprintsCount} / 挂单 {sum.ActiveOrdersCount}）", 100));
             }
             else
@@ -234,6 +275,12 @@ public partial class MainWindow : Window, IHostNavigator
         if (_isInitializing) return;
         if (e.NewValue is TreeViewItem item && item.Tag is string tag)
             NavigateTo(tag, recordHistory: true, selectTreeItem: false, immediate: false);
+    }
+
+    public void PlanBlueprint(int typeId,string label,int me,int te)
+    {
+        NavigateToImmediate("生产规划");
+        if(_viewCache["生产规划"] is PlannerView planner)planner.SelectBlueprintInstance(typeId,label,me,te);
     }
 
     public void NavigateTo(string routeKey)
@@ -562,6 +609,3 @@ public partial class MainWindow : Window, IHostNavigator
 
     private void OnCancelTask(object sender, RoutedEventArgs e) => _activeCts?.Cancel();
 }
-
-
-

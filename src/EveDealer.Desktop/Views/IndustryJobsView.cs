@@ -22,7 +22,7 @@ public sealed class IndustryJobsView : UserControl
     private readonly IHostNavigator _host;
 
     private readonly Button _refreshEsiButton = new() { Content = "从 ESI 刷新" };
-    private readonly ComboBox _scopeCombo = new() { Width = 92 };
+    private readonly ComboBox _scopeCombo = new() { Width = 178 };
     private readonly ComboBox _statusCombo = new() { Width = 96 };
     private readonly ComboBox _activityCombo = new() { Width = 140 };
     private readonly Button _timelineButton = new() { Content = "时间线", Margin = new Thickness(8, 0, 0, 0) };
@@ -141,11 +141,7 @@ public sealed class IndustryJobsView : UserControl
         _suppressFilters = true;
         try
         {
-            _scopeCombo.Items.Add(new FilterOption("all", "全部"));
-            _scopeCombo.Items.Add(new FilterOption("character", "个人"));
-            _scopeCombo.Items.Add(new FilterOption("corporation", "军团"));
-            _scopeCombo.SelectedIndex = 0;
-
+            ScopeOption.Bind(_scopeCombo,_services,_host.ActiveCharacterId);
             _statusCombo.Items.Add(new FilterOption("all", "全部"));
             _statusCombo.Items.Add(new FilterOption("active", "进行中"));
             _statusCombo.Items.Add(new FilterOption("ready", "待交付"));
@@ -382,6 +378,14 @@ public sealed class IndustryJobsView : UserControl
         _grid.Columns.Add(column);
     }
 
+    internal void SelectActive()
+    {
+        _suppressFilters=true;
+        try{ScopeOption.Bind(_scopeCombo,_services,_host.ActiveCharacterId);}
+        finally{_suppressFilters=false;}
+        LoadJobs();
+    }
+
     public void RefreshData()
     {
         LoadJobs();
@@ -467,12 +471,12 @@ public sealed class IndustryJobsView : UserControl
     {
         try
         {
-            var scope = _scopeCombo.SelectedItem as FilterOption ?? new FilterOption("all", "全部");
+            if(_scopeCombo.SelectedItem is not ScopeOption scope)return;
             var statusFilter = _statusCombo.SelectedItem as FilterOption ?? new FilterOption("all", "全部");
             var activityFilter = _activityCombo.SelectedItem as ActivityOption ?? new ActivityOption(null, "全部活动");
 
-            string? ownerType = scope.Key == "all" ? null : scope.Key;
-            IReadOnlyList<IndustryJobRow> rawJobs = _services.Characters.GetIndustryJobs(null, ownerType);
+
+            IReadOnlyList<IndustryJobRow> rawJobs = _services.Characters.GetIndustryJobs(scope.OwnerId,scope.OwnerType);
 
             var nowUtc = DateTimeOffset.UtcNow;
             var filtered = new List<IndustryJobRow>(rawJobs.Count);
@@ -625,7 +629,7 @@ public sealed class IndustryJobsView : UserControl
 
     private void UpdateHintAndSummary(
         List<IndustryJobRowVm> rows,
-        FilterOption scope,
+        ScopeOption scope,
         FilterOption statusFilter,
         ActivityOption activityFilter)
     {
@@ -688,6 +692,11 @@ public sealed class IndustryJobsView : UserControl
 
     private async void OnRefreshFromEsiClick(object sender, RoutedEventArgs e)
     {
+        if (_scopeCombo.SelectedItem is ScopeOption { OwnerType: "corporation" })
+        {
+            MessageBox.Show("请在「军团总监」中选择有权限的角色并刷新军团数据。", "军团同步");
+            return;
+        }
         var targetCharacterId = ResolveRefreshCharacterId();
         if (!targetCharacterId.HasValue)
         {
@@ -718,14 +727,9 @@ public sealed class IndustryJobsView : UserControl
 
     private long? ResolveRefreshCharacterId()
     {
-        var tokens = _services.Db.GetStats().Tokens;
-        if (tokens.Count > 0)
-            return tokens[0].CharacterId;
-
-        var chars = _services.Characters.ListCharacters();
-        return chars.Count > 0 ? chars[0].CharacterId : null;
+        if(_scopeCombo.SelectedItem is ScopeOption {OwnerType:"character",OwnerId:long id})return id;
+        return _host.ActiveCharacterId;
     }
-
     private static string NormalizeEffectiveStatus(IndustryJobRow job, DateTimeOffset nowUtc)
     {
         var raw = (job.Status ?? "").Trim().ToLowerInvariant();

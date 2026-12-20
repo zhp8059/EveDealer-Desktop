@@ -19,7 +19,7 @@ public sealed class AssetsLocationView : UserControl
     private readonly DesktopServices _services;
 
     private readonly TextBox _queryBox = new() { Width = 240, Margin = new Thickness(6, 0, 6, 0) };
-    private readonly ComboBox _ownerFilterCombo = new() { Width = 96, Margin = new Thickness(0, 0, 6, 0) };
+    private readonly ComboBox _ownerFilterCombo = new() { Width = 178, Margin = new Thickness(0, 0, 6, 0) };
     private readonly Button _btnFilter = new() { Content = "筛选", Margin = new Thickness(0, 0, 6, 0) };
     private readonly Button _btnReload = new() { Content = "重读缓存" };
 
@@ -47,20 +47,7 @@ public sealed class AssetsLocationView : UserControl
     private bool _sortDesc;
     private bool _isLoading;
 
-    private sealed class FilterOption
-    {
-        public string Key { get; }
-        public string Label { get; }
-
-        public FilterOption(string key, string label)
-        {
-            Key = key;
-            Label = label;
-        }
-
-        public override string ToString() => Label;
-    }
-
+    private readonly IHostNavigator _host;
     public sealed class AssetLocationRow
     {
         public string Scope { get; init; } = "";
@@ -74,8 +61,9 @@ public sealed class AssetsLocationView : UserControl
         public string Place { get; init; } = "";
     }
 
-    public AssetsLocationView(DesktopServices services, IHostNavigator _)
+    public AssetsLocationView(DesktopServices services, IHostNavigator host)
     {
+        _host=host;
         _services = services;
 
         InitFilters();
@@ -94,12 +82,11 @@ public sealed class AssetsLocationView : UserControl
         _ = ReloadAsync();
     }
 
+    internal void SelectActive()=>ScopeOption.Bind(_ownerFilterCombo,_services,_host.ActiveCharacterId);
+
     private void InitFilters()
     {
-        _ownerFilterCombo.Items.Add(new FilterOption("all", "全部归属"));
-        _ownerFilterCombo.Items.Add(new FilterOption("character", "个人"));
-        _ownerFilterCombo.Items.Add(new FilterOption("corporation", "军团"));
-        _ownerFilterCombo.SelectedIndex = 0;
+        SelectActive();
     }
 
     private void BuildLayout()
@@ -272,10 +259,12 @@ public sealed class AssetsLocationView : UserControl
     private void ApplyFilter()
     {
         var query = _queryBox.Text.Trim();
-        var ownerMode = (_ownerFilterCombo.SelectedItem as FilterOption)?.Key ?? "all";
+        var owner = _ownerFilterCombo.SelectedItem as ScopeOption;
+        var ownerMode=owner?.OwnerType;
 
         _viewRows = _allRows.Where(r =>
         {
+            if(owner?.OwnerId is long id && r.OwnerId!=id)return false;
             if (ownerMode == "character" && !IsCharacterOwner(r.OwnerType))
                 return false;
             if (ownerMode == "corporation" && !IsCorporationOwner(r.OwnerType))

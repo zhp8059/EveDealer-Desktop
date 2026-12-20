@@ -271,12 +271,17 @@ public sealed class WealthView : UserControl
         root.Children.Add(tabs);
 
         Content = root;
-        RefreshData();
+        SelectActive();
     }
 
     /// <summary>
     /// 外部切页或角色登录后调用：刷新人物下拉框并重新加载本地资产与订单数据。
     /// </summary>
+    internal void SelectActive()
+    {
+        PopulateCharacters(_host.ActiveCharacterId);
+        LoadLocal();
+    }
     public void RefreshData()
     {
         PopulateCharacters();
@@ -607,9 +612,9 @@ public sealed class WealthView : UserControl
     // ------------------------------------------------------------------
     // 人物列表与选择状态
     // ------------------------------------------------------------------
-    private void PopulateCharacters()
+    private void PopulateCharacters(long? preferred=null)
     {
-        var previousId = SelectedCharacterId();
+        var previousId = preferred??SelectedCharacterId();
         var profiles = _services.Characters.ListCharacters();
         var tokens = _services.Db.GetStats().Tokens;
 
@@ -706,8 +711,8 @@ public sealed class WealthView : UserControl
             var assets = _services.Characters.GetAssets(charId, "character");
             var blueprints = _services.Characters.GetBlueprints(charId, "character");
             var jobs = _services.Characters.GetIndustryJobs(charId, "character");
-            var activeOrders = _services.Characters.GetCharacterOrders(charId, activeOnly: true);
-            var historyOrders = _services.Characters.GetCharacterOrders(charId, activeOnly: false);
+            var activeOrders = _services.Characters.GetCharacterOrders(charId, activeOnly: true).Where(o=>!o.IsCorporation).ToList();
+            var historyOrders = _services.Characters.GetCharacterOrders(charId, activeOnly: false).Where(o=>!o.IsCorporation).ToList();
 
             var allTypeIds = assets.Select(a => a.TypeId)
                 .Concat(activeOrders.Select(o => o.TypeId))
@@ -1341,11 +1346,12 @@ public sealed class WealthView : UserControl
                     warnings.AddRange(syncSummary.Warnings);
             });
 
+            if(SelectedCharacterId()!=cid)return;
             PopulateCharacters();
             LoadLocal();
 
             // 同步后把当前细分估值写入今日快照元数据，供历史记录 8 列完整展示
-            if (syncSummary is not null)
+            if (syncSummary is { Warnings.Count: 0 })
             {
                 SaveTodayBreakdown(cid.Value);
                 LoadLocal();
@@ -1386,6 +1392,7 @@ public sealed class WealthView : UserControl
                 await _services.CharacterSync.SyncCharacterAsync(cid.Value, progress, ct);
             });
 
+            if(SelectedCharacterId()!=cid)return;
             var histCount = _services.Characters.GetCharacterOrders(cid.Value, activeOnly: false).Count;
             LoadLocal();
             _statusText.Text = $"订单历史刷新完成：{histCount} 条。";
@@ -1482,7 +1489,7 @@ public sealed class WealthView : UserControl
         var assets = _services.Characters.GetAssets(charId, "character");
         var blueprints = _services.Characters.GetBlueprints(charId, "character");
         var jobs = _services.Characters.GetIndustryJobs(charId, "character");
-        var activeOrders = _services.Characters.GetCharacterOrders(charId, activeOnly: true);
+        var activeOrders = _services.Characters.GetCharacterOrders(charId, activeOnly: true).Where(o=>!o.IsCorporation).ToList();
         var profile = _services.Characters.ListCharacters().FirstOrDefault(c => c.CharacterId == charId);
 
         var typeIds = assets.Select(a => a.TypeId).Distinct().ToList();

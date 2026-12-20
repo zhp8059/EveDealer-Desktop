@@ -72,9 +72,9 @@ internal sealed partial class Sync(Action<string> report, CancellationToken stop
                     items.Add(new(id,title,en,groups[group].Name,size){GroupId=group,CategoryId=groups[group].Category,Portion=r.TryGetProperty("portionSize",out var portion)?portion.GetInt32():1});
                 }
             }
-            catch(JsonException ex)
+            catch(Exception ex) when (ex is JsonException or ArgumentOutOfRangeException)
             {
-                throw new InvalidDataException($"SDE {name} 第 {number} 行 JSON 解析失败 · {ex.Message}",ex);
+                throw new InvalidDataException($"SDE {name} 第 {number} 行附近读取或解析失败 · {ex.Message}",ex);
             }
         }
         if(items.Count<50000) throw new InvalidDataException("SDE 物品数量不足");

@@ -85,7 +85,6 @@ public sealed class CorpDirectorView : UserControl
     private List<FuelOption> _fuelOptions = [];
     private Dictionary<long, StructureRowVm> _structureById = new();
 
-    private readonly Dictionary<long, long> _jobsFetchedAt = new();
     private readonly Dictionary<long, MiningSessionCache> _miningCache = new();
     private readonly Dictionary<(long CorpId, int Division), WalletDivisionCache> _walletCache = new();
 
@@ -128,12 +127,17 @@ public sealed class CorpDirectorView : UserControl
 
         InitWalletDivisions();
         WireEvents();
-        RefreshData();
+        SelectActive();
+    }
+
+    internal void SelectActive()
+    {
+        LoadCorpAndFuelOptions(_host.ActiveCharacterId);
     }
 
     public void RefreshData()
     {
-        LoadCorpAndFuelOptions();
+        LoadCorpAndFuelOptions(_corpId.HasValue ? null : _host.ActiveCharacterId);
     }
 
     // ------------------------------------------------------------------
@@ -517,28 +521,30 @@ public sealed class CorpDirectorView : UserControl
     // 初始化与选择逻辑
     // ------------------------------------------------------------------
 
-    private void LoadCorpAndFuelOptions()
+    private void LoadCorpAndFuelOptions(long? pilot=null)
     {
         _loading = true;
         try
         {
             var prevCorpId = _corpId;
-            var prevViewerId = _viewerCharacterId;
+            var prevViewerId = pilot??_viewerCharacterId;
             var prevFuelId = (_fuelCombo.SelectedItem as FuelOption)?.TypeId;
 
             BuildCorpOptions();
+            if(pilot.HasValue)prevCorpId=_corpOptions.FirstOrDefault(x=>x.Viewers.Any(v=>v.CharacterId==pilot))?.CorporationId;
             BuildFuelOptions(prevFuelId);
 
             _corpCombo.Items.Clear();
-            if (_corpOptions.Count == 0)
+            if (_corpOptions.Count == 0 || (pilot.HasValue && !prevCorpId.HasValue))
             {
                 _corpCombo.Items.Add(new CorpOption(0, "（未加入军团）", []));
                 _corpCombo.SelectedIndex = 0;
+                foreach (var option in _corpOptions) _corpCombo.Items.Add(option);
                 _corpId = null;
                 _viewerCharacterId = null;
                 _viewerScopes.Clear();
                 _viewerCombo.Items.Clear();
-                _overviewText.Text = "当前没有登录角色属于军团。请先在主界面登录并刷新角色/军团数据。";
+                _overviewText.Text = "当前角色无可用军团。请刷新角色资料或手动选择军团。";
                 ClearAllViews();
                 UpdateScopeHints();
                 return;
@@ -743,10 +749,12 @@ public sealed class CorpDirectorView : UserControl
         var bpCount = _services.Characters.GetBlueprints(cid, "corporation").Count;
         var assetCount = _services.Characters.GetAssets(cid, "corporation").Count;
         var structCount = _services.ExtendedStore.ListCorpStructures(cid).Count;
-        var jobsTs = _jobsFetchedAt.TryGetValue(cid, out var ts) ? FormatTimestamp(ts) : "-";
+        var times=_services.Characters.SnapshotTimes();
+        string Module(string module,int count)=>times.TryGetValue((cid,"corp."+module),out var ts)
+            ? $"{count}（{FormatTimestamp(ts)}）" : count==0?"未同步":$"{count}（时间未知）";
 
         _overviewText.Text =
-            $"军团：{corpName} ｜ 工业项目 {jobsCount}（更新 {jobsTs}） ｜ 蓝图 {bpCount} ｜ 库存 {assetCount} ｜ 建筑 {structCount}";
+            $"军团：{corpName} ｜ 工业项目 {Module("jobs",jobsCount)} ｜ 蓝图 {Module("blueprints",bpCount)} ｜ 库存 {Module("assets",assetCount)} ｜ 建筑 {structCount}";
     }
 
     private void LoadJobs()
@@ -1226,7 +1234,7 @@ public sealed class CorpDirectorView : UserControl
         }
 
         var confirm = MessageBox.Show(
-            "将读取军团工业项目、蓝图、库存和建筑（需要对应的军团职位/scope）。\n库存较大时可能需要一些时间。是否继续？",
+            "将读取军团工业项目、蓝图、库存、建筑、钱包与月矿（需要对应的军团职位/scope）。\n库存较大时可能需要一些时间。是否继续？",
             "刷新军团数据",
             MessageBoxButton.YesNo,
             MessageBoxImage.Question);
@@ -1243,7 +1251,6 @@ public sealed class CorpDirectorView : UserControl
             await _host.RunTaskAsync("正在刷新军团数据…", async (progress, ct) =>
             {
                 syncResult = await _services.Extended.SyncCorpDirectorDataAsync(charId, corpId, progress, ct);
-                _jobsFetchedAt[corpId] = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             });
 
             LoadOverview();
@@ -1254,7 +1261,7 @@ public sealed class CorpDirectorView : UserControl
 
             if (syncResult is { Warnings.Count: > 0 })
             {
-                var summary = string.Join("；", syncResult.Warnings.Take(4));
+                var summary = string.Join("；", syncResult.Warnings);
                 MessageBox.Show(summary, "部分军团数据刷新失败", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }

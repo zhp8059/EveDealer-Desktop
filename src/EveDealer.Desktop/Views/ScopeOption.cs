@@ -1,4 +1,5 @@
 using System.Globalization;
+using EveDealer.Desktop.Services;
 using EveDealer.Core.Models;
 using EveDealer.Core.Storage;
 
@@ -7,6 +8,18 @@ namespace EveDealer.Desktop.Views;
 internal sealed record ScopeOption(string Key, string Label, long? OwnerId, string? OwnerType)
     {
         public override string ToString() => Label;
+
+    internal static void Bind(System.Windows.Controls.ComboBox box,DesktopServices services,long? pilot)
+    {
+        var options=List(services.Characters).Where(x=>x.OwnerId.HasValue).ToList();
+        foreach(var t in services.Db.GetStats().Tokens)
+            if(!options.Any(x=>x.Key==$"char:{t.CharacterId}"))
+                options.Add(new($"char:{t.CharacterId}",$"角色：{t.CharacterName}",t.CharacterId,"character"));
+        options.InsertRange(0,[new("all","全部归属",null,null),new("character","全部个人",null,"character"),
+            new("corporation","全部军团",null,"corporation")]);
+        box.ItemsSource=options;
+        box.SelectedItem=options.Find(x=>x.Key==$"char:{pilot}")??options[0];
+    }
 
     internal static List<ScopeOption> List(CharacterStore store)
     {

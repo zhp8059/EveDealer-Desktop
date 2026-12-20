@@ -126,7 +126,7 @@ public sealed class InventoryView : UserControl
         root.Children.Add(_grid);
 
         Content = root;
-        RefreshData();
+        SelectActive();
     }
 
     private UIElement BuildFilterBar()
@@ -322,9 +322,15 @@ public sealed class InventoryView : UserControl
         LoadInventory(0);
     }
 
-    private void LoadScopes()
+    internal void SelectActive()
     {
-        var previousKey = (_scopeCombo.SelectedItem as ScopeOption)?.Key ?? "all";
+        LoadScopes(_host.ActiveCharacterId);
+        LoadInventory(0);
+    }
+
+    private void LoadScopes(long? pilot=null)
+    {
+        var previousKey = pilot.HasValue?$"char:{pilot}":(_scopeCombo.SelectedItem as ScopeOption)?.Key ?? "all";
         var options = new List<ScopeOption>
         {
             new("all", "全部", null, null)
@@ -706,6 +712,11 @@ public sealed class InventoryView : UserControl
 
     private async void OnRefreshFromEsiClick(object sender, RoutedEventArgs e)
     {
+        if (_scopeCombo.SelectedItem is ScopeOption { OwnerType: "corporation" })
+        {
+            MessageBox.Show("请在「军团总监」中选择有权限的角色并刷新军团数据。", "军团同步");
+            return;
+        }
         var targetCharacterId = ResolveRefreshCharacterId();
         if (!targetCharacterId.HasValue)
         {
@@ -740,12 +751,7 @@ public sealed class InventoryView : UserControl
         if (_scopeCombo.SelectedItem is ScopeOption { OwnerType: "character", OwnerId: long selectedCid })
             return selectedCid;
 
-        var tokens = _services.Db.GetStats().Tokens;
-        if (tokens.Count > 0)
-            return tokens[0].CharacterId;
-
-        var chars = _services.Characters.ListCharacters();
-        return chars.Count > 0 ? chars[0].CharacterId : null;
+        return _host.ActiveCharacterId;
     }
 
     private SqliteConnection OpenReadOnly()

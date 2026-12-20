@@ -209,6 +209,8 @@ public sealed class CharacterStore
 
     public void ReplaceSkills(long characterId, IReadOnlyList<CharacterSkillRow> rows)
     {
+        if(characterId<=0 || rows.Any(row=>row.CharacterId!=characterId))
+            throw new InvalidDataException("角色归属不符，保留原快照");
         using var conn = _db.OpenConnection();
         using var tx = conn.BeginTransaction();
         using (var del = conn.CreateCommand())
@@ -256,6 +258,8 @@ public sealed class CharacterStore
 
     public void ReplaceAssets(long ownerId, string ownerType, IReadOnlyList<AssetRow> rows)
     {
+        if(ownerId<=0 || rows.Any(row=>row.OwnerId!=ownerId || row.OwnerType!=ownerType))
+            throw new InvalidDataException("记录归属不符，保留原快照");
         using var conn = _db.OpenConnection();
         using var tx = conn.BeginTransaction();
         using (var del = conn.CreateCommand())
@@ -299,6 +303,7 @@ public sealed class CharacterStore
             }
         }
         if(ownerType=="character") Stamp(tx,ownerId,"assets");
+        if(ownerType=="corporation") Stamp(tx,ownerId,"corp.assets");
         tx.Commit();
     }
 
@@ -320,6 +325,8 @@ public sealed class CharacterStore
 
     public void ReplaceBlueprints(long ownerId, string ownerType, IReadOnlyList<BlueprintInstanceRow> rows)
     {
+        if(ownerId<=0 || rows.Any(row=>row.OwnerId!=ownerId || row.OwnerType!=ownerType))
+            throw new InvalidDataException("记录归属不符，保留原快照");
         using var conn = _db.OpenConnection();
         using var tx = conn.BeginTransaction();
         using (var del = conn.CreateCommand())
@@ -362,6 +369,7 @@ public sealed class CharacterStore
                 ins.ExecuteNonQuery();
             }
         }
+        if(ownerType=="corporation") Stamp(tx,ownerId,"corp.blueprints");
         tx.Commit();
     }
 
@@ -383,6 +391,8 @@ public sealed class CharacterStore
 
     public void ReplaceIndustryJobs(long ownerId, string ownerType, IReadOnlyList<IndustryJobRow> rows)
     {
+        if(ownerId<=0 || rows.Any(row=>row.OwnerId!=ownerId || row.OwnerType!=ownerType))
+            throw new InvalidDataException("记录归属不符，保留原快照");
         using var conn = _db.OpenConnection();
         using var tx = conn.BeginTransaction();
         using (var del = conn.CreateCommand())
@@ -445,6 +455,7 @@ public sealed class CharacterStore
             }
         }
         if(ownerType=="character") Stamp(tx,ownerId,"jobs");
+        if(ownerType=="corporation") Stamp(tx,ownerId,"corp.jobs");
         tx.Commit();
     }
 
@@ -466,6 +477,8 @@ public sealed class CharacterStore
 
     public void ReplaceCharacterOrders(long characterId, bool activeOnly, IReadOnlyList<CharacterOrderRow> rows)
     {
+        if(characterId<=0 || rows.Any(row=>row.CharacterId!=characterId))
+            throw new InvalidDataException("角色归属不符，保留原快照");
         using var conn = _db.OpenConnection();
         using var tx = conn.BeginTransaction();
         using (var del = conn.CreateCommand())
@@ -632,4 +645,3 @@ public sealed class CharacterStore
         return map;
     }
 }
-

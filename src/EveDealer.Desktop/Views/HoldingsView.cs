@@ -24,7 +24,7 @@ public sealed class HoldingsView : UserControl
     private readonly IHostNavigator _host;
 
     private readonly TextBox _queryBox = new() { Width = 220, Margin = new Thickness(6, 0, 6, 0) };
-    private readonly ComboBox _ownerFilterCombo = new() { Width = 96, Margin = new Thickness(0, 0, 6, 0) };
+    private readonly ComboBox _ownerFilterCombo = new() { Width = 178, Margin = new Thickness(0, 0, 6, 0) };
     private readonly ComboBox _kindFilterCombo = new() { Width = 112, Margin = new Thickness(0, 0, 6, 0) };
     private readonly Button _btnFilter = new() { Content = "筛选", Margin = new Thickness(0, 0, 6, 0) };
     private readonly Button _btnReload = new() { Content = "重读缓存", Margin = new Thickness(0, 0, 6, 0) };
@@ -108,12 +108,11 @@ public sealed class HoldingsView : UserControl
         _ = ReloadAsync();
     }
 
+    internal void SelectActive()=>ScopeOption.Bind(_ownerFilterCombo,_services,_host.ActiveCharacterId);
+
     private void InitFilters()
     {
-        _ownerFilterCombo.Items.Add(new FilterOption("all", "全部归属"));
-        _ownerFilterCombo.Items.Add(new FilterOption("character", "个人"));
-        _ownerFilterCombo.Items.Add(new FilterOption("corporation", "军团"));
-        _ownerFilterCombo.SelectedIndex = 0;
+        SelectActive();
 
         _kindFilterCombo.Items.Add(new FilterOption("全部", "全部"));
         _kindFilterCombo.Items.Add(new FilterOption("原图 BPO", "原图 BPO"));
@@ -306,11 +305,13 @@ public sealed class HoldingsView : UserControl
     private void ApplyFilter()
     {
         var query = _queryBox.Text.Trim();
-        var ownerMode = (_ownerFilterCombo.SelectedItem as FilterOption)?.Key ?? "all";
+        var owner = _ownerFilterCombo.SelectedItem as ScopeOption;
+        var ownerMode=owner?.OwnerType;
         var kindMode = (_kindFilterCombo.SelectedItem as FilterOption)?.Key ?? "全部";
 
         _viewRows = _allRows.Where(r =>
         {
+            if(owner?.OwnerId is long id && r.OwnerId!=id)return false;
             if (ownerMode == "character" && !IsCharacterOwner(r.OwnerType))
                 return false;
             if (ownerMode == "corporation" && !IsCorporationOwner(r.OwnerType))
@@ -429,7 +430,7 @@ public sealed class HoldingsView : UserControl
         }
 
         _statusText.Text = $"已选择实物蓝图：{row.Kind} · {row.Name} · {row.Owner} · #{row.ItemId}（ME {row.MaterialEfficiency} / TE {row.TimeEfficiency}）";
-        _host.NavigateTo("生产规划");
+        _host.PlanBlueprint(row.TypeId,$"{row.Owner} · {row.Name} #{row.ItemId}",row.MaterialEfficiency,row.TimeEfficiency);
     }
 
     private List<BlueprintHoldingRow> LoadBlueprintHoldings()

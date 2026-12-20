@@ -367,7 +367,7 @@ public sealed class DashboardView : UserControl
 
         var stats = _services.Db.GetStats();
         var personalCount = stats.Tokens.Count;
-        var pilot=stats.Tokens.ElementAtOrDefault((_host as MainWindow)?.CharacterCombo.SelectedIndex??0)?.CharacterId??0;
+        var pilot=_host.ActiveCharacterId??0;
 
         var sdeBuild = string.IsNullOrWhiteSpace(stats.SdeBuild) ? "未导入" : stats.SdeBuild;
         _infoText.Text = $"SDE {sdeBuild}  ·  已登录 {personalCount}";
@@ -914,7 +914,3 @@ public sealed class DashboardView : UserControl
         }
     }
 }
-
-
-
-

@@ -1,5 +1,7 @@
 using System.IO;
 using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
 using EveDealer.Desktop.Services;
 using EveDealer.Desktop.Views;
 
@@ -27,6 +29,7 @@ public partial class App : Application
         try
         {
             var start = System.Diagnostics.Stopwatch.StartNew(); base.OnStartup(e);
+            EventManager.RegisterClassHandler(typeof(DataGrid),FrameworkElement.LoadedEvent,new RoutedEventHandler(ConfigureTable));
             Services = new DesktopServices();
             ApplyTheme(Services.Config.DarkTheme);
 
@@ -154,6 +157,31 @@ public partial class App : Application
             catch { }
             Shutdown(exitCode);
         }
+    }
+
+    private static void ConfigureTable(object sender,RoutedEventArgs e)
+    {
+        if(sender is not DataGrid grid || grid.ContextMenu!=null || !grid.IsReadOnly ||
+            Window.GetWindow(grid) is not EveDealer.Desktop.MainWindow && Window.GetWindow(grid)?.Tag is not EveDealer.Desktop.MainWindow)return;
+        var menu=new ContextMenu();
+        var widths=new Dictionary<string,DataGridLength>();
+        if(grid.ClipboardCopyMode!=DataGridClipboardCopyMode.None)
+            menu.Items.Add(new MenuItem{Header="复制选中内容",Command=ApplicationCommands.Copy,CommandTarget=grid,InputGestureText="Ctrl+C"});
+        void Add(string title,Action action)
+        {
+            var item=new MenuItem{Header=title};
+            item.Click+=(_,_)=>action();
+            menu.Items.Add(item);
+        }
+        Add("定位到选中行",()=>{if(grid.SelectedItem!=null)grid.ScrollIntoView(grid.SelectedItem);});
+        Add("按内容调整列宽",()=>{foreach(var column in grid.Columns)
+            {
+                if(column.Header!=null)widths.TryAdd(column.Header.ToString()!,column.Width);
+                column.Width=DataGridLength.Auto;
+            }});
+        Add("恢复列宽",()=>{foreach(var column in grid.Columns)
+            if(column.Header!=null && widths.TryGetValue(column.Header.ToString()!,out var width))column.Width=width;});
+        grid.ContextMenu=menu;
     }
 
     public void ApplyTheme(bool dark)

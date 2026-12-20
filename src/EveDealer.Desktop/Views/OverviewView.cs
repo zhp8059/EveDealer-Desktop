@@ -32,6 +32,11 @@ public sealed class OverviewView : UserControl
 
     private IReadOnlyList<(string Date, double Value)> _chartPoints = [];
     private int _loadVersion;
+    private int _detailVersion;
+    private readonly TabControl _details=new();
+    private readonly DataGrid _assets=new(){AutoGenerateColumns=true,IsReadOnly=true};
+    private readonly DataGrid _jobs=new(){AutoGenerateColumns=true,IsReadOnly=true};
+    private readonly DataGrid _skills=new(){AutoGenerateColumns=true,IsReadOnly=true};
 
     public sealed record OverviewRow(
         string Scope,
@@ -104,11 +109,11 @@ public sealed class OverviewView : UserControl
         var rightAlign = CreateRightAlignStyle();
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "对象", Binding = new Binding(nameof(OverviewRow.Name)), Width = 140 });
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "范围", Binding = new Binding(nameof(OverviewRow.ScopeLabel)), Width = 70 });
-        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "总估值", Binding = new Binding(nameof(OverviewRow.TotalValueText)), Width = 125, ElementStyle = rightAlign });
-        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "钱包", Binding = new Binding(nameof(OverviewRow.CashText)), Width = 115, ElementStyle = rightAlign });
-        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "卖单", Binding = new Binding(nameof(OverviewRow.OrdersValueText)), Width = 110, ElementStyle = rightAlign });
-        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "生产中", Binding = new Binding(nameof(OverviewRow.RunningText)), Width = 68, ElementStyle = rightAlign });
-        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "未见占用蓝图", Binding = new Binding(nameof(OverviewRow.FreeText)), Width = 106, ElementStyle = rightAlign });
+        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "总估值", SortMemberPath=nameof(OverviewRow.TotalValue), Binding = new Binding(nameof(OverviewRow.TotalValueText)), Width = 125, ElementStyle = rightAlign });
+        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "钱包", SortMemberPath=nameof(OverviewRow.Cash), Binding = new Binding(nameof(OverviewRow.CashText)), Width = 115, ElementStyle = rightAlign });
+        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "卖单", SortMemberPath=nameof(OverviewRow.OrdersValue), Binding = new Binding(nameof(OverviewRow.OrdersValueText)), Width = 110, ElementStyle = rightAlign });
+        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "生产中", SortMemberPath=nameof(OverviewRow.RunningJobs), Binding = new Binding(nameof(OverviewRow.RunningText)), Width = 68, ElementStyle = rightAlign });
+        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "未见占用蓝图", SortMemberPath=nameof(OverviewRow.FreeBlueprints), Binding = new Binding(nameof(OverviewRow.FreeText)), Width = 106, ElementStyle = rightAlign });
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "工业理论", Binding = new Binding(nameof(OverviewRow.IndustrySkillText)), Width = 76, ElementStyle = rightAlign });
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "批量生产学", Binding = new Binding(nameof(OverviewRow.MassProductionSkillText)), Width = 85, ElementStyle = rightAlign });
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "高级量产", Binding = new Binding(nameof(OverviewRow.AdvMassProductionSkillText)), Width = 76, ElementStyle = rightAlign });
@@ -136,7 +141,7 @@ public sealed class OverviewView : UserControl
         // Row 5: 待办标题
         var todoTitle = new TextBlock
         {
-            Text = "待办 · 工业交付与 72 小时内燃料预警（缓存时间为 UTC）",
+            Text = "选中对象查看明细 · 待办汇总所有对象，时间为 UTC",
             Margin = new Thickness(2, 6, 0, 4)
         };
         Grid.SetRow(todoTitle, 5);
@@ -148,8 +153,11 @@ public sealed class OverviewView : UserControl
         _todoGrid.Columns.Add(new DataGridTextColumn { Header = "事项", Binding = new Binding(nameof(TodoRow.Event)), Width = 160 });
         _todoGrid.Columns.Add(new DataGridTextColumn { Header = "对象", Binding = new Binding(nameof(TodoRow.Target)), Width = 260 });
         _todoGrid.Columns.Add(new DataGridTextColumn { Header = "时间", Binding = new Binding(nameof(TodoRow.TimeUtc)), Width = 190 });
-        Grid.SetRow(_todoGrid, 6);
-        layout.Children.Add(_todoGrid);
+        foreach(var (label,grid) in new[]{("全部待办",_todoGrid),("资产",_assets),("工业任务",_jobs),("生效技能",_skills)})
+            _details.Items.Add(new TabItem{Header=label,Content=grid});
+        _details.SelectionChanged+=(_,e)=>{if(e.OriginalSource==_details)LoadDetails();};
+        Grid.SetRow(_details,6);
+        layout.Children.Add(_details);
 
         // Row 7: 页内状态栏
         _statusLabel.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
@@ -157,6 +165,12 @@ public sealed class OverviewView : UserControl
         layout.Children.Add(_statusLabel);
 
         Content = layout;
+    }
+
+    internal void SelectActive()
+    {
+        _peopleGrid.SelectedItem=null;
+        RefreshData();
     }
 
     public void RefreshData()
@@ -184,7 +198,7 @@ public sealed class OverviewView : UserControl
 
     private void Render(IReadOnlyList<OverviewRow> rows, IReadOnlyList<TodoRow> notes)
     {
-        var prevScope = (_peopleGrid.SelectedItem as OverviewRow)?.Scope;
+        var prevScope = (_peopleGrid.SelectedItem as OverviewRow)?.Scope ?? $"char:{_host.ActiveCharacterId}";
 
         _peopleGrid.ItemsSource = rows;
         _todoGrid.ItemsSource = notes;
@@ -197,9 +211,8 @@ public sealed class OverviewView : UserControl
             var match = prevScope is not null
                 ? rows.FirstOrDefault(r => r.Scope == prevScope)
                 : null;
-            _peopleGrid.SelectedItem = match ?? rows[0];
-            UpdateSelectionDetail();
-            _statusLabel.Text = $"{rows.Count} 个对象 · {notes.Count} 项待办";
+            _peopleGrid.SelectedItem = match ?? (_host.ActiveCharacterId==null?rows[0]:null);
+            if(_peopleGrid.SelectedItem==null)_statusLabel.Text="当前角色尚无资料，请刷新数据。";
         }
         else
         {
@@ -207,8 +220,57 @@ public sealed class OverviewView : UserControl
         }
     }
 
+    private async void LoadDetails()
+    {
+        var version=++_detailVersion;
+        _assets.ItemsSource=_jobs.ItemsSource=_skills.ItemsSource=null;
+        var tab=_details.SelectedIndex;
+        if(tab<1 || _peopleGrid.SelectedItem is not OverviewRow owner){_statusLabel.Text=$"{_peopleGrid.Items.Count} 个对象 · {_todoGrid.Items.Count} 项待办";return;}
+        var grid=tab==1?_assets:tab==2?_jobs:_skills;
+        if(tab==3 && owner.IsCorporation){_statusLabel.Text="技能按角色记录，请选择个人角色。";return;}
+        var kind=owner.IsCorporation?"corporation":"character";
+        var id=owner.OwnerId;
+        _statusLabel.Text=$"正在读取 {owner.Name} 的本地数据…";
+        try
+        {
+            var result=await Task.Run(()=>{
+                var store=_services.Characters;
+                var module=(owner.IsCorporation?"corp.":"")+(tab==1?"assets":tab==2?"jobs":"skills");
+                var stamp=store.SnapshotTimes().GetValueOrDefault((id,module));
+                var assets=tab==1?store.GetAssets(id,kind):[];
+                var jobs=tab==2?store.GetIndustryJobs(id,kind):[];
+                var skills=tab==3?store.GetSkills(id):[];
+                var ids=assets.Select(x=>x.TypeId).Concat(jobs.Select(x=>x.BlueprintTypeId)).Concat(skills.Select(x=>x.SkillId));
+                var names=new Dictionary<int,string>();
+                using var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=_services.Db.DbPath,Mode=SqliteOpenMode.ReadOnly}.ToString());
+                db.Open();
+                foreach(var chunk in ids.Distinct().Chunk(400))
+                {
+                    using var cmd=db.CreateCommand();
+                    cmd.CommandText=$"SELECT type_id,COALESCE(NULLIF(name_zh,''),name_en,'') FROM sde_types WHERE type_id IN ({string.Join(',',chunk)})";
+                    using var reader=cmd.ExecuteReader();
+                    while(reader.Read())names[reader.GetInt32(0)]=reader.GetString(1);
+                }
+                string Name(int type)=>names.GetValueOrDefault(type) is {Length:>0} name?name:$"#{type}";
+                System.Collections.IList rows=tab switch{
+                    1=>assets.Select(x=>new{物品=Name(x.TypeId),数量=x.Quantity,位置=x.LocationId,分区=x.LocationFlag,类型ID=x.TypeId,物品ID=x.ItemId}).ToList(),
+                    2=>jobs.Select(x=>new{蓝图=Name(x.BlueprintTypeId),活动=GetActivityName(x.ActivityId),状态=x.Status,流程=x.Runs,安装人=x.InstallerId,结束UTC=x.EndDate,任务ID=x.JobId}).ToList(),
+                    _=>skills.Select(x=>new{技能=Name(x.SkillId),生效等级=x.ActiveLevel,训练等级=x.TrainedLevel,技能点=x.SkillPoints,技能ID=x.SkillId}).ToList()
+                };
+                return (rows,stamp);
+            });
+            if(version!=_detailVersion)return;
+            grid.ItemsSource=result.rows;
+            var time=result.stamp>0?DateTimeOffset.FromUnixTimeSeconds(result.stamp).LocalDateTime.ToString("g"):
+                result.rows.Count==0?"未同步":"时间未知";
+            _statusLabel.Text=$"{owner.ScopeLabel} · {owner.Name}  #{id}   |   {result.rows.Count} 条   |   {time}";
+        }
+        catch(Exception e){if(version==_detailVersion)_statusLabel.Text="明细加载失败 · "+e.Message;}
+    }
+
     private void UpdateSelectionDetail()
     {
+        LoadDetails();
         if (_peopleGrid.SelectedItem is not OverviewRow row)
         {
             _chartPoints = [];
@@ -318,7 +380,7 @@ public sealed class OverviewView : UserControl
         var allAssets = _services.Characters.GetAssets();
         var allBlueprints = _services.Characters.GetBlueprints();
         var allJobs = _services.Characters.GetIndustryJobs();
-        var activeOrders = _services.Characters.GetCharacterOrders(activeOnly: true);
+        var activeOrders = _services.Characters.GetCharacterOrders(activeOnly: true).Where(o=>!o.IsCorporation).ToList();
         var priceMap = LoadMarketPriceMap(_services);
 
         foreach (var a in allAssets)
@@ -672,6 +734,3 @@ public sealed class OverviewView : UserControl
         return b;
     }
 }
-
-
-

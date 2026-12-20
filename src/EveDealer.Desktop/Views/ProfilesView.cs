@@ -195,7 +195,7 @@ public sealed class ProfilesView : UserControl
         root.Children.Add(_statusText);
 
         Content = root;
-        RefreshData();
+        SelectActive();
     }
 
     private TabItem BuildSkillsTab()
@@ -407,6 +407,14 @@ public sealed class ProfilesView : UserControl
     // =========================================================================
     // 公开刷新入口（导航切换或同步完成后调用）
     // =========================================================================
+    internal void SelectActive()
+    {
+        if(_characterId.HasValue && _characterId!=_host.ActiveCharacterId)
+            SaveProfile(strict:false,showStatus:false);
+        _characterId=_host.ActiveCharacterId;
+        RefreshData();
+    }
+
     public void RefreshData()
     {
         var previousId = _characterId;
@@ -426,13 +434,13 @@ public sealed class ProfilesView : UserControl
             var t = tokens[i];
             if (!seenIds.Add(t.CharacterId)) continue;
             var corp = syncedChars.TryGetValue(t.CharacterId, out var c) ? c.CorporationName : "";
-            rawEntries.Add((t.CharacterId, t.CharacterName, corp, i == 0));
+            rawEntries.Add((t.CharacterId, t.CharacterName, corp, t.CharacterId==_host.ActiveCharacterId));
         }
 
         foreach (var c in syncedChars.Values)
         {
             if (!seenIds.Add(c.CharacterId)) continue;
-            rawEntries.Add((c.CharacterId, c.Name, c.CorporationName, rawEntries.Count == 0));
+            rawEntries.Add((c.CharacterId, c.Name, c.CorporationName, c.CharacterId==_host.ActiveCharacterId));
         }
 
         var usedLabels = new HashSet<string>(StringComparer.Ordinal);
