@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Threading;
+using EveDealer.Core.Configuration;
 using EveDealer.Desktop;
 using EveDealer.Desktop.Services;
 using EveDealer.Desktop.Views;
@@ -14,6 +15,30 @@ namespace EveDealer.Desktop.Tests;
 
 public sealed class DashboardRefreshTests
 {
+    [Fact]
+    public void ToolbarRequestsWalletOnlyAfterOptIn()
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        var path = Path.Combine(dir.FullName, "settings-prefs.json");
+        var config = new AppConfig { DataDirectory = dir.FullName };
+        const string wallet = "esi-wallet.read_character_wallet.v1";
+        try
+        {
+            Assert.Equal(AppConfig.CharacterScopes, SettingsView.ToolbarLoginScopes(config));
+            File.WriteAllText(path, """{"ScopeTier":"wallet"}""");
+            var personal = SettingsView.ToolbarLoginScopes(config);
+            Assert.Contains(wallet, personal);
+            Assert.DoesNotContain(AppConfig.CorporationScopes[0], personal);
+            File.WriteAllText(path, """{"ScopeTier":"corp_wallet"}""");
+            var combined = SettingsView.ToolbarLoginScopes(config);
+            Assert.Contains(wallet, combined);
+            Assert.Contains(AppConfig.CorporationScopes[0], combined);
+            File.WriteAllText(path, "{");
+            Assert.Equal(AppConfig.CharacterScopes, SettingsView.ToolbarLoginScopes(config));
+        }
+        finally { File.Delete(path); dir.Delete(); }
+    }
+
     [Fact]
     public void WalletAndPlexKeepNumericValuesAndDistinguishUnknown()
     {

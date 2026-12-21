@@ -382,7 +382,7 @@ public partial class MainWindow : Window, IHostNavigator
         await RunTaskAsync("EVE SSO 登录", async (p, ct) =>
         {
             p.Report(("正在打开系统浏览器等待 EVE SSO 授权...", 30));
-            var rec = await _services.Sso.LoginInteractiveAsync(AppConfig.CharacterScopes, ct: ct);
+            var rec = await _services.Sso.LoginInteractiveAsync(SettingsView.ToolbarLoginScopes(_services.Config), ct: ct);
             p.Report(($"已登录：{rec.CharacterName} ({rec.CharacterId})", 100));
             RefreshCharactersDropdown(rec.CharacterId);
         });
@@ -395,6 +395,10 @@ public partial class MainWindow : Window, IHostNavigator
         {
             p.Report(("正在拉取全服均价 /markets/prices/ ...", 20));
             var cnt = await _services.MarketSync.SyncGlobalPricesAsync(ct);
+            var quoteNote = "";
+            try { await _services.MarketSync.SyncPlexAsync(ct); }
+            catch (Exception) when (!ct.IsCancellationRequested) { quoteNote = " · 伊甸币报价未更新"; }
+            ct.ThrowIfCancellationRequested();
 
             if (target is long pilot)
             {
@@ -403,11 +407,12 @@ public partial class MainWindow : Window, IHostNavigator
                 var status = sum.Warnings.Count == 0
                     ? $"已刷新均价 {cnt:N0} 条，同步 {sum.CharacterName}（资产 {sum.AssetsCount} / 蓝图 {sum.BlueprintsCount} / 挂单 {sum.ActiveOrdersCount}）"
                     : $"{sum.CharacterName} · {sum.Warnings.Count} 项提示 · {sum.Warnings.Last()}";
-                p.Report((sum.SnapshotNotice == null ? status : $"{sum.CharacterName} · {sum.SnapshotNotice}（{sum.Warnings.Count} 项警告）", 100));
+                if (sum.SnapshotNotice != null) status = $"{sum.CharacterName} · {sum.SnapshotNotice}（{sum.Warnings.Count} 项警告）";
+                p.Report((status + quoteNote, 100));
             }
             else
             {
-                p.Report(($"全服均价已刷新：{cnt:N0} 条（未登录角色）", 100));
+                p.Report(($"全服均价已刷新：{cnt:N0} 条（未登录角色）{quoteNote}", 100));
             }
         }, refreshSnapshots: true);
     }

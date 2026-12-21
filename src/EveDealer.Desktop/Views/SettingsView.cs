@@ -205,8 +205,8 @@ public sealed class SettingsView : UserControl
     {
         _services = services;
         _host = host;
-        _prefsPath = Path.Combine(_services.Config.DataDirectory, "settings-prefs.json");
-        _prefs = LoadExtendedSettings();
+        _prefsPath = PreferencesPath(_services.Config);
+        _prefs = LoadExtendedSettings(_services.Config);
 
         _marketInfo.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
         _paramInfo.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
@@ -1048,13 +1048,23 @@ public sealed class SettingsView : UserControl
         if (_decryptorBox.Items.Count > 0) _decryptorBox.SelectedIndex = 0;
     }
 
-    private ExtendedSettings LoadExtendedSettings()
+    private static string PreferencesPath(AppConfig config) => Path.Combine(config.DataDirectory, "settings-prefs.json");
+
+    internal static IReadOnlyList<string> ToolbarLoginScopes(AppConfig config)
+    {
+        // The settings page defaults to corporation scopes. Only explicit wallet choices change quick login.
+        var tier = LoadExtendedSettings(config).ScopeTier;
+        return tier is "wallet" or "corp_wallet" ? GetScopesForTier(tier) : AppConfig.CharacterScopes;
+    }
+
+    private static ExtendedSettings LoadExtendedSettings(AppConfig config)
     {
         try
         {
-            if (File.Exists(_prefsPath))
+            var path = PreferencesPath(config);
+            if (File.Exists(path))
             {
-                var loaded = JsonSerializer.Deserialize<ExtendedSettings>(File.ReadAllText(_prefsPath));
+                var loaded = JsonSerializer.Deserialize<ExtendedSettings>(File.ReadAllText(path));
                 if (loaded is not null) return loaded;
             }
         }
@@ -1062,7 +1072,7 @@ public sealed class SettingsView : UserControl
         {
             // 损坏时回退默认值
         }
-        return new ExtendedSettings { RegionId = _services.Config.DefaultOriginRegion };
+        return new ExtendedSettings { RegionId = config.DefaultOriginRegion };
     }
 
     private void SaveExtendedSettings()
