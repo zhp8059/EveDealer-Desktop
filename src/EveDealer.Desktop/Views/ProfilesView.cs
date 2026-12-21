@@ -32,12 +32,9 @@ public sealed class ProfilesView : UserControl
     private const int SkillBrokerRelations = 3446;
     private const int SkillCommandCenter = 2505;
 
-    // 原版 refining.py ORE_GROUP_SKILLS 全部矿石/冰矿/月矿处理技术 ID
     private static readonly int[] OreSkillIds =
     [
-        12180, 12181, 12182, 12183, 12184, 12185, 12186, 12187,
-        12188, 12189, 12190, 12191, 12192, 12193, 12194, 12195,
-        18025, 46152, 46153, 46154, 46155, 46156, 56631, 56632, 56633
+        60377, 60378, 60379, 60380, 60381, 12189, 18025, 46152, 46153, 46154, 46155, 46156
     ];
 
     private static readonly IReadOnlyDictionary<string, string> SlotLabels = new Dictionary<string, string>

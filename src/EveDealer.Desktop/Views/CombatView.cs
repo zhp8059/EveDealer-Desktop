@@ -2,6 +2,8 @@ using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using System.Windows.Input;
+using System.Windows.Data;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using System.Text.Json;
@@ -24,7 +26,10 @@ internal sealed class CombatView : UserControl
     readonly TextBlock status=new(){Margin=new(8),TextWrapping=TextWrapping.Wrap};
     readonly WrapPanel cards=new(), filters=new();
     readonly TextBlock noFlips = new() { Margin=new(8,0,0,0), VerticalAlignment=VerticalAlignment.Center, Visibility=Visibility.Collapsed };
-    readonly TextBox search=new(){Width=150,ToolTip="中文、英文或星系 ID"};
+    readonly TextBox search=new(){Width=150,ToolTip="中文、英文或星系 ID    Ctrl+F 搜索，Esc 清空"};
+    readonly TextBlock matches = new() { Margin=new(6,0,6,0), VerticalAlignment=VerticalAlignment.Center };
+    readonly CheckBox allColumns = new() { Content="全部列", Margin=new(6,0,0,0), VerticalAlignment=VerticalAlignment.Center };
+    readonly Button reset = new() { Content="清除筛选", Margin=new(4,0,4,0), ToolTip="清空星系、战线和状态筛选，保留当前战役" };
     readonly ComboBox line=new(){ItemsSource=new[]{"全部战线","前线","指挥","后方"},SelectedIndex=0};
     readonly ComboBox state=new(){ItemsSource=new[]{"全部状态","争夺中","未争夺","易受攻击","已夺取"},SelectedIndex=0};
     readonly ComboBox campaign=new(){MaxWidth=340};
@@ -96,15 +101,39 @@ internal sealed class CombatView : UserControl
             nav.Children.Add(b);
         }
         nav.Children.Add(Btn("刷新",()=>_=Refresh()));
-        Top(nav);
-        Top(status);
         var cardScroll=new ScrollViewer{Content=cards,MaxHeight=232,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};
+        var overview = new Button { Margin = new(3) };
+        void ShowOverview(bool show)
+        {
+            cardScroll.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+            overview.Content = show ? "收起概览" : "展开概览";
+        }
+        overview.Click += (_,_) => ShowOverview(cardScroll.Visibility != Visibility.Visible);
+        ShowOverview(true);
+        nav.Children.Add(overview);
+        status.VerticalAlignment = VerticalAlignment.Center;
+        status.Margin = new(8,4,4,4);
+        nav.Children.Add(status);
+        Top(nav);
         Top(cardScroll);
-        SizeChanged+=(_,_)=>{
-            cardScroll.MaxHeight=Math.Clamp(ActualHeight*.32,72,232);
-            if (route=="势力战争") cards.ItemWidth=Math.Clamp(Math.Floor((ActualWidth-22)/4),214,275);
+        SizeChanged+=(_,e)=>{
+            if ((e.PreviousSize.Height < 420) != (ActualHeight < 420) || e.PreviousSize.Height == 0)
+                ShowOverview(ActualHeight >= 420);
+            cardScroll.MaxHeight=Math.Clamp(ActualHeight*.32,90,232);
+            if (route=="势力战争")
+            {
+                int across = ActualWidth >= 890 ? 4 : 2;
+                cards.ItemWidth=Math.Clamp(Math.Floor((ActualWidth-(across==4?22:38))/across), 202, 275);
+            }
+            if (route!="萨沙入侵")
+            {
+                search.Width = ActualWidth < 700 ? 110 : 150;
+                campaign.MinWidth = ActualWidth < 700 ? 170 : 220;
+                UpdateColumns();
+            }
             extra.Height=Math.Clamp(ActualHeight*.21,64,155);
         };
+        filters.Margin = new(0,4,0,0);
         Top(filters);
         if(route!="萨沙入侵")
         {
@@ -119,10 +148,37 @@ internal sealed class CombatView : UserControl
             if(route=="势力战争") filters.Children.Add(state);
             filters.Children.Add(new TextBlock{Text="  星系  ",VerticalAlignment=VerticalAlignment.Center});
             filters.Children.Add(search);
+            filters.Children.Add(matches);
+            filters.Children.Add(reset);
+            reset.Click += (_,_) => { line.SelectedIndex=0; state.SelectedIndex=0; search.Clear(); };
+            reset.Visibility = Visibility.Collapsed;
+            matches.SetResourceReference(TextBlock.ForegroundProperty,"SignalBrush");
+            System.Windows.Automation.AutomationProperties.SetName(search,"筛选星系");
+            PreviewKeyDown += (_,e) =>
+            {
+                if (e.Key==Key.F && Keyboard.Modifiers==ModifierKeys.Control)
+                {
+                    search.Focus();
+                    search.SelectAll();
+                    e.Handled=true;
+                }
+                else if (e.Key==Key.Escape && search.IsKeyboardFocusWithin && search.Text.Length>0)
+                {
+                    search.Clear();
+                    e.Handled=true;
+                }
+            };
             search.TextChanged+=(_,_)=>Filter();
             line.SelectionChanged+=(_,_)=>Filter();
             state.SelectionChanged+=(_,_)=>Filter();
-            campaign.SelectionChanged+=(_,_)=>Filter();
+            campaign.SelectionChanged+=(_,_)=>{
+                if (campaign.SelectedIndex < 0) return;
+                MarkCampaign();
+                Filter();
+            };
+            filters.Children.Add(allColumns);
+            allColumns.Click += (_,_)=>UpdateColumns();
+            grid.AutoGeneratedColumns += (_,_)=>UpdateColumns();
             if(route=="势力战争")
             {
                 foreach(var r in new[]{"24h","7d"}) filters.Children.Add(Btn("夺取 "+r,()=>{range=r;_=Refresh();}));
@@ -163,9 +219,30 @@ internal sealed class CombatView : UserControl
                 }
                 if (e.PropertyName.Contains("百分比")) progress.StringFormat="{0:0.0}%";
             }
+            if (route=="势力战争")
+            {
+                column.Width = new DataGridLength(e.PropertyName switch
+                {
+                    "星系" => 83, "安等" => 44, "占领者" or "拥有者" => 126, "进度百分比" => 92,
+                    "战线" => 44, "状态" => 64, "星座" or "星域" => 78, "ID" => 76, _ => 95
+                }, DataGridLengthUnitType.Star);
+            }
+            if (route!="萨沙入侵")
+            {
+                column.MinWidth = e.PropertyName switch
+                {
+                    "星系" => 74, "安等" or "战线" => 43, "占领者" or "拥有者" => 108,
+                    "ID" => 74, "状态" => 60, _ => e.PropertyName.EndsWith("24h") ? 89 : 65
+                };
+                var text = new Style(typeof(TextBlock), column.ElementStyle);
+                text.Setters.Add(new Setter(TextBlock.PaddingProperty, new Thickness(4,3,4,3)));
+                text.Setters.Add(new Setter(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis));
+                text.Setters.Add(new Setter(ToolTipProperty,new Binding("Text"){RelativeSource=RelativeSource.Self}));
+                column.ElementStyle = text;
+            }
             if(e.PropertyType==typeof(double)||e.PropertyType==typeof(int)||e.PropertyType==typeof(double?))
             {
-                var style=new Style(typeof(TextBlock));
+                var style=new Style(typeof(TextBlock), column.ElementStyle);
                 style.Setters.Add(new Setter(TextBlock.TextAlignmentProperty,TextAlignment.Right));
                 style.Setters.Add(new Setter(TextBlock.PaddingProperty,new Thickness(6,3,6,3)));
                 if(e.PropertyName=="安等")
@@ -186,6 +263,39 @@ internal sealed class CombatView : UserControl
             Unloaded+=(_,_)=>{timer.Stop();DetachWindow();};
         }
     }
+    void UpdateColumns()
+    {
+        bool compact = ActualWidth < 910;
+        allColumns.Visibility = compact ? Visibility.Visible : Visibility.Collapsed;
+        grid.FrozenColumnCount = compact && allColumns.IsChecked == true && grid.Columns.Count > 0 ? 1 : 0;
+        foreach (var column in grid.Columns.OfType<DataGridTextColumn>())
+        {
+            if (column.Binding is not Binding binding) continue;
+            string name = binding.Path.Path;
+            bool show = !compact || allColumns.IsChecked == true || name switch
+            {
+                "ID" or "英文" or "星域" or "星座" or "拥有者" => false,
+                "腐蚀变化24h" or "镇压变化24h" => ActualWidth >= 700,
+                "占领者" when route=="叛乱" => ActualWidth >= 565,
+                _ => true
+            };
+            column.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+            if (name is "腐蚀等级" or "镇压等级") column.MinWidth = compact ? 54 : 65;
+            if (name.Contains("百分比")) column.MinWidth = compact ? 60 : 65;
+            column.Header = compact ? name.Replace("百分比"," %").Replace("等级","级") : name;
+        }
+    }
+
+    void MarkCampaign()
+    {
+        foreach (Button card in cards.Children)
+        {
+            bool selected = card.Tag is int index && index == campaign.SelectedIndex;
+            card.SetResourceReference(BorderBrushProperty,selected ? "SignalBrush" : "BorderBrushMain");
+            card.SetResourceReference(BackgroundProperty,selected ? "CardBgBrush" : "PanelBgBrush");
+        }
+    }
+
     bool CanAutoRefresh()=>runtime.AutoVisible?.Invoke()??(IsVisible && Window.GetWindow(this)?.WindowState!=WindowState.Minimized);
     internal void Tick()
     {
@@ -288,7 +398,7 @@ internal sealed class CombatView : UserControl
             {
                 tasks.Add(Try("ESI 战区",async()=>await gateway.ReadDefault<Occupation[]>("fw/systems")));
                 Add("fw_overview",()=>gateway.FetchOverviewAsync(),Overview);
-                Add("fw_systems",()=>gateway.FetchSystemsAsync(),x=>{war=x;Filter();});
+                Add("fw_systems",()=>gateway.FetchSystemsAsync(),ShowWar);
                 var requested=range;
                 Add("flips"+requested,()=>gateway.FetchFlipsAsync(requested),x=>{if(range==requested)Flips(x);});
             }
@@ -320,6 +430,7 @@ internal sealed class CombatView : UserControl
     void AddWarCard(StackPanel panel)
     {
         var frame = new Border { Child=panel, BorderThickness=new(1), Margin=new(3), CornerRadius=new(3) };
+        frame.ToolTip = "前线按本地星门邻接推算，24h 夺取只包含本机观测到的变更。";
         frame.SetResourceReference(Border.BorderBrushProperty,"BorderBrushMain");
         frame.SetResourceReference(Border.BackgroundProperty,"PanelBgBrush");
         cards.Children.Add(frame);
@@ -335,7 +446,7 @@ internal sealed class CombatView : UserControl
             AddWarCard(Card($"{F(x.AFactionId)}   {x.AHeld} : {x.BHeld}   {F(x.BFactionId)}",$"争夺  {x.AContested} : {x.BContested}    24h 易手 {x.Flips24h}",100d*x.AHeld/Math.Max(1,x.AHeld+x.BHeld)));
         foreach(var x in data.Summary)
         {
-            AddWarCard(Card($"{F(x.FactionId)}",$"控制 {x.Held}    前线 {x.Front} / 指挥 {x.Command} / 后方 {x.Rear}\n争夺 {x.Contested}    ≥80%  {x.Critical}    本机 24h 夺取 {x.Captured24h}",logo:Logo(x.FactionId)));
+            AddWarCard(Card($"{F(x.FactionId)}",$"控制 {x.Held}    前线 {x.Front} / 指挥 {x.Command} / 后方 {x.Rear}\n争夺 {x.Contested}   ≥80% {x.Critical}   24h 夺取 {x.Captured24h}",logo:Logo(x.FactionId)));
         }
     }
     void Flips(FwFlipsResponse data)
@@ -389,29 +500,40 @@ internal sealed class CombatView : UserControl
                     $"{o.Security:F1}   {o.Name}   {o.Constellation} / {o.Region}\n{c.State}  {c.StartAt.LocalDateTime:g}  ·  {c.Systems.Count} 星系\n腐蚀 {c.Corrupted}/{c.CorruptionThreshold}",ThresholdPercent(c.Corrupted,c.CorruptionThreshold),Logo(group.Key));
                 panel.Children.Add(new TextBlock{Text=$"镇压 {c.Suppressed}/{c.SuppressionThreshold}"});
                 Bar(panel,ThresholdPercent(c.Suppressed,c.SuppressionThreshold));
-                var b=Btn("",()=>campaign.SelectedIndex=data.Campaigns.IndexOf(c));
+                var position = data.Campaigns.IndexOf(c);
+                var b=Btn("",()=>campaign.SelectedIndex=position);
+                b.Tag=position;
                 b.Content=panel;
                 b.ToolTip=$"战役 #{c.CampaignId}   {c.State}   {o.Name.En}";
                 cards.Children.Add(b);
             }
         }
+        MarkCampaign();
         Filter();
     }
     record WarRow(string 星系,double 安等,string 占领者,double 进度百分比,string 战线,string 状态,string 拥有者,string 星座,string 星域,long ID,string 英文);
+    void ShowWar(FwSystemsResponse data)
+    {
+        war = data;
+        SetRows(data.Systems.Select(x=>new WarRow(x.System.Name.Resolve(),Math.Round(x.System.Security,1),F(x.OccupierFactionId),x.Progress,
+            LineLabel(x.Line),MaoshaPort.FactionWarfare.FactionWarfareInsights.StateLabel(x.Contested),F(x.OwnerFactionId),
+            x.System.Constellation.Resolve(),x.System.Region.Resolve(),x.System.Id,x.System.Name.En)).ToList());
+        Filter();
+    }
     HashSet<long> visibleIds=[];
     void Filter()
     {
         string[] lines={"all","front","command","rear"}, states={"all","contested","uncontested","vulnerable","captured"};
         var q=search.Text.Trim();
+        bool filtered = q.Length != 0 || line.SelectedIndex>0 || state.SelectedIndex>0;
+        reset.Visibility = filtered ? Visibility.Visible : Visibility.Collapsed;
+        void Count(int total) => matches.Text = filtered && grid.Items.Count==0 ? "无匹配" :
+            filtered ? $"{grid.Items.Count} / {total} 星系" : $"{total} 星系";
         bool Match(FwSystemInfo s,string l)=>(line.SelectedIndex==0 || lines[line.SelectedIndex]==l) &&
             (s.Id.ToString()==q || s.Name.Zh.Contains(q,StringComparison.OrdinalIgnoreCase)||s.Name.En.Contains(q,StringComparison.OrdinalIgnoreCase));
 
         if(war!=null)
         {
-            var rows=war.Systems.Select(x=>new WarRow(x.System.Name.Resolve(),Math.Round(x.System.Security,1),F(x.OccupierFactionId),x.Progress,
-                LineLabel(x.Line),MaoshaPort.FactionWarfare.FactionWarfareInsights.StateLabel(x.Contested),F(x.OwnerFactionId),
-                x.System.Constellation.Resolve(),x.System.Region.Resolve(),x.System.Id,x.System.Name.En)).ToList();
-            SetRows(rows);
             var ids=war.Systems.Where(x=>Match(x.System,x.Line)&&(state.SelectedIndex==0||states[state.SelectedIndex]==x.Contested))
                 .Select(x=>x.System.Id).ToHashSet();
             if(!visibleIds.SetEquals(ids) || grid.Items.Filter==null)
@@ -419,11 +541,13 @@ internal sealed class CombatView : UserControl
                 visibleIds=ids;
                 grid.Items.Filter=item=>ids.Contains(((WarRow)item).ID);
             }
+            Count(war.Systems.Count);
         }
         if (rebellion == null) return;
         string Line(FwCampaignSystem x) => campaignLines.GetValueOrDefault(x.System.Id, x.Line);
         static string Level(int stage) => stage is >=0 and <=5 ? "⓪①②③④⑤"[stage].ToString() : stage.ToString();
-        SetRows((rebellion.Campaigns.ElementAtOrDefault(campaign.SelectedIndex)?.Systems ?? [])
+        var systems = rebellion.Campaigns.ElementAtOrDefault(campaign.SelectedIndex)?.Systems ?? [];
+        SetRows(systems
             .Where(x => Match(x.System, Line(x))).OrderBy(x => x.System.Id).Select(x => new
             {
                 星系 = x.System.Name.Resolve(), 安等 = Math.Round(x.System.Security,1),
@@ -433,6 +557,7 @@ internal sealed class CombatView : UserControl
                 镇压变化24h = x.HasBaseline ? x.Suppression24h : (double?)null,
                 战线 = LineLabel(Line(x)), ID = x.System.Id, 英文 = x.System.Name.En
             }).ToList());
+        Count(systems.Count);
     }
     void SetRows<T>(List<T> rows)
     {
@@ -546,20 +671,26 @@ internal sealed class CombatView : UserControl
             Flips(new());
             if (extra.Visibility != Visibility.Collapsed || noFlips.Visibility != Visibility.Visible)
                 throw new InvalidDataException("空夺取记录未收起");
-            war=Sample<FwSystemsResponse>("fw_systems");
+            ShowWar(Sample<FwSystemsResponse>("fw_systems"));
             Flips(Sample<FwFlipsResponse>("fw_flips"));
             if (extra.Items.Count != 0 && extra.Visibility != Visibility.Visible)
                 throw new InvalidDataException("夺取记录未恢复");
             line.SelectedIndex=1;
             state.SelectedIndex=1;
             if(grid.Items.Count!=33)throw new InvalidDataException("前线+争夺筛选失败");
-            var system=war.Systems.First(x=>x.Line=="front"&&x.Contested=="contested").System;
+            var system=war!.Systems.First(x=>x.Line=="front"&&x.Contested=="contested").System;
             foreach(var q in new[]{system.Name.Zh,system.Name.En,system.Id.ToString()})
             {
                 search.Text=q;
                 if(grid.Items.Count!=1)throw new InvalidDataException("星系检索失败 "+q);
             }
-            search.Text="";
+            search.Text="无匹配星系测试";
+            if(grid.Items.Count!=0 || matches.Text!="无匹配")throw new InvalidDataException("无匹配提示异常");
+            reset.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            if(grid.Items.Count!=war.Systems.Count || reset.Visibility!=Visibility.Collapsed)
+                throw new InvalidDataException("清除筛选失败");
+            line.SelectedIndex=1;
+            state.SelectedIndex=1;
             grid.Items.SortDescriptions.Add(new("进度百分比",System.ComponentModel.ListSortDirection.Descending));
             grid.SelectedIndex=25;
             grid.UpdateLayout();
@@ -575,8 +706,9 @@ internal sealed class CombatView : UserControl
             Campaigns(sample);
             for(int i=sample.Campaigns.Count-1;i>=0;i--)
             {
-                campaign.SelectedIndex=i;
-                if(grid.Items.Count!=sample.Campaigns[i].Systems.Count)
+                var card = cards.Children.OfType<Button>().Single(b=>Equals(b.Tag,i));
+                card.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                if(campaign.SelectedIndex!=i || grid.Items.Count!=sample.Campaigns[i].Systems.Count)
                     throw new InvalidDataException("叛乱战役筛选失败");
             }
         }

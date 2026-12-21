@@ -16,6 +16,52 @@ public sealed class IndustryStore
         InitializeSchema();
     }
 
+    public List<(int TypeId, string Name, string English, string Group, int GroupId, int Portion)> RefinableOres()
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT t.type_id, COALESCE(NULLIF(t.name_zh,''),t.name_en), t.name_en,
+                   COALESCE(NULLIF(g.name_zh,''),g.name_en), t.group_id, t.portion_size
+              FROM sde_groups g JOIN sde_types t ON t.group_id = g.group_id
+             WHERE g.category_id = 25 AND t.published = 1 AND t.portion_size > 0
+               AND EXISTS (SELECT 1 FROM sde_type_materials m WHERE m.type_id = t.type_id)
+             ORDER BY t.group_id, t.type_id
+            """;
+        using var r = cmd.ExecuteReader();
+        var ores = new List<(int, string, string, string, int, int)>();
+        while (r.Read())
+            ores.Add((r.GetInt32(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetInt32(4), r.GetInt32(5)));
+        return ores;
+    }
+
+    public sealed record RefiningRecipe(bool IsOre, int Portion, List<(int MaterialId, int Qty)> Materials);
+
+    public Dictionary<int, RefiningRecipe> RefiningRecipes(IEnumerable<int> typeIds)
+    {
+        var recipes = new Dictionary<int, RefiningRecipe>();
+        var ids = typeIds.Distinct().ToArray();
+        if (ids.Length == 0) return recipes;
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT m.type_id, g.category_id, t.portion_size, m.material_type_id, m.quantity
+              FROM sde_type_materials m JOIN sde_types t ON t.type_id = m.type_id
+              JOIN sde_groups g ON g.group_id = t.group_id
+             WHERE m.type_id IN (SELECT value FROM json_each($ids)) AND t.portion_size > 0
+            """;
+        cmd.Parameters.AddWithValue("$ids", System.Text.Json.JsonSerializer.Serialize(ids));
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            var id = r.GetInt32(0);
+            if (!recipes.TryGetValue(id, out var recipe))
+                recipes[id] = recipe = new(r.GetInt32(1) == 25, r.GetInt32(2), []);
+            recipe.Materials.Add((r.GetInt32(3), r.GetInt32(4)));
+        }
+        return recipes;
+    }
+
     private void InitializeSchema()
     {
         using var conn = _db.OpenConnection();

@@ -63,6 +63,11 @@ public sealed class LpStoreView : UserControl
         FontSize = 12
     };
     private readonly DataGrid _offerGrid = new() { CanUserAddRows = false };
+    private readonly ComboBox _offerLayout = new()
+    {
+        Width = 104, ItemsSource = new[] { "收益概览", "成本明细", "全部列" },
+        ToolTip = "切换报价列，保留排序和选中的商品。可用列设置继续调整。"
+    };
 
     // 底部兑换详情
     private readonly TextBlock _selectedItemText = new() { Text = "选择的兑换商品：-" };
@@ -252,9 +257,10 @@ public sealed class LpStoreView : UserControl
         grid.Children.Add(searchRow);
 
         // 军团表（3 列：军团、势力、代码）
-        _corpGrid.Columns.Add(CreateTextColumn("军团", nameof(LpCorpGridRow.Name), 170, false, nameof(LpCorpGridRow.Name)));
-        _corpGrid.Columns.Add(CreateTextColumn("势力", nameof(LpCorpGridRow.FactionName), 100, false, nameof(LpCorpGridRow.FactionName)));
+        _corpGrid.Columns.Add(CreateTextColumn("军团", nameof(LpCorpGridRow.Name), 144, false, nameof(LpCorpGridRow.Name)));
+        _corpGrid.Columns.Add(CreateTextColumn("势力", nameof(LpCorpGridRow.FactionName), 88, false, nameof(LpCorpGridRow.FactionName)));
         _corpGrid.Columns.Add(CreateTextColumn("代码", nameof(LpCorpGridRow.Ticker), 52, false, nameof(LpCorpGridRow.Ticker)));
+        BusinessWorkspace.FitColumns(_corpGrid);
         Grid.SetRow(_corpGrid, 2);
         grid.Children.Add(_corpGrid);
 
@@ -289,8 +295,15 @@ public sealed class LpStoreView : UserControl
 
         // 商店状态行
         _offerStateText.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
-        Grid.SetRow(_offerStateText, 1);
-        right.Children.Add(_offerStateText);
+        var stateBar = new DockPanel { Margin = new Thickness(0, 1, 0, 4) };
+        System.Windows.Automation.AutomationProperties.SetName(_offerLayout, "报价列");
+        DockPanel.SetDock(_offerLayout, Dock.Right);
+        stateBar.Children.Add(_offerLayout);
+        _offerStateText.TextTrimming = TextTrimming.CharacterEllipsis;
+        _offerStateText.SetBinding(ToolTipProperty, new Binding("Text") { Source = _offerStateText });
+        stateBar.Children.Add(_offerStateText);
+        Grid.SetRow(stateBar, 1);
+        right.Children.Add(stateBar);
 
         // 兑换结果表（严格 12 列顺序对照 lp_store.py）
         _offerGrid.RowStyle = BuildOfferRowStyle();
@@ -306,6 +319,18 @@ public sealed class LpStoreView : UserControl
         _offerGrid.Columns.Add(CreateTextColumn("ISK/LP", nameof(LpOfferComputedRow.RatioText), 85, true, nameof(LpOfferComputedRow.RatioSortKey)));
         _offerGrid.Columns.Add(CreateTextColumn("AK", nameof(LpOfferComputedRow.AkCostText), 45, true, nameof(LpOfferComputedRow.AkCost)));
         _offerGrid.Columns.Add(CreateTextColumn("所需物品", nameof(LpOfferComputedRow.RequiredSummary), 200, false, nameof(LpOfferComputedRow.RequiredSummary)));
+        BusinessWorkspace.FitColumns(_offerGrid);
+        _offerLayout.SelectionChanged += (_, _) =>
+        {
+            _offerGrid.FrozenColumnCount = _offerLayout.SelectedIndex == 2 ? 1 : 0;
+            if (_offerLayout.SelectedIndex == 0)
+                BusinessWorkspace.ShowColumns(_offerGrid, "物品", "数量/流程", "LP", "收入", "利润", "ISK/LP");
+            else if (_offerLayout.SelectedIndex == 1)
+                BusinessWorkspace.ShowColumns(_offerGrid, "物品", "LP", "ISK", "需求成本", "制造成本", "AK", "所需物品");
+            else
+                BusinessWorkspace.ShowColumns(_offerGrid);
+        };
+        _offerLayout.SelectedIndex = 0;
         _offerGrid.Margin = new Thickness(0, 0, 0, 6);
         Grid.SetRow(_offerGrid, 2);
         right.Children.Add(_offerGrid);
@@ -314,11 +339,12 @@ public sealed class LpStoreView : UserControl
         var detailBox = new Expander { Header = "兑换详情与材料复制", IsExpanded = false };
         var detailStack = new StackPanel { Margin = new Thickness(2) };
 
-        var detailHead = new DockPanel { LastChildFill = false };
-        DockPanel.SetDock(_selectedItemText, Dock.Left);
+        var detailHead = new DockPanel();
         DockPanel.SetDock(_rateText, Dock.Right);
-        detailHead.Children.Add(_selectedItemText);
         detailHead.Children.Add(_rateText);
+        _selectedItemText.TextTrimming = TextTrimming.CharacterEllipsis;
+        _selectedItemText.SetBinding(ToolTipProperty, new Binding("Text") { Source = _selectedItemText });
+        detailHead.Children.Add(_selectedItemText);
         detailStack.Children.Add(detailHead);
 
         detailStack.Children.Add(_detailText);
@@ -326,6 +352,12 @@ public sealed class LpStoreView : UserControl
 
         detailBox.Content = detailStack;
         BusinessWorkspace.AlternatePanels(root, settingsBox, detailBox);
+        root.SizeChanged += (_, e) => _detailText.Height = e.NewSize.Height < 540 ? 72 : 100;
+        _offerGrid.MouseDoubleClick += (_, e) =>
+        {
+            if (e.OriginalSource is DependencyObject source && ItemsControl.ContainerFromElement(_offerGrid, source) is DataGridRow)
+                detailBox.IsExpanded = !detailBox.IsExpanded;
+        };
         Grid.SetRow(detailBox, 3);
         right.Children.Add(detailBox);
 

@@ -73,7 +73,7 @@ internal record Appraisal(List<Valuation> Rows,string Source,decimal? Refined=nu
                     rate=profile.Rate(yieldPercent,reader.GetInt32(4),reader.GetInt32(5),out var note);
                     products.Add(note);
                 }
-                long amount=checked((long)decimal.Floor(reader.GetInt64(2)*rate/100)*(count/size));
+                long amount=EveDealer.Core.Services.RefiningRates.Output(reader.GetInt32(2), count / size, rate);
                 Add(reader.GetInt32(1),amount);
                 products.Add($"{reader.GetString(3)} × {amount:N0}");
             }

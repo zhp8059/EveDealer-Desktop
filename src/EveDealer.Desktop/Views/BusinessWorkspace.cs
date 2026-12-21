@@ -43,7 +43,7 @@ internal sealed class BusinessWorkspace : DockPanel
 
     readonly Button columns = new() { Content = "列设置  ▾", Visibility = Visibility.Collapsed, ToolTip = "单击表格后选择要显示的列" };
     readonly TextBlock count = new() { VerticalAlignment = VerticalAlignment.Center, Margin = new(8, 0, 10, 0) };
-    readonly System.Runtime.CompilerServices.ConditionalWeakTable<DataGridColumn, object> hidden = new();
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<DataGridColumn, object> hidden = new();
     readonly HashSet<DataGrid> tables = [];
     DataGrid? active;
     string emptyHint = "";
@@ -215,6 +215,20 @@ internal sealed class BusinessWorkspace : DockPanel
         CreateMenu(table).IsOpen = true;
     }
 
+    static void SetVisible(DataGridColumn column, bool show)
+    {
+        if (show) hidden.Remove(column);
+        else hidden.GetOrCreateValue(column);
+        column.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    // Presets use the column menu's visibility state so the user can restore any field.
+    internal static void ShowColumns(DataGrid table, params string[] names)
+    {
+        foreach (var column in table.Columns)
+            SetVisible(column, names.Length == 0 || names.Contains(column.Header as string));
+    }
+
     ContextMenu CreateMenu(DataGrid table)
     {
         var menu = new ContextMenu { PlacementTarget = columns, Placement = PlacementMode.Bottom };
@@ -232,8 +246,7 @@ internal sealed class BusinessWorkspace : DockPanel
             item.Click += (_, _) =>
             {
                 if (!item.IsChecked && table.Columns.Count(c => c.Visibility == Visibility.Visible) <= 1) { item.IsChecked = true; return; }
-                if (item.IsChecked) hidden.Remove(column); else hidden.AddOrUpdate(column, this);
-                column.Visibility = item.IsChecked ? Visibility.Visible : Visibility.Collapsed;
+                SetVisible(column, item.IsChecked);
             };
             menu.Items.Add(item);
         }

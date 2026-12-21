@@ -203,7 +203,7 @@ public sealed class ProductAnalysisView : UserControl
             BrokerFeePercent = ParseDouble(_brokerBox.Text, 1.0),
             Me = (int)ParseDouble(_meBox.Text, 10),
             Te = (int)ParseDouble(_teBox.Text, 20),
-            ReprocessYieldPercent = 50.0,
+            Refining = mode == AnalysisMode.Reprocess ? AppraisalView.SavedRates(_services.Config) : null,
             MaterialPriceMode = _yieldCombo.SelectedIndex switch
             {
                 1 => "buy",

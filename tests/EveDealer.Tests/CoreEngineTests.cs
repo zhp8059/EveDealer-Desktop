@@ -15,6 +15,26 @@ namespace EveDealer.Tests;
 public sealed class CoreEngineTests
 {
     [Fact]
+    public void RefineryModifiersAndWholePortionsMatchSde()
+    {
+        RefiningRates Tatara(decimal security) =>
+            RefiningRates.Calculate(RefiningRates.Facility(5.5m, 2, security), 5, 5, 5, 5, 1.04m);
+        Assert.Equal(80.9179514m, Tatara(1m).Ore);
+        Assert.Equal(85.773028484m, Tatara(1.06m).Ore);
+        var perfect = Tatara(1.12m);
+        Assert.Equal(62.6248m, RefiningRates.Facility(5.5m, 2, 1.12m));
+        Assert.Equal(90.628105568m, perfect.Ore);
+        Assert.Equal(55m, perfect.Scrap);
+        Assert.Equal(51m, RefiningRates.Facility(2m, 0, 1.12m));
+        Assert.Equal(54.06m, RefiningRates.Facility(0m, 1, 1.06m));
+        Assert.Equal(47.5m, RefiningRates.Calculate(50m, 0, 0, 0, 0, 1m, 0m).Ore);
+        Assert.Equal(69.575m, RefiningRates.Calculate(50m, 5, 5, 5, 0, 1m).Ore);
+        Assert.Equal(725, RefiningRates.Output(400, 250 / 100, perfect.Ore));
+        Assert.Equal(0, RefiningRates.Output(400, 99 / 100, perfect.Ore));
+        Assert.Throws<ArgumentException>(() => RefiningRates.Calculate(50m, 6, 0, 0, 0, 1m));
+    }
+
+    [Fact]
     public void TradeMatch_MultiTierWithSlippageTaxAndFreight_CalculatesExactProfit()
     {
         var asks = new List<OrderLevel>
@@ -383,10 +403,13 @@ public sealed class CoreEngineTests
             {
                 WriteEntry(zip, "_sde.jsonl", """{"buildNumber":999001}""");
                 WriteEntry(zip, "categories.jsonl", """{"_key":4,"name":{"zh":"材料","en":"Material"}}""");
-                WriteEntry(zip, "groups.jsonl", """{"_key":18,"categoryID":4,"name":{"zh":"矿物","en":"Mineral"}}""");
+                WriteEntry(zip, "groups.jsonl", """
+                    {"_key":18,"categoryID":4,"name":{"zh":"矿物","en":"Mineral"}}
+                    {"_key":462,"categoryID":25,"name":{"zh":"凡晶石","en":"Veldspar"}}
+                    """);
                 WriteEntry(zip, "types.jsonl", string.Join("\n", [
                     """{"_key":34,"groupID":18,"marketGroupID":18,"name":{"zh":"三钛合金","en":"Tritanium"},"volume":0.01,"packagedVolume":0.01,"portionSize":1,"published":true}""",
-                    """{"_key":1230,"groupID":18,"marketGroupID":18,"name":{"zh":"凡晶石","en":"Veldspar"},"volume":0.1,"packagedVolume":0.1,"portionSize":100,"published":true}""",
+                    """{"_key":1230,"groupID":462,"marketGroupID":18,"name":{"zh":"凡晶石","en":"Veldspar"},"volume":0.1,"packagedVolume":0.1,"portionSize":100,"published":true}""",
                     """{"_key":587,"groupID":18,"marketGroupID":18,"name":{"zh":"裂谷级","en":"Rifter"},"volume":27000,"packagedVolume":2500,"portionSize":1,"published":true}""",
                     """{"_key":683,"groupID":18,"name":{"zh":"裂谷级蓝图","en":"Rifter Blueprint"},"volume":0.01,"packagedVolume":0.01,"portionSize":1,"published":true}"""
                 ]));
@@ -455,6 +478,18 @@ public sealed class CoreEngineTests
             var rep = pa.Analyze(new ProductAnalysisQuery { Mode = AnalysisMode.Reprocess, SourceRegionId = 10000002, ReprocessYieldPercent = 50.0 });
             Assert.Single(rep.Rows);
             Assert.Equal(1230, rep.Rows[0].TypeId);
+            var ore = Assert.Single(indStore.RefinableOres());
+            Assert.Equal(100, ore.Portion);
+            var recipes = indStore.RefiningRecipes([1230, 34]);
+            Assert.True(recipes[1230].IsOre);
+            Assert.Equal((34, 400), Assert.Single(recipes[1230].Materials));
+            Assert.False(recipes.ContainsKey(34));
+            var profile = pa.Analyze(new ProductAnalysisQuery
+            {
+                Mode = AnalysisMode.Reprocess,
+                Refining = RefiningRates.Calculate(62.6248m, 5, 5, 5, 5, 1.04m)
+            });
+            Assert.Equal(14.48, Assert.Single(profile.Rows).ReprocessValue, 4);
             Assert.Equal(8.0, rep.Rows[0].ReprocessValue, 4); // floor(400 * 0.5) * 4 / 100 = 8.0
 
             Assert.Equal("ok", db.QuickCheck());

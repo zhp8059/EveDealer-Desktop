@@ -13,17 +13,13 @@ using EveDealer.Desktop.Services;
 
 namespace EveDealer.Desktop.Views;
 
-/// <summary>
-/// 1:1 复刻原版 desktop/dealer_ui/refining_appraisal.py（RefiningSettingsPanel + RefiningAppraisalWindow）：
-/// 顶部「精炼设置（技能 / 植入体 / 设施）」+ 中间双标签页（精炼配矿 / 物资估价，默认选中物资估价）+ 底部状态提示行。
-/// </summary>
 public sealed class AppraisalView : UserControl
 {
     private readonly DesktopServices _services;
     private readonly IHostNavigator _host;
 
     // ------------------------------------------------------------------
-    // 常量（严格对齐 app/dealer/refining.py）
+    // 设施、植入体与矿石分组
     // ------------------------------------------------------------------
     private sealed record FacilityPresetOption(string Label, double? Percent)
     {
@@ -40,19 +36,24 @@ public sealed class AppraisalView : UserControl
         public override string ToString() => Label;
     }
 
-    private static readonly FacilityPresetOption[] FacilityPresets =
-    [
-        new("50.00% - NPC站 / 无改装高安堡垒", 50.0),
-        new("52.00% - AGC 1级 / M站0级 / T1改高安堡垒", 52.0),
-        new("54.00% - AGC 2级 / M站1级 / T2改高安堡垒", 54.0),
-        new("57.00% - AGC 3级 / M站2级", 57.0),
-        new("60.00% - M站3级", 60.0),
-        new("55.12% - T1改低安堡垒", 55.12),
-        new("58.24% - T1改00堡垒", 58.24),
-        new("57.24% - T2改低安堡垒", 57.24),
-        new("60.48% - T2改00堡垒", 60.48),
-        new("自定义", null)
-    ];
+    private static readonly FacilityPresetOption[] FacilityPresets = BuildPresets().ToArray();
+
+    private static IEnumerable<FacilityPresetOption> BuildPresets()
+    {
+        yield return new("50% · NPC 站 / 普通建筑无改装", 50);
+        foreach (var (name, bonus) in new[] { ("塔塔拉", 5.5m), ("阿塔诺", 2m), ("普通建筑", 0m) })
+        {
+            foreach (var tier in new[] { 2, 1, 0 })
+            foreach (var (area, space) in new[] { ("零安 / 虫洞", 1.12m), ("低安", 1.06m), ("高安", 1m) })
+            {
+                if (tier == 0 && (space != 1m || bonus == 0m)) continue;
+                var rate = RefiningRates.Facility(bonus, tier, space);
+                var rig = tier == 0 ? "无改装" : $"T{tier} · {area}";
+                yield return new($"{rate:0.####}% · {name} · {rig}", (double)rate);
+            }
+        }
+        yield return new("自定义 · 已含建筑和改装加成", null);
+    }
 
     private static readonly ImplantOption[] ImplantOptions =
     [
@@ -86,8 +87,9 @@ public sealed class AppraisalView : UserControl
     // ------------------------------------------------------------------
     // 顶部「精炼设置」控件
     // ------------------------------------------------------------------
-    private readonly ComboBox _presetCombo = new() { Width = 290 };
-    private readonly TextBox _facilityBox = new() { Width = 58, Text = "50" };
+    private readonly ComboBox _presetCombo = new() { Width = 251, MaxDropDownHeight = 360 };
+    private readonly TextBlock _ratePreview = new() { FontWeight = FontWeights.SemiBold };
+    private readonly TextBox _facilityBox = new() { Width = 72, Text = "50" };
     private readonly TextBox _reprocessingBox = new() { Width = 40, Text = "5" };
     private readonly TextBox _efficiencyBox = new() { Width = 40, Text = "5" };
     private readonly TextBox _oreSkillBox = new() { Width = 40, Text = "5" };
@@ -112,7 +114,7 @@ public sealed class AppraisalView : UserControl
     {
         TextWrapping = TextWrapping.Wrap,
         Margin = new Thickness(0, 0, 0, 4),
-        Text = "按完整份数计算，每份产出向下取整。缺少配方时，请在设置中重新导入 SDE。"
+        Text = "同种矿石按完整份数合并计算，产出向下取整，余量保留。专精与改装按当前矿种设置。"
     };
     private readonly DataGrid _oreGrid = new();
     private readonly DataGrid _mixGrid = new();
@@ -125,8 +127,8 @@ public sealed class AppraisalView : UserControl
     private readonly TextBox _discountBox = new() { Width = 56, Text = "1.0" };
     private readonly TextBox _freightBox = new() { Width = 90, Text = "0" };
     private readonly CheckBox _refineOresCheck = new() { Content = "原矿都精炼", IsChecked = true, Margin = new Thickness(8, 0, 0, 0) };
-    private readonly CheckBox _refineOtherCheck = new() { Content = "其它可精炼物品也精炼", IsChecked = false, Margin = new Thickness(8, 0, 0, 0) };
-    private readonly Button _refreshPricesBtn = new() { Content = "刷新盘口并估价(慢)", Margin = new Thickness(4, 0, 0, 0) };
+    private readonly CheckBox _refineOtherCheck = new() { Content = "精炼其他物品", ToolTip = "对原矿以外的可精炼物品也进行精炼估价", IsChecked = false, Margin = new Thickness(8, 0, 0, 0) };
+    private readonly Button _refreshPricesBtn = new() { Content = "刷新并估价", ToolTip = "刷新盘口并估价，可能需要较长时间", Margin = new Thickness(4, 0, 0, 0) };
     private readonly Expander _inputPanel = new() { Header = "清单输入    Ctrl + Enter 估价", IsExpanded = true };
     private readonly TextBox _appraisalInputBox = new()
     {
@@ -153,10 +155,9 @@ public sealed class AppraisalView : UserControl
     // ------------------------------------------------------------------
     private RefiningSettings _settings;
     private readonly Dictionary<int, long> _mix = [];
-    private readonly Dictionary<int, OreRow> _oreIndex = [];
     private readonly Dictionary<int, long> _demand = [];
 
-    private sealed class RefiningSettings
+    private sealed record RefiningSettings
     {
         public double FacilityPercent { get; set; } = 50.0;
         public double Reprocessing { get; set; } = 5.0;
@@ -168,7 +169,7 @@ public sealed class AppraisalView : UserControl
         public double NpcStanding { get; set; }
     }
 
-    private sealed record OreRow(int TypeId, string Name, string GroupName, string YieldDisplay, int PortionSize, double YieldFraction);
+    private sealed record OreRow(int TypeId, string Name, string GroupName, string YieldDisplay, int PortionSize);
 
     private sealed record MixRow(int TypeId, string Name, string QuantityDisplay, string BatchesDisplay, string LeftoverDisplay, string YieldDisplay);
 
@@ -200,7 +201,7 @@ public sealed class AppraisalView : UserControl
     {
         _services = services;
         _host = host;
-        _settings = LoadRefiningSettings();
+        _settings = LoadRefiningSettings(SettingsFilePath);
 
         _statusText.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
         _refiningNoticeText.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
@@ -260,7 +261,7 @@ public sealed class AppraisalView : UserControl
 
         var box = new Expander
         {
-            Header = "精炼设置（技能 / 植入体 / 设施）",
+            Header = _ratePreview,
             Margin = new Thickness(0, 0, 0, 6)
         };
         var stack = new StackPanel();
@@ -292,14 +293,25 @@ public sealed class AppraisalView : UserControl
         btnApply.Click += OnApplySettingsClick;
         row2.Children.Add(btnApply);
 
-        var tip = new TextBlock
+        var max = new Button { Content = "塔塔拉满配", Margin = new Thickness(6,0,0,0),
+            ToolTip = "零安或虫洞 · T2 适用改装 · 三项矿石技能 V · RX-804。点击应用并保存后生效。" };
+        max.Click += (_, _) =>
         {
-            Text = "设施产率已含建筑/安等/改装件；声望修正仅在设施 50% 时生效。",
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(10, 0, 0, 0)
+            _presetCombo.SelectedIndex = 1;
+            _facilityBox.Text = FormatCompactPercent(FacilityPresets[1].Percent!.Value);
+            _reprocessingBox.Text = _efficiencyBox.Text = _oreSkillBox.Text = "5";
+            _implantCombo.SelectedIndex = 3;
+            _npcStandingCheck.IsChecked = false;
         };
-        tip.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
-        row2.Children.Add(tip);
+        row2.Children.Add(max);
+        _facilityBox.ToolTip = "设施基础产率已包含建筑、安等和改装。自定义时请勿重复计入技能和植入体。";
+        _oreSkillBox.ToolTip = "按所处理矿石、冰矿或卫星矿对应的专精等级统一模拟。";
+        _npcStandingCheck.ToolTip = "仅适用于基础产率不高于 50% 的 NPC 站，显示扣除站方份额后的净产率。";
+        foreach (var field in new[] { _facilityBox, _reprocessingBox, _efficiencyBox, _oreSkillBox, _scrapmetalBox, _npcStandingBox })
+            field.TextChanged += (_, _) => PreviewRates();
+        _implantCombo.SelectionChanged += (_, _) => PreviewRates();
+        _npcStandingCheck.Checked += (_, _) => PreviewRates();
+        _npcStandingCheck.Unchecked += (_, _) => PreviewRates();
         stack.Children.Add(row2);
 
         box.Content = stack;
@@ -322,7 +334,7 @@ public sealed class AppraisalView : UserControl
         if (_updatingPreset) return;
         if (!TryParseDouble(_facilityBox.Text, out var val)) return;
         _updatingPreset = true;
-        var matched = FacilityPresets.FirstOrDefault(p => p.Percent.HasValue && Math.Abs(p.Percent.Value - val) < 0.005);
+        var matched = FacilityPresets.FirstOrDefault(p => p.Percent.HasValue && Math.Abs(p.Percent.Value - val) < 0.0000001);
         _presetCombo.SelectedItem = matched ?? FacilityPresets[^1];
         _updatingPreset = false;
     }
@@ -331,7 +343,7 @@ public sealed class AppraisalView : UserControl
     {
         _updatingPreset = true;
         _facilityBox.Text = FormatCompactPercent(s.FacilityPercent);
-        var matched = FacilityPresets.FirstOrDefault(p => p.Percent.HasValue && Math.Abs(p.Percent.Value - s.FacilityPercent) < 0.005);
+        var matched = FacilityPresets.FirstOrDefault(p => p.Percent.HasValue && Math.Abs(p.Percent.Value - s.FacilityPercent) < 0.0000001);
         _presetCombo.SelectedItem = matched ?? FacilityPresets[^1];
         _updatingPreset = false;
 
@@ -346,6 +358,7 @@ public sealed class AppraisalView : UserControl
 
         _npcStandingCheck.IsChecked = s.UseNpcStanding;
         _npcStandingBox.Text = FormatSkill(s.NpcStanding);
+        PreviewRates();
     }
 
     private bool TryReadSettingsFromUi(out RefiningSettings settings, out string error)
@@ -363,6 +376,11 @@ public sealed class AppraisalView : UserControl
             return false;
         }
 
+        if (new[] { repro, eff, oreSkill, scrap }.Any(level => level != Math.Truncate(level)))
+        {
+            error = "技能等级必须为 0 到 5 的整数。";
+            return false;
+        }
         var implantKey = (_implantCombo.SelectedItem as ImplantOption)?.Key ?? "none";
         settings = new RefiningSettings
         {
@@ -386,10 +404,11 @@ public sealed class AppraisalView : UserControl
             return;
         }
 
-        _settings = parsed;
         try
         {
-            SaveRefiningSettings(_settings);
+            SaveRefiningSettings(parsed);
+            _settings = parsed;
+            PreviewRates();
         }
         catch (Exception ex)
         {
@@ -399,46 +418,50 @@ public sealed class AppraisalView : UserControl
 
         RefreshOreList();
         RefreshMix();
-        SetStatus($"精炼设置已保存（当前矿石综合精炼率：{ComputeYieldFraction(isOre: true, _settings) * 100:F2}%）。");
+        SetStatus("精炼设置已保存。");
+        if (_appraisalGrid.ItemsSource != null && !string.IsNullOrWhiteSpace(_appraisalInputBox.Text))
+            RunAppraisal();
     }
 
-    private double ComputeYieldFraction(bool isOre, RefiningSettings s)
+    private void PreviewRates()
     {
-        var basePct = Math.Clamp(s.FacilityPercent, 0.0, 100.0);
-        var standingFactor = 1.0;
-        if (s.UseNpcStanding && Math.Abs(basePct - 50.0) < 0.01)
+        if (!TryReadSettingsFromUi(out var s, out var error))
         {
-            standingFactor = 1.0 - Math.Max(0.0, 5.0 - Math.Clamp(s.NpcStanding, 0.0, 10.0) * 0.75) / 100.0;
-            standingFactor = Math.Clamp(standingFactor, 0.95, 1.0);
+            _ratePreview.Text = $"精炼设置    {error}";
+            return;
         }
-
-        var specific = isOre ? s.OreSkill : s.Scrapmetal;
-        var implantMult = ImplantOptions.FirstOrDefault(i => i.Key == s.Implant)?.Multiplier ?? 1.0;
-        var factor = (basePct / 100.0)
-                     * standingFactor
-                     * (1.0 + s.Reprocessing * 0.03)
-                     * (1.0 + s.Efficiency * 0.02)
-                     * (1.0 + specific * 0.02)
-                     * implantMult;
-        return Math.Clamp(factor, 0.0, 1.0);
+        var rates = Rates(s);
+        var hint = s == _settings ? "" : "    ·    预览，保存后用于配矿和商品分析";
+        _ratePreview.Text = $"精炼设置    矿石 {rates.Ore:F2}%    装备与舰船 {rates.Scrap:F2}%{hint}";
     }
 
-    private string SettingsFilePath => Path.Combine(_services.Config.DataDirectory, "refining-settings.json");
+    private static RefiningRates Rates(RefiningSettings s)
+    {
+        var implant = ImplantOptions.FirstOrDefault(i => i.Key.Equals(s.Implant, StringComparison.OrdinalIgnoreCase));
+        return RefiningRates.Calculate((decimal)s.FacilityPercent, (int)s.Reprocessing, (int)s.Efficiency,
+            (int)s.OreSkill, (int)s.Scrapmetal, (decimal)(implant?.Multiplier ?? 1.0),
+            s.UseNpcStanding ? (decimal)s.NpcStanding : null);
+    }
 
-    private RefiningSettings LoadRefiningSettings()
+    private static string SettingsPath(AppConfig config) => Path.Combine(config.DataDirectory, "refining-settings.json");
+    private string SettingsFilePath => SettingsPath(_services.Config);
+    internal static RefiningRates SavedRates(AppConfig config) => Rates(LoadRefiningSettings(SettingsPath(config)));
+
+    private static RefiningSettings LoadRefiningSettings(string path)
     {
         try
         {
-            var path = SettingsFilePath;
             if (File.Exists(path))
             {
-                var loaded = JsonSerializer.Deserialize<RefiningSettings>(File.ReadAllText(path));
-                if (loaded is not null) return loaded;
+                var s = JsonSerializer.Deserialize<RefiningSettings>(File.ReadAllText(path));
+                if (s is { FacilityPercent: >= 0 and <= 100, NpcStanding: >= 0 and <= 10 } &&
+                    new[] { s.Reprocessing, s.Efficiency, s.OreSkill, s.Scrapmetal }.All(v => v is >= 0 and <= 5 && v == Math.Truncate(v)))
+                    return s;
             }
         }
-        catch
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
         {
-            // 忽略损坏配置，回退默认值
+            System.Diagnostics.Trace.WriteLine(e.Message);
         }
         return new RefiningSettings();
     }
@@ -496,6 +519,7 @@ public sealed class AppraisalView : UserControl
         _oreGrid.Columns.Add(MakeTextColumn("每份", nameof(OreRow.PortionSize), 60, rightAlign: true));
         _oreGrid.MouseDoubleClick += (_, _) => AddSelectedOre();
         _oreGrid.KeyDown += (_, e) => { if (e.Key == Key.Enter) { AddSelectedOre(); e.Handled = true; } };
+        BusinessWorkspace.FitColumns(_oreGrid);
         Grid.SetRow(_oreGrid, 1);
         left.Children.Add(_oreGrid);
 
@@ -562,6 +586,7 @@ public sealed class AppraisalView : UserControl
         _mixGrid.Columns.Add(MakeTextColumn("份数", nameof(MixRow.BatchesDisplay), 70, rightAlign: true));
         _mixGrid.Columns.Add(MakeTextColumn("余量", nameof(MixRow.LeftoverDisplay), 70, rightAlign: true));
         _mixGrid.Columns.Add(MakeTextColumn("精炼率", nameof(MixRow.YieldDisplay), 80, rightAlign: true));
+        BusinessWorkspace.FitColumns(_mixGrid);
         Grid.SetRow(_mixGrid, 1);
         right.Children.Add(_mixGrid);
 
@@ -586,6 +611,7 @@ public sealed class AppraisalView : UserControl
         _mixOutputGrid.Columns.Add(MakeTextColumn("卖价", nameof(MixOutputRow.PriceDisplay), 95, rightAlign: true));
         _mixOutputGrid.Columns.Add(MakeTextColumn("价值", nameof(MixOutputRow.ValueDisplay), 120, rightAlign: true));
         _mixOutputGrid.LoadingRow += OnMixOutputLoadingRow;
+        BusinessWorkspace.FitColumns(_mixOutputGrid);
         Grid.SetRow(_mixOutputGrid, 4);
         right.Children.Add(_mixOutputGrid);
 
@@ -615,45 +641,27 @@ public sealed class AppraisalView : UserControl
     {
         var mode = (_oreModeCombo.SelectedItem as OreModeOption)?.Mode ?? "ore";
         var query = _oreSearchBox.Text.Trim();
-        var yieldFrac = ComputeYieldFraction(isOre: true, _settings);
-        var yieldStr = $"{yieldFrac * 100:F2}%";
-
-        var rows = new List<OreRow>();
-        _oreIndex.Clear();
-
-        try
+        var rate = Rates(_settings).Ore;
+        bool Matches(int group)
         {
-            // 若用户输入了搜索词，则从本地 SDE 物品目录检索；否则按矿种模式匹配常见矿石关键字
-            var searchTerms = string.IsNullOrEmpty(query)
-                ? mode switch
-                {
-                    "ice" => new[] { "冰" },
-                    "moon" => new[] { "卫星" },
-                    _ => new[] { "矿石", "凡晶石", "灼烧岩", "干焦岩", "斜长岩", "水硼砂", "奥贝尔石", "杰斯贝矿", "希莫非特", "同位原矿", "片麻岩", "黑赭石", "灰岩", "克洛基石", "双多特石", "艾克诺岩", "基腹断岩" }
-                }
-                : new[] { query };
-
-            var seen = new HashSet<int>();
-            foreach (var term in searchTerms)
+            var kind = group switch
             {
-                foreach (var item in _services.Db.SearchItems(term, 120))
-                {
-                    if (!seen.Add(item.TypeId)) continue;
-                    var portion = mode == "ice" ? 1 : 100;
-                    var ore = new OreRow(item.TypeId, item.DisplayName, item.GroupName, yieldStr, portion, yieldFrac);
-                    rows.Add(ore);
-                    _oreIndex[item.TypeId] = ore;
-                    if (rows.Count >= 500) break;
-                }
-                if (rows.Count >= 500) break;
-            }
-        }
-        catch
-        {
-            // SDE 未导入时保持空表不崩溃
+                465 or 903 => "ice",
+                1884 or 1920 or 1921 or 1922 or 1923 => "moon",
+                _ => "ore"
+            };
+            return mode == "asteroids" || kind == mode;
         }
 
+        var selected = (_oreGrid.SelectedItem as OreRow)?.TypeId;
+        var rows = _services.IndustryStore.RefinableOres()
+            .Where(x => Matches(x.GroupId) && (query.Length == 0 || x.Name.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                x.English.Contains(query, StringComparison.OrdinalIgnoreCase) || x.Group.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                x.TypeId.ToString() == query))
+            .Select(x => new OreRow(x.TypeId, x.Name, x.Group, $"{rate:F2}%", x.Portion))
+            .ToList();
         _oreGrid.ItemsSource = rows;
+        if (selected != null) _oreGrid.SelectedItem = rows.FirstOrDefault(x => x.TypeId == selected);
     }
 
     private void AddSelectedOre()
@@ -748,41 +756,46 @@ public sealed class AppraisalView : UserControl
     {
         var selectedId = SelectedMixTypeId();
         var regionId = _services.Config.DefaultOriginRegion;
-        var yieldFrac = ComputeYieldFraction(isOre: true, _settings);
+        var rate = Rates(_settings).Ore;
 
         var mixRows = new List<MixRow>();
         double inputSell = 0, inputBuy = 0;
         long totalLeftover = 0;
         var producedMap = new Dictionary<int, long>();
-        var typeMaterialsCache = LoadTypeMaterialsMap();
+        var recipes = _services.IndustryStore.RefiningRecipes(_mix.Keys);
 
         foreach (var (tid, qty) in _mix)
         {
             if (qty <= 0) continue;
-            var portion = _oreIndex.TryGetValue(tid, out var ore) ? Math.Max(1, ore.PortionSize) : GetPortionSize(tid);
+            if (!recipes.TryGetValue(tid, out var recipe) || !recipe.IsOre)
+            {
+                mixRows.Add(new MixRow(tid, ResolveDisplayName(tid), qty.ToString("N0"), "—", qty.ToString("N0"), "缺配方"));
+                totalLeftover += qty;
+                continue;
+            }
+            var portion = recipe.Portion;
             var batches = qty / portion;
             var leftover = qty - batches * portion;
             totalLeftover += leftover;
 
-            var name = ore?.Name ?? ResolveDisplayName(tid);
+            var name = ResolveDisplayName(tid);
             mixRows.Add(new MixRow(
                 tid,
                 name,
                 qty.ToString("N0", CultureInfo.InvariantCulture),
                 batches.ToString("N0", CultureInfo.InvariantCulture),
                 leftover.ToString("N0", CultureInfo.InvariantCulture),
-                $"{yieldFrac * 100:F2}%"));
+                $"{rate:F2}%"));
 
             var (sellUnit, buyUnit) = GetUnitPrices(regionId, tid);
             inputSell += qty * sellUnit;
             inputBuy += qty * buyUnit;
 
-            if (batches > 0 && typeMaterialsCache.TryGetValue(tid, out var mats))
+            if (batches > 0)
             {
-                foreach (var (matId, baseQty) in mats)
+                foreach (var (matId, baseQty) in recipe.Materials)
                 {
-                    var perBatch = (long)Math.Floor(baseQty * yieldFrac);
-                    var totalMat = perBatch * batches;
+                    var totalMat = RefiningRates.Output(baseQty, batches, rate);
                     if (totalMat > 0)
                         producedMap[matId] = producedMap.TryGetValue(matId, out var prev) ? prev + totalMat : totalMat;
                 }
@@ -808,7 +821,7 @@ public sealed class AppraisalView : UserControl
         {
             _mixSummaryText.Text = "尚未加入矿石。";
         }
-        else if (typeMaterialsCache.Count == 0)
+        else if (recipes.Count == 0)
         {
             _mixSummaryText.Text =
                 $"精炼前：卖 {FormatCompactIsk(inputSell)} / 买 {FormatCompactIsk(inputBuy)}\n" +
@@ -871,7 +884,7 @@ public sealed class AppraisalView : UserControl
         bar.Children.Add(_refineOresCheck);
         bar.Children.Add(_refineOtherCheck);
 
-        var btnClipboard = new Button { Content = "读取剪贴板并估价", Margin = new Thickness(12, 0, 0, 0) };
+        var btnClipboard = new Button { Content = "剪贴板估价", ToolTip = "读取剪贴板并估价", Margin = new Thickness(12, 0, 0, 0) };
         btnClipboard.Click += (_, _) => ReadClipboardAndAppraise();
         bar.Children.Add(btnClipboard);
 
@@ -887,7 +900,7 @@ public sealed class AppraisalView : UserControl
         _refreshPricesBtn.Click += async (_, _) => await RefreshPricesAndAppraiseAsync();
         bar.Children.Add(_refreshPricesBtn);
 
-        var btnRouteAppraisal = new Button { Content = "跨星域快速估价", Margin = new Thickness(4, 0, 0, 0), ToolTip = "把当前清单按起点空间站卖单采购、终点空间站买单出售计算；只读本地缓存，不包含精炼或折扣设置。" };
+        var btnRouteAppraisal = new Button { Content = "跨星域估价", Margin = new Thickness(4, 0, 0, 0), ToolTip = "把当前清单按起点空间站卖单采购、终点空间站买单出售计算；只读本地缓存，不包含精炼或折扣设置。" };
         btnRouteAppraisal.Click += (_, _) => ShowRouteAppraisalDialog();
         bar.Children.Add(btnRouteAppraisal);
 
@@ -904,6 +917,13 @@ public sealed class AppraisalView : UserControl
         input.Children.Add(pasteTip);
         input.Children.Add(_appraisalInputBox);
         _inputPanel.Content = input;
+        _inputPanel.ToolTip = pasteTip.Text;
+        grid.SizeChanged += (_, e) =>
+        {
+            bool compact = e.NewSize.Height < 380;
+            pasteTip.Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
+            _appraisalInputBox.Height = compact ? 56 : 80;
+        };
         Grid.SetRow(_inputPanel, 1);
         grid.Children.Add(_inputPanel);
         _appraisalInputBox.PreviewKeyDown += (_, args) =>
@@ -915,6 +935,9 @@ public sealed class AppraisalView : UserControl
 
         var summaryPanel = new StackPanel();
         summaryPanel.Children.Add(_appraisalSummaryText);
+        _appraisalUnresolvedText.TextWrapping = TextWrapping.NoWrap;
+        _appraisalUnresolvedText.TextTrimming = TextTrimming.CharacterEllipsis;
+        _appraisalUnresolvedText.SetBinding(ToolTipProperty, new Binding("Text") { Source = _appraisalUnresolvedText });
         summaryPanel.Children.Add(_appraisalUnresolvedText);
         var summaryBox = new GroupBox
         {
@@ -1102,7 +1125,6 @@ public sealed class AppraisalView : UserControl
             ShowError("精炼设置", settingsErr);
             return;
         }
-        _settings = parsedSettings;
 
         if (!TryReadAppraisalOptions(out var discount, out var freight, out var optErr))
         {
@@ -1146,7 +1168,8 @@ public sealed class AppraisalView : UserControl
         double totalChosenSell = 0, totalChosenBuy = 0;
         double totalVolume = 0;
         long totalQty = 0;
-        var typeMaterialsCache = LoadTypeMaterialsMap();
+        var recipes = _services.IndustryStore.RefiningRecipes(merged.Keys);
+        var rates = Rates(parsedSettings);
         var refineOres = _refineOresCheck.IsChecked == true;
         var refineOther = _refineOtherCheck.IsChecked == true;
 
@@ -1158,22 +1181,21 @@ public sealed class AppraisalView : UserControl
             var volume = item.EffectiveVolume * qty;
 
             double? refSell = null, refBuy = null;
-            var isOre = _oreIndex.ContainsKey(typeId);
-            var canRefine = typeMaterialsCache.TryGetValue(typeId, out var mats) && mats.Count > 0;
-            var shouldRefine = canRefine && ((isOre && refineOres) || (!isOre && refineOther));
+            recipes.TryGetValue(typeId, out var recipe);
+            var shouldRefine = recipe != null && qty >= recipe.Portion && (recipe.IsOre ? refineOres : refineOther);
+            var rate = recipe?.IsOre == true ? rates.Ore : rates.Scrap;
 
-            if (canRefine)
+            if (recipe != null)
             {
-                var portion = Math.Max(1, _oreIndex.TryGetValue(typeId, out var oInfo) ? oInfo.PortionSize : GetPortionSize(typeId));
+                var portion = recipe.Portion;
                 var batches = qty / portion;
                 var leftover = qty - batches * portion;
-                var y = ComputeYieldFraction(isOre, _settings);
                 double rs = leftover * sellUnit, rb = leftover * buyUnit;
                 if (batches > 0)
                 {
-                    foreach (var (mid, baseQty) in mats!)
+                    foreach (var (mid, baseQty) in recipe.Materials)
                     {
-                        var outQty = (long)Math.Floor(baseQty * y) * batches;
+                        var outQty = RefiningRates.Output(baseQty, batches, rate);
                         if (outQty <= 0) continue;
                         var (ms, mb) = GetUnitPrices(regionId, mid);
                         rs += outQty * ms;
@@ -1187,12 +1209,14 @@ public sealed class AppraisalView : UserControl
             var useRefined = shouldRefine && refSell.HasValue;
             var chosenSell = useRefined ? refSell!.Value : rawSell;
             var chosenBuy = useRefined ? refBuy!.Value : rawBuy;
-            var methodText = useRefined ? "精炼" : "原物品";
+            var methodText = useRefined ? $"精炼 {rate:F2}%" : "原物品";
             var advice = "";
             if (refSell.HasValue)
             {
                 var diff = refSell.Value - rawSell;
-                advice = diff > 0 ? $"建议精炼(+{FormatCompactIsk(diff)})" : $"建议直卖({FormatCompactIsk(diff)})";
+                advice = qty < recipe!.Portion ? $"不足一份（{recipe.Portion}）" :
+                    rawSell <= 0 || refSell <= 0 ? "缺少报价" :
+                    diff > 0 ? $"建议精炼(+{FormatCompactIsk(diff)})" : $"建议直卖({FormatCompactIsk(diff)})";
             }
 
             totalRawSell += rawSell;
@@ -1227,9 +1251,9 @@ public sealed class AppraisalView : UserControl
         var netBuy = discBuy - freight;
 
         _appraisalSummaryText.Text =
-            $"原物品：卖 {FormatCompactIsk(totalRawSell)} / 买 {FormatCompactIsk(totalRawBuy)}\n" +
+            $"原物品：卖 {FormatCompactIsk(totalRawSell)} / 买 {FormatCompactIsk(totalRawBuy)}      " +
             $"采用估值（折扣 {discount:F2}）：卖 {FormatCompactIsk(discSell)} / 买 {FormatCompactIsk(discBuy)}\n" +
-            $"净额（运费 {FormatIsk(freight)}）：卖 {FormatCompactIsk(netSell)} / 买 {FormatCompactIsk(netBuy)}\n" +
+            $"净额（运费 {FormatIsk(freight)}）：卖 {FormatCompactIsk(netSell)} / 买 {FormatCompactIsk(netBuy)}      " +
             $"物品 {rows.Count} 种 / 数量 {totalQty:N0} / 总体积 {totalVolume:N2} m³";
 
         if (unresolved.Count > 0)
@@ -1245,10 +1269,11 @@ public sealed class AppraisalView : UserControl
             _appraisalUnresolvedText.Visibility = Visibility.Collapsed;
         }
 
-        var refineHint = typeMaterialsCache.Count == 0 && (refineOres || refineOther)
-            ? "（本地尚未导入 sde_type_materials，请先到「设置」重新导入 SDE）"
+        var refineHint = merged.Count > 0 && recipes.Count == 0 && (refineOres || refineOther)
+            ? "（所选物品无本地精炼配方）"
             : "";
-        SetStatus($"估价完成：{rows.Count} 种物品，未识别 {unresolved.Count} 种。{refineHint}");
+        var basis = parsedSettings == _settings ? "" : "（本次估价使用未保存的预览参数）";
+        SetStatus($"估价完成：{rows.Count} 种物品，未识别 {unresolved.Count} 种。{basis}{refineHint}");
     }
 
     private async Task RefreshPricesAndAppraiseAsync()
@@ -1485,60 +1510,6 @@ public sealed class AppraisalView : UserControl
         return (sell.Value, buy.Value);
     }
 
-    private Dictionary<int, List<(int MaterialId, int Qty)>> LoadTypeMaterialsMap()
-    {
-        var map = new Dictionary<int, List<(int, int)>>();
-        try
-        {
-            using var conn = new Microsoft.Data.Sqlite.SqliteConnection(
-                new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
-                {
-                    DataSource = _services.Db.DbPath,
-                    Mode = Microsoft.Data.Sqlite.SqliteOpenMode.ReadOnly
-                }.ToString());
-            conn.Open();
-            using var chk = conn.CreateCommand();
-            chk.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sde_type_materials';";
-            if (Convert.ToInt64(chk.ExecuteScalar()) == 0) return map;
-
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT type_id, material_type_id, quantity FROM sde_type_materials;";
-            using var r = cmd.ExecuteReader();
-            while (r.Read())
-            {
-                var tid = r.GetInt32(0);
-                if (!map.TryGetValue(tid, out var list))
-                {
-                    list = [];
-                    map[tid] = list;
-                }
-                list.Add((r.GetInt32(1), r.GetInt32(2)));
-            }
-        }
-        catch { }
-        return map;
-    }
-
-    private int GetPortionSize(int typeId)
-    {
-        try
-        {
-            using var conn = new Microsoft.Data.Sqlite.SqliteConnection(
-                new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
-                {
-                    DataSource = _services.Db.DbPath,
-                    Mode = Microsoft.Data.Sqlite.SqliteOpenMode.ReadOnly
-                }.ToString());
-            conn.Open();
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT COALESCE(portion_size, 1) FROM sde_types WHERE type_id = $id;";
-            cmd.Parameters.AddWithValue("$id", typeId);
-            var v = cmd.ExecuteScalar();
-            return v is null || v is DBNull ? 1 : Math.Max(1, Convert.ToInt32(v));
-        }
-        catch { return 1; }
-    }
-
     private string ResolveDisplayName(int typeId)
     {
         var item = _services.Db.FindItemByExactNameOrId(typeId.ToString(CultureInfo.InvariantCulture));
@@ -1584,7 +1555,7 @@ public sealed class AppraisalView : UserControl
     }
 
     private static string FormatCompactPercent(double value) =>
-        value.ToString("0.##", CultureInfo.InvariantCulture);
+        value.ToString("0.####", CultureInfo.InvariantCulture);
 
     private static string FormatSkill(double value) =>
         value.ToString("0.##", CultureInfo.InvariantCulture);
@@ -1626,12 +1597,10 @@ public sealed class AppraisalView : UserControl
             Binding = new Binding(bindingPath),
             Width = width
         };
-        if (rightAlign)
-        {
-            var style = new Style(typeof(TextBlock));
-            style.Setters.Add(new Setter(TextBlock.TextAlignmentProperty, TextAlignment.Right));
-            col.ElementStyle = style;
-        }
+        var style = new Style(typeof(TextBlock));
+        style.Setters.Add(new Setter(TextBlock.PaddingProperty, new Thickness(4,3,4,3)));
+        if (rightAlign) style.Setters.Add(new Setter(TextBlock.TextAlignmentProperty, TextAlignment.Right));
+        col.ElementStyle = style;
         return col;
     }
 

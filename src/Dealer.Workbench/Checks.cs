@@ -811,12 +811,12 @@ internal static class Checks
                             folder.Delete();
                         }
                         var products=Appraisal.Refine(target,new(){[1230]=250,[18]=200},50,[],default);
-                        Require(products.Count==3 && products[1230]==50 && products[34]==574 && products[36]==70,"refining aggregate");
+                        Require(products.Count==3 && products[1230]==50 && products[34]==575 && products[36]==70,"refining aggregate");
                         var simulation=new Refining(5,5,5,0,1.04m,null);
                         var simulated=Appraisal.Refine(target,new(){[1230]=250},50,[],default,simulation);
-                        Require(simulated[34]==578 && simulated[1230]==50,"skill yield per portion");
+                        Require(simulated[34]==578 && simulated[1230]==50,"skill yield per stack");
                         Require(simulation.Rate(50,465,25,out var ice)==72.358m && ice.Contains("冰矿") &&
-                            simulation.Rate(50,1,7,out _)==65.78m && simulation.Rate(100,462,25,out _)==100,"skill groups");
+                            simulation.Rate(50,1,7,out _)==50m && simulation.Rate(100,462,25,out _)==100,"skill groups");
                         Require(new Refining(0,0,0,0,1,0).Rate(50,462,25,out _)==47.5m,"standing");
                         var book=target+".quotes";
                         try

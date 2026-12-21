@@ -26,6 +26,7 @@ public sealed record ProductAnalysisQuery
     public int Me { get; init; } = 10;
     public int Te { get; init; } = 20;
     public double ReprocessYieldPercent { get; init; } = 50.0;
+    public RefiningRates? Refining { get; init; }
     public string MaterialPriceMode { get; init; } = "sell";
     public string Search { get; init; } = "";
     public int? CategoryId { get; init; }
@@ -319,7 +320,8 @@ public sealed class ProductAnalysisService
             return new ProductAnalysisResult([], "本地尚未导入 SDE 精炼配方，请先到「设置」重新导入 SDE。");
 
         var typeMats = LoadTypeMaterials();
-        var yieldRate = Math.Clamp(q.ReprocessYieldPercent / 100.0, 0.01, 1.0);
+        var manual = (decimal)Math.Clamp(q.ReprocessYieldPercent, 1.0, 100.0);
+        var rates = q.Refining ?? new RefiningRates(manual, manual);
         var rows = new List<ProductAnalysisRow>();
 
         foreach (var c in candidates)
@@ -331,7 +333,7 @@ public sealed class ProductAnalysisService
             var gross = 0.0;
             foreach (var (mid, qty) in mats)
             {
-                var outQty = Math.Floor(qty * yieldRate);
+                var outQty = RefiningRates.Output(qty, 1, c.IsOre ? rates.Ore : rates.Scrap);
                 if (outQty <= 0) continue;
                 var mp = PickPrice(mid, q.MaterialPriceMode, srcQuotes, refPrices, customPrices);
                 gross += outQty * mp;
@@ -372,7 +374,7 @@ public sealed class ProductAnalysisService
 
         rows.Sort((a, b) => b.IdealDailyProfit.CompareTo(a.IdealDailyProfit));
         if (rows.Count > limit) rows = rows.Take(limit).ToList();
-        return new ProductAnalysisResult(rows, $"再生分析完成：{rows.Count:N0} 个结果（产率 {q.ReprocessYieldPercent:F1}%）");
+        return new ProductAnalysisResult(rows, $"再生分析完成：{rows.Count:N0} 个结果（每份折算 · 矿石 {rates.Ore:F2}% · 装备 {rates.Scrap:F2}%）");
     }
 
     private static double PickPrice(
@@ -395,7 +397,7 @@ public sealed class ProductAnalysisService
         };
     }
 
-    private sealed record CandidateRow(int TypeId, string Name, string CategoryName, double Adjusted, double Average, int PortionSize);
+    private sealed record CandidateRow(int TypeId, string Name, string CategoryName, double Adjusted, double Average, int PortionSize, bool IsOre);
     private sealed class MfgRecipe
     {
         public int TimeSeconds { get; set; }
@@ -507,7 +509,7 @@ public sealed class ProductAnalysisService
                    COALESCE(c.name_zh, c.name_en, g.name_zh, g.name_en, '-') AS cname,
                    COALESCE(p.adjusted_price, 0),
                    COALESCE(p.average_price, 0),
-                   COALESCE(t.portion_size, 1)
+                   COALESCE(t.portion_size, 1), COALESCE(g.category_id, 0) = 25
             FROM sde_types t
             LEFT JOIN sde_groups g ON g.group_id = t.group_id
             LEFT JOIN sde_categories c ON c.category_id = g.category_id
@@ -537,7 +539,7 @@ public sealed class ProductAnalysisService
         using var r = cmd.ExecuteReader();
         var list = new List<CandidateRow>();
         while (r.Read())
-            list.Add(new CandidateRow(r.GetInt32(0), r.GetString(1), r.GetString(2), r.GetDouble(3), r.GetDouble(4), r.GetInt32(5)));
+            list.Add(new CandidateRow(r.GetInt32(0), r.GetString(1), r.GetString(2), r.GetDouble(3), r.GetDouble(4), r.GetInt32(5), r.GetBoolean(6)));
         return list;
     }
 
