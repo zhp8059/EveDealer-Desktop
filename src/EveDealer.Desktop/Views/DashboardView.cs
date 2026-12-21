@@ -284,7 +284,7 @@ public sealed class DashboardView : UserControl
                     button.Content=label+"  "+describe(data);
                     button.ToolTip="打开"+target;
                 }
-                catch(Exception e){button.ToolTip=e.Message;button.Content=label+"  "+(PublicIntel.Cached<T>(key) is {} old?describe(old.Value)+" · 缓存":"暂不可用");}
+                catch(Exception e){button.ToolTip=PublicIntel.DisplayError(e);button.Content=label+"  "+(PublicIntel.Cached<T>(key) is {} old?describe(old.Value)+" · 缓存":"暂不可用");}
             }
             _feedUpdates.Add(Update);
             Loaded+=(_,_)=>_=Update();

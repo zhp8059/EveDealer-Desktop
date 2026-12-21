@@ -225,7 +225,7 @@ internal sealed class CombatView : UserControl
         status.Text="正在更新…";
         async Task Try(string label,Func<Task> action)
         {
-            try{await action();}catch(Exception e){errors.Add(label+" · "+e.GetBaseException().Message);}
+            try{await action();}catch(Exception e){errors.Add(label+" · "+DisplayError(e));}
         }
         try
         {
@@ -268,7 +268,7 @@ internal sealed class CombatView : UserControl
             status.ToolTip=string.Join(Environment.NewLine,errors);
             status.Text=(time==null?"暂无快照":$"快照  {time.Value.LocalDateTime:g}")+(errors.Count>0?$"    {errors.Count} 项更新失败 · 悬停查看详情":"");
         }
-        catch(Exception e){status.Text=e.Message;}
+        catch(Exception e){status.Text=DisplayError(e);}
         finally{ReleaseBusy();}
     }
     void Overview(FwOverview data)
@@ -409,7 +409,7 @@ internal sealed class CombatView : UserControl
             async Task Resolve()
             {
                 try{var s=await Sovereignty(x.Staging.Id);if(version==cardVersion)Render(s.Name,s.Logo);}
-                catch(Exception e){button.ToolTip=e.Message;}
+                catch(Exception e){button.ToolTip=DisplayError(e);}
             }
         }
 
@@ -426,7 +426,7 @@ internal sealed class CombatView : UserControl
             var rows=await Task.WhenAll(data.Items.Select(async x=>new HistoryRow(x.Id,x.Staging.Name.Resolve(),x.Constellation.Name.Resolve(),x.Region.Name.Resolve(),
                 x.SpawnObserved?(await Sovereignty(x.Staging.Id,x.FirstSeenAt)).Name:"未知",SpawnLabel(x),x.EndedAt.LocalDateTime,FormatDuration(x),x.BossSeenAt==null?"—":"◆",x.LossesTotal.Count,x.LossesTotal.Value)));
             if(version==historyVersion) SetRows(rows.ToList());
-        }catch(Exception e){if(version==historyVersion)status.Text=e.Message;}
+        }catch(Exception e){if(version==historyVersion)status.Text=DisplayError(e);}
     }
     internal async Task Page(string? start)
     {
@@ -437,7 +437,7 @@ internal sealed class CombatView : UserControl
             string key=start==null?"incursion_history":"incursion_history:"+start;
             ShowHistory(await gateway.Read(key,()=>gateway.FetchHistoryAsync(start)),start);
         }
-        catch(Exception e){status.Text=e.Message;}
+        catch(Exception e){status.Text=DisplayError(e);}
         finally{ReleaseBusy(false);}
     }
     internal async Task Detail(long id)
@@ -449,7 +449,7 @@ internal sealed class CombatView : UserControl
             var rows=await Task.WhenAll(data.Systems.Select(async x=>new{编号=id,星系=x.System.Name.Resolve(),安等=x.System.Security,集结=x.Staging,当前主权=(await Sovereignty(x.System.Id)).Name,损失24h=x.Losses24h.Count,金额24h=x.Losses24h.Value}));
             if(version==detailVersion)extra.ItemsSource=rows;
         }
-        catch(Exception e){if(version==detailVersion)status.Text=e.Message;}
+        catch(Exception e){if(version==detailVersion)status.Text=DisplayError(e);}
     }
 
     double savedOffset;

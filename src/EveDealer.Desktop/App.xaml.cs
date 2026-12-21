@@ -113,6 +113,8 @@ public partial class App : Application
             {
                 Step(r);
                 start.Restart(); main.NavigateToImmediate(r);
+                if (main.PageHost.Content is CombatView or PortalView && main.StatusText.Text != $"战况情报 · {r}")
+                    throw new InvalidDataException($"情报页状态栏不符 {r}");
                 if (r == "星图与跳跃") Step(r + " · 首次布局");
                 main.UpdateLayout();
                 if (main.PageHost.Content is null || (!visited.Add(main.PageHost.Content) && r != "appraisal"))

@@ -428,12 +428,12 @@ public partial class MainWindow : Window, IHostNavigator
             case "萨沙入侵":
             case "势力战争":
                 PageHost.Content = GetOrCreateView(routeKey, () => new CombatView(_services.Portal, this, routeKey));
-                StatusText.Text = $"战况情报 · {routeKey}   /   ESI + maosha.dpdns.org";
+                StatusText.Text = $"战况情报 · {routeKey}";
                 break;
             case "定向扫描":
             case "星图与跳跃":
                 PageHost.Content = GetOrCreateView(routeKey, () => new PortalView(_services.Portal, this, routeKey));
-                StatusText.Text = routeKey == "定向扫描" ? "战况情报 · 定向扫描" : $"战况情报 · {routeKey} · { _services.Portal.Http.BaseUri.Host }";
+                StatusText.Text = $"战况情报 · {routeKey}";
                 break;
             case "home":
                 var dash = GetOrCreateView("home", () => new DashboardView(_services, this));
@@ -690,8 +690,9 @@ public partial class MainWindow : Window, IHostNavigator
         }
         catch (Exception ex)
         {
-            TaskLabel.Text = $"失败：{ex.Message}";
-            MessageBox.Show(ex.Message, title, MessageBoxButton.OK, MessageBoxImage.Warning);
+            var message = PublicIntel.DisplayError(ex);
+            TaskLabel.Text = $"失败：{message}";
+            MessageBox.Show(message, title, MessageBoxButton.OK, MessageBoxImage.Warning);
         }
         finally
         {

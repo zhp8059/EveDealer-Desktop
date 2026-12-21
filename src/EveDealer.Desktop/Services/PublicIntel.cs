@@ -9,6 +9,20 @@ namespace EveDealer.Desktop.Services;
 internal static class PublicIntel
 {
     internal static readonly bool Testing = Environment.GetCommandLineArgs().Contains("--verify-all-views");
+    static readonly string FeedHost = new MaoshaPort.Http.MaoshaClientOptions().BaseUri.Host;
+
+    internal static string DisplayError(Exception error)
+    {
+        var text = error.Message;
+        if (!text.Contains(FeedHost, StringComparison.OrdinalIgnoreCase)) return text;
+        return error switch
+        {
+            TimeoutException => "公开服务请求超时，请稍后重试。",
+            HttpRequestException => "无法连接公开服务，请检查网络。",
+            _ => text.Replace(FeedHost, "公开服务", StringComparison.OrdinalIgnoreCase)
+        };
+    }
+
     static readonly HttpClient Client = new() { Timeout=TimeSpan.FromSeconds(15) };
     static readonly string DirectoryPath = Path.Combine(AppContext.BaseDirectory,"data","intel");
     static readonly Dictionary<string,Task> Pending = new();
