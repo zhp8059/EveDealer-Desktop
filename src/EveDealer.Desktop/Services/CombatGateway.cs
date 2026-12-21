@@ -110,8 +110,47 @@ internal sealed class CcpCombatGateway(DealerDb db) : ICombatGateway
         var since=feed.Systems.UpdatedAt.AddDays(range=="7d"?-7:-1);
         return new(){Flips=feed.Flips.Where(x=>x.ObservedAt>=since).ToList()};
     }
-    public Task<FwInsurgencyResponse> FetchInsurgencyAsync()=>Task.FromException<FwInsurgencyResponse>(
-        new NotSupportedException("ESI 未提供叛乱战役进度。"));
+    static readonly HttpClient Frontlines = new(new HttpClientHandler { AllowAutoRedirect = false })
+        { Timeout = TimeSpan.FromSeconds(15) };
+    DateTimeOffset retryAfter;
+    int failures;
+
+    public async Task<FwInsurgencyResponse> FetchInsurgencyAsync()
+    {
+        if (DateTimeOffset.UtcNow < retryAfter)
+            throw new InvalidOperationException($"请求已暂停，请在 {retryAfter.LocalDateTime:T} 后重试。");
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, "https://www.eveonline.com/api/warzone/insurgency");
+            request.Headers.UserAgent.ParseAdd("EveDealer/3.6.0");
+            request.Headers.Accept.ParseAdd("application/json");
+            using var response = await Frontlines.SendAsync(request);
+            var fetched = DateTimeOffset.UtcNow;
+            if (response.Headers.RetryAfter is {} retry)
+                retryAfter = retry.Date ?? fetched + retry.Delta.GetValueOrDefault();
+            response.EnsureSuccessStatusCode();
+            if (response.Content.Headers.ContentType?.MediaType != "application/json")
+                throw new InvalidDataException("CCP 战区服务未返回 JSON。");
+            var raw = await response.Content.ReadAsStringAsync();
+            StarmapResponse? map = null;
+            try { map = (await Atlas()).Map; }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or JsonException)
+            {
+                System.Diagnostics.Trace.WriteLine(ex.Message);
+            }
+            var result = await Task.Run(() => WarzoneInsurgency.Observe(history, raw, fetched, map));
+            var ttl = response.Headers.CacheControl?.MaxAge ?? TimeSpan.FromMinutes(3);
+            result.CacheUntil = fetched + (ttl > TimeSpan.FromMinutes(1) ? ttl : TimeSpan.FromMinutes(1));
+            failures = 0;
+            return result;
+        }
+        catch
+        {
+            var backoff = DateTimeOffset.UtcNow.AddSeconds(30 << Math.Min(failures++, 4));
+            if (backoff > retryAfter) retryAfter = backoff;
+            throw;
+        }
+    }
 
     async Task<IncursionListResponse> Current()=>await PublicIntel.Read("ccp_active",async ()=>
     {

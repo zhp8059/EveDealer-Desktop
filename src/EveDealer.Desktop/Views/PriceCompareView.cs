@@ -229,6 +229,8 @@ public sealed class PriceCompareView : UserControl
         AddColumn(_hubGrid, "价差%", nameof(HubDetailRow.SpreadPctText), 82, nameof(HubDetailRow.SpreadPercent), rightStyle);
         AddColumn(_hubGrid, "相对均价", nameof(HubDetailRow.VsAvgText), 90, nameof(HubDetailRow.VsAveragePercent), rightStyle);
         AddColumn(_hubGrid, "结论", nameof(HubDetailRow.Tag), 115, nameof(HubDetailRow.Tag), null);
+        BusinessWorkspace.FitColumns(_compareGrid);
+        BusinessWorkspace.FitColumns(_hubGrid);
         var results = new ResultPair("价格总表", _compareGrid, "五大贸易中心盘口", _hubGrid);
         Grid.SetRow(results, 2);
         layout.Children.Add(results);

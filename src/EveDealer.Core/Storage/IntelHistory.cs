@@ -32,6 +32,20 @@ public sealed class IntelHistory(DealerDb db)
         return result;
     }
 
+    // Store the unmodified CCP batch, including empty responses and fields added in future.
+    internal List<string> ObserveCampaigns(DateTimeOffset time, string raw) => WithStore(sql =>
+    {
+        var now = time.ToUnixTimeSeconds();
+        sql("CREATE TABLE IF NOT EXISTS intel_campaigns(observed INTEGER PRIMARY KEY, payload TEXT NOT NULL)", []);
+        sql("INSERT OR IGNORE INTO intel_campaigns VALUES($0,$1)", [now, raw]);
+        sql("DELETE FROM intel_campaigns WHERE observed < $0", [now - 3 * 86400]);
+        var target = now - 86400;
+        return sql("""
+            SELECT payload FROM intel_campaigns WHERE observed BETWEEN $0 AND $1
+            ORDER BY abs(observed - $2), observed DESC
+            """, [target - 900, target + 900, target]);
+    });
+
     public List<FwSystemFlip> ObserveWar(FwSystemsResponse data)=>WithStore(sql=>
     {
         var now=data.UpdatedAt.ToUnixTimeSeconds();

@@ -163,6 +163,7 @@ public sealed class PlannerView : UserControl
         BuildBatchListSection();
         BuildShoppingGridColumns();
         _planListGrid.ToolTip = "双击批次重新计算，或选择汇总全部批次";
+        BusinessWorkspace.FitColumns(_shoppingGrid);
         var results = new ResultPair("生产批次", _planListGrid, "购物清单", _shoppingGrid, preferSecond: true);
         Grid.SetRow(results, 3);
         root.Children.Add(results);

@@ -360,8 +360,8 @@ public sealed class ResearchView : UserControl
         advanced.Children.Add(rSkill);
         var settings = new Expander { Header = "设施、改装件、技能与税费", Content = advanced, IsExpanded = false };
         paramStack.Children.Add(settings);
-        paramBox.SizeChanged += (_, _) => root.MinHeight = 265 + paramBox.ActualHeight;
-        paramBox.IsVisibleChanged += (_, _) => root.MinHeight = paramBox.IsVisible ? 265 + paramBox.ActualHeight : 0;
+        paramBox.SizeChanged += (_, _) => root.MinHeight = 210 + paramBox.ActualHeight;
+        paramBox.IsVisibleChanged += (_, _) => root.MinHeight = paramBox.IsVisible ? 210 + paramBox.ActualHeight : 0;
 
         paramBox.Content = paramStack;
         Grid.SetRow(paramBox, 1);

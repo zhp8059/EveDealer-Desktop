@@ -21,14 +21,14 @@ internal sealed class BusinessWorkspace : DockPanel
         ["batch"] = (700, 420, "生产规划", "库存"),
         ["工业项目"] = (660, 360, "overview", "生产规划"),
         ["appraisal"] = (700, 420, "库存", "价格对比"),
-        ["planets"] = (760, 490, "库存", "batch"),
+        ["planets"] = (700, 450, "库存", "batch"),
         ["routes"] = (700, 420, "价格对比", "利润排行"),
         ["product-analysis"] = (700, 420, "蓝图计算", "价格对比"),
         ["利润排行"] = (700, 420, "routes", "product-analysis"),
         ["价格对比"] = (700, 420, "routes", "custom-prices"),
         ["contracts"] = (700, 420, "价格对比", "appraisal"),
         ["lp-store"] = (700, 450, "价格对比", "custom-prices"),
-        ["macro-economy"] = (760, 510, "product-analysis", "价格对比"),
+        ["macro-economy"] = (700, 450, "product-analysis", "价格对比"),
         ["custom-prices"] = (690, 440, "物品", "价格对比"),
         ["库存"] = (660, 380, "locations", "asset-wealth"),
         ["locations"] = (670, 380, "库存", "asset-wealth"),
@@ -130,7 +130,7 @@ internal sealed class BusinessWorkspace : DockPanel
             bool horizontal = w < width || (vertical && w < width + 18);
             bounds.Width = Math.Max(width, w - (vertical ? 18 : 0));
             bounds.Height = Math.Max(height, h - (horizontal ? 18 : 0));
-            links.Visibility = w >= 740 ? Visibility.Visible : Visibility.Collapsed;
+            links.Visibility = w >= 850 ? Visibility.Visible : Visibility.Collapsed;
             section.Visibility = w >= 550 ? Visibility.Visible : Visibility.Collapsed;
         };
         AddHandler(Mouse.PreviewMouseDownEvent, new MouseButtonEventHandler((_, e) =>
@@ -238,6 +238,44 @@ internal sealed class BusinessWorkspace : DockPanel
             menu.Items.Add(item);
         }
         return menu;
+    }
+
+    // Keep headers legible and let the remaining space follow the original column proportions.
+    internal static void FitColumns(DataGrid table)
+    {
+        foreach (var column in table.Columns)
+        {
+            var width = column.Width;
+            if (!width.IsAbsolute || column.Header is not string title) continue;
+            var heading = title.Sum(c => c > 127 ? 13 : 7) + 17;
+            column.MinWidth = Math.Max(column.MinWidth, Math.Max(heading, width.Value * .60));
+            column.Width = new DataGridLength(width.Value, DataGridLengthUnitType.Star);
+            if (column is not DataGridTextColumn text) continue;
+            var style = new Style(typeof(TextBlock), text.ElementStyle);
+            style.Setters.Add(new Setter(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis));
+            style.Setters.Add(new Setter(ToolTipProperty, new Binding("Text") { RelativeSource = RelativeSource.Self }));
+            text.ElementStyle = style;
+        }
+    }
+
+    // In a short viewport the most recently opened panel gets the available space.
+    internal static void AlternatePanels(Grid root, Expander first, Expander second)
+    {
+        void Opened(object sender, RoutedEventArgs e)
+        {
+            if (e.OriginalSource != sender || root.ActualHeight is <= 0 or >= 590) return;
+            (sender == first ? second : first).IsExpanded = false;
+        }
+        root.SizeChanged += (_, args) =>
+        {
+            if (args.NewSize.Height < 590 && first.IsExpanded && second.IsExpanded)
+            {
+                if (second.IsKeyboardFocusWithin) first.IsExpanded = false;
+                else second.IsExpanded = false;
+            }
+        };
+        first.Expanded += Opened;
+        second.Expanded += Opened;
     }
 
     // A label and its input must wrap as one unit.

@@ -50,7 +50,13 @@ internal static class PublicIntel
         if(diskOnly) throw new FileNotFoundException();
         var now=DateTimeOffset.UtcNow;
         Snapshot<T> next;
-        if(fetch!=null) next=new(await fetch(),now,null,now.AddMinutes(2));
+        if(fetch!=null)
+        {
+            var value = await fetch();
+            next = value is MaoshaPort.FactionWarfare.FwInsurgencyResponse campaigns
+                ? new(value, campaigns.UpdatedAt, null, campaigns.CacheUntil)
+                : new(value, now, null, now.AddMinutes(2));
+        }
         else
         {
             using var request=new HttpRequestMessage(HttpMethod.Get,"https://esi.evetech.net/"+(key=="esi_incursions"?"incursions":key));

@@ -213,7 +213,7 @@ public sealed class AppraisalView : UserControl
 
         var settingsBox = BuildSettingsPanel();
         settingsBox.IsExpanded = false;
-        settingsBox.SizeChanged += (_, _) => root.MinHeight = 370 + settingsBox.ActualHeight;
+        BusinessWorkspace.AlternatePanels(root, settingsBox, _inputPanel);
         Grid.SetRow(settingsBox, 0);
         root.Children.Add(settingsBox);
 
@@ -937,6 +937,7 @@ public sealed class AppraisalView : UserControl
         _appraisalGrid.Columns.Add(MakeTextColumn("ISK/m³", nameof(AppraisalGridRow.PerM3Display), 100, rightAlign: true));
         _appraisalGrid.MouseDoubleClick += (_, _) => CopySelectedAppraisalName();
 
+        BusinessWorkspace.FitColumns(_appraisalGrid);
         Grid.SetRow(_appraisalGrid, 3);
         grid.Children.Add(_appraisalGrid);
 

@@ -166,7 +166,7 @@ public sealed class ProductAnalysisView : UserControl
         detailDock.Children.Add(_detailText);
         detailBox.Content = detailDock;
         _grid.MouseDoubleClick += (_, _) => { if (_grid.SelectedItem != null) detailBox.IsExpanded = true; };
-        detailBox.SizeChanged += (_, _) => layout.MinHeight = 340 + detailBox.ActualHeight;
+        BusinessWorkspace.AlternatePanels(layout, topBox, detailBox);
         Grid.SetRow(detailBox, 2);
         layout.Children.Add(detailBox);
 

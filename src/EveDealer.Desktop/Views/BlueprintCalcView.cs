@@ -173,7 +173,7 @@ public sealed class BlueprintCalcView : UserControl
         var feeBox = BuildFacilityFeeBox();
         Grid.SetRow(feeBox, 2);
         root.Children.Add(feeBox);
-        feeBox.SizeChanged += (_, _) => root.MinHeight = (feeBox.IsExpanded ? 445 : 375) + feeBox.ActualHeight;
+        BusinessWorkspace.AlternatePanels(root, topBox, feeBox);
 
         var summaryPanel = BuildSummaryPanel();
         Grid.SetRow(summaryPanel, 3);

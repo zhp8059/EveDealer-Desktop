@@ -428,7 +428,7 @@ public sealed class BlueprintLibraryView : UserControl
         formGroup.Content = formPanel;
         _searchGrid.MouseDoubleClick += (_, _) => formGroup.IsExpanded = true;
         _libraryGrid.MouseDoubleClick += (_, _) => formGroup.IsExpanded = true;
-        formGroup.SizeChanged += (_, _) => root.MinHeight = 375 + formGroup.ActualHeight;
+        formGroup.SizeChanged += (_, _) => root.MinHeight = 347 + formGroup.ActualHeight;
         Grid.SetRow(formGroup, 4);
         root.Children.Add(formGroup);
 

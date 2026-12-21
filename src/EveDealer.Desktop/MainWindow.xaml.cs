@@ -37,6 +37,7 @@ public partial class MainWindow : Window, IHostNavigator
     {
         _services = services;
         InitializeComponent();
+        SizeChanged += (_, args) => FitWindow(args.NewSize);
 
         if (services.RestoreStatus is string status) TaskLabel.Text = status;
         DarkThemeCheck.IsChecked = _services.Config.DarkTheme;
@@ -219,10 +220,95 @@ public partial class MainWindow : Window, IHostNavigator
         ((App)Application.Current).ApplyTheme(DarkThemeCheck.IsChecked == true);
     }
 
+    bool narrow, shortWindow;
+
+    void FitWindow(Size size)
+    {
+        bool compact = size.Width < 1150;
+        if (compact != narrow)
+        {
+            narrow = compact;
+            NavColumn.Width = new GridLength(narrow ? 0 : 210);
+            NavTools.Visibility = narrow ? Visibility.Visible : Visibility.Collapsed;
+            Brand.Visibility = narrow ? Visibility.Collapsed : Visibility.Visible;
+            ShowNavigation(false);
+        }
+        bool shortLayout = size.Height < 720;
+        if (shortLayout == shortWindow) return;
+        shortWindow = shortLayout;
+        HeaderRow.Height = new GridLength(shortWindow ? 42 : 56);
+        TopBar.Padding = shortWindow ? new Thickness(10, 5, 10, 5) : new Thickness(14, 10, 14, 10);
+        TaskRow.Height = new GridLength(shortWindow ? 0 : 28);
+        Grid.SetRow(TaskBar, shortWindow ? 3 : 2);
+        TaskBar.HorizontalAlignment = shortWindow ? HorizontalAlignment.Left : HorizontalAlignment.Stretch;
+        TaskBar.Width = shortWindow ? 380 : double.NaN;
+        TaskLabel.MaxWidth = shortWindow ? 210 : double.PositiveInfinity;
+        StatusBar.Margin = new Thickness(shortWindow ? 380 : 0, 0, 0, 0);
+    }
+
+    void ShowNavigation(bool open)
+    {
+        bool restoreFocus = narrow && !open && Navigation.IsKeyboardFocusWithin;
+        Navigation.Visibility = !narrow || open ? Visibility.Visible : Visibility.Collapsed;
+        NavShade.Visibility = narrow && open ? Visibility.Visible : Visibility.Collapsed;
+        if (open && NavTree.SelectedItem is TreeViewItem current)
+        {
+            Navigation.UpdateLayout();
+            current.BringIntoView();
+            current.Focus();
+        }
+        else if (restoreFocus) MenuButton.Focus();
+    }
+
+    internal void VerifyNavigation()
+    {
+        if (!narrow) return;
+        var before = PageHost.Content;
+        var width = PageHost.ActualWidth;
+        MenuButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        UpdateLayout();
+        if (!Navigation.IsVisible || !NavShade.IsVisible || width != PageHost.ActualWidth)
+            throw new InvalidDataException("窄窗导航遮罩异常");
+        MenuButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        UpdateLayout();
+        if (Navigation.IsVisible || NavShade.IsVisible || PageHost.Content != before)
+            throw new InvalidDataException("窄窗导航关闭后页面发生变化");
+    }
+
+    void ToggleNavigation(object sender, RoutedEventArgs e)
+    {
+        ShowNavigation(!Navigation.IsVisible);
+        e.Handled = true;
+    }
+
+    void FinishNavigation(object sender, MouseButtonEventArgs e)
+    {
+        if (!narrow) return;
+        for (var node = e.OriginalSource as DependencyObject; node is System.Windows.Media.Visual; node = VisualTreeHelper.GetParent(node))
+        {
+            if (node is not TreeViewItem item) continue;
+            if (item.Tag is string) ShowNavigation(false);
+            break;
+        }
+    }
+
     private void OnWindowKeyDown(object sender, KeyEventArgs e)
     {
-        if(e.Key==Key.L && Keyboard.Modifiers==ModifierKeys.Control)
+        if (narrow && e.Key == Key.B && Keyboard.Modifiers == ModifierKeys.Control)
         {
+            if (!e.IsRepeat) ToggleNavigation(sender, e);
+            e.Handled = true;
+        }
+        else if (narrow && Navigation.IsVisible && (e.Key == Key.Escape ||
+                 e.Key == Key.Enter && Keyboard.FocusedElement is TreeViewItem { Tag: string }))
+        {
+            ShowNavigation(false);
+            MenuButton.Focus();
+            e.Handled = true;
+        }
+        else if(e.Key==Key.L && Keyboard.Modifiers==ModifierKeys.Control)
+        {
+            if (narrow) ShowNavigation(false);
             GlobalSearchBox.Focus(); GlobalSearchBox.SelectAll(); e.Handled=true;
         }
         else if(e.Key==Key.D && Keyboard.Modifiers==(ModifierKeys.Control|ModifierKeys.Shift))

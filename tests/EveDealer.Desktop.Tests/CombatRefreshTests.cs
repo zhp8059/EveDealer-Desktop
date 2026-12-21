@@ -137,7 +137,8 @@ public sealed class CombatRefreshTests
         }
         public Task<FwSystemsResponse> FetchSystemsAsync() { Count("fw_systems"); return Task.FromResult(Copy(Systems)); }
         public Task<FwFlipsResponse> FetchFlipsAsync(string range) { Count("flips:" + range); return Task.FromResult(Copy(FlipsData)); }
-        public Task<FwInsurgencyResponse> FetchInsurgencyAsync() { Count("fw_insurgency"); var data=Copy(Insurgency); data.UpdatedAt=clock(); return Task.FromResult(data); }
+        public bool Offline { get; set; }
+        public Task<FwInsurgencyResponse> FetchInsurgencyAsync() { Count("fw_insurgency"); if (Offline) throw new System.Net.Http.HttpRequestException(); var data=Copy(Insurgency); data.UpdatedAt=clock(); return Task.FromResult(data); }
         public Task<IncursionListResponse> FetchIncursionsAsync() { Count("incursions"); return Task.FromResult(Copy(Incursions)); }
         public Task<IncursionHistoryResponse> FetchHistoryAsync(string? before) { Count(before==null?"incursion_history":"incursion_history:"+before); return Task.FromResult(Copy(History)); }
         public Task<IncursionDetail> FetchDetailAsync(long id) { Count("incursion_detail:"+id); return Task.FromResult(Copy(Detail)); }
@@ -381,6 +382,22 @@ public sealed class CombatRefreshTests
             Assert.Equal(binds, lab.View.RowsRebindCount);
             Assert.NotEqual(firstStatus, lab.View.StatusText);
             Assert.Contains(lab.Now.LocalDateTime.ToString("g"), lab.View.StatusText);
+
+            var rows = lab.View.VisibleRowCount;
+            lab.Gateway.Offline = true;
+            lab.Now = lab.Now.AddMinutes(3);
+            lab.View.Tick();
+            await WaitUntil(() => lab.Gateway.InsurgencyCalls == 3 && !lab.View.IsBusy, "offline insurgency refresh");
+            Assert.Contains("保留上次快照", lab.View.StatusText);
+            Assert.True(rows > 0);
+            Assert.Equal(rows, lab.View.VisibleRowCount);
+            lab.Gateway.Offline = false;
+            lab.Gateway.Insurgency.Campaigns.Clear();
+            lab.Now = lab.Now.AddMinutes(3);
+            lab.View.Tick();
+            await WaitUntil(() => lab.Gateway.InsurgencyCalls == 4 && !lab.View.IsBusy, "empty insurgency refresh");
+            Assert.Contains("当前没有战役", lab.View.StatusText);
+            Assert.Equal(0, lab.View.VisibleRowCount);
         });
     }
 }

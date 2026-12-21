@@ -327,6 +327,9 @@ public sealed class FwKillBucket
 
 public sealed class FwInsurgencyResponse
 {
+    [JsonIgnore]
+    public DateTimeOffset CacheUntil { get; set; }
+
     [JsonPropertyName("updated_at")]
     public DateTimeOffset UpdatedAt { get; set; }
 
@@ -379,6 +382,15 @@ public sealed class FwCampaign
 
 public sealed class FwCampaignSystem
 {
+    [JsonPropertyName("has_baseline")]
+    public bool HasBaseline { get; set; }
+
+    [JsonPropertyName("corruption_date")]
+    public DateTimeOffset? CorruptionDate { get; set; }
+
+    [JsonPropertyName("suppression_date")]
+    public DateTimeOffset? SuppressionDate { get; set; }
+
     [JsonPropertyName("system")]
     public FwSystemInfo System { get; set; } = new();
 

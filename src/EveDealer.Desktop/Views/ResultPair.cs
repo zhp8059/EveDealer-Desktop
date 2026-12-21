@@ -12,7 +12,7 @@ internal sealed class ResultPair : DockPanel
     readonly RadioButton secondary = new();
 
     internal ResultPair(string firstName, FrameworkElement first, string secondName, FrameworkElement second,
-        bool sideBySide = false, bool preferSecond = false)
+        bool sideBySide = false, bool preferSecond = false, int firstWeight = 3, int splitWidth = 880)
     {
         var choices = new StackPanel { Orientation = Orientation.Horizontal, Margin = new(0, 3, 0, 6) };
         SetDock(choices, Dock.Top);
@@ -28,7 +28,7 @@ internal sealed class ResultPair : DockPanel
         divider.SetResourceReference(BackgroundProperty, "BorderBrushMain");
         if (sideBySide)
         {
-            body.ColumnDefinitions.Add(new() { Width = new(3, GridUnitType.Star), MinWidth = 220 });
+            body.ColumnDefinitions.Add(new() { Width = new(firstWeight, GridUnitType.Star), MinWidth = 220 });
             body.ColumnDefinitions.Add(new() { Width = new(5) });
             body.ColumnDefinitions.Add(new() { Width = new(1, GridUnitType.Star), MinWidth = 160 });
             Grid.SetColumn(divider, 1);
@@ -74,7 +74,7 @@ internal sealed class ResultPair : DockPanel
         SizeChanged += (_, args) =>
         {
             if (!automatic) return;
-            bool narrow = sideBySide ? args.NewSize.Width < 880 : args.NewSize.Height < 285;
+            bool narrow = sideBySide ? args.NewSize.Width < splitWidth : args.NewSize.Height < 285;
             (narrow ? (preferSecond ? secondary : primary) : both).IsChecked = true;
         };
     }

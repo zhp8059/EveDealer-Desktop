@@ -185,6 +185,7 @@ public sealed class TradeView : UserControl
         _grid.Columns.Add(new DataGridTextColumn { Header = "日均量", Binding = new Binding(nameof(TradeOpportunity.DailyVolume)) { StringFormat = "N1" }, Width = 70 });
         _grid.Columns.Add(new DataGridTextColumn { Header = "占用天数", Binding = new Binding(nameof(TradeOpportunity.EstimatedDays)) { StringFormat = "N1" }, Width = 76 });
         _grid.Columns.Add(new DataGridTextColumn { Header = "提示", Binding = new Binding(nameof(TradeOpportunity.Note)), Width = 140 });
+        BusinessWorkspace.FitColumns(_grid);
         _grid.SelectionChanged += (_, _) => UpdateInlineDetail();
         Grid.SetRow(_grid, 5);
         layout.Children.Add(_grid);
@@ -283,12 +284,8 @@ public sealed class TradeView : UserControl
         }
         var filters = GroupRows("税费、成交量与挂单筛选", r2, r3);
         var history = GroupRows("价格与成交量历史", r7, chartBorder);
-        void FitResults(object sender, RoutedEventArgs args) =>
-            layout.MinHeight = 420 + (filters.IsExpanded ? 120 : 0) + (history.IsExpanded ? 165 : 0);
-        filters.Expanded += FitResults;
-        filters.Collapsed += FitResults;
-        history.Expanded += FitResults;
-        history.Collapsed += FitResults;
+        BusinessWorkspace.AlternatePanels(layout, filters, history);
+        layout.SizeChanged += (_, e) => _chartCanvas.Height = e.NewSize.Height < 560 ? 80 : 115;
         Content = layout;
     }
 

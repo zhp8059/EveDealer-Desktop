@@ -11,15 +11,19 @@
         PreviewKeyDown="OnWindowKeyDown">
     <Grid Background="{DynamicResource AppBgBrush}">
         <Grid.RowDefinitions>
-            <RowDefinition Height="56"/>
+            <RowDefinition x:Name="HeaderRow" Height="56"/>
             <RowDefinition Height="*"/>
-            <RowDefinition Height="28"/>
+            <RowDefinition x:Name="TaskRow" Height="28"/>
             <RowDefinition Height="28"/>
         </Grid.RowDefinitions>
 
-        <Border Background="{DynamicResource AppBgBrush}" BorderBrush="{DynamicResource BorderBrushMain}" BorderThickness="0,0,0,1" Padding="14,10">
+        <Border x:Name="TopBar" Background="{DynamicResource AppBgBrush}" BorderBrush="{DynamicResource BorderBrushMain}" BorderThickness="0,0,0,1" Padding="14,10">
             <DockPanel>
-                <StackPanel Orientation="Horizontal" Width="204" VerticalAlignment="Center">
+                <StackPanel x:Name="NavTools" Visibility="Collapsed" Orientation="Horizontal" Margin="0,0,10,0">
+                    <Button x:Name="MenuButton" Content="☰  导航" Click="ToggleNavigation" ToolTip="展开或收起导航    Ctrl+B"/>
+                    <Button Content="‹  返回" Margin="4,0,0,0" Click="OnNavigateBack" ToolTip="Alt+←"/>
+                </StackPanel>
+                <StackPanel x:Name="Brand" Orientation="Horizontal" Width="204" VerticalAlignment="Center">
                     <Path Fill="{DynamicResource SignalBrush}" Data="M0,3 H30 L25,9 H5 Z M7,12 H23 L18,18 H12 Z M13,21 H17 L15,25 Z"/>
                     <TextBlock Text="EVE  DEALER" FontFamily="Segoe UI" FontWeight="Bold" FontSize="19" Margin="10,0"/>
                 </StackPanel>
@@ -47,11 +51,15 @@
         <!-- 导航与工作区 -->
         <Grid Grid.Row="1" Margin="6,0,6,6">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="210"/>
+                <ColumnDefinition x:Name="NavColumn" Width="210"/>
                 <ColumnDefinition Width="*"/>
             </Grid.ColumnDefinitions>
 
-            <DockPanel Margin="4,8,10,4">
+            <Border x:Name="NavShade" Grid.ColumnSpan="2" Panel.ZIndex="1" Visibility="Collapsed"
+                    Background="#54000000" MouseLeftButtonDown="ToggleNavigation"/>
+            <DockPanel x:Name="Navigation" Grid.ColumnSpan="2" HorizontalAlignment="Left" Width="210"
+                       Panel.ZIndex="2" Background="{DynamicResource AppBgBrush}" LastChildFill="True">
+
                 <StackPanel DockPanel.Dock="Bottom" Margin="0,10,0,0">
                     <UniformGrid Columns="2" Margin="0,0,0,10">
                         <Button Content="‹  返回" Click="OnNavigateBack"/>
@@ -65,7 +73,7 @@
                            DockPanel.Dock="Right" Margin="10,0,0,0"/></WrapPanel>
                 </StackPanel>
                 <Border>
-                    <TreeView x:Name="NavTree" Background="Transparent" BorderThickness="0" Padding="0,4"
+                    <TreeView PreviewMouseLeftButtonUp="FinishNavigation" x:Name="NavTree" Background="Transparent" BorderThickness="0" Padding="0,4"
                               ItemContainerStyle="{DynamicResource NavTreeItemStyle}"
                               SelectedItemChanged="OnNavSelected"
                               PreviewMouseLeftButtonDown="OnNavTreePreviewMouseDown"
@@ -137,15 +145,15 @@
             </Border>
         </Grid>
 
-        <Border Grid.Row="2" Background="{DynamicResource AppBgBrush}" Padding="10,4">
+        <Border x:Name="TaskBar" Grid.Row="2" Background="{DynamicResource AppBgBrush}" Padding="10,4">
             <DockPanel VerticalAlignment="Center">
-                <TextBlock x:Name="TaskLabel" Text="就绪" FontWeight="Bold" VerticalAlignment="Center" DockPanel.Dock="Left" Margin="0,0,10,0"/>
+                <TextBlock x:Name="TaskLabel" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" Text="就绪" FontWeight="Bold" VerticalAlignment="Center" DockPanel.Dock="Left" Margin="0,0,10,0"/>
                 <Button x:Name="CancelTaskButton" Content="取消同步" DockPanel.Dock="Right" Padding="10,2" IsEnabled="False" Click="OnCancelTask" Margin="10,0,0,0"/>
                 <ProgressBar x:Name="GlobalProgress" Height="4" VerticalAlignment="Center" Minimum="0" Maximum="100" Value="0"/>
             </DockPanel>
         </Border>
 
-        <Border Grid.Row="3" Background="{DynamicResource AppBgBrush}" BorderBrush="{DynamicResource BorderBrushMain}" BorderThickness="0,1,0,0" Padding="10,2">
+        <Border x:Name="StatusBar" Grid.Row="3" Background="{DynamicResource AppBgBrush}" BorderBrush="{DynamicResource BorderBrushMain}" BorderThickness="0,1,0,0" Padding="10,2">
             <DockPanel LastChildFill="True" VerticalAlignment="Center">
                 <Button Content="同步详情" DockPanel.Dock="Right" Padding="8,1" Click="OnOpenSyncDetails" Margin="10,0,0,0"/>
                 <TextBlock x:Name="DbStatusLabel" Text="数据库正常" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" DockPanel.Dock="Right"/>

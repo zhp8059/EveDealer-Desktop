@@ -112,7 +112,7 @@ public sealed class MacroView : UserControl
         AcceptsReturn = true,
         TextWrapping = TextWrapping.Wrap,
         VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-        Height = 96
+        Height = 64
     };
 
     // 采购价格指数控件
@@ -221,52 +221,15 @@ public sealed class MacroView : UserControl
         Grid.SetRow(_envDataText, 1);
         grid.Children.Add(_envDataText);
 
-        // 左右分栏：按产品类别 | 按科技等级
-        var splitGrid = new Grid { Margin = new Thickness(0, 2, 0, 6) };
-        splitGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.15, GridUnitType.Star), MinWidth = 280 });
-        splitGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
-        splitGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.85, GridUnitType.Star), MinWidth = 260 });
-
-        var catPanel = new Grid();
-        catPanel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        catPanel.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        var catTitle = new TextBlock { Text = "按产品类别", FontWeight = FontWeights.SemiBold, Margin = new Thickness(2, 0, 0, 4) };
-        Grid.SetRow(catTitle, 0);
-        catPanel.Children.Add(catTitle);
         ConfigureEnvMetricColumns(_categoryGrid, "分类");
-        Grid.SetRow(_categoryGrid, 1);
-        catPanel.Children.Add(_categoryGrid);
-        Grid.SetColumn(catPanel, 0);
-        splitGrid.Children.Add(catPanel);
-
-        var splitter = new GridSplitter
-        {
-            Width = 4,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Stretch,
-            ResizeBehavior = GridResizeBehavior.PreviousAndNext
-        };
-        splitter.SetResourceReference(Control.BackgroundProperty, "BorderBrushMain");
-        Grid.SetColumn(splitter, 1);
-        splitGrid.Children.Add(splitter);
-
-        var techPanel = new Grid();
-        techPanel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        techPanel.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        var techTitle = new TextBlock { Text = "按科技等级", FontWeight = FontWeights.SemiBold, Margin = new Thickness(2, 0, 0, 4) };
-        Grid.SetRow(techTitle, 0);
-        techPanel.Children.Add(techTitle);
         ConfigureEnvMetricColumns(_techGrid, "科技等级");
-        Grid.SetRow(_techGrid, 1);
-        techPanel.Children.Add(_techGrid);
-        Grid.SetColumn(techPanel, 2);
-        splitGrid.Children.Add(techPanel);
-
+        var splitGrid = new ResultPair("按产品类别", _categoryGrid, "按科技等级", _techGrid, sideBySide: true,
+            firstWeight: 1, splitWidth: 1310);
         Grid.SetRow(splitGrid, 2);
         grid.Children.Add(splitGrid);
 
         // 口径与数据说明
-        var notesBox = new GroupBox { Header = "口径与数据说明" };
+        var notesBox = new Expander { Header = "口径与数据说明", IsExpanded = false };
         notesBox.Content = _envNotesBox;
         Grid.SetRow(notesBox, 3);
         grid.Children.Add(notesBox);
@@ -327,9 +290,9 @@ public sealed class MacroView : UserControl
         grid.Children.Add(_indexSampleGrid);
 
         // 历史走势图
-        var chartGroup = new GroupBox
+        var chartGroup = new Expander
         {
-            Header = "历史走势（30 天日均价/成交量估算）",
+            Header = "历史走势（30 天日均价/成交量估算）", IsExpanded = false,
             Margin = new Thickness(0, 6, 0, 4)
         };
         var chartBorder = new Border
@@ -343,6 +306,7 @@ public sealed class MacroView : UserControl
         _indexCanvas.Loaded += (_, _) => DrawIndexChart(_currentChartSeries);
         chartBorder.Child = _indexCanvas;
         chartGroup.Content = chartBorder;
+        grid.SizeChanged += (_, e) => _indexCanvas.Height = e.NewSize.Height < 490 ? 94 : 185;
         Grid.SetRow(chartGroup, 3);
         grid.Children.Add(chartGroup);
 

@@ -150,8 +150,12 @@ public partial class App : Application
                     if (main.PageHost.Content is not UserControl { Content: BusinessWorkspace workspace } ||
                         workspace.ActualWidth <= 0 || workspace.ActualHeight <= 0)
                         throw new InvalidDataException($"业务页面布局异常 {r}");
-                    if (r == "routes") workspace.VerifyTable();
-                    if (r is "蓝图计算" or "blueprint-library" or "研究模拟" or "生产规划" or "价格对比")
+                    if (r == "routes")
+                    {
+                        main.VerifyNavigation();
+                        workspace.VerifyTable();
+                    }
+                    if (r is "蓝图计算" or "blueprint-library" or "研究模拟" or "生产规划" or "价格对比" or "macro-economy")
                     {
                         ResultPair? FindPair(DependencyObject node)
                         {

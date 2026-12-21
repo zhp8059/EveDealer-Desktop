@@ -89,7 +89,7 @@ public sealed class ContractsView : UserControl
         AcceptsReturn = true,
         TextWrapping = TextWrapping.Wrap,
         VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-        Height = 130,
+        Height = 104,
         FontFamily = new FontFamily("Consolas, Microsoft YaHei UI")
     };
     private readonly TextBlock _statusText = new()
@@ -808,7 +808,7 @@ public sealed class ContractsView : UserControl
         {
             if (_grid.SelectedItem is ContractAnalysisRow) detailBox.IsExpanded = true;
         };
-        detailBox.SizeChanged += (_, _) => root.MinHeight = 300 + detailBox.ActualHeight;
+        detailBox.SizeChanged += (_, _) => root.MinHeight = 285 + detailBox.ActualHeight;
         Grid.SetRow(detailBox, 4);
         root.Children.Add(detailBox);
 
