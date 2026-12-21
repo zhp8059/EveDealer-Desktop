@@ -205,7 +205,7 @@ public sealed class LpStoreView : UserControl
         Grid.SetColumn(splitter, 1);
         splitGrid.Children.Add(splitter);
 
-        var rightPanel = BuildRightPanel();
+        var rightPanel = BuildRightPanel(root);
         Grid.SetColumn(rightPanel, 2);
         splitGrid.Children.Add(rightPanel);
 
@@ -266,7 +266,7 @@ public sealed class LpStoreView : UserControl
         return corpBox;
     }
 
-    private Grid BuildRightPanel()
+    private Grid BuildRightPanel(Grid root)
     {
         var right = new Grid { Margin = new Thickness(4, 0, 0, 0) };
         right.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 顶部工具栏
@@ -325,6 +325,7 @@ public sealed class LpStoreView : UserControl
         detailStack.Children.Add(_copyReqBtn);
 
         detailBox.Content = detailStack;
+        detailBox.SizeChanged += (_, _) => root.MinHeight = 370 + detailBox.ActualHeight;
         Grid.SetRow(detailBox, 3);
         right.Children.Add(detailBox);
 
