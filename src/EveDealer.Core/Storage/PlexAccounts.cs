@@ -9,7 +9,14 @@ public sealed record PlexPilot(long Id, string Name, string? Label, long? Quanti
 public sealed record PlexAccount(string Label, long? Physical, long? Vault, long VaultTime,
     long? Total, double? Value, string Status);
 
-public sealed record PlexReport(List<PlexPilot> Pilots, List<PlexAccount> Accounts, double? Price, long PriceTime);
+public sealed record PlexReport(List<PlexPilot> Pilots, List<PlexAccount> Accounts, double? Price, long PriceTime)
+{
+    public PlexAccount? AccountFor(long pilot)
+    {
+        var label = Pilots.FirstOrDefault(p => p.Id == pilot)?.Label;
+        return label == null ? null : Accounts.FirstOrDefault(a => string.Equals(a.Label, label, StringComparison.OrdinalIgnoreCase));
+    }
+}
 
 public sealed partial class CharacterStore
 {

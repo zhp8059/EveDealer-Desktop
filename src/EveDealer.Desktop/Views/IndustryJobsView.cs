@@ -255,10 +255,10 @@ public sealed class IndustryJobsView : UserControl
             CanUserSort = true,
             Width = new DataGridLength(210)
         };
-        var rowPanel = new FrameworkElementFactory(typeof(StackPanel));
-        rowPanel.SetValue(StackPanel.OrientationProperty, Orientation.Horizontal);
+        var rowPanel = new FrameworkElementFactory(typeof(DockPanel));
+        rowPanel.SetValue(FrameworkElement.MarginProperty, new Thickness(5,0,4,0));
         rowPanel.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
-        rowPanel.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+        rowPanel.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Stretch);
 
         var imgFactory = new FrameworkElementFactory(typeof(Image));
         imgFactory.SetBinding(Image.SourceProperty, new Binding(nameof(IndustryJobRowVm.Icon)));
@@ -272,6 +272,9 @@ public sealed class IndustryJobsView : UserControl
         nameText.SetBinding(TextBlock.TextProperty, new Binding(nameof(IndustryJobRowVm.ProductName)));
         nameText.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
         nameText.SetValue(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis);
+        nameText.SetValue(TextBlock.TextAlignmentProperty, TextAlignment.Left);
+        nameText.SetBinding(TextBlock.ForegroundProperty, new Binding("Foreground") { RelativeSource = new RelativeSource(RelativeSourceMode.FindAncestor, typeof(DataGridCell), 1) });
+        nameText.SetBinding(FrameworkElement.ToolTipProperty, new Binding(nameof(IndustryJobRowVm.ProductName)));
         rowPanel.AppendChild(nameText);
 
         productCol.CellTemplate = new DataTemplate { VisualTree = rowPanel };
@@ -333,6 +336,7 @@ public sealed class IndustryJobsView : UserControl
             Header = _columnBaseTitles["facility_name"],
             SortMemberPath = "facility_name",
             Binding = new Binding(nameof(IndustryJobRowVm.FacilityName)),
+            MinWidth = 144,
             ElementStyle = leftAlignStyle,
             Width = new DataGridLength(1, DataGridLengthUnitType.Star)
         });
@@ -380,6 +384,11 @@ public sealed class IndustryJobsView : UserControl
 
     private void AddTrackedColumn(string key, DataGridColumn column)
     {
+        if (key is "cost" or "start_date" or "end_date") column.MinWidth = 125;
+        else if (key is "status_label" or "runs") column.MinWidth = 55;
+        else if (key is "activity_name" or "installer_name") column.MinWidth = 86;
+        else if (key is "remaining" or "blueprint_name") column.MinWidth = 126;
+        else if (key == "product_name") column.MinWidth = 154;
         _columnsByKey[key] = column;
         _grid.Columns.Add(column);
     }

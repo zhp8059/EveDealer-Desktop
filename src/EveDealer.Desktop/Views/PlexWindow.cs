@@ -9,6 +9,23 @@ namespace EveDealer.Desktop.Views;
 internal sealed class PlexWindow : Window
 {
     readonly CharacterStore store;
+    internal static event Action<CharacterStore,PlexReport>? Changed;
+
+    internal static string VaultText(PlexAccount? account, double? price)
+    {
+        if (account == null) return "未分组";
+        if (account.Vault is not long qty) return "未填写";
+        var value = qty == 0 ? "0.00" : (price * qty)?.ToString("N2") ?? "缺价";
+        return $"{qty:N0} 枚 / {value} ISK";
+    }
+
+    internal static string AccountText(PlexAccount? account, double? price)
+    {
+        if (account == null) return "伊甸币未分组 · 可按账号录入共享金库";
+        var total = account.Total is long n ? $" · 账号合计 {n:N0} 枚 / {account.Value?.ToString("N2") ?? "缺价"} ISK" : "";
+        return $"{account.Label} · 共享金库 {VaultText(account, price)}{total} · {account.Status} {Time(account.VaultTime)} · 金库未计入角色净值";
+    }
+
     readonly DataGrid accounts = Table();
     readonly DataGrid pilots = Table();
     readonly TextBox label = new(){MaxLength=40,Width=145,Margin=new Thickness(4)};
@@ -156,6 +173,7 @@ internal sealed class PlexWindow : Window
             if(accounts.SelectedItem!=null)accounts.ScrollIntoView(accounts.SelectedItem);
         },System.Windows.Threading.DispatcherPriority.Loaded);
         message.Text="选择角色并分配本地标签。请勿填写登录凭据。数据不完整时只列明细。";
+        if (id != null || account != null) Changed?.Invoke(store,data);
     }
 
     void Assign(bool remove)

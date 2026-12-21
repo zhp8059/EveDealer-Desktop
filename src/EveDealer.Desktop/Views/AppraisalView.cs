@@ -223,6 +223,7 @@ public sealed class AppraisalView : UserControl
         _tabs.Items.Add(BuildAppraisalTab());
         _tabs.Items.Add(BuildSmeltingTab());
         _tabs.SelectedIndex = 1; // 默认选中「物资估价」
+        _tabs.SelectionChanged += (_,e) => { if (e.OriginalSource == _tabs) SetStatus(""); };
         Grid.SetRow(_tabs, 1);
         root.Children.Add(_tabs);
 
@@ -762,6 +763,7 @@ public sealed class AppraisalView : UserControl
         var regionId = _services.Config.DefaultOriginRegion;
         var rate = Rates(_settings).Ore;
 
+        var prices = UnitPrices(regionId);
         var mixRows = new List<MixRow>();
         double inputSell = 0, inputBuy = 0;
         long totalLeftover = 0;
@@ -791,7 +793,7 @@ public sealed class AppraisalView : UserControl
                 leftover.ToString("N0", CultureInfo.InvariantCulture),
                 $"{rate:F2}%"));
 
-            var (sellUnit, buyUnit) = GetUnitPrices(regionId, tid);
+            var (sellUnit, buyUnit, _) = prices(tid);
             inputSell += qty * sellUnit;
             inputBuy += qty * buyUnit;
 
@@ -816,7 +818,7 @@ public sealed class AppraisalView : UserControl
         double outputSell = 0, outputBuy = 0;
         foreach (var (matId, matQty) in producedMap)
         {
-            var (ms, mb) = GetUnitPrices(regionId, matId);
+            var (ms, mb, _) = prices(matId);
             outputSell += matQty * ms;
             outputBuy += matQty * mb;
         }
@@ -849,7 +851,7 @@ public sealed class AppraisalView : UserControl
             var reqQty = _demand.TryGetValue(tid, out var d) ? d : 0L;
             if (produced <= 0 && reqQty <= 0) continue;
             var balance = produced - reqQty;
-            var (sellUnit, _) = GetUnitPrices(regionId, tid);
+            var (sellUnit, _, _) = prices(tid);
             string tag, status;
             if (reqQty <= 0) { tag = "extra"; status = "产出"; }
             else if (balance < 0) { tag = "short"; status = "不足"; }
@@ -874,6 +876,8 @@ public sealed class AppraisalView : UserControl
     private sealed record SmeltRow(string 类别,string 物品,long 数量,decimal? 买单价,decimal? 卖单价,decimal? 报价单价)
     {
         public decimal? 报价金额 => 报价单价*数量;
+        public string 名称 => 类别 is "投入" or "产出" ? 物品 : $"{物品}（{类别}）";
+        public string 明细 => $"{名称} × {数量:N0}\n买单 {买单价?.ToString("N2") ?? "缺价"} / 卖单 {卖单价?.ToString("N2") ?? "缺价"} ISK";
     }
 
     private TabItem BuildSmeltingTab()
@@ -887,11 +891,11 @@ public sealed class AppraisalView : UserControl
             actions.Children.Add(box);
             return box;
         }
-        var mode=Choice("估价、求购原料或出售产出",["Appraisal · 估价","WTB · 求购","WTS · 出售"],0,138);
+        var mode=Choice("估价、求购原料或出售产出",["估价","求购原料","出售产出"],0,105);
         var hubs=AppConfig.Hubs.Values.ToArray();
-        var market=Choice("本地市场盘口",hubs,Math.Max(0,Array.FindIndex(hubs,h=>h.RegionId==_services.Config.DefaultOriginRegion)),167);
-        var side=Choice("Buy 买单、Split 买卖中间价、Sell 卖单",["Buy","Split","Sell"],1,85);
-        var basis=Choice("即时最优价，或各侧最优 5% 挂单量加权均价（向上取整）",["Immediate · 即时","5% average · 均价"],0,157);
+        var market=Choice("本地市场盘口",hubs.Select(h=>h.ShortName).ToArray(),Math.Max(0,Array.FindIndex(hubs,h=>h.RegionId==_services.Config.DefaultOriginRegion)),98);
+        var side=Choice("按买价、中间价或卖价计算",["买价","中间价","卖价"],1,96);
+        var basis=Choice("即时最优价，或各侧最优 5% 挂单量加权均价（向上取整）",["即时最优价","前 5% 加权均价"],0,140);
         var run=new Button { Content="计算化矿",Margin=new Thickness(0,0,6,0) };
         run.SetResourceReference(StyleProperty,"PrimaryButtonStyle");
         var input=new TextBox { AcceptsReturn=true,Height=76,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
@@ -902,19 +906,44 @@ public sealed class AppraisalView : UserControl
         actions.Children.Add(run);actions.Children.Add(use);actions.Children.Add(copy);
         const string hint="每行输入矿石、装备或矿物和数量。按完整份数化矿，余料保留原物品。Ctrl+Enter 计算。";
         var note=new TextBlock { Text=hint,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,5,0,5) };
-        var result=new DataGrid { AutoGenerateColumns=true,IsReadOnly=true,CanUserAddRows=false };
+        var tables = new Grid();
+        DataGrid Table(string title)
+        {
+            var grid = new DataGrid { AutoGenerateColumns=false,IsReadOnly=true,CanUserAddRows=false,
+                HeadersVisibility=DataGridHeadersVisibility.Column,EnableRowVirtualization=true };
+            System.Windows.Automation.AutomationProperties.SetName(grid,title);
+            var cellText = new Style(typeof(TextBlock));
+            cellText.Setters.Add(new Setter(ToolTipProperty,new Binding(nameof(SmeltRow.明细))));
+            foreach (var (header,path,width) in new[] { ("物品","名称",0),("数量","数量",75),("单价","报价单价",94),("金额 ISK","报价金额",117) })
+                grid.Columns.Add(new DataGridTextColumn { Header=header, SortMemberPath=path, ElementStyle=cellText,
+                    Width=width==0?new DataGridLength(1,DataGridLengthUnitType.Star):new DataGridLength(width),
+                    MinWidth=width==0?92:56, Binding=new Binding(path) { TargetNullValue="缺价",
+                        StringFormat=width==0?null:path=="数量"?"N0":"N2" } });
+            var pane = new DockPanel { Margin=new Thickness(3,0,3,0) };
+            var label = new TextBlock { Text=title, FontWeight=FontWeights.SemiBold, Margin=new Thickness(2,2,2,4) };
+            DockPanel.SetDock(label,Dock.Top);
+            pane.Children.Add(label);
+            pane.Children.Add(grid);
+            Grid.SetColumn(pane,tables.ColumnDefinitions.Count);
+            tables.ColumnDefinitions.Add(new ColumnDefinition());
+            tables.Children.Add(pane);
+            return grid;
+        }
+        var inputs=Table("投入");
+        var outputs=Table("产出（含余料）");
         foreach (FrameworkElement part in new FrameworkElement[]{actions,input,note})
         {
             DockPanel.SetDock(part,Dock.Top);
             panel.Children.Add(part);
         }
-        panel.Children.Add(result);
+        panel.Children.Add(tables);
         string quote="";
         int version=0;
         void Clear()
         {
             version++;
-            result.ItemsSource=null;
+            inputs.ItemsSource=outputs.ItemsSource=null;
+            if (_tabs.SelectedIndex==2) SetStatus("");
             note.Text=hint;
             copy.IsEnabled=false;
         }
@@ -935,8 +964,8 @@ public sealed class AppraisalView : UserControl
             var text=input.Text;
             if (string.IsNullOrWhiteSpace(text)) return;
             var rates=Rates(settings);
-            var hub=(HubInfo)market.SelectedItem;
-            var pricing=(string)side.SelectedItem;
+            var hub=hubs[market.SelectedIndex];
+            var pricing=side.SelectedIndex switch { 0=>"Buy", 2=>"Sell", _=>"Split" };
             bool average=basis.SelectedIndex==1;
             int current=version;
             run.IsEnabled=false;
@@ -955,13 +984,15 @@ public sealed class AppraisalView : UserControl
                 bool buying=mode.SelectedIndex==1;
                 var selected=buying?before:after;
                 var amount=buying?raw:processed;
-                result.ItemsSource=mode.SelectedIndex==0?rows:selected;
+                inputs.ItemsSource=before;
+                outputs.ItemsSource=after;
                 var time=stamp>0?DateTimeOffset.FromUnixTimeSeconds(stamp).LocalDateTime.ToString("yyyy-MM-dd HH:mm"):"无同步时间";
-                var title=$"{mode.SelectedItem} · {hub.ShortName} · {pricing} · {basis.SelectedItem} · {time}";
+                var title=$"{mode.SelectedItem} · {hub.ShortName} · {side.SelectedItem} · {basis.SelectedItem} · {time}";
                 note.Text=$"{title} · 矿石 {rates.Ore:N2}% / 装备 {rates.Scrap:N2}%\n"+
                     $"投入 {Money(raw)}　产出含余料 {Money(processed)}　差额 {Money(processed-raw)}"+
                     (skipped.Count==0?"":$" · 未识别或数量无效 {skipped.Count} 项 {string.Join("、",skipped.Take(3))}")+
                     (rows.Any(r=>r.报价金额==null)?" · 缺少所选盘口报价":"");
+                if (_tabs.SelectedIndex==2) SetStatus($"化矿明细 · 投入 {before.Count:N0} 行 · 产出 {after.Count:N0} 行 · 悬停查看买卖单价");
                 if (amount.HasValue)
                 {
                     quote=title+Environment.NewLine+string.Join(Environment.NewLine,selected.Select(r=>$"{r.物品}\t{r.数量:N0}\t{r.报价单价:N2}\t{r.报价金额:N2}"))+
@@ -971,14 +1002,6 @@ public sealed class AppraisalView : UserControl
             }
             catch(Exception ex){ if(current==version) note.Text=ex.Message; }
             finally { run.IsEnabled=true; }
-        };
-        result.AutoGeneratingColumn+=(_,e)=>{
-            if (e.Column is not DataGridTextColumn col || col.Binding is not Binding binding) return;
-            col.Width=e.PropertyName switch { "类别"=>82,"物品"=>new DataGridLength(1,DataGridLengthUnitType.Star),"数量"=>98,"报价金额"=>146,_=>108 };
-            col.MinWidth=e.PropertyName=="物品"?144:64;
-            if (e.PropertyType==typeof(string)) return;
-            binding.TargetNullValue="缺价";
-            binding.StringFormat=e.PropertyName=="数量"?"N0":"N2";
         };
         return new TabItem { Header="化矿计算",Content=panel };
     }
@@ -1002,8 +1025,17 @@ public sealed class AppraisalView : UserControl
             if(qty<=0) return;
             if(!prices.TryGetValue(id,out var pair))
             {
-                decimal? Price(bool buy)=>AppraisalService.QuotePrice(_services.Db.GetTypeOrders(region,id,buy),average);
-                prices[id]=pair=(Price(true),Price(false));
+                if (average)
+                {
+                    decimal? Price(bool buy)=>AppraisalService.QuotePrice(_services.Db.GetTypeOrders(region,id,buy),true);
+                    pair=(Price(true),Price(false));
+                }
+                else
+                {
+                    var (sell,buy)=_services.Db.BestQuotes(region,id);
+                    pair=((decimal?)buy,(decimal?)sell);
+                }
+                prices[id]=pair;
             }
             rows.Add(new(kind,ResolveDisplayName(id),qty,pair.Buy,pair.Sell,AppraisalService.QuoteUnit(pair.Buy,pair.Sell,side)));
         }
@@ -1333,6 +1365,8 @@ public sealed class AppraisalView : UserControl
         }
 
         var rows = new List<AppraisalGridRow>(merged.Count);
+        var prices = UnitPrices(regionId);
+        bool rawComplete = merged.Count>0 && unresolved.Count==0, chosenComplete = rawComplete;
         double totalRawSell = 0, totalRawBuy = 0;
         double totalChosenSell = 0, totalChosenBuy = 0;
         double totalVolume = 0;
@@ -1344,7 +1378,8 @@ public sealed class AppraisalView : UserControl
 
         foreach (var (typeId, (item, qty)) in merged)
         {
-            var (sellUnit, buyUnit) = GetUnitPrices(regionId, typeId, item);
+            var (sellUnit, buyUnit, quoted) = prices(typeId);
+            rawComplete &= quoted;
             var rawSell = qty * sellUnit;
             var rawBuy = qty * buyUnit;
             var volume = item.EffectiveVolume * qty;
@@ -1353,6 +1388,7 @@ public sealed class AppraisalView : UserControl
             recipes.TryGetValue(typeId, out var recipe);
             var shouldRefine = recipe != null && qty >= recipe.Portion && (recipe.IsOre ? refineOres : refineOther);
             var rate = recipe?.IsOre == true ? rates.Ore : rates.Scrap;
+            if (!shouldRefine || qty % recipe!.Portion != 0) chosenComplete &= quoted;
 
             if (recipe != null)
             {
@@ -1366,7 +1402,8 @@ public sealed class AppraisalView : UserControl
                     {
                         var outQty = RefiningRates.Output(baseQty, batches, rate);
                         if (outQty <= 0) continue;
-                        var (ms, mb) = GetUnitPrices(regionId, mid);
+                        var (ms, mb, materialQuoted) = prices(mid);
+                        if (shouldRefine) chosenComplete &= materialQuoted;
                         rs += outQty * ms;
                         rb += outQty * mb;
                     }
@@ -1419,11 +1456,15 @@ public sealed class AppraisalView : UserControl
         var netSell = AppraisalService.NetValue(discSell,freight,percent);
         var netBuy = AppraisalService.NetValue(discBuy,freight,percent);
 
+        static string Prices(double sell,double buy,bool complete)
+        {
+            var middle = complete ? FormatCompactIsk((sell+buy)/2) : "缺双边报价";
+            return $"卖 {FormatCompactIsk(sell)} / 买 {FormatCompactIsk(buy)} / 中间价 {middle}";
+        }
         _appraisalSummaryText.Text =
-            $"原物品：卖 {FormatCompactIsk(totalRawSell)} / 买 {FormatCompactIsk(totalRawBuy)}      " +
-            $"采用估值（折扣 {discount:F2}）：卖 {FormatCompactIsk(discSell)} / 买 {FormatCompactIsk(discBuy)}\n" +
-            $"净额（运费 {FormatIsk(freight)} + {percent:0.##}%）：卖 {FormatCompactIsk(netSell)} / 买 {FormatCompactIsk(netBuy)}      " +
-            $"物品 {rows.Count} 种 / 数量 {totalQty:N0} / 总体积 {totalVolume:N2} m³";
+            $"原物品　{Prices(totalRawSell,totalRawBuy,rawComplete)}　　{rows.Count} 种 / 数量 {totalQty:N0} / {totalVolume:N2} m³\n" +
+            $"采用估值（折扣 {discount:F2}）　{Prices(discSell,discBuy,chosenComplete)}\n" +
+            $"净额（运费 {FormatIsk(freight)} + {percent:0.##}%）　{Prices(netSell,netBuy,chosenComplete)}";
 
         if (unresolved.Count > 0)
         {
@@ -1657,27 +1698,20 @@ public sealed class AppraisalView : UserControl
     // ------------------------------------------------------------------
     // 定价与辅助函数（对齐 app/dealer/pricing.py & app/utils.py）
     // ------------------------------------------------------------------
-    private (double SellUnit, double BuyUnit) GetUnitPrices(int regionId, int typeId, ItemCatalogRow? cachedItem = null)
+    private Func<int,(double Sell,double Buy,bool Complete)> UnitPrices(int regionId)
     {
-        var customMap = _services.ExtendedStore.GetCustomPriceMap();
-        if (customMap.TryGetValue(typeId, out var cp) && cp > 0)
-            return (cp, cp);
-
-        var sellOrders = _services.Db.GetTypeOrders(regionId, typeId, isBuy: false);
-        var buyOrders = _services.Db.GetTypeOrders(regionId, typeId, isBuy: true);
-
-        double? sell = sellOrders.Count > 0 ? sellOrders[0].Price : null;
-        double? buy = buyOrders.Count > 0 ? buyOrders[0].Price : null;
-
-        if (!sell.HasValue || !buy.HasValue)
+        var custom = _services.ExtendedStore.GetCustomPriceMap();
+        var cache = new Dictionary<int,(double Sell,double Buy,bool Complete)>();
+        return id =>
         {
-            var item = cachedItem ?? _services.Db.FindItemByExactNameOrId(typeId.ToString(CultureInfo.InvariantCulture));
+            if (cache.TryGetValue(id,out var value)) return value;
+            if (custom.TryGetValue(id,out var price) && price>0) return (price,price,true);
+            var (sell,buy) = _services.Db.BestQuotes(regionId,id);
+            if (sell.HasValue && buy.HasValue) return cache[id] = (sell.Value,buy.Value,true);
+            var item = _services.Db.FindItemByExactNameOrId(id.ToString(CultureInfo.InvariantCulture));
             var fallback = item?.AveragePrice ?? item?.AdjustedPrice ?? 0.0;
-            sell ??= fallback;
-            buy ??= fallback;
-        }
-
-        return (sell.Value, buy.Value);
+            return cache[id] = (sell ?? fallback,buy ?? fallback,false);
+        };
     }
 
     private string ResolveDisplayName(int typeId)

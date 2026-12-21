@@ -43,7 +43,7 @@ public sealed class HoldingsView : UserControl
     private readonly TextBlock _statusText = new()
     {
         VerticalAlignment = VerticalAlignment.Center,
-        TextTrimming = TextTrimming.CharacterEllipsis,
+        TextWrapping = TextWrapping.Wrap,
         Text = "数据来自本地 ESI 缓存。如需更新请先刷新角色数据，再重读缓存。"
     };
 
@@ -70,7 +70,6 @@ public sealed class HoldingsView : UserControl
 
     public sealed class BlueprintHoldingRow
     {
-        public string Scope { get; init; } = "";
         public string OwnerType { get; init; } = "";
         public long OwnerId { get; init; }
         public long ItemId { get; init; }
@@ -84,6 +83,7 @@ public sealed class HoldingsView : UserControl
         public string RunsDisplay { get; init; } = "—";
         public string JobStatus { get; init; } = "无已知占用";
         public string Place { get; init; } = "";
+        public string PlaceDetails { get; init; } = "";
         public bool IsBusy { get; init; }
     }
 
@@ -196,7 +196,11 @@ public sealed class HoldingsView : UserControl
         _grid.Columns.Add(MakeColumn("工业状态", nameof(BlueprintHoldingRow.JobStatus), 106));
         _grid.Columns.Add(new DataGridTextColumn
         {
-            Header = "星系 / 位置 / 容器 / 机库",
+            Header = "星系 / 位置 / 机库 / 容器",
+            ElementStyle = new Style(typeof(TextBlock))
+            {
+                Setters = { new Setter(ToolTipProperty,new Binding(nameof(BlueprintHoldingRow.PlaceDetails))) }
+            },
             Binding = new Binding(nameof(BlueprintHoldingRow.Place)),
             SortMemberPath = nameof(BlueprintHoldingRow.Place),
             MinWidth = 236,
@@ -211,6 +215,7 @@ public sealed class HoldingsView : UserControl
             Header = header,
             Binding = new Binding(bindingPath),
             SortMemberPath = sortPath ?? bindingPath,
+            MinWidth = header is "ME" or "TE" ? 44 : Math.Min(95,width),
             Width = width
         };
 
@@ -229,6 +234,12 @@ public sealed class HoldingsView : UserControl
         _btnNext.Click += (_, _) => ShowPage(_page + 1);
         _btnPlan.Click += (_, _) => SendToPlan();
         _btnCopyPlace.Click += (_, _) => CopySelectedPlace();
+        _grid.SelectionChanged += (_,_) =>
+        {
+            var row = _grid.SelectedItem as BlueprintHoldingRow;
+            _statusText.Text = row?.Place ?? "选择物品查看完整位置。";
+            _statusText.ToolTip = row?.PlaceDetails;
+        };
 
         _grid.MouseDoubleClick += (_, _) => SendToPlan();
         _grid.Sorting += OnGridSorting;
@@ -336,6 +347,7 @@ public sealed class HoldingsView : UserControl
                    || ContainsIgnoreCase(r.Kind, query)
                    || ContainsIgnoreCase(r.JobStatus, query)
                    || ContainsIgnoreCase(r.Place, query)
+                   || ContainsIgnoreCase(r.PlaceDetails, query)
                    || r.ItemId.ToString().Contains(query, StringComparison.OrdinalIgnoreCase)
                    || r.TypeId.ToString().Contains(query, StringComparison.OrdinalIgnoreCase)
                    || r.MaterialEfficiency.ToString().Contains(query, StringComparison.OrdinalIgnoreCase)
@@ -421,7 +433,7 @@ public sealed class HoldingsView : UserControl
 
         try
         {
-            Clipboard.SetText(row.Place);
+            Clipboard.SetText(row.PlaceDetails);
             _statusText.Text = $"已复制位置：{row.Place}";
         }
         catch (Exception ex)
@@ -484,7 +496,6 @@ public sealed class HoldingsView : UserControl
 
             result.Add(new BlueprintHoldingRow
             {
-                Scope = $"{normOwner}:{bp.OwnerId}",
                 OwnerType = normOwner,
                 OwnerId = bp.OwnerId,
                 ItemId = bp.ItemId,
@@ -497,7 +508,8 @@ public sealed class HoldingsView : UserControl
                 Runs = bp.Runs,
                 RunsDisplay = kind == "原图 BPO" ? "无限" : (bp.Runs >= 0 ? bp.Runs.ToString() : "—"),
                 JobStatus = hasJob && !string.IsNullOrEmpty(jobText) ? jobText : "无已知占用",
-                Place = place,
+                PlaceDetails = place.Details,
+                Place = place.Display,
                 IsBusy = hasJob
             });
         }

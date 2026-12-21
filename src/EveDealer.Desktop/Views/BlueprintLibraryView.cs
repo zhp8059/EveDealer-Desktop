@@ -1127,9 +1127,9 @@ public sealed class BlueprintLibraryView : UserControl
         }
 
         var prints = _services.Characters.GetBlueprints();
-        var places = _services.Characters.PlaceNames(_services.Characters.GetAssets(),prints.Select(b=>b.LocationId));
+        var places = _services.Characters.AssetPaths(_services.Characters.GetAssets(),prints.Select(b=>b.LocationId));
         locations = prints.GroupBy(b=>(b.TypeId,Copy:b.Quantity==-2 || b.Runs>=0))
-            .ToDictionary(g=>g.Key,g=>string.Join("、",g.Select(b=>places.GetValueOrDefault(b.LocationId,$"地点 #{b.LocationId}")+" / "+EveDealer.Core.Storage.CharacterStore.Hangar(b.LocationFlag)).Distinct()));
+            .ToDictionary(g=>g.Key,g=>string.Join("、",g.Select(b=>places(b.OwnerType,b.OwnerId,b.LocationId,b.LocationFlag).Display).Distinct()));
         ApplyLibraryFilter();
     }
 

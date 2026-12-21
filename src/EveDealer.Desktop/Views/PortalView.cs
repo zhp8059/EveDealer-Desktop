@@ -342,7 +342,7 @@ internal sealed partial class PortalView : UserControl
         if(!focus) return;
         Camera.RenderTransform = Transform.Identity;
         if (Viewport.ActualWidth <= 0 || Viewport.ActualHeight <= 0) return;
-        var pt = plot.TranslatePoint(p,Viewport);
+        var pt = plot.TranslatePoint(p,Camera)+VisualTreeHelper.GetOffset(Camera);
         var m = Matrix.Identity;
         m.Translate(Viewport.ActualWidth/2-pt.X,Viewport.ActualHeight/2-pt.Y);
         Camera.RenderTransform = new MatrixTransform(m);
@@ -351,6 +351,7 @@ internal sealed partial class PortalView : UserControl
     private bool framePending, showingPreview;
     private int rotationVersion;
     private int[]? pixels;
+    private Rect previousPixels = Rect.Empty;
     private System.Windows.Media.Imaging.WriteableBitmap? preview;
 
     private void QueueRotation()
@@ -413,9 +414,19 @@ internal sealed partial class PortalView : UserControl
         const double scale = size / 800d;
         preview ??= new(size,size,96,96,PixelFormats.Pbgra32,null);
         pixels ??= new int[size*size];
-        Array.Clear(pixels);
+        if (!previousPixels.IsEmpty)
+            Array.Clear(pixels,(int)previousPixels.Top*size,(int)previousPixels.Height*size);
         var points = layer.Points;
-        Project(map,false,points,tilt,yaw);
+        Project(layer.Scene,points,tilt,yaw);
+        if (rotationAnchor is long anchorId && points.TryGetValue(anchorId,out var point))
+        {
+            // Never feed a pending WPF layout transform back into the next frame.
+            var delta = (anchorPoint-point)*anchorScale;
+            var m = anchorCamera;
+            m.Translate(delta.X,delta.Y);
+            if (Camera.RenderTransform is MatrixTransform { IsFrozen:false } transform) transform.Matrix=m;
+            else Camera.RenderTransform = new MatrixTransform(m);
+        }
         // Projection keeps a 29-unit margin, including for the 3x3 point sprites.
         void Line(Point a, Point b, int color)
         {
@@ -430,105 +441,140 @@ internal sealed partial class PortalView : UserControl
         foreach (var pair in map.Data.Jumps)
             if (pair.Count>=2 && points.TryGetValue(pair[0],out var a) && points.TryGetValue(pair[1],out var b))
                 Line(a,b,unchecked((int)0xff344559));
+        int left=size,top=size,right=0,bottom=0;
         foreach (var (id,p) in points)
         {
-            int offset = (int)(p.Y*scale)*size+(int)(p.X*scale);
+            int x=(int)(p.X*scale), y=(int)(p.Y*scale);
+            left=Math.Min(left,x); right=Math.Max(right,x);
+            top=Math.Min(top,y); bottom=Math.Max(bottom,y);
+            int offset = y*size+x;
             int color = layer.Colors[id];
             pixels[offset] = pixels[offset-1] = pixels[offset+1] = pixels[offset-size] = pixels[offset+size] = color;
         }
         for (int i=1;i<currentPath.Count;i++)
             if (points.TryGetValue(currentPath[i-1],out var from) && points.TryGetValue(currentPath[i],out var to))
                 Line(from,to,unchecked((int)0xffffd700));
-        preview.WritePixels(new Int32Rect(0,0,size,size),pixels,size*4,0);
+        // Edges lie inside the star bounds. Include the old area to erase the previous frame.
+        var current = new Rect(left-2,top-2,right-left+5,bottom-top+5);
+        var area = Rect.Union(previousPixels,current);
+        var dirty = new Int32Rect((int)area.X,(int)area.Y,(int)area.Width,(int)area.Height);
+        preview.WritePixels(dirty,pixels,size*4,dirty.X,dirty.Y);
+        previousPixels = current;
+        if (!showingPreview)
+        {
+            RenderOptions.SetBitmapScalingMode(plot,BitmapScalingMode.LowQuality);
+            plot.Source = preview;
+        }
         showingPreview = true;
-        plot.Source = preview;
         Reach.Visibility = Visibility.Hidden;
         if (selected != null) PositionMarker(selected,false);
     }
 
+    private long? rotationAnchor;
+    private Point anchorPoint;
+    private Matrix anchorCamera;
+    private double anchorScale;
     private void BindCamera()
     {
         Viewport.MouseWheel += (_,e) =>
         {
+            if (Viewport.IsMouseCaptured) { e.Handled = true; return; }
             var m = Camera.RenderTransform.Value;
-            var at = e.GetPosition(Viewport);
+            var at = e.GetPosition(Viewport)-VisualTreeHelper.GetOffset(Camera);
             var factor = Math.Clamp(m.M11*(e.Delta>0?1.25:0.8),0.5,18)/m.M11;
             m.ScaleAt(factor,factor,at.X,at.Y);
             Camera.RenderTransform = new MatrixTransform(m);
             e.Handled = true;
         };
-        Point down = default, last = default;
-        bool rotating = false, dragged = false;
+        Point down = default;
+        Matrix startCamera = Matrix.Identity;
+        MouseButton? gesture = null;
+        bool dragged = false;
         double startTilt = 0, startYaw = 0;
-        void Rotate(Point now)
+        void Begin(MouseButton button, MouseButtonEventArgs e)
+        {
+            if (gesture != null || Viewport.IsMouseCaptured || layer == null ||
+                button == MouseButton.Right && Spatial.IsChecked != true) return;
+            // Capture can synchronously dispatch MouseMove. Initialise the gesture first.
+            down = e.GetPosition(Viewport);
+            startCamera = Camera.RenderTransform.Value;
+            startTilt = tilt;
+            startYaw = yaw;
+            dragged = false;
+            if (button == MouseButton.Right && startCamera.M11 > 1)
+            {
+                var center = Viewport.TranslatePoint(new Point(Viewport.ActualWidth/2,Viewport.ActualHeight/2),plot);
+                var focus = layer.Points.MinBy(p => (p.Value-center).LengthSquared);
+                rotationAnchor = focus.Key;
+                anchorPoint = focus.Value;
+                anchorCamera = startCamera;
+                anchorScale = (plot.TranslatePoint(new Point(800,0),Camera)-plot.TranslatePoint(new Point(),Camera)).X * startCamera.M11/800;
+            }
+            gesture = button;
+            if (!Viewport.CaptureMouse()) { gesture = null; rotationAnchor = null; }
+            else e.Handled = true;
+        }
+        void Move(Point now)
         {
             var delta = now-down;
             if (!dragged && delta.LengthSquared <= 16) return;
             dragged = true;
-            yaw = startYaw + delta.X * Math.PI / Math.Max(200, Viewport.ActualWidth);
-            tilt = startTilt - delta.Y * Math.PI / Math.Max(200, Viewport.ActualHeight);
-            QueueRotation();
+            if (gesture == MouseButton.Right)
+            {
+                yaw = startYaw + delta.X * Math.PI / Math.Max(200,Viewport.ActualWidth);
+                tilt = startTilt - delta.Y * Math.PI / Math.Max(200,Viewport.ActualHeight);
+                QueueRotation();
+            }
+            else if (gesture == MouseButton.Left)
+            {
+                var m = startCamera;
+                m.Translate(delta.X,delta.Y);
+                Camera.RenderTransform = new MatrixTransform(m);
+            }
         }
-        Viewport.MouseRightButtonDown += (_,e) =>
+        Viewport.MouseRightButtonDown += (_,e) => Begin(MouseButton.Right,e);
+        Viewport.MouseLeftButtonDown += (_,e) => Begin(MouseButton.Left,e);
+        Viewport.MouseMove += (_,e) =>
         {
-            if (Spatial.IsChecked != true || layer == null || Viewport.IsMouseCaptured || !Viewport.CaptureMouse()) return;
-            rotating = true;
-            dragged = false;
-            down = e.GetPosition(Viewport);
-            startTilt = tilt;
-            startYaw = yaw;
-            e.Handled = true;
+            if (!Viewport.IsMouseCaptured || gesture == null) return;
+            if (gesture == MouseButton.Right ? e.RightButton != MouseButtonState.Pressed : e.LeftButton != MouseButtonState.Pressed)
+                Viewport.ReleaseMouseCapture();
+            else Move(e.GetPosition(Viewport));
         };
         Viewport.LostMouseCapture += (_,_) =>
         {
-            if (!rotating) return;
-            rotating = false;
-            if (dragged) FinishRotation();
+            var rotate = gesture == MouseButton.Right && dragged;
+            gesture = null;
+            if (rotate) FinishRotation();
+            rotationAnchor = null;
+        };
+        Viewport.MouseUp += (_,e) =>
+        {
+            if (gesture != e.ChangedButton || !Viewport.IsMouseCaptured) return;
+            Move(e.GetPosition(Viewport));
+            Viewport.ReleaseMouseCapture();
+            e.Handled = true;
+            if (dragged || e.ChangedButton != MouseButton.Left || layer == null) return;
+            var pt = e.GetPosition(plot);
+            var hit = layer.Points.MinBy(pair=>(pt-pair.Value).LengthSquared);
+            if ((plot.TranslatePoint(hit.Value,Viewport)-down).Length<12) Inspect(map!.SystemsById[hit.Key],false);
+            else ClearSelection();
         };
         Unloaded += (_,_) =>
         {
-            rotating = false;
+            gesture = null;
+            rotationAnchor = null;
             if (Viewport.IsMouseCaptured) Viewport.ReleaseMouseCapture();
             bool restore = showingPreview || framePending;
             StopRotation();
             if (restore) plot.Source = null;
             pixels = null;
             preview = null;
+            previousPixels = Rect.Empty;
         };
         Loaded += (_,_) =>
         {
             if (plot.Source == null && layer != null && Spatial.IsChecked == true) FinishRotation();
-        };
-        Viewport.MouseLeftButtonDown += (_,e) => { if (rotating) return; down = last = e.GetPosition(Viewport); Viewport.CaptureMouse(); };
-        Viewport.MouseMove += (_,e) =>
-        {
-            if (!Viewport.IsMouseCaptured) return;
-            var now = e.GetPosition(Viewport);
-            if (rotating) { Rotate(now); return; }
-            var m = Camera.RenderTransform.Value;
-            m.Translate(now.X-last.X,now.Y-last.Y);
-            Camera.RenderTransform = new MatrixTransform(m);
-            last = now;
-        };
-        Viewport.MouseLeftButtonUp += (_,e) =>
-        {
-            if (rotating || !Viewport.IsMouseCaptured) return;
-            Viewport.ReleaseMouseCapture();
-            if(layer == null || (e.GetPosition(Viewport)-down).Length>4) return;
-            var pt = e.GetPosition(plot);
-            var hit = layer.Points.MinBy(pair=>(pt-pair.Value).LengthSquared);
-            if((plot.TranslatePoint(hit.Value,Viewport)-down).Length<12) Inspect(map!.SystemsById[hit.Key],false);
-            else ClearSelection();
-        };
-        Viewport.MouseRightButtonUp += (_,e) =>
-        {
-            if (!rotating) return;
-            Rotate(e.GetPosition(Viewport));
-            if (!dragged) tilt = (tilt + Math.PI/6) % (2*Math.PI);
-            rotating = false;
-            Viewport.ReleaseMouseCapture();
-            FinishRotation();
-            e.Handled = true;
         };
     }
 
@@ -565,7 +611,8 @@ internal sealed partial class PortalView : UserControl
         ShowStars(ids.Select(id=>map!.SystemsById[id]),caption,ids);
     }
 
-    private sealed record StarLayer(DrawingImage Image, Dictionary<long, Point> Points, Dictionary<long,int> Colors);
+    private sealed record StarLayer(DrawingImage Image, Dictionary<long, Point> Points, Dictionary<long,int> Colors,
+        (long Id, MapPosition V)[] Scene, bool Flat);
 
     private void Rebuild()
     {
@@ -577,25 +624,45 @@ internal sealed partial class PortalView : UserControl
         if(selected != null) PositionMarker(selected,false);
     }
 
-    private static void Project(StarmapIndex stars, bool flat, Dictionary<long,Point> points, double tilt, double yaw)
+    // Fit the entire rotation sphere once. Refitting projected bounds on each move shifts the pivot.
+    private static (long Id, MapPosition V)[] PrepareScene(StarmapIndex stars, bool flat)
     {
-        points.Clear();
+        var scene = new List<(long Id, MapPosition V)>(stars.SystemsById.Count);
+        var bounds = Rect.Empty;
+        double minY = double.PositiveInfinity, maxY = double.NegativeInfinity;
+        foreach (var s in stars.SystemsById.Values)
+        {
+            if (flat ? s.Position2d is not { Length: >= 2 } : s.Position is not { Length: >= 3 }) continue;
+            var v = StarmapIndex.ToScenePosition(s,flat);
+            if (!double.IsFinite(v.X) || !double.IsFinite(v.Y) || !double.IsFinite(v.Z)) continue;
+            bounds.Union(new Point(v.X,v.Z));
+            minY = Math.Min(minY,v.Y);
+            maxY = Math.Max(maxY,v.Y);
+            scene.Add((s.Id,v));
+        }
+        if (scene.Count == 0) return [];
+        var cx = bounds.Left + bounds.Width/2;
+        var cy = (minY+maxY)/2;
+        var cz = bounds.Top + bounds.Height/2;
+        double radius = Math.Max(bounds.Width,bounds.Height)/2;
+        for (int i=0; i<scene.Count; i++)
+        {
+            var (id,v) = scene[i];
+            v = new(v.X-cx,v.Y-cy,v.Z-cz);
+            scene[i] = (id,v);
+            if (!flat) radius = Math.Max(radius,Math.Sqrt(v.X*v.X+v.Y*v.Y+v.Z*v.Z));
+        }
+        var scale = 371/Math.Max(0.5,radius);
+        if (!double.IsFinite(radius)) return [];
+        return scene.Select(s => (s.Id, new MapPosition(s.V.X*scale,s.V.Y*scale,s.V.Z*scale))).ToArray();
+    }
+
+    private static void Project((long Id, MapPosition V)[] scene, Dictionary<long,Point> points, double tilt, double yaw)
+    {
         var (sin,cos) = Math.SinCos(tilt);
         var (sy,cy) = Math.SinCos(yaw);
-        var bounds = Rect.Empty;
-        foreach(var s in stars.SystemsById.Values)
-        {
-            if(flat ? s.Position2d is not { Length: >= 2 } : s.Position is not { Length: >= 3 }) continue;
-            var v = StarmapIndex.ToScenePosition(s,flat);
-            var p = flat ? new Point(v.X,v.Z) : new Point(v.X*cy + v.Z*sy, (v.Z*cy-v.X*sy)*cos-v.Y*sin);
-            if (!double.IsFinite(p.X) || !double.IsFinite(p.Y)) continue;
-            points.Add(s.Id,p);
-            bounds.Union(p);
-        }
-        if(points.Count == 0) return;
-        var scale = 742/Math.Max(1,Math.Max(bounds.Width,bounds.Height));
-        var center = new Point(bounds.Left+bounds.Width/2,bounds.Top+bounds.Height/2);
-        foreach(var (id,p) in points) points[id] = new Point(400,400)+(p-center)*scale;
+        foreach (var (id,v) in scene)
+            points[id] = new Point(400+v.X*cy+v.Z*sy,400+(v.Z*cy-v.X*sy)*cos-v.Y*sin);
     }
 
     private Func<StarLayer?> LayerSnapshot(StarmapIndex stars)
@@ -605,14 +672,15 @@ internal sealed partial class PortalView : UserControl
         var raid = Raid.IsChecked == true ? raidData : null;
         var mode = Region.IsChecked == true ? MapColorMode.Region : MapColorMode.Security;
         double pitch = tilt, heading = yaw;
-        return () => BuildLayer(stars,flat,pitch,heading,mode,war,raid);
+        var cached = map == stars && layer?.Flat == flat ? layer.Scene : null;
+        return () => BuildLayer(stars,flat,pitch,heading,mode,war,raid,cached ?? PrepareScene(stars,flat));
     }
 
     private static StarLayer? BuildLayer(StarmapIndex stars, bool flat, double tilt, double yaw,
-        MapColorMode mode, FwSystemsResponse? warData, IncursionSystemsResponse? raidData)
+        MapColorMode mode, FwSystemsResponse? warData, IncursionSystemsResponse? raidData, (long Id, MapPosition V)[] positions)
     {
         var points = new Dictionary<long,Point>(stars.SystemsById.Count);
-        Project(stars,flat,points,tilt,yaw);
+        Project(positions,points,flat ? 0 : tilt,flat ? 0 : yaw);
         if (points.Count == 0) return null;
         var colors = new Dictionary<long,int>(points.Count);
         var gates = new StreamGeometry();
@@ -671,7 +739,7 @@ internal sealed partial class PortalView : UserControl
         }
         var image = new DrawingImage(scene);
         image.Freeze();
-        return new StarLayer(image, points, colors);
+        return new StarLayer(image, points, colors, positions, flat);
     }
 
     private void Draw(IReadOnlyList<long> routeIds)
@@ -771,7 +839,8 @@ internal sealed partial class PortalView : UserControl
                 yaw += 0.4;
                 PreviewRotation();
                 var rotated = layer.Points[30000142];
-                if (oldPoint == rotated || plot.Source != preview || Math.Abs(Canvas.GetLeft(Marker)+8-rotated.X)>0.01)
+                if (!Camera.RenderTransform.Value.IsIdentity || layer.Points.Values.Any(p => (p-new Point(400,400)).Length>371.001) ||
+                    oldPoint == rotated || plot.Source != preview || Math.Abs(Canvas.GetLeft(Marker)+8-rotated.X)>0.01)
                     throw new InvalidDataException("旋转预览或标记异常");
                 Draw(gates.Systems);
                 if(plot.Source!=preview) throw new InvalidDataException("旋转中切换路线回退旧底图");

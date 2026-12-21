@@ -5,6 +5,7 @@ using System.Windows.Data;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using EveDealer.Core.Models;
+using EveDealer.Core.Storage;
 using EveDealer.Desktop.Services;
 using Microsoft.Data.Sqlite;
 
@@ -57,7 +58,9 @@ public sealed class OverviewView : UserControl
         bool KnownAssets, int MissingPrices, bool KnownJobs, bool KnownBlueprints, bool KnownOrders,
         IReadOnlyDictionary<int, int> Skills, long Plex = 0, double? PlexValue = null, bool AssetFailed = false)
     {
-        public string PlexText => AssetFailed ? "同步未完成，见分组明细" : !KnownAssets ? "—" : Plex == 0 ? "0 枚（不含金库）" : $"{Plex:N0} 枚 / {PlexValue?.ToString("N2") ?? "缺价"}";
+        public string VaultText { get; set; } = "—";
+        public long? VaultQuantity { get; set; }
+        public string PlexText => AssetFailed ? "同步未完成，见分组明细" : !KnownAssets ? "—" : Plex == 0 ? "0 枚" : $"{Plex:N0} 枚 / {PlexValue?.ToString("N2") ?? "缺价"}";
         public bool HasAssetValue => KnownAssets && (MissingPrices == 0 || AssetsValue > 0);
         public bool HasValue => HasAssetValue || KnownCash || KnownOrders;
         public bool Complete => !AssetFailed && KnownAssets && MissingPrices == 0 && (IsCorporation || KnownCash && KnownOrders);
@@ -216,10 +219,40 @@ public sealed class OverviewView : UserControl
         Check(new TodoRow("A01", "待核对交付", "矿石", ""), "a01 矿石");
     }
 
+    private readonly TextBlock _accountLine = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(2,0,0,4) };
+    private PlexReport? _plexReport;
+
+    private void ShowAccount()
+    {
+        var account = _peopleGrid.SelectedItem is OverviewRow { IsCorporation:false } row ? _plexReport?.AccountFor(row.OwnerId) : null;
+        _accountLine.Text = account == null ? "— 表示未取得或不适用 · 拷贝图及缺价物品不计入估值 · 账号共享金库单列，未计入角色净值"
+            : PlexWindow.AccountText(account, _plexReport?.Price);
+    }
+
+    private void UpdateVaults(CharacterStore store, PlexReport report)
+    {
+        if (store != _services.Characters) return;
+        _plexReport = report;
+        foreach (var row in _peopleGrid.Items.OfType<OverviewRow>().Where(r => !r.IsCorporation))
+        {
+            var account = report.AccountFor(row.OwnerId);
+            row.VaultQuantity = account?.Vault;
+            row.VaultText = account == null ? "未分组" : $"{account.Label} · {PlexWindow.VaultText(account,report.Price)}";
+        }
+        _peopleGrid.Items.Refresh();
+        ShowAccount();
+    }
+
     public OverviewView(DesktopServices services, IHostNavigator host)
     {
         _services = services;
         _host = host;
+        Loaded += (_,_) =>
+        {
+            PlexWindow.Changed += UpdateVaults;
+            if (_peopleGrid.Items.Count>0) UpdateVaults(_services.Characters,_services.Characters.ReadPlexAccounts());
+        };
+        Unloaded += (_,_) => PlexWindow.Changed -= UpdateVaults;
 
         _assets.AutoGeneratingColumn += (_, e) =>
         {
@@ -243,19 +276,13 @@ public sealed class OverviewView : UserControl
         bar.Children.Add(MakeButton("资产定位", () => _host.NavigateTo("locations")));
         bar.Children.Add(MakeButton("伊甸币分组与金库", () => {
             new PlexWindow(_services.Characters){Owner=Window.GetWindow(this)}.ShowDialog();
-            RefreshData();
         }));
         bar.Children.Add(MakeButton("军团明细", () => _host.NavigateTo("corp-director")));
         Grid.SetRow(bar, 0);
         layout.Children.Add(bar);
 
         // Row 1: 说明文字
-        var hint = new TextBlock
-        {
-            Text = "— 表示未取得或不适用 · 拷贝图及缺价物品不计入估值 · ESI 只返回实物伊甸币，账号共享金库需单独核对",
-            TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(2, 0, 0, 6)
-        };
+        var hint = _accountLine;
         hint.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
         Grid.SetRow(hint, 1);
         layout.Children.Add(hint);
@@ -267,6 +294,7 @@ public sealed class OverviewView : UserControl
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "库存估值", SortMemberPath=nameof(OverviewRow.AssetsValue), Binding = new Binding(nameof(OverviewRow.InventoryText)), Width = 170, ElementStyle = rightAlign });
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "已知估值", SortMemberPath=nameof(OverviewRow.TotalValue), Binding = new Binding(nameof(OverviewRow.TotalValueText)), Width = 170, ElementStyle = rightAlign });
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "钱包 ISK", SortMemberPath=nameof(OverviewRow.Cash), Binding = new Binding(nameof(OverviewRow.CashText)), Width = 165, ElementStyle = rightAlign });
+        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "共享金库 / ISK（账号单列）", SortMemberPath=nameof(OverviewRow.VaultQuantity), Binding = new Binding(nameof(OverviewRow.VaultText)), Width = 275 });
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "实物伊甸币 / ISK（含在库存）", SortMemberPath=nameof(OverviewRow.Plex), Binding = new Binding(nameof(OverviewRow.PlexText)), Width = 235, ElementStyle = rightAlign });
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "范围", Binding = new Binding(nameof(OverviewRow.ScopeLabel)), Width = 70 });
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "估值范围", Binding = new Binding(nameof(OverviewRow.Coverage)), Width = 182 });
@@ -334,7 +362,7 @@ public sealed class OverviewView : UserControl
         {
             bool compact = e.NewSize.Height < 620;
             chartBorder.Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
-            hint.Visibility = todoTitle.Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
+            todoTitle.Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
             _skillLabel.Visibility = e.NewSize.Height < 380 ? Visibility.Collapsed : Visibility.Visible;
             layout.RowDefinitions[2].MinHeight = compact ? 72 : 120;
             layout.RowDefinitions[6].MinHeight = compact ? 136 : 150;
@@ -381,6 +409,7 @@ public sealed class OverviewView : UserControl
         try
         {
             BindSorted(_peopleGrid, rows);
+            UpdateVaults(_services.Characters, _services.Characters.ReadPlexAccounts());
             _panels[_todoGrid].Bind(notes);
             _peopleGrid.SelectedItem = rows.FirstOrDefault(r => r.Scope == prevScope)
                 ?? (_host.ActiveCharacterId == null ? rows.FirstOrDefault() : null);
@@ -443,9 +472,9 @@ public sealed class OverviewView : UserControl
                 }
                 string Name(int type)=>names.GetValueOrDefault(type) is {Length:>0} name?name:$"#{type}";
                 double? UnitPrice(int type) => prices.TryGetValue(type, out var price) ? price : null;
-                var places=store.PlaceNames(assets,[]);
+                var places=store.AssetPaths(assets,[],names);
                 System.Collections.IList rows=tab switch{
-                    1=>assets.Select(x=>new AssetDetail(Name(x.TypeId)+x.BlueprintLabel,x.Quantity,x.IsBlueprintCopy?"不估值":prices.ContainsKey(x.TypeId)?"有价":"缺价",x.IsBlueprintCopy?null:UnitPrice(x.TypeId),x.IsBlueprintCopy?0:UnitPrice(x.TypeId)*x.Quantity,places.GetValueOrDefault(x.LocationId,$"地点 #{x.LocationId}"),EveDealer.Core.Storage.CharacterStore.Hangar(x.LocationFlag),x.LocationId,x.TypeId,x.ItemId)).ToList(),
+                    1=>assets.Select(x=>new AssetDetail(Name(x.TypeId)+x.BlueprintLabel,x.Quantity,x.IsBlueprintCopy?"不估值":prices.ContainsKey(x.TypeId)?"有价":"缺价",x.IsBlueprintCopy?null:UnitPrice(x.TypeId),x.IsBlueprintCopy?0:UnitPrice(x.TypeId)*x.Quantity,places(x.OwnerType,x.OwnerId,x.LocationId,"").Display,EveDealer.Core.Storage.CharacterStore.Hangar(x.LocationFlag),x.LocationId,x.TypeId,x.ItemId)).ToList(),
                     2=>jobs.Select(x=>new JobDetail(Name(x.BlueprintTypeId),GetActivityName(x.ActivityId),x.Status,x.Runs,x.InstallerId,x.EndDate,x.JobId,x.BlueprintTypeId)).ToList(),
                     _=>skills.Select(x=>new SkillDetail(Name(x.SkillId),x.ActiveLevel,x.TrainedLevel,x.SkillPoints,x.SkillId)).ToList()
                 };
@@ -464,6 +493,7 @@ public sealed class OverviewView : UserControl
 
     private void UpdateSelectionDetail()
     {
+        ShowAccount();
         LoadDetails();
         if (_peopleGrid.SelectedItem is not OverviewRow row)
         {
@@ -720,7 +750,7 @@ public sealed class OverviewView : UserControl
                 KnownJobs: Synced("jobs") || jobOwners.Contains(scope),
                 KnownBlueprints: Synced("blueprints") || blueprintOwners.Contains(scope),
                 KnownOrders: !meta.IsCorp && (Synced("orders") || sellOrdersByChar.ContainsKey(meta.OwnerId) || buyEscrowByChar.ContainsKey(meta.OwnerId)),
-                Skills: skills, AssetFailed: Synced("assets.failed"), Plex: plex.GetValueOrDefault(scope),
+                Skills: skills, AssetFailed: Synced("assets.failed") || Synced("assets.cancelled"), Plex: plex.GetValueOrDefault(scope),
                 PlexValue: priceMap.TryGetValue(44992,out var ask) ? plex.GetValueOrDefault(scope)*ask : null));
         }
 

@@ -36,7 +36,7 @@ public sealed class AssetsLocationView : UserControl
     private readonly TextBlock _statusText = new()
     {
         VerticalAlignment = VerticalAlignment.Center,
-        TextTrimming = TextTrimming.CharacterEllipsis,
+        TextWrapping = TextWrapping.Wrap,
         Text = "数据来自本地 ESI 缓存。如需更新请先刷新角色数据，再重读缓存。"
     };
 
@@ -50,7 +50,6 @@ public sealed class AssetsLocationView : UserControl
     private readonly IHostNavigator _host;
     public sealed class AssetLocationRow
     {
-        public string Scope { get; init; } = "";
         public string OwnerType { get; init; } = "";
         public long OwnerId { get; init; }
         public long ItemId { get; init; }
@@ -59,6 +58,7 @@ public sealed class AssetsLocationView : UserControl
         public string Owner { get; init; } = "";
         public long Quantity { get; init; }
         public string Place { get; init; } = "";
+        public string PlaceDetails { get; init; } = "";
     }
 
     public AssetsLocationView(DesktopServices services, IHostNavigator host)
@@ -169,7 +169,11 @@ public sealed class AssetsLocationView : UserControl
         });
         _grid.Columns.Add(new DataGridTextColumn
         {
-            Header = "星系 / 位置 / 容器 / 机库",
+            Header = "星系 / 位置 / 机库 / 容器",
+            ElementStyle = new Style(typeof(TextBlock))
+            {
+                Setters = { new Setter(ToolTipProperty,new Binding(nameof(AssetLocationRow.PlaceDetails))) }
+            },
             Binding = new Binding(nameof(AssetLocationRow.Place)),
             SortMemberPath = nameof(AssetLocationRow.Place),
             MinWidth = 236,
@@ -197,6 +201,12 @@ public sealed class AssetsLocationView : UserControl
         _btnPrev.Click += (_, _) => ShowPage(_page - 1);
         _btnNext.Click += (_, _) => ShowPage(_page + 1);
         _btnCopyPlace.Click += (_, _) => CopySelectedPlace();
+        _grid.SelectionChanged += (_,_) =>
+        {
+            var row = _grid.SelectedItem as AssetLocationRow;
+            _statusText.Text = row?.Place ?? "选择物品查看完整位置。";
+            _statusText.ToolTip = row?.PlaceDetails;
+        };
 
         _grid.Sorting += OnGridSorting;
 
@@ -285,6 +295,7 @@ public sealed class AssetsLocationView : UserControl
             return ContainsIgnoreCase(r.Name, query)
                    || ContainsIgnoreCase(r.Owner, query)
                    || ContainsIgnoreCase(r.Place, query)
+                   || ContainsIgnoreCase(r.PlaceDetails, query)
                    || r.Quantity.ToString().Contains(query, StringComparison.OrdinalIgnoreCase)
                    || r.ItemId.ToString().Contains(query, StringComparison.OrdinalIgnoreCase)
                    || r.TypeId.ToString().Contains(query, StringComparison.OrdinalIgnoreCase);
@@ -354,7 +365,7 @@ public sealed class AssetsLocationView : UserControl
 
         try
         {
-            Clipboard.SetText(row.Place);
+            Clipboard.SetText(row.PlaceDetails);
             _statusText.Text = $"已复制位置：{row.Place}";
         }
         catch (Exception ex)
@@ -380,14 +391,12 @@ public sealed class AssetsLocationView : UserControl
         {
             var normOwner = NormalizeOwnerType(a.OwnerType);
             var name = typeNames.TryGetValue(a.TypeId, out var n) ? n : a.TypeId.ToString();
-            var owner = owners.TryGetValue((normOwner, a.OwnerId), out var o)
-                ? o
-                : (normOwner == "corporation" ? $"军团 · #{a.OwnerId}" : $"角色 #{a.OwnerId}");
+            if (!owners.TryGetValue((normOwner, a.OwnerId), out var owner))
+                owners[(normOwner,a.OwnerId)] = owner = normOwner == "corporation" ? $"军团 · #{a.OwnerId}" : $"角色 #{a.OwnerId}";
             var place = path(a.OwnerType,a.OwnerId,a.LocationId,a.LocationFlag);
 
             result.Add(new AssetLocationRow
             {
-                Scope = $"{normOwner}:{a.OwnerId}",
                 OwnerType = normOwner,
                 OwnerId = a.OwnerId,
                 ItemId = a.ItemId,
@@ -395,7 +404,8 @@ public sealed class AssetsLocationView : UserControl
                 Name = name + a.BlueprintLabel,
                 Owner = owner,
                 Quantity = a.Quantity,
-                Place = place
+                PlaceDetails = place.Details,
+                Place = place.Display
             });
         }
 

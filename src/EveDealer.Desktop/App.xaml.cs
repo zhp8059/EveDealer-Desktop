@@ -336,7 +336,8 @@ public partial class App : Application
                 style.Setters.Add(new Setter(FrameworkElement.MarginProperty,new Thickness(0)));
                 style.Setters.Add(new Setter(TextBlock.PaddingProperty,new Thickness(4,1,4,1)));
                 style.Setters.Add(new Setter(TextBlock.TextTrimmingProperty,TextTrimming.CharacterEllipsis));
-                style.Setters.Add(new Setter(FrameworkElement.ToolTipProperty,new System.Windows.Data.Binding("Text"){RelativeSource=System.Windows.Data.RelativeSource.Self}));
+                if (text.ElementStyle?.Setters.OfType<Setter>().Any(s=>s.Property==FrameworkElement.ToolTipProperty)!=true)
+                    style.Setters.Add(new Setter(FrameworkElement.ToolTipProperty,new System.Windows.Data.Binding("Text"){RelativeSource=System.Windows.Data.RelativeSource.Self}));
                 text.ElementStyle=style;
             }
             foreach(var col in grid.Columns) Align(col);

@@ -8,6 +8,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using EveDealer.Core.Models;
+using EveDealer.Core.Storage;
 using EveDealer.Desktop.Services;
 using Microsoft.Data.Sqlite;
 
@@ -150,6 +151,12 @@ public sealed class WealthView : UserControl
     {
         _services = services;
         _host = host;
+        Loaded += (_,_) =>
+        {
+            PlexWindow.Changed += UpdateVault;
+            if (SelectedCharacterId().HasValue) UpdateVault(_services.Characters,_services.Characters.ReadPlexAccounts());
+        };
+        Unloaded += (_,_) => PlexWindow.Changed -= UpdateVault;
         _prefsPath = System.IO.Path.Combine(_services.Config.DataDirectory, "wealth-prefs.json");
         LoadPrefs();
 
@@ -268,6 +275,7 @@ public sealed class WealthView : UserControl
             ("orders", "订单（卖单价值）", false),
             ("production", "生产物资", false),
             ("plex", "实物伊甸币", false),
+            ("vault", "账号共享金库（单列）", false),
             ("blueprint", "蓝图", false),
             ("total", "已知估值 ISK", true)
         ]);
@@ -869,6 +877,7 @@ public sealed class WealthView : UserControl
         var note = $"{source} {LocalTime(stamp)} · 折扣 {discount:F2} · 伊甸币全球最低卖价 {LocalTime(_services.Db.PlexQuoteTime())} · 金库 API 不可用。";
         note += cashSource == null ? "  钱包尚未同步，合计未含现金。" : $"  钱包来源：{cashSource}";
         _assetNoteText.Text = note;
+        UpdateVault(_services.Characters,_services.Characters.ReadPlexAccounts());
 
         _assetGrid.ItemsSource = rows;
 
@@ -1751,10 +1760,19 @@ public sealed class WealthView : UserControl
     private static string LocalTime(long stamp) => stamp <= 0 ? "未同步" :
         DateTimeOffset.FromUnixTimeSeconds(stamp).ToLocalTime().ToString("yyyy-MM-dd HH:mm");
 
+    private void UpdateVault(CharacterStore store, PlexReport report)
+    {
+        if (store != _services.Characters || SelectedCharacterId() is not long id) return;
+        var account = report.AccountFor(id);
+        var card = _assetSummaryTexts["vault"];
+        card.Text = PlexWindow.VaultText(account,report.Price);
+        card.ToolTip = PlexWindow.AccountText(account,report.Price);
+        _assetNoteText.Text = _assetNoteText.Text.Split('\n')[0] + "\n" + card.ToolTip;
+    }
+
     private void EditVault()
     {
         new PlexWindow(_services.Characters){Owner=Window.GetWindow(this)}.ShowDialog();
-        LoadLocal();
     }
 
     private static string BucketLabel(string bucket) => bucket switch

@@ -400,8 +400,17 @@ public sealed partial class CharacterStore
         cmd.CommandText = sql;
         using var r = cmd.ExecuteReader();
         var list = new List<AssetRow>();
+        // Reuse low-cardinality ESI tags only for the lifetime of this snapshot.
+        var tags = new HashSet<string>(StringComparer.Ordinal);
+        string Tag(int ordinal)
+        {
+            var value = r.GetString(ordinal);
+            if (tags.TryGetValue(value,out var known)) return known;
+            tags.Add(value);
+            return value;
+        }
         while (r.Read())
-            list.Add(new AssetRow(r.GetInt64(0), r.GetString(1), r.GetInt64(2), r.GetInt32(3), r.GetInt64(4), r.GetString(5), r.GetString(6), r.GetInt64(7), r.GetInt32(8) != 0, r.GetInt32(9) != 0) { HasBlueprintDetails = r.GetInt32(10) != 0 });
+            list.Add(new AssetRow(r.GetInt64(0), Tag(1), r.GetInt64(2), r.GetInt32(3), r.GetInt64(4), Tag(5), Tag(6), r.GetInt64(7), r.GetInt32(8) != 0, r.GetInt32(9) != 0) { HasBlueprintDetails = r.GetInt32(10) != 0 });
         return list;
     }
 
@@ -718,54 +727,55 @@ public sealed partial class CharacterStore
         return cmd.ExecuteScalar() as string ?? $"星系 #{id}";
     }
 
-    public Dictionary<long,string> PlaceNames(IReadOnlyList<AssetRow> assets, IEnumerable<long> extra)
-    {
-        var ids = assets.Select(a=>a.LocationId).Concat(extra).ToHashSet();
-        var names = GetUniverseNames(ids);
-        var containers = assets.Where(a=>ids.Contains(a.ItemId)).GroupBy(a=>a.ItemId)
-            .Where(group=>group.Count()==1).ToDictionary(group=>group.Key,group=>group.Single());
-        foreach (var id in ids.Where(id=>id is >=30000000 and <40000000 && !names.ContainsKey(id)))
-            names[id] = GetSystemName((int)id);
-        var paths = new Dictionary<long,string>(names);
-        foreach (var id in containers.Keys)
-        {
-            long root = id;
-            var chain = new Stack<string>();
-            var seen = new HashSet<long>();
-            while (containers.TryGetValue(root,out var parent) && seen.Add(root))
-            {
-                chain.Push(Hangar(parent.LocationFlag)+" / "+names.GetValueOrDefault(root,$"容器 #{root}"));
-                root = parent.LocationId;
-            }
-            paths[id] = names.GetValueOrDefault(root,$"地点 #{root}")+" / "+string.Join(" / ",chain);
-        }
-        return paths;
-    }
+    public sealed record AssetPlace(string Display, string Details);
 
-    public Func<string,long,long,string,string> AssetPaths(IReadOnlyList<AssetRow> assets, IEnumerable<long> extra,
-        IReadOnlyDictionary<int,string> types)
+    public Func<string,long,long,string,AssetPlace> AssetPaths(IReadOnlyList<AssetRow> assets, IEnumerable<long> extra,
+        IReadOnlyDictionary<int,string>? types = null)
     {
         var ids = assets.Select(a=>a.LocationId).Concat(extra).ToHashSet();
         var names = GetUniverseNames(ids);
         var containers = assets.Where(a=>ids.Contains(a.ItemId)).ToDictionary(a=>(a.OwnerType,a.OwnerId,a.ItemId));
-        var cache = new Dictionary<(string,long,long,string),string>();
+        var repeated = containers.Values.Where(a=>names.ContainsKey(a.ItemId))
+            .GroupBy(a=>(a.OwnerType,a.OwnerId,a.LocationId,names[a.ItemId]))
+            .Where(g=>g.Count()>1).SelectMany(g=>g.Select(a=>a.ItemId)).ToHashSet();
+        var cache = new Dictionary<(string,long,long,string),AssetPlace>();
         return (kind,owner,id,flag) =>
         {
             var key=(kind,owner,id,flag);
             if (cache.TryGetValue(key,out var path)) return path;
             var parts = new Stack<string>();
-            if (!string.IsNullOrWhiteSpace(flag)) parts.Push(Hangar(flag));
+            var details = new Stack<string>();
             var seen = new HashSet<long>();
             while (containers.TryGetValue((kind,owner,id),out var parent))
             {
-                if (!seen.Add(id)) return cache[key]=$"容器链循环 #{id}";
-                var name=names.GetValueOrDefault(id) ?? types.GetValueOrDefault(parent.TypeId) ?? "容器";
-                parts.Push($"{name} #{id}");
-                if (!string.IsNullOrWhiteSpace(parent.LocationFlag)) parts.Push(Hangar(parent.LocationFlag));
-                id=parent.LocationId;
+                if (!seen.Add(id))
+                {
+                    var cycle = $"容器链循环 #{id}";
+                    return cache[key] = new(cycle,cycle);
+                }
+                var custom = names.GetValueOrDefault(id);
+                var name = custom ?? (types?.GetValueOrDefault(parent.TypeId) is {Length:>0} type ? type : "容器");
+                var safety = parent.LocationFlag == "AssetSafety" && parent.TypeId == 60;
+                // A blueprint inside a box can repeat the outer hangar instead of its slot.
+                if (!string.IsNullOrWhiteSpace(flag))
+                {
+                    details.Push(Hangar(flag));
+                    if (flag != "Hangar" && !(safety && flag == "AssetSafety")) parts.Push(Hangar(flag));
+                }
+                details.Push($"{name} #{id}");
+                if (!safety) parts.Push(custom == null || repeated.Contains(id) ? $"{name} #{id}" : name);
+                flag = parent.LocationFlag;
+                id = parent.LocationId;
             }
-            parts.Push(id<=0?"ESI 未提供地点":names.GetValueOrDefault(id) ?? $"未缓存地点或容器 #{id}");
-            return cache[key]=string.Join(" / ",parts);
+            if (!string.IsNullOrWhiteSpace(flag))
+            {
+                parts.Push(Hangar(flag));
+                details.Push(Hangar(flag));
+            }
+            var root = id<=0 ? "ESI 未提供地点" : names.GetValueOrDefault(id) ?? $"未缓存地点或容器 #{id}";
+            parts.Push(root);
+            details.Push(names.ContainsKey(id) ? $"{root} #{id}" : root);
+            return cache[key] = new(string.Join(" / ",parts),string.Join(" / ",details));
         };
     }
 

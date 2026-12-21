@@ -10,6 +10,33 @@ namespace EveDealer.Tests;
 public sealed class CorporationTests
 {
     [Fact]
+    public void BestQuotesIgnoreEmptyOrdersAndKeepMissingSidesUnknown()
+    {
+        var dir=Directory.CreateTempSubdirectory("eve-quotes-");
+        try
+        {
+            var file=Path.Combine(dir.FullName,"dealer.db");
+            using var db=new DealerDb(file);
+            using var c=new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={file};Pooling=False");
+            c.Open();
+            using var cmd=c.CreateCommand();
+            cmd.CommandText="""
+                INSERT INTO hub_orders VALUES
+                (1,1,34,0,17,5,1),(1,2,34,0,11,1,1),(1,3,34,0,1,0,1),
+                (1,4,34,1,9,5,1),(1,5,34,1,5,3,1),(1,6,34,1,12,0,1),
+                (2,7,34,1,25,5,1);
+                """;
+            cmd.ExecuteNonQuery();
+            var (sell,buy)=db.BestQuotes(1,34);
+            Assert.Equal(11,sell);
+            Assert.Equal(9,buy);
+            Assert.Null(db.BestQuotes(2,34).Sell);
+            Assert.Null(db.BestQuotes(1,35).Buy);
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Fact]
     public void LocationsUseOwnerAndPreserveCustomNamesWithoutRepeatingSystem()
     {
         var dir=Directory.CreateTempSubdirectory("eve-locations-");
@@ -24,10 +51,20 @@ public sealed class CorporationTests
                 new(1,"character",200,42,100,"item","Unlocked",1,true,false),
                 new(1,"character",300,42,300,"item","Hangar",1,true,false)];
             var path=store.AssetPaths(items,[200],new Dictionary<int,string>{{42,"集装箱"}});
-            Assert.Equal("4-HWWF / Central Station / 物品机库 / 蓝图箱 #100 / 未锁定 / 集装箱 #200 / 自动装配",path("character",1,200,"AutoFit"));
-            Assert.Equal("9OO-LH / My 9OO-LH - Refinery / 军团机库 2 / 蓝图箱 #100 / 已锁定",path("corporation",2,100,"Locked"));
-            Assert.Equal("容器链循环 #300",path("character",1,300,"Cargo"));
-            Assert.Contains("#404",path("character",1,404,"Cargo"));
+            Assert.Equal("4-HWWF / Central Station / 物品机库 / 蓝图箱 / 未锁定 / 集装箱 #200 / 自动装配",path("character",1,200,"AutoFit").Display);
+            Assert.Equal("9OO-LH / My 9OO-LH - Refinery / 军团机库 2 / 蓝图箱 / 已锁定",path("corporation",2,100,"Locked").Display);
+            Assert.Equal("容器链循环 #300",path("character",1,300,"Cargo").Display);
+            Assert.Contains("#404",path("character",1,404,"Cargo").Display);
+            Assert.Equal("4-HWWF / Central Station / 物品机库 / 蓝图箱",path("character",1,100,"Hangar").Display);
+            Assert.Contains("蓝图箱 #100",path("character",1,100,"Hangar").Details);
+            var safety=store.AssetPaths([new(1,"character",400,60,110,"item","AssetSafety",1,true,false)],[400]);
+            Assert.Equal("4-HWWF / Central Station / 资产安全",safety("character",1,400,"AssetSafety").Display);
+            Assert.Contains("#400",safety("character",1,400,"AssetSafety").Details);
+            var duplicates=store.AssetPaths([new(1,"character",400,42,110,"item","AssetSafety",1,true,false)],[400]);
+            Assert.Contains("#400",duplicates("character",1,400,"Hangar").Display);
+            store.UpsertUniverseNames([(401L,"蓝图箱","container")]);
+            var boxes=store.AssetPaths([items[0],new(1,"character",401,42,110,"item","Hangar",1,true,false)],[100,401]);
+            Assert.NotEqual(boxes("character",1,100,"Hangar").Display,boxes("character",1,401,"Hangar").Display);
         }
         finally { dir.Delete(true); }
     }
@@ -159,11 +196,12 @@ public sealed class CorporationTests
             Assert.Equal(0.08,store.GetCostIndex(42,"manufacturing"));
             var chars=new CharacterStore(db);
             chars.UpsertUniverseNames([(60003760,"吉他 IV","station"),(123,"蓝图箱","container")]);
-            var places=chars.PlaceNames([new(1,"character",123,42,60003760,"station","Hangar",1,true,false)],[123]);
-            Assert.Equal("吉他 IV / 物品机库 / 蓝图箱",places[123]);
-            var transferred=chars.PlaceNames([new(1,"character",123,42,60003760,"station","Hangar",1,true,false),
+            var places=chars.AssetPaths([new(1,"character",123,42,60003760,"station","Hangar",1,true,false)],[123]);
+            Assert.Equal("吉他 IV / 物品机库 / 蓝图箱",places("character",1,123,"").Display);
+            var transferred=chars.AssetPaths([new(1,"character",123,42,60003760,"station","Hangar",1,true,false),
                 new(2,"corporation",123,42,60003761,"station","Hangar",1,true,false)],[123]);
-            Assert.Equal("蓝图箱",transferred[123]);
+            Assert.Contains("吉他 IV",transferred("character",1,123,"").Display);
+            Assert.Contains("60003761",transferred("corporation",2,123,"").Display);
         }
         finally { dir.Delete(true); }
     }
@@ -248,6 +286,10 @@ public sealed class CorporationTests
             Assert.Null(Group().Total);
             s.SaveVault("Group",5630);
             Assert.Equal(5930,Group().Total);
+            var report=s.ReadPlexAccounts();
+            Assert.Same(report.AccountFor(1),report.AccountFor(2));
+            Assert.Equal(5630,report.AccountFor(1)!.Vault);
+            Assert.Null(report.AccountFor(3));
             Assert.Equal(29650000000d,Group().Value);
             Stack(1,1,200);
             Assert.Equal("金库待核对",Group().Status);

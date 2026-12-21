@@ -907,6 +907,25 @@ public sealed class DealerDb : IDisposable
         return map;
     }
 
+    public (double? Sell, double? Buy) BestQuotes(int regionId, int typeId)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT
+              (SELECT price FROM hub_orders WHERE region_id=$reg AND type_id=$tid AND is_buy=0
+               AND qty>0 AND price>0 AND price<=$max ORDER BY price LIMIT 1),
+              (SELECT price FROM hub_orders WHERE region_id=$reg AND type_id=$tid AND is_buy=1
+               AND qty>0 AND price>0 AND price<=$max ORDER BY price DESC LIMIT 1)
+            """;
+        cmd.Parameters.AddWithValue("$reg",regionId);
+        cmd.Parameters.AddWithValue("$tid",typeId);
+        cmd.Parameters.AddWithValue("$max",double.MaxValue);
+        using var r = cmd.ExecuteReader();
+        r.Read();
+        return (r.IsDBNull(0) ? null : r.GetDouble(0), r.IsDBNull(1) ? null : r.GetDouble(1));
+    }
+
     public IReadOnlyList<OrderLevel> GetTypeOrders(int regionId, int typeId, bool isBuy)
     {
         using var conn = OpenConnection();
