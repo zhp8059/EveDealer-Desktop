@@ -820,6 +820,7 @@ public partial class MainWindow : Window, IHostNavigator
                     if (route != _currentRoute && !_floating.ContainsKey(route)) continue;
                     switch (view)
                     {
+                        case ContractsView contracts: contracts.RefreshData(); break;
                         case OverviewView overview: overview.RefreshData(); break;
                         case InventoryView inventory: inventory.RefreshData(); break;
                         case IndustryJobsView jobs: jobs.RefreshData(); break;

@@ -315,6 +315,8 @@ public sealed class ExtendedStore
         return map;
     }
 
+    public int CustomPriceVersion { get; private set; }
+
     public void UpsertCustomPrice(int typeId, string name, double price, string note = "")
     {
         using var conn = _db.OpenConnection();
@@ -334,6 +336,7 @@ public sealed class ExtendedStore
         cmd.Parameters.AddWithValue("$note", note ?? "");
         cmd.Parameters.AddWithValue("$ts", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         cmd.ExecuteNonQuery();
+        CustomPriceVersion++;
     }
 
     public void DeleteCustomPrice(int typeId)
@@ -342,7 +345,7 @@ public sealed class ExtendedStore
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "DELETE FROM custom_prices WHERE type_id = $id;";
         cmd.Parameters.AddWithValue("$id", typeId);
-        cmd.ExecuteNonQuery();
+        if(cmd.ExecuteNonQuery()>0) CustomPriceVersion++;
     }
 
     // ---------- Public Contracts ----------

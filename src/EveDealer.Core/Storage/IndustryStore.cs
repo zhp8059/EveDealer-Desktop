@@ -413,13 +413,24 @@ public sealed class IndustryStore
         return list;
     }
 
-    public void ReplaceCostIndices(IReadOnlyList<SystemCostIndexRow> rows)
+    public void ReplaceCostIndices(IReadOnlyList<SystemCostIndexRow> rows, CancellationToken ct=default)
     {
         if (rows.Count==0 || rows.Any(x=>x.SolarSystemId<=0 || string.IsNullOrWhiteSpace(x.Activity)
             || !double.IsFinite(x.CostIndex) || x.CostIndex<0))
             throw new InvalidDataException("工业系数为空或无效，保留上次扫描。");
         using var conn = _db.OpenConnection();
         using var tx = conn.BeginTransaction();
+        ct.ThrowIfCancellationRequested();
+        var incoming=rows.Select(x=>x.SolarSystemId).ToHashSet();
+        using(var previous=conn.CreateCommand())
+        {
+            previous.Transaction=tx;
+            previous.CommandText="SELECT DISTINCT solar_system_id FROM cost_indices";
+            using var systems=previous.ExecuteReader();
+            while(systems.Read())
+                if(!incoming.Contains(systems.GetInt32(0)))
+                    throw new InvalidDataException($"本次缺少上次扫描的星系 #{systems.GetInt32(0)}，保留上次完整批次。");
+        }
         using (var del = conn.CreateCommand()) { del.Transaction = tx; del.CommandText = "DELETE FROM cost_indices;"; del.ExecuteNonQuery(); }
         using (var ins = conn.CreateCommand())
         {
@@ -428,14 +439,14 @@ public sealed class IndustryStore
             var pS = ins.Parameters.Add("$s", SqliteType.Integer);
             var pA = ins.Parameters.Add("$a", SqliteType.Text);
             var pI = ins.Parameters.Add("$idx", SqliteType.Real);
-            foreach (var r in rows) { pS.Value = r.SolarSystemId; pA.Value = r.Activity; pI.Value = r.CostIndex; ins.ExecuteNonQuery(); }
+            foreach (var r in rows) { ct.ThrowIfCancellationRequested(); pS.Value = r.SolarSystemId; pA.Value = r.Activity; pI.Value = r.CostIndex; ins.ExecuteNonQuery(); }
         }
         using var daily=conn.CreateCommand();
         daily.Transaction=tx;
         daily.CommandText="""
-            DELETE FROM cost_daily WHERE day < unixepoch()/86400-364;
-            INSERT OR REPLACE INTO cost_daily
-            SELECT solar_system_id,unixepoch()/86400,unixepoch(),
+            DELETE FROM cost_daily WHERE day < $day-364 OR day=$day;
+            INSERT INTO cost_daily
+            SELECT solar_system_id,$day,$stamp,
               max(CASE WHEN activity='manufacturing' THEN cost_index END),
               max(CASE WHEN activity='researching_material_efficiency' THEN cost_index END),
               max(CASE WHEN activity='researching_time_efficiency' THEN cost_index END),
@@ -444,8 +455,13 @@ public sealed class IndustryStore
               max(CASE WHEN activity='reaction' THEN cost_index END)
             FROM cost_indices GROUP BY solar_system_id;
             """;
+        var stamp=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        daily.Parameters.AddWithValue("$day",stamp/86400);
+        daily.Parameters.AddWithValue("$stamp",stamp);
         daily.ExecuteNonQuery();
+        ct.ThrowIfCancellationRequested();
         tx.Commit();
+        Interlocked.Increment(ref _costVersion);
     }
 
     public List<(int SystemId,long Stamp,double?[] Values)> CostSamples(int? system=null)
@@ -465,6 +481,24 @@ public sealed class IndustryStore
             result.Add((r.GetInt32(0),r.GetInt64(2),values));
         }
         return result;
+    }
+
+    int _costVersion;
+    public int CostVersion=>Volatile.Read(ref _costVersion);
+
+    public (double? Manufacturing,double? Invention) ContractIndices(int systemId)
+    {
+        using var conn=_db.OpenConnection();
+        using var cmd=conn.CreateCommand();
+        cmd.CommandText="""
+            SELECT max(CASE WHEN activity='manufacturing' THEN cost_index END),
+                   max(CASE WHEN activity='invention' THEN cost_index END)
+            FROM cost_indices WHERE solar_system_id=$id;
+            """;
+        cmd.Parameters.AddWithValue("$id",systemId);
+        using var r=cmd.ExecuteReader();
+        r.Read();
+        return (r.IsDBNull(0)?null:r.GetDouble(0),r.IsDBNull(1)?null:r.GetDouble(1));
     }
 
     public double GetCostIndex(int solarSystemId, string activity, double fallback = 0.05)

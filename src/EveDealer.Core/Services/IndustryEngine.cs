@@ -305,10 +305,10 @@ public sealed class IndustryEngine
         }
         ct.ThrowIfCancellationRequested();
         if(dtos.Count<1000 || dtos.Select(s=>s.SolarSystemId).Distinct().Count()!=dtos.Count ||
-            dtos.Any(s=>s.CostIndices is not { Count: > 0 }))
+            dtos.Any(s=>s.CostIndices is not { Count: > 0 } || s.CostIndices.DistinctBy(x=>x.Activity).Count()!=s.CostIndices.Count))
             throw new InvalidDataException("CCP 工业系数响应不完整，未覆盖缓存。");
-        _industry.ReplaceCostIndices(rows);
-        return rows.Count;
+        _industry.ReplaceCostIndices(rows,ct);
+        return dtos.Count;
     }
 
     private static string GetTypeName(Microsoft.Data.Sqlite.SqliteConnection conn, int typeId)
@@ -386,6 +386,6 @@ public sealed class IndustryEngine
     private sealed class EsiCostIndexItemDto
     {
         [JsonPropertyName("activity")] public string? Activity { get; set; }
-        [JsonPropertyName("cost_index")] public double CostIndex { get; set; }
+        [JsonPropertyName("cost_index")] public double CostIndex { get; set; } = double.NaN;
     }
 }

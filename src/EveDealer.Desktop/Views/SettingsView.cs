@@ -967,13 +967,10 @@ public sealed class SettingsView : UserControl
         await _host.RunTaskAsync("刷新系统成本指数", async (p, ct) =>
         {
             p.Report(("正在拉取 /industry/systems/ ...", 35));
-            var resp = await _services.Esi.GetAsync("/industry/systems/", ct: ct);
-            using var doc = JsonDocument.Parse(resp.Body);
-            var count = doc.RootElement.ValueKind == JsonValueKind.Array ? doc.RootElement.GetArrayLength() : 0;
-            var cacheDir = Path.Combine(_services.Config.DataDirectory, "cache");
-            Directory.CreateDirectory(cacheDir);
-            await File.WriteAllTextAsync(Path.Combine(cacheDir, "industry_systems.json"), resp.Body, ct);
-            Dispatcher.Invoke(() => _cacheInfo.Text = $"成本指数已刷新：共 {count:N0} 个星系（已缓存至本地）");
+            int count;
+            try { count=await Task.Run(()=>_services.Industry.SyncCostIndicesAsync(ct),ct); }
+            catch { _cacheInfo.Text="未完成更新，保留上次工业系数。"; throw; }
+            _cacheInfo.Text=$"已更新 {count:N0} 个星系的工业系数与每日趋势。";
             p.Report(($"系统成本指数已刷新：{count:N0} 个星系", 100));
         });
     }

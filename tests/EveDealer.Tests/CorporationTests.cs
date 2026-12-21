@@ -10,6 +10,80 @@ namespace EveDealer.Tests;
 public sealed class CorporationTests
 {
     [Fact]
+    public async Task IndustrialScansKeepHistoryAndContractsOnTheSameBatch()
+    {
+        var dir=Directory.CreateTempSubdirectory("eve-cost-");
+        try
+        {
+            using var db=new DealerDb(Path.Combine(dir.FullName,"dealer.db"));
+            using var esi=new Pages();
+            var store=new IndustryStore(db);
+            var engine=new IndustryEngine(db,store,esi);
+            const int jita=30000142;
+            string[] names=["manufacturing","researching_material_efficiency","researching_time_efficiency","copying","invention","reaction"];
+            string Feed(int start,int count)=>System.Text.Json.JsonSerializer.Serialize(
+                Enumerable.Range(start,5485-start).Select(i=>new {solar_system_id=jita+i,
+                    cost_indices=names.Take(i==0?count:1).Select((activity,n)=>new{activity,cost_index=(n+count)*0.01})}));
+            Assert.Null(store.ContractIndices(jita).Manufacturing);
+            esi.Indices=Feed(0,6);
+            Assert.Equal(5485,await engine.SyncCostIndicesAsync());
+            Assert.Equal(names.Select((_,i)=>(double?)((i+6)*0.01)),Assert.Single(store.CostSamples(jita)).Values);
+            var version=store.CostVersion;
+            var single=Feed(0,1);
+            foreach(var bad in new[]{Feed(1,6),single.Replace("cost_index","incomplete"),
+                single.Replace("30000143","30000142"),Feed(0,2).Replace(names[1],names[0])})
+            {
+                esi.Indices=bad;
+                await Assert.ThrowsAsync<InvalidDataException>(()=>engine.SyncCostIndicesAsync());
+                Assert.Equal(version,store.CostVersion);
+                Assert.Equal(.06,store.GetCostIndex(jita,"manufacturing"));
+                Assert.Equal(.10,store.ContractIndices(jita).Invention);
+                Assert.Equal(.06,Assert.Single(store.CostSamples(jita)).Values[0]);
+            }
+            using var conn=new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={db.DbPath};Pooling=False");
+            conn.Open();
+            using var cmd=conn.CreateCommand();
+            cmd.CommandText="""
+                INSERT INTO cost_daily(system,day,observed) VALUES
+                  (30000142,unixepoch()/86400-365,1),(30000142,unixepoch()/86400-364,2);
+                """;
+            cmd.ExecuteNonQuery();
+            esi.Indices=single;
+            Assert.Equal(5485,await engine.SyncCostIndicesAsync());
+            Assert.True(store.CostVersion>version);
+            Assert.Equal(5485,store.CostSamples().Count);
+            Assert.Equal(.01,store.ContractIndices(jita).Manufacturing);
+            Assert.Null(store.ContractIndices(jita).Invention);
+            Assert.Null(store.CostSamples(jita).Last().Values[4]);
+            cmd.CommandText="SELECT COUNT(*) FROM cost_daily WHERE system=30000142";
+            Assert.Equal(2L,cmd.ExecuteScalar());
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Fact]
+    public async Task OneOriginalTwoCopiesAreThreeItemsAndOneValuation()
+    {
+        var dir=Directory.CreateTempSubdirectory("eve-mixed-");
+        try
+        {
+            using var db=new DealerDb(Path.Combine(dir.FullName,"dealer.db"));
+            var store=new CharacterStore(db);
+            db.SaveToken(new(102,"P102","esi-wallet.read_character_wallet.v1",TokenProtector.Protect("refresh"),
+                TokenProtector.Protect("pilot-102"),DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds(),false));
+            using var esi=new Pages{Mixed=true,Wallet="0"};
+            db.ReplaceGlobalPrices([new(34,50000000,50000000)]);
+            var service=new CharacterSyncService(esi,new SsoAuthService(new AppConfig(),db),db,store);
+            Assert.Null((await service.SyncCharacterAsync(102)).SnapshotNotice);
+            var items=store.GetAssets(102,"character");
+            Assert.Equal(3,items.Sum(x=>x.Quantity));
+            Assert.Equal(2,items.Count(x=>x.IsBlueprintCopy));
+            Assert.Equal(50000000,Assert.Single(store.GetWealthSnapshots(102)).AssetsValue);
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Fact]
     public void UniverseHistoryAndContainerPathsUseActualObservations()
     {
         var dir=Directory.CreateTempSubdirectory("eve-observations-");
@@ -260,7 +334,8 @@ public sealed class CorporationTests
 
     private sealed class Pages : IEsiClient
     {
-        public bool Many,Recover;
+        public bool Many,Recover,Mixed;
+        public string? Indices;
         public CancellationTokenSource? Stop;
         public bool FailSecond {get;set;}
         public CancellationTokenSource? CancelSecond {get;set;}
@@ -278,6 +353,8 @@ public sealed class CorporationTests
         public Task<EsiResponse> GetAsync(string path,Dictionary<string,string>? query=null,string? bearerToken=null,int maxRetries=2,CancellationToken ct=default)
         {
             Paths.Add(path);
+            if(path=="/industry/systems/" && Indices!=null)
+                return Task.FromResult(new EsiResponse(System.Net.HttpStatusCode.OK,Indices,1,null,null,null,null));
             if(Many && path.StartsWith("/characters/"))
             {
                 var id=int.Parse(path.Split('/')[2]);
@@ -335,6 +412,8 @@ public sealed class CorporationTests
                 "/corporations/9001/industry/jobs/"=>$"[{{\"job_id\":{page},\"installer_id\":102,\"activity_id\":1,\"status\":\"active\"}}]",
                 _=>"[]"
             };
+            if(Mixed && path=="/characters/102/assets/")
+                body=body.Replace("\"quantity\":3","\"quantity\":1").Replace("\"type_id\":99","\"type_id\":34");
             return Task.FromResult(new EsiResponse(System.Net.HttpStatusCode.OK,body,path.StartsWith("/corporations/9001/") && body.StartsWith("[{") ? 2 : 1,null,null,null,null));
         }
     }

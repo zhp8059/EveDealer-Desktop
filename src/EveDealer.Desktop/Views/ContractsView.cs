@@ -108,6 +108,9 @@ public sealed class ContractsView : UserControl
     private List<ContractAnalysisRow> _allRows = [];
     private List<ContractAnalysisRow> _visibleRows = [];
     private bool _hasLoadedOnce;
+    private int _refreshVersion;
+    private (int Indices,int Prices) _costVersion;
+    private (int,int) CostVersion => (_services.IndustryStore.CostVersion,_services.ExtendedStore.CustomPriceVersion);
     private bool _isBusy;
     private bool _suppressSelectionRefresh;
 
@@ -121,7 +124,7 @@ public sealed class ContractsView : UserControl
         public override string ToString() => Label;
     }
 
-    private sealed class ContractItemDto
+    internal sealed class ContractItemDto
     {
         public int TypeId { get; init; }
         public int Quantity { get; init; }
@@ -132,7 +135,7 @@ public sealed class ContractsView : UserControl
         public int Runs { get; init; }
     }
 
-    private sealed class BlueprintDetail
+    internal sealed class BlueprintDetail
     {
         public int TypeId { get; init; }
         public string Name { get; init; } = "";
@@ -151,7 +154,7 @@ public sealed class ContractsView : UserControl
         public bool HasFormula { get; init; }
     }
 
-    private sealed class ContractAnalysisRow
+    internal sealed class ContractAnalysisRow
     {
         public long ContractId { get; init; }
         public int RegionId { get; init; }
@@ -205,7 +208,7 @@ public sealed class ContractsView : UserControl
         public DateTimeOffset? LastListedAt { get; init; }
     }
 
-    private sealed class AnalysisContext : IDisposable
+    internal sealed class AnalysisContext : IDisposable
     {
         private readonly SqliteConnection? _conn;
         private readonly Dictionary<int, string> _typeNames = new();
@@ -221,6 +224,7 @@ public sealed class ContractsView : UserControl
         private readonly HashSet<int> _hasInvChecked = [];
         private readonly Dictionary<int, int?> _marketGroupCache = new();
 
+        public string CostNote { get; }
         public double MfgCostIndex { get; }
         public double InvCostIndex { get; }
         public double FacilityTax { get; } = 0.0025;
@@ -230,8 +234,10 @@ public sealed class ContractsView : UserControl
         public AnalysisContext(DesktopServices services, int priceRegionId)
         {
             _customPrices = services.ExtendedStore.GetCustomPriceMap();
-            MfgCostIndex = services.IndustryStore.GetCostIndex(DefaultJitaSystemId, "manufacturing", 0.05);
-            InvCostIndex = services.IndustryStore.GetCostIndex(DefaultJitaSystemId, "invention", 0.02);
+            var (mfg,inv)=services.IndustryStore.ContractIndices(DefaultJitaSystemId);
+            MfgCostIndex=mfg??0.05;
+            InvCostIndex=inv??0.02;
+            CostNote=$"吉他制造 {MfgCostIndex:P2}{(mfg==null?"（默认）":"")} · 发明 {InvCostIndex:P2}{(inv==null?"（默认）":"")}";
 
             try
             {
@@ -488,6 +494,7 @@ public sealed class ContractsView : UserControl
                 var prob = srcProb > 0 ? srcProb : (target.Probability > 0 ? target.Probability : 1.0);
                 var runsPerSuccess = Math.Max(1, target.Qty > 0 ? (int)target.Qty : (int)srcQty);
 
+                if(inv.Materials.Any(x=>UnitPrice(x.Item1)<=0))continue;
                 double matCost = 0;
                 double eiv = 0;
                 foreach (var (matId, matQty) in inv.Materials)
@@ -508,7 +515,7 @@ public sealed class ContractsView : UserControl
 
         public ContractAnalysisRow? Analyze(PublicContractRow contract, IReadOnlyList<ContractItemDto> items)
         {
-            var bpcItems = items.Where(i => i.IsBlueprintCopy).ToList();
+            var bpcItems = items.Where(i => i.IsIncluded && i.IsBlueprintCopy).ToList();
             if (bpcItems.Count == 0)
                 return null;
 
@@ -517,7 +524,7 @@ public sealed class ContractsView : UserControl
             {
                 var copies = Math.Max(1, item.Quantity);
                 var runs = Math.Max(1, item.Runs);
-                var totalRuns = runs * copies;
+                var totalRuns = checked(runs * copies);
                 var me = Math.Clamp(item.MaterialEfficiency, 0, 10);
                 var te = Math.Clamp(item.TimeEfficiency, 0, 20);
                 var name = GetTypeName(item.TypeId);
@@ -525,11 +532,13 @@ public sealed class ContractsView : UserControl
 
                 if (TryGetManufacturing(item.TypeId, out var mfg))
                 {
+                    bool priced=mfg.Materials.All(x=>UnitPrice(x.Item1)>0);
+                    bool hasOutput=mfg.Products.Count>0 && mfg.Products.All(x=>UnitPrice(x.Item1)>0);
                     double matCost = 0;
                     double eiv = 0;
                     foreach (var (matId, baseQty) in mfg.Materials)
                     {
-                        var reqQty = IndustryEngine.CalcRequiredMaterial(baseQty, totalRuns, me, 0, false);
+                        var reqQty = checked(IndustryEngine.CalcRequiredMaterial(baseQty, runs, me, 0, false)*copies);
                         matCost += UnitPrice(matId) * reqQty;
                         eiv += AdjustedOrUnitPrice(matId) * baseQty * totalRuns;
                     }
@@ -539,7 +548,7 @@ public sealed class ContractsView : UserControl
                         revenue += UnitPrice(prodId) * prodQty * totalRuns;
 
                     var teFactor = Math.Max(0.0, 1.0 - te / 100.0);
-                    var timeSeconds = mfg.BaseTime * totalRuns * teFactor;
+                    var timeSeconds = mfg.BaseTime * (double)totalRuns * teFactor;
                     double? invCost = category == CategoryInvented ? EstimateInventionCost(item.TypeId, totalRuns) : null;
                     double? bpoPrice = category == CategoryOriginal ? UnitPrice(item.TypeId) * copies : null;
 
@@ -553,9 +562,9 @@ public sealed class ContractsView : UserControl
                         Copies = copies,
                         Runs = runs,
                         TotalRuns = totalRuns,
-                        MaterialCost = matCost,
-                        JobCost = jobCost,
-                        Revenue = revenue,
+                        MaterialCost = priced ? matCost : null,
+                        JobCost = priced ? jobCost : null,
+                        Revenue = hasOutput ? revenue : null,
                         TimeSeconds = timeSeconds,
                         InventionCost = invCost,
                         BpoPrice = bpoPrice,
@@ -595,25 +604,24 @@ public sealed class ContractsView : UserControl
             }
             var nameSummary = string.Join(" + ", distinctNames.Take(3)) + (distinctNames.Count > 3 ? " 等" : "");
             var otherCount = items.Count(i => !i.IsBlueprintCopy && i.Quantity > 0);
-            var hasAnyFormula = details.Any(d => d.HasFormula);
+            double? matSum = details.All(d=>d.MaterialCost.HasValue) ? details.Sum(d=>d.MaterialCost) : null;
+            double? jobSum = details.All(d=>d.JobCost.HasValue) ? details.Sum(d=>d.JobCost) : null;
+            double? revSum = details.All(d=>d.Revenue.HasValue) ? details.Sum(d=>d.Revenue) : null;
+            bool requiresItems=items.Any(i=>!i.IsIncluded);
+            double? totalCost = requiresItems ? null : contract.Price + matSum + jobSum;
+            double? profit = revSum - totalCost;
+            double? profitRate = totalCost>0 ? profit/totalCost : null;
 
-            double? matSum = hasAnyFormula ? details.Sum(d => d.MaterialCost ?? 0) : null;
-            double? jobSum = hasAnyFormula ? details.Sum(d => d.JobCost ?? 0) : null;
-            double? revSum = hasAnyFormula ? details.Sum(d => d.Revenue ?? 0) : null;
-            double? totalCost = hasAnyFormula ? contract.Price + (matSum ?? 0) + (jobSum ?? 0) : null;
-            double? profit = hasAnyFormula && totalCost.HasValue && revSum.HasValue ? revSum.Value - totalCost.Value : null;
-            double? profitRate = profit.HasValue && totalCost.HasValue && totalCost.Value > 0
-                ? profit.Value / totalCost.Value
-                : null;
-
-            var invCostSum = details.Sum(d => d.InventionCost ?? 0);
-            var bpoPriceSum = details.Sum(d => d.BpoPrice ?? 0);
+            var invCostSum = details.All(d=>d.InventionCost>0) ? details.Sum(d=>d.InventionCost!.Value) : 0;
+            var bpoPriceSum = details.All(d=>d.BpoPrice>0) ? details.Sum(d=>d.BpoPrice!.Value) : 0;
 
             string comment;
-            if (!hasAnyFormula)
-            {
-                comment = "类别未知（缺少 SDE 配方）";
-            }
+            if (requiresItems)
+                comment="合同要求交付物品，未估算利润";
+            else if (details.Any(d=>!d.HasFormula))
+                comment="缺少 SDE 配方，未估算利润";
+            else if (!profit.HasValue)
+                comment="材料或产品缺价，未估算利润";
             else if (categoryLabel == CategoryAncient)
             {
                 var ratio = totalCost.HasValue && totalCost.Value > 0 ? contract.Price / totalCost.Value * 100.0 : 0.0;
@@ -708,13 +716,14 @@ public sealed class ContractsView : UserControl
 
         Loaded += (_, _) =>
         {
-            if (!_hasLoadedOnce && !_isBusy)
+            if ((!_hasLoadedOnce || _costVersion!=CostVersion) && !_isBusy)
                 RefreshData();
         };
     }
 
     public void RefreshData()
     {
+        _analysisCache.Clear();
         _hasLoadedOnce = true;
         _ = RefreshResultsAsync();
     }
@@ -936,13 +945,16 @@ public sealed class ContractsView : UserControl
         var failedSet = new HashSet<long>(GetFailedSet(regionId));
         var emptySet = new HashSet<long>(GetScannedEmptySet(regionId));
         var lastListed = _lastListedAt.TryGetValue(regionId, out var ts) ? ts : (DateTimeOffset?)null;
+        int request=++_refreshVersion;
+        var costVersion=CostVersion;
+        if(costVersion!=_costVersion)_analysisCache.Clear();
         var cacheSnapshot = new Dictionary<string, ContractAnalysisRow?>(_analysisCache);
 
         _priceNoteText.Text = $"参考价格星域：{GetPriceRegionName()}（本地物价缓存）";
 
         try
         {
-            var (rows, stats, newCacheEntries) = await Task.Run(() =>
+            var (rows, stats, newCacheEntries, costNote) = await Task.Run(() =>
             {
                 var contracts = _services.ExtendedStore.ListPublicContracts(regionId, null, ContractListLimit);
                 var nowUtc = DateTimeOffset.UtcNow;
@@ -982,7 +994,7 @@ public sealed class ContractsView : UserControl
                     if (expired) continue;
                     scanned++;
 
-                    var cacheKey = $"{c.ContractId}|{c.Price:G17}|{c.ItemsJson.Length}|{c.ItemsJson.GetHashCode()}";
+                    var cacheKey = $"{c.ContractId}|{priceRegionId}|{ctx.MfgCostIndex:R}|{ctx.InvCostIndex:R}|{c.Price:G17}|{c.ItemsJson.Length}|{c.ItemsJson.GetHashCode()}";
                     ContractAnalysisRow? analyzed;
                     if (cacheSnapshot.TryGetValue(cacheKey, out var cached))
                     {
@@ -1023,9 +1035,13 @@ public sealed class ContractsView : UserControl
                     BpcContracts = bpcCount,
                     LastListedAt = lastListed
                 };
-                return (resultRows, st, computed);
+                return (resultRows, st, computed, ctx.CostNote);
             });
 
+            if(request!=_refreshVersion)return;
+            if(costVersion!=CostVersion){await RefreshResultsAsync(keepSelectedId);return;}
+            _costVersion=costVersion;
+            _priceNoteText.Text=$"{GetPriceRegionName()} · {costNote}";
             foreach (var kv in newCacheEntries)
                 _analysisCache[kv.Key] = kv.Value;
 
@@ -1057,6 +1073,7 @@ public sealed class ContractsView : UserControl
         }
         catch (Exception ex)
         {
+            if(request!=_refreshVersion)return;
             _statusText.Text = $"读取合同失败：{ex.Message}";
             MessageBox.Show(ex.Message, "读取合同失败", MessageBoxButton.OK, MessageBoxImage.Error);
         }
@@ -1170,7 +1187,7 @@ public sealed class ContractsView : UserControl
         if (row.OtherItemCount > 0)
         {
             lines.Add("");
-            lines.Add("提示：该合同还包含普通物品；以上利润只计算了蓝图部分。");
+            lines.Add("提示：该合同还包含普通物品；以上估算只计算蓝图部分。");
         }
 
         _detailText.Text = string.Join("\n", lines);
