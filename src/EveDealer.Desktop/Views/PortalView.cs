@@ -208,6 +208,15 @@ internal sealed partial class PortalView : UserControl
         UpdateRange();
     }
 
+    private static void Circle(StreamGeometryContext path, Point p, double radius)
+    {
+        var size = new Size(radius,radius);
+        var left = new Point(p.X-radius,p.Y);
+        path.BeginFigure(left,true,true);
+        path.ArcTo(new Point(p.X+radius,p.Y),size,0,false,SweepDirection.Clockwise,true,true);
+        path.ArcTo(left,size,0,false,SweepDirection.Clockwise,true,true);
+    }
+
     private void UpdateRange()
     {
         Reach.Source = null;
@@ -225,10 +234,17 @@ internal sealed partial class PortalView : UserControl
         using(var dc = scene.Open())
         {
             dc.DrawRectangle(Brushes.Transparent,null,new Rect(0,0,800,800));
-            foreach(var (id,p) in layer.Points)
-            {
-                if(id!=start && LocalNavigation.Distance(origin,map.SystemsById[id])<=range) { dc.DrawEllipse(null,pen,p,2.4,2.4); count++; }
-            }
+            var rings = new StreamGeometry();
+            using (var path = rings.Open())
+                foreach(var (id,p) in layer.Points)
+                {
+                    if(id!=start && LocalNavigation.Distance(origin,map.SystemsById[id])<=range)
+                    {
+                        Circle(path,p,2.4);
+                        count++;
+                    }
+                }
+            dc.DrawGeometry(null,pen,rings);
         }
         scene.Freeze();
         Reach.Source = new DrawingImage(scene);
@@ -614,18 +630,28 @@ internal sealed partial class PortalView : UserControl
         {
             dc.DrawRectangle(Brushes.Transparent,null,new Rect(0,0,800,800));
             dc.DrawGeometry(null,new Pen(new SolidColorBrush(Color.FromRgb(52,69,89)),0.65),gates);
-            var palette = new Dictionary<string,SolidColorBrush>();
-            foreach(var (id,p) in points)
+            // One WPF drawing per color. Nonzero winding keeps overlapping stars filled.
+            foreach(var group in points.Keys.GroupBy(id=>StarmapAnalyzer.GetPointColor(
+                stars.SystemsById[id],mode,fw,incursionOverlay:raid)))
             {
-                var star = stars.SystemsById[id];
-                var hex = StarmapAnalyzer.GetPointColor(star,mode,fw,incursionOverlay:raid);
-                if(!palette.TryGetValue(hex,out var brush))
-                    palette[hex] = brush = new SolidColorBrush((Color)ColorConverter.ConvertFromString(hex));
-                if (!brush.IsFrozen) brush.Freeze();
-                var c = brush.Color;
-                colors[id] = unchecked((int)0xff000000) | c.R << 16 | c.G << 8 | c.B;
-                dc.DrawEllipse(brush,null,p,1.32,1.32);
-                if(fw?.Systems.ContainsKey(id)==true) dc.DrawEllipse(null,new Pen(Brushes.DeepSkyBlue,0.7),p,2.6,2.6);
+                var c = (Color)ColorConverter.ConvertFromString(group.Key);
+                var argb = unchecked((int)0xff000000) | c.R << 16 | c.G << 8 | c.B;
+                var dots = new StreamGeometry { FillRule=FillRule.Nonzero };
+                using(var path=dots.Open())
+                    foreach(var id in group)
+                    {
+                        colors[id]=argb;
+                        Circle(path,points[id],1.32);
+                    }
+                dc.DrawGeometry(new SolidColorBrush(c),null,dots);
+            }
+            if(fw!=null)
+            {
+                var rings = new StreamGeometry();
+                using(var path=rings.Open())
+                    foreach(var id in fw.Systems.Keys)
+                        if(points.TryGetValue(id,out var p)) Circle(path,p,2.6);
+                dc.DrawGeometry(null,new Pen(Brushes.DeepSkyBlue,0.7),rings);
             }
             var labels = new List<Rect>();
             var backdrop = new SolidColorBrush(Color.FromArgb(170,9,14,22));
@@ -718,6 +744,9 @@ internal sealed partial class PortalView : UserControl
                 var data = atlas.Map;
                 SetMap(data, step);
                 var original = layer ?? throw new InvalidDataException("星图未绘制");
+                if (original.Colors.Count!=original.Points.Count || original.Image.Drawing is not DrawingGroup scene ||
+                    !scene.Children.OfType<GeometryDrawing>().Any(g=>g is { Brush:SolidColorBrush, Geometry:StreamGeometry { FillRule:FillRule.Nonzero } dots } && !dots.IsEmpty()))
+                    throw new InvalidDataException("星点图层不完整");
                 if (plot.Source != original.Image || !original.Image.IsFrozen)
                     throw new InvalidDataException("星图底图错误");
                 step("星图 · 解析路线");
