@@ -679,6 +679,47 @@ public sealed class CharacterStore
         tx.Commit();
     }
 
+    public string GetSystemName(int id)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT COALESCE(NULLIF(name_zh,''),name_en) FROM sde_solar_systems WHERE system_id=$id";
+        cmd.Parameters.AddWithValue("$id",id);
+        return cmd.ExecuteScalar() as string ?? $"星系 #{id}";
+    }
+
+    public Dictionary<long,string> PlaceNames(IReadOnlyList<AssetRow> assets, IEnumerable<long> extra)
+    {
+        var ids = assets.Select(a=>a.LocationId).Concat(extra).ToHashSet();
+        var names = GetUniverseNames(ids);
+        var containers = assets.Where(a=>ids.Contains(a.ItemId)).GroupBy(a=>a.ItemId)
+            .Where(group=>group.Count()==1).ToDictionary(group=>group.Key,group=>group.Single());
+        foreach (var id in ids.Where(id=>id is >=30000000 and <40000000 && !names.ContainsKey(id)))
+            names[id] = GetSystemName((int)id);
+        var paths = new Dictionary<long,string>(names);
+        foreach (var id in containers.Keys)
+        {
+            long root = id;
+            var chain = new Stack<string>();
+            var seen = new HashSet<long>();
+            while (containers.TryGetValue(root,out var parent) && seen.Add(root))
+            {
+                chain.Push(Hangar(parent.LocationFlag)+" / "+names.GetValueOrDefault(root,$"容器 #{root}"));
+                root = parent.LocationId;
+            }
+            paths[id] = names.GetValueOrDefault(root,$"地点 #{root}")+" / "+string.Join(" / ",chain);
+        }
+        return paths;
+    }
+
+    public static string Hangar(string flag) => flag switch
+    {
+        "Hangar" => "物品机库", "Cargo" => "货柜舱", "FleetHangar" => "舰队机库",
+        "ShipHangar" => "舰船机库", "Deliveries" => "交付机库", "AssetSafety" => "资产安全",
+        _ when flag.StartsWith("CorpSAG") => "军团机库 " + flag[7..],
+        _ => flag
+    };
+
     public Dictionary<long, string> GetUniverseNames(IEnumerable<long> ids)
     {
         var list = ids.Distinct().ToList();

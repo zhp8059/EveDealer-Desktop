@@ -146,6 +146,8 @@ public sealed class ExtendedServices
         }
         catch (Exception ex) when(!ct.IsCancellationRequested) { warnings.Add($"军团工业任务：{ex.Message}"); }
 
+        await CharacterSyncService.ResolvePlacesAsync(_esi,_chars,corporationId,true,accessToken,ct);
+
         progress?.Report(("正在同步军团钱包余额...", 65));
         try
         {

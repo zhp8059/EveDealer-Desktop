@@ -395,6 +395,17 @@ public sealed class SettingsView : UserControl
         clientRow.Children.Add(FieldLabel("回调地址（留空用默认）"));
         clientRow.Children.Add(_callbackUrlBox);
         clientRow.Children.Add(Btn("保存授权配置", () => { SaveClientConfig(); return Task.CompletedTask; }));
+        clientRow.Children.Add(Btn("检查登录证书", () => {
+            if (!Uri.TryCreate(_services.Config.ResolveCallbackUrl(),UriKind.Absolute,out var callback) || callback.Host!="localhost")
+            {
+                MessageBox.Show("证书检查适用于默认 localhost 回调地址。");
+                return Task.CompletedTask;
+            }
+            using var cert=EveDealer.Core.Auth.SsoAuthService.TrustedCallbackCertificate(callback.Host);
+            MessageBox.Show(cert!=null?$"已找到受信任的 localhost 开发证书，有效期至 {cert.NotAfter:g}。":
+                "未检测到受信任的 localhost 开发证书。临时证书可能触发浏览器警告。请勿忽略证书错误。\n可用本机 .NET SDK 执行 dotnet dev-certs https --trust，经本人确认后重新登录。程序不会自动修改系统信任设置。","本机 HTTPS 回调");
+            return Task.CompletedTask;
+        }));
         panel.Children.Add(clientRow);
         panel.Children.Add(MutedHint("EVE SSO · PKCE · 默认 https://localhost:8001/sso/callback/，仅支持 HTTPS 本机回调。"));
 

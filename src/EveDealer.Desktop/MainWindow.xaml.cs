@@ -390,30 +390,40 @@ public partial class MainWindow : Window, IHostNavigator
 
     private async void OnRefreshData(object sender, RoutedEventArgs e)
     {
-        var target=ActiveCharacterId;
+        var pilots = _services.Db.ListPilots();
         await RunTaskAsync("刷新数据", async (p, ct) =>
         {
-            p.Report(("正在拉取全服均价 /markets/prices/ ...", 20));
-            var cnt = await _services.MarketSync.SyncGlobalPricesAsync(ct);
-            var quoteNote = "";
+            var notes = new List<string>();
+            p.Report(("正在刷新全服均价…", 1));
+            try { await _services.MarketSync.SyncGlobalPricesAsync(ct); }
+            catch (Exception) when (!ct.IsCancellationRequested) { notes.Add("全服均价未更新"); }
             try { await _services.MarketSync.SyncPlexAsync(ct); }
-            catch (Exception) when (!ct.IsCancellationRequested) { quoteNote = " · 伊甸币报价未更新"; }
+            catch (Exception) when (!ct.IsCancellationRequested) { notes.Add("伊甸币报价未更新"); }
+            int done = 0;
+            for (int i = 0; i < pilots.Count; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var pilot = pilots[i];
+                int index = i;
+                var progress = new Progress<(string Message,double Percent)>(x =>
+                    p.Report(($"{index+1}/{pilots.Count} {pilot.CharacterName} · {x.Message}", 10+90*(index+x.Percent/100)/pilots.Count)));
+                try
+                {
+                    var sum = await _services.CharacterSync.SyncCharacterAsync(pilot.CharacterId,progress,ct);
+                    done++;
+                    if (sum.Warnings.Count>0 || sum.SnapshotNotice!=null)
+                        notes.Add($"{pilot.CharacterName} · {sum.SnapshotNotice ?? sum.Warnings[0]}");
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    notes.Add($"{pilot.CharacterName} · {PublicIntel.DisplayError(ex)}");
+                }
+            }
             ct.ThrowIfCancellationRequested();
-
-            if (target is long pilot)
-            {
-                var pChar = new Progress<(string Message, double Percent)>(x => p.Report((x.Message, 25 + x.Percent * 0.75)));
-                var sum = await _services.CharacterSync.SyncCharacterAsync(pilot, pChar, ct);
-                var status = sum.Warnings.Count == 0
-                    ? $"已刷新均价 {cnt:N0} 条，同步 {sum.CharacterName}（资产 {sum.AssetsCount} / 蓝图 {sum.BlueprintsCount} / 挂单 {sum.ActiveOrdersCount}）"
-                    : $"{sum.CharacterName} · {sum.Warnings.Count} 项提示 · {sum.Warnings.Last()}";
-                if (sum.SnapshotNotice != null) status = $"{sum.CharacterName} · {sum.SnapshotNotice}（{sum.Warnings.Count} 项警告）";
-                p.Report((status + quoteNote, 100));
-            }
-            else
-            {
-                p.Report(($"全服均价已刷新：{cnt:N0} 条（未登录角色）{quoteNote}", 100));
-            }
+            var message = $"刷新结束 · 已处理 {done}/{pilots.Count} 个角色";
+            if (notes.Count>0) message += $" · {notes.Count} 项提示 · {notes[0]}";
+            p.Report((message,100));
+            TaskLabel.ToolTip = string.Join(Environment.NewLine,notes);
         }, refreshSnapshots: true);
     }
 
@@ -515,6 +525,11 @@ public partial class MainWindow : Window, IHostNavigator
 
         switch (routeKey)
         {
+            case "工业系数":
+            case "主权":
+                PageHost.Content = GetOrCreateView(routeKey, () => new UniverseView(_services,routeKey=="主权"));
+                StatusText.Text = $"战况情报 · {routeKey}";
+                break;
             case "叛乱":
             case "萨沙入侵":
             case "势力战争":
@@ -760,6 +775,7 @@ public partial class MainWindow : Window, IHostNavigator
 
         _activeCts = new CancellationTokenSource();
         CancelTaskButton.IsEnabled = true;
+        TaskLabel.ToolTip = null;
         TaskLabel.Text = title;
         GlobalProgress.Value = 0;
 
@@ -805,6 +821,7 @@ public partial class MainWindow : Window, IHostNavigator
                         case IndustryJobsView jobs: jobs.RefreshData(); break;
                         case AssetsLocationView locations: locations.RefreshData(); break;
                         case HoldingsView holdings: holdings.RefreshData(); break;
+                        case BlueprintLibraryView library: library.RefreshData(); break;
                         case PlannerView planner: planner.RefreshData(); break;
                         case WealthView wealth: wealth.RefreshData(); break;
                         case CorpDirectorView corp: corp.RefreshData(); break;

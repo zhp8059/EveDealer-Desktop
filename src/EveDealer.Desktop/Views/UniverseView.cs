@@ -1,0 +1,270 @@
+using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Data;
+using System.Windows.Media;
+using System.Windows.Shapes;
+using System.Windows.Threading;
+using EveDealer.Core.Networking;
+using EveDealer.Core.Storage;
+using EveDealer.Desktop.Services;
+using MaoshaPort.Starmap;
+
+namespace EveDealer.Desktop.Views;
+
+internal sealed class UniverseView : UserControl
+{
+    readonly DesktopServices services;
+    readonly bool sovereignty;
+    readonly DataGrid table = new() { IsReadOnly=true,AutoGenerateColumns=false,CanUserAddRows=false,
+        EnableRowVirtualization=true,SelectionMode=DataGridSelectionMode.Single };
+    readonly TextBox search = new(){Width=175,Margin=new Thickness(5,0,8,0)};
+    readonly ComboBox filter = new(){MinWidth=108,SelectedIndex=0};
+    readonly Button scan = new(){Margin=new Thickness(6,0,0,0)};
+    readonly TextBlock status = new(){Margin=new Thickness(0,6,0,8),TextWrapping=TextWrapping.Wrap};
+    readonly Canvas chart = new(){Height=128,ClipToBounds=true};
+    readonly TextBlock caption = new(){Margin=new Thickness(0,4,0,3)};
+    readonly DispatcherTimer timer = new(){Interval=TimeSpan.FromSeconds(1)};
+    readonly List<CheckBox> series=[];
+    readonly string[] labels=["制造","材料效率研究","时间效率研究","拷贝","发明","反应"];
+    readonly Brush[] colors=[Brushes.DarkCyan,Brushes.DodgerBlue,Brushes.DarkOrange,Brushes.MediumPurple,Brushes.IndianRed,Brushes.SeaGreen];
+    List<(int SystemId,long Stamp,double?[] Values)> samples=[];
+    StarmapIndex? map;
+    bool busy;
+    record SystemRow(long Id,string Region,string Constellation,string System);
+    record Cost(SystemRow Place,double?[] Values);
+    record Campaign(long solar_system_id,long defender_id,DateTimeOffset start_time,string event_type);
+    record Owner(long id,string name);
+    record ClaimRow(SystemRow Place,string Kind,string From,string To,string? OldLogo,string? NewLogo,DateTimeOffset When)
+    {
+        public string Beijing=>When.ToOffset(TimeSpan.FromHours(8)).ToString("yyyy-MM-dd HH:mm:ss");
+        public string Remaining=>Kind=="变更"?"—":When<=DateTimeOffset.UtcNow?"已到时":(When-DateTimeOffset.UtcNow).ToString(@"d\.hh\:mm\:ss");
+    }
+
+    public UniverseView(DesktopServices services,bool sovereignty)
+    {
+        this.services=services;
+        this.sovereignty=sovereignty;
+        var root=new DockPanel{Margin=new Thickness(12)};
+        void Top(UIElement item){DockPanel.SetDock(item,Dock.Top);root.Children.Add(item);}
+        var bar=new WrapPanel();
+        Top(bar);
+        bar.Children.Add(new TextBlock{Text=sovereignty?"主权":"工业系数",FontSize=20,FontWeight=FontWeights.Bold,Margin=new Thickness(0,0,16,0)});
+        bar.Children.Add(new TextBlock{Text=sovereignty?"星系 / 联盟":"搜索星系",VerticalAlignment=VerticalAlignment.Center});
+        bar.Children.Add(search);
+        if(sovereignty)
+        {
+            filter.ItemsSource=new[]{"全部","增强","变更"};
+            filter.SelectedIndex=0;
+            bar.Children.Add(filter);
+        }
+        scan.Content=sovereignty?"刷新主权":"扫描全宇宙";
+        bar.Children.Add(scan);
+        Top(status);
+        void Col(string title,string path,int width,string? format=null)
+        {
+            table.Columns.Add(new DataGridTextColumn{Header=title,Width=width,SortMemberPath=path,
+                Binding=new Binding(path){StringFormat=format,TargetNullValue="—"}});
+        }
+        Col("星域","Place.Region",115);
+        Col("星座","Place.Constellation",110);
+        Col("星系","Place.System",110);
+        if(sovereignty)
+        {
+            void Icon(string path)
+            {
+                var image=new FrameworkElementFactory(typeof(Image));
+                image.SetValue(HeightProperty,25d);
+                image.SetValue(WidthProperty,25d);
+                image.SetBinding(Image.SourceProperty,new Binding(path));
+                table.Columns.Add(new DataGridTemplateColumn{Width=34,CellTemplate=new DataTemplate{VisualTree=image}});
+            }
+            Col("状态","Kind",65);
+            Icon("OldLogo");Col("失去者","From",175);
+            Icon("NewLogo");Col("主权所有者","To",175);
+            Col("剩余时间","Remaining",112);
+            Col("出增强 / 观测变更（北京时间）","Beijing",205);
+            timer.Tick+=(_,_)=>{
+                foreach(var row in table.Items.OfType<ClaimRow>())
+                    if(row.Kind=="增强" && table.ItemContainerGenerator.ContainerFromItem(row) is DataGridRow cell &&
+                       table.Columns[8].GetCellContent(cell) is TextBlock text)
+                        text.GetBindingExpression(TextBlock.TextProperty)?.UpdateTarget();
+            };
+        }
+        else
+        {
+            var choices=new WrapPanel();
+            for(int i=0;i<labels.Length;i++)
+            {
+                Col(labels[i],$"Values[{i}]",i is 1 or 2?130:95,"P2");
+                var option=new CheckBox{Content=labels[i],IsChecked=true,Foreground=colors[i],Margin=new Thickness(5,3,10,2)};
+                option.Click+=(_,_)=>Chart();
+                series.Add(option);choices.Children.Add(option);
+            }
+            var bottom=new StackPanel{Children={caption,choices,chart}};
+            DockPanel.SetDock(bottom,Dock.Bottom);
+            root.Children.Add(bottom);
+            chart.SizeChanged+=(_,_)=>Chart();
+            table.SelectionChanged+=(_,_)=>{
+                samples=table.SelectedItem is Cost row?services.IndustryStore.CostSamples((int)row.Place.Id):[];
+                Chart();
+            };
+        }
+        root.Children.Add(table);
+        Content=root;
+        scan.Click+=async (_,_)=>await Load(true);
+        search.TextChanged+=(_,_)=>Filter();
+        filter.SelectionChanged+=(_,_)=>Filter();
+        Loaded+=async (_,_)=>{
+            if(sovereignty)timer.Start();
+            if(!PublicIntel.Testing)await Load(sovereignty);
+        };
+        Unloaded+=(_,_)=>timer.Stop();
+    }
+
+    SystemRow Place(long id)
+    {
+        var name=map!.SystemsById.TryGetValue(id,out var star)?star.Name.Resolve():$"#{id}";
+        return new(id,star==null?"—":map.RegionName(star.RegionId),map.ConstellationName(id),name);
+    }
+
+    void Filter()
+    {
+        if(table.ItemsSource==null)return;
+        string query=search.Text.Trim();
+        table.Items.Filter=item=>{
+            var claim=item as ClaimRow;
+            var p=claim?.Place??((Cost)item).Place;
+            return (!sovereignty || filter.SelectedIndex<=0 || claim?.Kind==(string)filter.SelectedItem) &&
+                (query.Length==0 || $"{p.System} {p.Constellation} {p.Region} {p.Id} {claim?.From} {claim?.To}".Contains(query,StringComparison.OrdinalIgnoreCase)
+                 || map!.SystemsById.GetValueOrDefault(p.Id)?.Name.En?.Contains(query,StringComparison.OrdinalIgnoreCase)==true);
+        };
+    }
+
+    internal string Report => status.Text;
+    internal async Task Load(bool refresh)
+    {
+        if(busy)return;
+        busy=true;
+        scan.IsEnabled=false;
+        status.Text="正在读取 CCP 数据…";
+        try
+        {
+            map=new StarmapIndex((await services.Portal.Atlas()).Map);
+            if(sovereignty)
+            {
+                try { await Claims(refresh); }
+                catch(Exception ex) when(refresh)
+                {
+                    await Claims(false);
+                    status.Text="刷新失败，显示缓存 · "+PublicIntel.DisplayError(ex)+" · "+status.Text;
+                }
+            }
+            else
+            {
+                var data=await Task.Run(()=>services.IndustryStore.CostSamples());
+                string warning="";
+                if(refresh || (!PublicIntel.Testing && (data.Count==0 || DateTimeOffset.FromUnixTimeSeconds(data[0].Stamp).UtcDateTime.Date<DateTime.UtcNow.Date)))
+                {
+                    try
+                    {
+                        await Task.Run(()=>services.Industry.SyncCostIndicesAsync());
+                        data=await Task.Run(()=>services.IndustryStore.CostSamples());
+                    }
+                    catch(Exception ex) when(data.Count>0) { warning="更新失败，显示缓存 · "+PublicIntel.DisplayError(ex)+" · "; }
+                }
+                var rows=data.Select(r=>new Cost(Place(r.SystemId),r.Values)).ToList();
+                table.ItemsSource=rows;
+                status.Text=data.Count==0?"请点击扫描全宇宙。每个 UTC 日期保留最后一次扫描，最长 365 天。":
+                    warning+$"{data.Count:N0} 个星系 · 本机时间 {DateTimeOffset.FromUnixTimeSeconds(data[0].Stamp).LocalDateTime:g} · 点击星系查看每日趋势";
+            }
+            Filter();
+            if(!sovereignty && table.Items.Count>0)table.SelectedIndex=0;
+        }
+        catch(Exception ex){status.Text="刷新失败 · "+PublicIntel.DisplayError(ex);}
+        finally{scan.IsEnabled=true;busy=false;}
+    }
+
+    async Task Claims(bool refresh)
+    {
+        var history=new IntelHistory(services.Db);
+        var campaigns=await PublicIntel.Read<Campaign[]>("sovereignty/campaigns",diskOnly:!refresh);
+        var source=await PublicIntel.Read<PublicIntel.Map>("sovereignty/systems",diskOnly:!refresh);
+        if(source.solar_systems.Length<1000)throw new InvalidDataException("主权快照不完整");
+        var states=new Dictionary<long,long>();
+        foreach(var s in source.solar_systems)
+        {
+            if(s.claim?.alliance is {} a) states.Add(s.solar_system_id,a.alliance_id);
+            else if(s.claim?.unclaimed==true) states.Add(s.solar_system_id,0);
+            else if(s.claim?.faction is {} npc) states.Add(s.solar_system_id,-npc.faction_id);
+        }
+        var stamp=PublicIntel.Cached<PublicIntel.Map>("sovereignty/systems")!.Time;
+        var changes=await Task.Run(()=>history.SovereigntyChanges(states,stamp.ToUnixTimeSeconds()));
+        var ids=campaigns.Select(x=>x.defender_id).Concat(changes.SelectMany(x=>new[]{x.Previous,x.Current}))
+            .Where(x=>x!=0).Select(Math.Abs).Distinct().ToArray();
+        var names=services.Characters.GetUniverseNames(ids);
+        foreach(var batch in ids.Where(id=>!names.ContainsKey(id) && refresh).Chunk(500))
+        {
+            try
+            {
+                var res=await services.Esi.PostAsync("/universe/names/",batch);
+                var resolved=EsiClient.Deserialize<Owner[]>(res.Body);
+                services.Characters.UpsertUniverseNames(resolved.Select(x=>(x.id,x.name,"owner")).ToList());
+                foreach(var entry in resolved)names[entry.id]=entry.name;
+            }
+            catch(Exception ex){System.Diagnostics.Trace.WriteLine(ex.Message);}
+        }
+        foreach(var id in ids.Where(id=>!names.ContainsKey(id) && refresh).Take(8))
+        {
+            try
+            {
+                var identity=await PublicIntel.Read<PublicIntel.Identity>($"alliances/{id}");
+                names[id]=identity.name;
+                services.Characters.UpsertUniverseNames([(id,identity.name,"alliance")]);
+            }
+            catch(Exception ex){System.Diagnostics.Trace.WriteLine(ex.Message);}
+        }
+        string Name(long id)=>id==0?"无主权":names.GetValueOrDefault(Math.Abs(id),$"#{Math.Abs(id)}");
+        string? Logo(long id)=>id==0?null:$"https://images.evetech.net/{(id>0?"alliances":"corporations")}/{Math.Abs(id)}/logo?size=64";
+        var rows=campaigns.Where(x=>x.event_type is "ihub_defense" or "tcu_defense")
+            .OrderBy(x=>x.start_time).Select(x=>new ClaimRow(Place(x.solar_system_id),"增强","—",Name(x.defender_id),null,Logo(x.defender_id),x.start_time)).ToList();
+        int count=rows.Count;
+        rows.AddRange(changes.Select(x=>new ClaimRow(Place(x.SystemId),"变更",Name(x.Previous),Name(x.Current),Logo(x.Previous),Logo(x.Current),DateTimeOffset.FromUnixTimeSeconds(x.Time))));
+        table.ItemsSource=rows;
+        status.Text=$"增强 {count} · 变更 {changes.Count} · 首次扫描建立基线，变更时间为本机观测时间。快照 {stamp.LocalDateTime:g}";
+    }
+
+    void Chart()
+    {
+        chart.Children.Clear();
+        if(table.SelectedItem is not Cost row){caption.Text="选择星系查看成本指数";return;}
+        var active=Enumerable.Range(0,6).Where(i=>series[i].IsChecked==true).ToArray();
+        caption.Text=$"{row.Place.System} · {samples.Count} 天记录 · 最近 365 天";
+        if(samples.Count==0 || active.Length==0 || chart.ActualWidth<120)return;
+        var max=Math.Max(0.001,samples.Max(s=>active.Select(i=>s.Values[i]??0).Max()));
+        void Label(double x,double y,string text)
+        {
+            var label=new TextBlock{Text=text,FontSize=11};
+            Canvas.SetLeft(label,x);Canvas.SetTop(label,y);chart.Children.Add(label);
+        }
+        DateTime Date(long stamp)=>DateTimeOffset.FromUnixTimeSeconds(stamp).UtcDateTime.Date;
+        var first=Date(samples[0].Stamp);
+        var last=Date(samples[^1].Stamp);
+        Label(0,0,max.ToString("P2"));Label(0,92,"0%");Label(53,109,first.ToString("yyyy-MM-dd"));
+        if(first!=last)Label(chart.ActualWidth-85,109,last.ToString("yyyy-MM-dd"));
+        foreach(int i in active)
+        {
+            var path=new Polyline{Stroke=colors[i],StrokeThickness=2};
+            chart.Children.Add(path);
+            foreach(var sample in samples)
+            {
+                if(sample.Values[i] is not double value)continue;
+                var x=58+(chart.ActualWidth-78)*(Date(sample.Stamp)-first).Days/Math.Max(1,(last-first).Days);
+                var y=99-90*value/max;
+                path.Points.Add(new Point(x,y));
+                var dot=new Ellipse{Fill=colors[i],Width=6,Height=6,ToolTip=$"{Date(sample.Stamp):yyyy-MM-dd} · {labels[i]} {value:P3}"};
+                Canvas.SetLeft(dot,x-3);Canvas.SetTop(dot,y-3);chart.Children.Add(dot);
+            }
+        }
+    }
+}

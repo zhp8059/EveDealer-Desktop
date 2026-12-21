@@ -9,6 +9,37 @@ namespace EveDealer.Tests;
 
 public sealed class CorporationTests
 {
+    [Fact]
+    public void UniverseHistoryAndContainerPathsUseActualObservations()
+    {
+        var dir=Directory.CreateTempSubdirectory("eve-observations-");
+        try
+        {
+            using var db=new DealerDb(Path.Combine(dir.FullName,"dealer.db"));
+            var intel=new IntelHistory(db);
+            Assert.Empty(intel.SovereigntyChanges(new(){[42]=1,[43]=0},100));
+            var swap=Assert.Single(intel.SovereigntyChanges(new(){[42]=2,[43]=0},200));
+            Assert.Equal(new IntelHistory.Change(42,1,2,200),swap);
+            Assert.Single(intel.SovereigntyChanges(new(){[42]=1},110));
+            Assert.Single(intel.SovereigntyChanges(new(){[42]=2},210));
+            var store=new IndustryStore(db);
+            store.ReplaceCostIndices([new(42,"manufacturing",0.04),new(42,"reaction",0.03)]);
+            Assert.Equal(0.03,Assert.Single(store.CostSamples(42)).Values[5]);
+            store.ReplaceCostIndices([new(42,"manufacturing",0.08)]);
+            Assert.Equal(0.08,Assert.Single(store.CostSamples()).Values[0]);
+            Assert.Throws<InvalidDataException>(()=>store.ReplaceCostIndices([]));
+            Assert.Equal(0.08,store.GetCostIndex(42,"manufacturing"));
+            var chars=new CharacterStore(db);
+            chars.UpsertUniverseNames([(60003760,"吉他 IV","station"),(123,"蓝图箱","container")]);
+            var places=chars.PlaceNames([new(1,"character",123,42,60003760,"station","Hangar",1,true,false)],[123]);
+            Assert.Equal("吉他 IV / 物品机库 / 蓝图箱",places[123]);
+            var transferred=chars.PlaceNames([new(1,"character",123,42,60003760,"station","Hangar",1,true,false),
+                new(2,"corporation",123,42,60003761,"station","Hangar",1,true,false)],[123]);
+            Assert.Equal("蓝图箱",transferred[123]);
+        }
+        finally { dir.Delete(true); }
+    }
+
     private sealed class Pages : IEsiClient
     {
         public bool FailSecond {get;set;}

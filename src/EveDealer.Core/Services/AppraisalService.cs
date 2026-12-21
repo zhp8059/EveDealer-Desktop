@@ -16,6 +16,16 @@ public sealed partial class AppraisalService
     [GeneratedRegex(@"^(?<name>.+?)\s+(?<qty>[\d,]+)$")]
     private static partial Regex TrailingQtyRegex();
 
+    [GeneratedRegex(@"^(?<name>.+?)\s+(?<qty>[\d,]+)\s+(?=\S).*[*＊].*$")]
+    private static partial Regex InventoryColumns();
+
+    public static double NetValue(double discounted, double freight, double percent)
+    {
+        if (!double.IsFinite(percent) || percent is <0 or >100 || !double.IsFinite(freight) || freight<0)
+            throw new ArgumentOutOfRangeException(nameof(percent));
+        return discounted*(1-percent/100)-freight;
+    }
+
     public static List<(string Token, long Quantity)> ParseInput(string rawText)
     {
         var result = new List<(string, long)>();
@@ -23,18 +33,25 @@ public sealed partial class AppraisalService
 
         foreach (var rawLine in rawText.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
         {
-            var line = rawLine.Trim();
+            var line = rawLine.Trim().Replace('\u00a0',' ').TrimStart('\ufeff');
             if (string.IsNullOrEmpty(line)) continue;
 
             // 1. 机库复制（Tab 分隔）：名称 \t 数量 ...
             if (line.Contains('\t'))
             {
                 var cols = line.Split('\t', StringSplitOptions.TrimEntries);
-                var name = cols[0];
+                var name = cols[0].TrimEnd('*','＊',' ');
                 long qty = 1;
                 if (cols.Length >= 2 && TryParseQty(cols[1], out var q))
                     qty = q;
                 result.Add((name, qty));
+                continue;
+            }
+
+            var columns = InventoryColumns().Match(line);
+            if (columns.Success && TryParseQty(columns.Groups["qty"].Value,out var count))
+            {
+                result.Add((columns.Groups["name"].Value.TrimEnd('*','＊',' '),count));
                 continue;
             }
 

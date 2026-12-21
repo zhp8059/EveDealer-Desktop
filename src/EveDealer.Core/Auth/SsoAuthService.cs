@@ -4,6 +4,7 @@ using EveDealer.Core.Configuration;
 using EveDealer.Core.Models;
 using EveDealer.Core.Storage;
 using MaoshaPort.Auth;
+using System.Security.Cryptography.X509Certificates;
 
 namespace EveDealer.Core.Auth;
 
@@ -13,7 +14,23 @@ public sealed class SsoAuthService(AppConfig config, DealerDb db)
 {
     private readonly ConcurrentDictionary<long, SemaphoreSlim> _gates = new();
 
-    public static EveSsoOptions Options(string clientId, string callback, IReadOnlyList<string> scopes)
+    public static X509Certificate2? TrustedCallbackCertificate(string host)
+    {
+        if (host!="localhost") return null;
+        using var certs=new X509Store(StoreName.My,StoreLocation.CurrentUser);
+        certs.Open(OpenFlags.ReadOnly|OpenFlags.OpenExistingOnly);
+        // Only use a development HTTPS certificate for localhost, never an unrelated personal certificate.
+        foreach(var cert in certs.Certificates)
+        {
+            if (cert.Extensions["1.3.6.1.4.1.311.84.1.1"]!=null && cert.HasPrivateKey &&
+                cert.MatchesHostname(host,allowWildcards:false,allowCommonName:false) && cert.Verify())
+                return cert;
+            cert.Dispose();
+        }
+        return null;
+    }
+
+    public static EveSsoOptions Options(string clientId, string callback, IReadOnlyList<string> scopes, X509Certificate2? certificate=null)
     {
         if (clientId.Length != 32 || !clientId.All(char.IsAsciiHexDigit))
             throw new InvalidDataException("Client ID 应为 32 位十六进制。");
@@ -23,13 +40,15 @@ public sealed class SsoAuthService(AppConfig config, DealerDb db)
             throw new InvalidDataException("请在设置中填写与 EVE 应用一致的 HTTPS 本机回调地址。");
         if (scopes.Count == 0 || AppConfig.AuditScopes(scopes).Count > 0)
             throw new InvalidDataException("仅可申请已选择的读取权限。");
-        return new EveSsoOptions { ClientId = clientId, RedirectUri = uri, Scopes = scopes, UsePkce = true };
+        return new EveSsoOptions { ClientId = clientId, RedirectUri = uri, Scopes = scopes, UsePkce = true, CallbackCertificate=certificate };
     }
 
     public static async Task<EveAuthSession> AuthorizeOnceAsync(string clientId, string callback,
         IReadOnlyList<string> scopes, CancellationToken ct)
     {
-        using var client = new EveSsoClient(Options(clientId, callback, scopes));
+        var settings = Options(clientId, callback, scopes);
+        using var cert = TrustedCallbackCertificate(settings.RedirectUri.Host);
+        using var client = new EveSsoClient(cert==null ? settings : Options(clientId,callback,scopes,cert));
         try
         {
             var session = await client.AuthenticateInteractiveAsync(cancellationToken: ct);

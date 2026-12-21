@@ -133,6 +133,10 @@ public sealed class CoreEngineTests
         Assert.Equal(("Tritanium", 1500L), parsed[0]);
         Assert.Equal(("Pyerite", 200L), parsed[1]);
         Assert.Equal(("34", 50L), parsed[2]);
+        Assert.Equal(("25000mm钢附甲板 II",1L),Assert.Single(AppraisalService.ParseInput("25000mm钢附甲板 II  1  装甲附甲板*  装备* 低能量槽")));
+        Assert.Equal(990,AppraisalService.NetValue(1000,10,0));
+        Assert.Equal(965,AppraisalService.NetValue(1000,10,2.5));
+        Assert.Throws<ArgumentOutOfRangeException>(()=>AppraisalService.NetValue(1000,0,101));
     }
 
     [Fact]

@@ -381,6 +381,7 @@ public sealed class AssetsLocationView : UserControl
         }
 
         var typeNames = QueryTypeNames(typeIds);
+        var containerNames = _services.Characters.GetUniverseNames(assets.Select(a=>a.LocationId));
 
         var temp = new List<(AssetRow Asset, string NormOwnerType, long RootId, List<string> Chain)>(assets.Count);
         var rootIds = new HashSet<long>();
@@ -396,7 +397,7 @@ public sealed class AssetsLocationView : UserControl
             {
                 var pName = typeNames.TryGetValue(parent.TypeId, out var tn) ? tn : "容器";
                 var pFlag = string.IsNullOrWhiteSpace(parent.LocationFlag) ? "—" : parent.LocationFlag;
-                chain.Add($"{pName} #{lid} · {pFlag}");
+                chain.Add($"{containerNames.GetValueOrDefault(lid,pName)} #{lid} · {EveDealer.Core.Storage.CharacterStore.Hangar(pFlag)}");
                 lid = parent.LocationId;
             }
 
@@ -540,7 +541,7 @@ public sealed class AssetsLocationView : UserControl
             parts.Add(chain[i]);
 
         if (!string.IsNullOrWhiteSpace(locationFlag))
-            parts.Add(locationFlag);
+            parts.Add(EveDealer.Core.Storage.CharacterStore.Hangar(locationFlag));
 
         return string.Join(" / ", parts);
     }

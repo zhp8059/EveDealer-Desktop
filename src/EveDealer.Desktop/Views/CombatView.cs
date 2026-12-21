@@ -188,7 +188,7 @@ internal sealed class CombatView : UserControl
         }
         else
         {
-            filters.Children.Add(new TextBlock{Text="本机记录  ·  双击查看详情   ",VerticalAlignment=VerticalAlignment.Center});
+            filters.Children.Add(new TextBlock{Text="当前及本机历史 · 双击详情   ",VerticalAlignment=VerticalAlignment.Center});
             filters.Children.Add(Btn("首页",()=>_=Page(null)));
             filters.Children.Add(Btn("下一页",()=>{if(before!=null)_=Page(before);}));
             search.ToolTip="入侵编号";
@@ -584,10 +584,12 @@ internal sealed class CombatView : UserControl
         }
         return null;
     }
+    private IncursionListResponse? liveInvasions;
     int cardVersion,historyVersion;
     string? historyStart;
     void ShowIncursions(IncursionListResponse data)
     {
+        liveInvasions=data;
         var signature=ContentSignature(data);
         if(signature==incursionSignature)
         {
@@ -595,6 +597,7 @@ internal sealed class CombatView : UserControl
             return;
         }
         incursionSignature=signature;
+        if (historyStart==null) ShowHistory(history??new IncursionHistoryResponse(),null);
         IncursionRenderCount++;
         incursionClockRefreshers.Clear();
         var version=++cardVersion;
@@ -621,7 +624,7 @@ internal sealed class CombatView : UserControl
         }
 
     }
-    record HistoryRow(long 编号,string 集结星系,string 星座,string 星域,string 历史主权,string 首次观测,DateTime 发现结束,string 观测间隔,string 母舰);
+    record HistoryRow(long 编号,string 集结星系,string 星座,string 星域,string 主权或状态,string 首次观测,DateTime? 发现结束,string 观测间隔,string 母舰);
     async void ShowHistory(IncursionHistoryResponse data,string? start)
     {
         var version=++historyVersion;
@@ -632,7 +635,13 @@ internal sealed class CombatView : UserControl
         {
             var rows=await Task.WhenAll(data.Items.Select(async x=>new HistoryRow(x.Id,x.Staging.Name.Resolve(),x.Constellation.Name.Resolve(),x.Region.Name.Resolve(),
                 x.SpawnObserved && !PublicIntel.Testing?(await Sovereignty(x.Staging.Id,x.FirstSeenAt)).Name:"未知",x.FirstSeenAt.LocalDateTime.ToString("g"),x.EndedAt.LocalDateTime,MaoshaPort.Common.GameFormat.FormatDuration((x.EndedAt-x.FirstSeenAt).TotalSeconds),x.BossSeenAt==null?"—":"◆")));
-            if(version==historyVersion) SetRows(rows.ToList());
+            if(version!=historyVersion) return;
+            var list = rows.ToList();
+            if(start==null && liveInvasions!=null)
+                list.InsertRange(0,liveInvasions.Items.Where(x=>!rows.Any(r=>r.编号==x.Id)).Select(x=>
+                    new HistoryRow(x.Id,x.Staging.Name.Resolve(),x.Constellation.Name.Resolve(),x.Region.Name.Resolve(),
+                        "进行中 · "+MaoshaPort.Incursion.IncursionInsights.StateLabel(x.State),x.FirstSeenAt.LocalDateTime.ToString("g"),null,FormatDuration(x,runtime.Clock()),x.HasBoss?"◆":"—")));
+            SetRows(list);
         }catch(Exception e){if(version==historyVersion)status.Text=DisplayError(e);}
     }
     internal async Task Page(string? start)

@@ -303,6 +303,10 @@ public sealed class IndustryEngine
             foreach (var ci in s.CostIndices ?? [])
                 rows.Add(new SystemCostIndexRow(s.SolarSystemId, ci.Activity ?? "", ci.CostIndex));
         }
+        ct.ThrowIfCancellationRequested();
+        if(dtos.Count<1000 || dtos.Select(s=>s.SolarSystemId).Distinct().Count()!=dtos.Count ||
+            dtos.Any(s=>s.CostIndices is not { Count: > 0 }))
+            throw new InvalidDataException("CCP 工业系数响应不完整，未覆盖缓存。");
         _industry.ReplaceCostIndices(rows);
         return rows.Count;
     }

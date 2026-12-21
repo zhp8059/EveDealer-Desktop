@@ -106,7 +106,7 @@ public sealed class BlueprintLibraryView : UserControl
         bool IsCopy,
         string SourceDisplay,
         string Note,
-        string UpdatedDisplay);
+        string UpdatedDisplay, string Place);
 
     private sealed class BlueprintLibraryPrefs
     {
@@ -525,6 +525,10 @@ public sealed class BlueprintLibraryView : UserControl
             Binding = new Binding(nameof(LibraryRowVm.SourceDisplay)),
             Width = 100,
             ElementStyle = leftStyle
+        });
+        _libraryGrid.Columns.Add(new DataGridTextColumn
+        {
+            Header = "同类型实物位置", Binding = new Binding(nameof(LibraryRowVm.Place)), Width = 250, ElementStyle = leftStyle
         });
         _libraryGrid.Columns.Add(new DataGridTextColumn
         {
@@ -1122,8 +1126,14 @@ public sealed class BlueprintLibraryView : UserControl
             return;
         }
 
+        var prints = _services.Characters.GetBlueprints();
+        var places = _services.Characters.PlaceNames(_services.Characters.GetAssets(),prints.Select(b=>b.LocationId));
+        locations = prints.GroupBy(b=>(b.TypeId,Copy:b.Quantity==-2 || b.Runs>=0))
+            .ToDictionary(g=>g.Key,g=>string.Join("、",g.Select(b=>places.GetValueOrDefault(b.LocationId,$"地点 #{b.LocationId}")+" / "+EveDealer.Core.Storage.CharacterStore.Hangar(b.LocationFlag)).Distinct()));
         ApplyLibraryFilter();
     }
+
+    private Dictionary<(int TypeId,bool Copy),string> locations = new();
 
     private void ApplyLibraryFilter()
     {
@@ -1154,7 +1164,7 @@ public sealed class BlueprintLibraryView : UserControl
             var updatedDisplay = rec.UpdatedAtUnix > 0
                 ? DateTimeOffset.FromUnixTimeSeconds(rec.UpdatedAtUnix).ToLocalTime().ToString("MM-dd HH:mm", CultureInfo.InvariantCulture)
                 : "-";
-            var runsDisplay = rec.IsCopy ? rec.Runs.ToString(CultureInfo.InvariantCulture) : "-1";
+            var runsDisplay = rec.IsCopy ? rec.Runs.ToString(CultureInfo.InvariantCulture) : "无限";
 
             return new LibraryRowVm(
                 rec.BlueprintTypeId,
@@ -1166,7 +1176,7 @@ public sealed class BlueprintLibraryView : UserControl
                 rec.IsCopy,
                 sourceDisplay,
                 rec.Note ?? "",
-                updatedDisplay);
+                updatedDisplay,locations.GetValueOrDefault((rec.BlueprintTypeId,rec.IsCopy),"无对应实物缓存"));
         }).ToList();
 
         _libraryGrid.ItemsSource = vms;

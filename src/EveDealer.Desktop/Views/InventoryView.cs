@@ -69,7 +69,7 @@ public sealed class InventoryView : UserControl
         double Volume,
         double PackagedVolume,
         double TotalVolume,
-        string LocationName);
+        string LocationName, string Owner, string Kind);
 
     public sealed record InventoryRowVm(
         string Name,
@@ -80,6 +80,8 @@ public sealed class InventoryView : UserControl
         double PackagedVolume,
         int TypeId)
     {
+        public string Owner {get;init;} = "";
+        internal string Kind {get;init;} = "";
         internal Func<int,BitmapImage?>? IconLoader {get;init;}
         public BitmapImage? Icon=>IconLoader?.Invoke(TypeId);
     }
@@ -269,6 +271,8 @@ public sealed class InventoryView : UserControl
             Width = new DataGridLength(80)
         });
 
+        _grid.Columns.Add(new DataGridTextColumn { Header = "角色 / 军团", Binding = new Binding(nameof(InventoryRowVm.Owner)),
+            Width = 155, ElementStyle = leftAlignStyle, CanUserSort = false });
         // 4. 库存位置
         AddTrackedColumn("location_name", new DataGridTextColumn
         {
@@ -338,6 +342,7 @@ public sealed class InventoryView : UserControl
 
     private readonly Expander _distribution = new() { Header = "选择物品查看归属和位置" };
     private readonly DataGrid _parts = new() { IsReadOnly = true, AutoGenerateColumns = true, MaxHeight = 150 };
+    private Dictionary<long,string> _places = new();
     private Dictionary<int, List<AssetRow>> _pageAssets = new();
     private string? _loadedScope;
     private sealed record Part(string 归属, long 数量, int 堆叠数, string 位置, string 分区, long 位置ID, long 归属ID);
@@ -356,13 +361,13 @@ public sealed class InventoryView : UserControl
         {
             var owners = _scopeCombo.Items.Cast<ScopeOption>().Where(x => x.OwnerId.HasValue)
                 .ToDictionary(x => (x.OwnerType, x.OwnerId!.Value), x => x.Label);
-            var names = ResolveLocationNames(assets.Select(x => x.LocationId));
-            _parts.ItemsSource = assets.GroupBy(x => (x.OwnerType, x.OwnerId, x.LocationId, x.LocationFlag))
+            var names = _places;
+            _parts.ItemsSource = assets.Where(a=>a.BlueprintLabel==item.Kind).GroupBy(x => (x.OwnerType, x.OwnerId, x.LocationId, x.LocationFlag))
                 .Select(g => new Part(
                     owners.GetValueOrDefault((g.Key.OwnerType, g.Key.OwnerId)) ??
                         (g.Key.OwnerType == "corporation" ? "军团" : "角色") + $" #{g.Key.OwnerId}",
                     g.Sum(x => x.Quantity), g.Count(), FormatLocationName(g.Key.LocationId, names),
-                    g.Key.LocationFlag, g.Key.LocationId, g.Key.OwnerId))
+                    EveDealer.Core.Storage.CharacterStore.Hangar(g.Key.LocationFlag), g.Key.LocationId, g.Key.OwnerId))
                 .OrderByDescending(p => p.数量).ThenBy(p => p.归属ID).ThenBy(p => p.位置ID).ToList();
         }
         catch (Exception ex) { _distribution.Header = $"位置明细读取失败 · {ex.Message}"; }
@@ -457,7 +462,7 @@ public sealed class InventoryView : UserControl
     {
         if (page < 0) page = 0;
         if (_scopeCombo.SelectedItem is not ScopeOption scope) return;
-        var selected = _loadedScope == scope.Key ? (_grid.SelectedItem as InventoryRowVm)?.TypeId : null;
+        var selected = _loadedScope == scope.Key ? _grid.SelectedItem as InventoryRowVm : null;
         if (_loadedScope != scope.Key) page = 0;
         var query = (_searchBox.Text ?? "").Trim();
 
@@ -473,6 +478,9 @@ public sealed class InventoryView : UserControl
             var grouped = new List<GroupedAsset>();
             var needAllLocations = _sortKeys.Any(k => string.Equals(k.Key, "location_name", StringComparison.Ordinal));
 
+            _places = _services.Characters.PlaceNames(rawAssets,[]);
+            var owners = _scopeCombo.Items.Cast<ScopeOption>().Where(x=>x.OwnerId.HasValue)
+                .ToDictionary(x=>(x.OwnerType,x.OwnerId!.Value),x=>x.Label);
             var byType = rawAssets.GroupBy(a => (a.TypeId, a.BlueprintLabel));
             foreach (var g in byType)
             {
@@ -512,7 +520,8 @@ public sealed class InventoryView : UserControl
                     vol,
                     pkgVol,
                     totalVol,
-                    locations.Length > 1 ? $"{locations.Length} 个位置" : ""));
+                    locations.Length > 1 ? $"{locations.Length} 个位置" : "",
+                    string.Join("、",g.Select(a=>owners.GetValueOrDefault((a.OwnerType,a.OwnerId),$"#{a.OwnerId}")).Distinct()),g.Key.BlueprintLabel));
             }
 
             // 按位置排序时需先解析所有位置名；否则仅解析本页位置名以提升速度
@@ -558,7 +567,7 @@ public sealed class InventoryView : UserControl
                     r.LocationName,
                     r.TotalVolume,
                     r.PackagedVolume,
-                    r.TypeId){IconLoader=_services.GetIconImage});
+                    r.TypeId){Owner=r.Owner,Kind=r.Kind,IconLoader=_services.GetIconImage});
             }
 
             var visible = vms.Select(x => x.TypeId).ToHashSet();
@@ -567,7 +576,7 @@ public sealed class InventoryView : UserControl
             _loadedScope = scope.Key;
             _grid.SelectedItem = null;
             _grid.ItemsSource = vms;
-            _grid.SelectedItem = vms.Find(x => x.TypeId == selected);
+            _grid.SelectedItem = vms.Find(x => x.TypeId == selected?.TypeId && x.Kind == selected.Kind);
             if (_grid.SelectedItem != null) _grid.ScrollIntoView(_grid.SelectedItem);
             UpdateColumnSortHeaders();
 
@@ -676,7 +685,7 @@ public sealed class InventoryView : UserControl
         if (ids.Count == 0)
             return new Dictionary<long, string>();
 
-        var map = _services.Characters.GetUniverseNames(ids);
+        var map = ids.Where(_places.ContainsKey).ToDictionary(id=>id,id=>_places[id]);
         var unresolved = ids.Where(id => !map.ContainsKey(id) && id <= int.MaxValue).ToList();
         if (unresolved.Count > 0)
         {

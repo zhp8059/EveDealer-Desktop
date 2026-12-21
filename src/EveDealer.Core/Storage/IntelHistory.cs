@@ -63,6 +63,26 @@ public sealed class IntelHistory(DealerDb db)
         return sql("SELECT payload FROM intel_flips ORDER BY observed DESC",[]).Select(s=>JsonSerializer.Deserialize<FwSystemFlip>(s)!).ToList();
     });
 
+    public record Change(long SystemId,long Previous,long Current,long Time);
+    public List<Change> SovereigntyChanges(Dictionary<long,long>? owners=null,long stamp=0) => WithStore(sql=>
+    {
+        sql("CREATE TABLE IF NOT EXISTS sov_baseline(id INTEGER PRIMARY KEY,stamp INTEGER,payload TEXT); CREATE TABLE IF NOT EXISTS sov_changes(stamp INTEGER,payload TEXT)",[]);
+        var last=sql("SELECT payload FROM sov_baseline WHERE stamp<$0",[stamp]).SingleOrDefault();
+        if (owners is {Count:>0} && stamp>0)
+        {
+            if(last!=null)
+            {
+                var previous=JsonSerializer.Deserialize<Dictionary<long,long>>(last)!;
+                foreach(var (id,current) in owners)
+                    if(previous.TryGetValue(id,out var old) && old!=current)
+                        sql("INSERT INTO sov_changes VALUES($0,$1)",[stamp,JsonSerializer.Serialize(new Change(id,old,current,stamp))]);
+            }
+            sql("INSERT INTO sov_baseline VALUES(1,$0,$1) ON CONFLICT(id) DO UPDATE SET stamp=$0,payload=$1 WHERE stamp<$0",
+                [stamp,JsonSerializer.Serialize(owners)]);
+        }
+        return sql("SELECT payload FROM sov_changes ORDER BY stamp DESC",[]).Select(x=>JsonSerializer.Deserialize<Change>(x)!).ToList();
+    });
+
     public IncursionListResponse ObserveIncursions(DateTimeOffset time,List<IncursionDetail> items)=>WithStore(sql=>
     {
         var active=sql("SELECT payload FROM intel_incursions WHERE ended IS NULL",[])

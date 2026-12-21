@@ -125,6 +125,7 @@ public sealed class AppraisalView : UserControl
     // Tab 1：物资估价控件
     // ------------------------------------------------------------------
     private readonly TextBox _discountBox = new() { Width = 56, Text = "1.0" };
+    private readonly TextBox _freightPercent = new() { Width=52, Text="0", ToolTip="按折后估值分别计算，可与固定运费叠加" };
     private readonly TextBox _freightBox = new() { Width = 90, Text = "0" };
     private readonly CheckBox _refineOresCheck = new() { Content = "原矿都精炼", IsChecked = true, Margin = new Thickness(8, 0, 0, 0) };
     private readonly CheckBox _refineOtherCheck = new() { Content = "精炼其他物品", ToolTip = "对原矿以外的可精炼物品也进行精炼估价", IsChecked = false, Margin = new Thickness(8, 0, 0, 0) };
@@ -220,6 +221,7 @@ public sealed class AppraisalView : UserControl
 
         _tabs.Items.Add(BuildRefiningTab());
         _tabs.Items.Add(BuildAppraisalTab());
+        _tabs.Items.Add(BuildSmeltingTab());
         _tabs.SelectedIndex = 1; // 默认选中「物资估价」
         Grid.SetRow(_tabs, 1);
         root.Children.Add(_tabs);
@@ -238,7 +240,7 @@ public sealed class AppraisalView : UserControl
         RefreshMix();
     }
 
-    internal string SelectedRoute => _tabs.SelectedIndex == 0 ? "refining" : "appraisal";
+    internal string SelectedRoute => _tabs.SelectedIndex == 1 ? "appraisal" : "refining";
 
     public void SelectTab(int index)
     {
@@ -867,6 +869,67 @@ public sealed class AppraisalView : UserControl
     // ------------------------------------------------------------------
     // Tab 1：物资估价（对照 _build_appraisal_tab）
     // ------------------------------------------------------------------
+    private TabItem BuildSmeltingTab()
+    {
+        var panel = new DockPanel { Margin=new Thickness(6) };
+        var input = new TextBox { AcceptsReturn=true,Height=85,VerticalScrollBarVisibility=ScrollBarVisibility.Auto };
+        var run = new Button { Content="计算化矿", Margin=new Thickness(0,0,6,0) };
+        var use = new Button { Content="带入估价清单" };
+        use.Click += (_,_)=>input.Text=_appraisalInputBox.Text;
+        var note = new TextBlock { Text="粘贴矿石或装备清单，按上方精炼设置计算整批产出。",TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,6,0,6) };
+        var actions = new WrapPanel { Children={run,use} };
+        var result = new DataGrid { AutoGenerateColumns=true,IsReadOnly=true };
+        foreach (FrameworkElement part in new FrameworkElement[]{actions,input,note})
+        {
+            DockPanel.SetDock(part,Dock.Top);
+            panel.Children.Add(part);
+        }
+        panel.Children.Add(result);
+        run.Click += (_,_) =>
+        {
+            result.ItemsSource=null;
+            if (!TryReadSettingsFromUi(out var settings,out var error)) { note.Text=error; return; }
+            try
+            {
+                var rates=Rates(settings);
+                var amounts=new Dictionary<int,long>();
+                var skipped=new List<string>();
+                foreach(var (raw,qty) in AppraisalService.ParseInput(input.Text))
+                {
+                    var item=_services.Db.FindItemByExactNameOrId(NormalizeItemName(raw));
+                    if(item==null) { skipped.Add(raw); continue; }
+                    amounts[item.TypeId]=checked(amounts.GetValueOrDefault(item.TypeId)+qty);
+                }
+                var recipes=_services.IndustryStore.RefiningRecipes(amounts.Keys);
+                var output=new Dictionary<int,long>();
+                long left=0;
+                foreach(var (id,qty) in amounts)
+                {
+                    if (!recipes.TryGetValue(id,out var recipe) || recipe.Portion<=0) { skipped.Add(ResolveDisplayName(id)); continue; }
+                    left=checked(left+qty%recipe.Portion);
+                    foreach(var (mat,units) in recipe.Materials)
+                    {
+                        var n=RefiningRates.Output(units,qty/recipe.Portion,recipe.IsOre?rates.Ore:rates.Scrap);
+                        if(n>0) output[mat]=checked(output.GetValueOrDefault(mat)+n);
+                    }
+                }
+                var rows=output.Select(pair=>{
+                    var (sell,buy)=GetUnitPrices(_services.Config.DefaultOriginRegion,pair.Key);
+                    return new { 产物=ResolveDisplayName(pair.Key),数量=pair.Value,卖价估值=pair.Value*sell,买价估值=pair.Value*buy };
+                }).OrderByDescending(x=>x.卖价估值).ToList();
+                result.ItemsSource=rows;
+                note.Text=$"矿石 {rates.Ore:N2}% · 装备 {rates.Scrap:N2}% · 余料 {left:N0} 件 · 卖 {rows.Sum(x=>x.卖价估值):N2} / 买 {rows.Sum(x=>x.买价估值):N2} ISK（缺价按零）"
+                    +(skipped.Count>0?$" · 未识别或无配方 {skipped.Count} 项 {string.Join("、",skipped.Take(3))}":"");
+            }
+            catch(Exception ex){ note.Text=ex.Message; }
+        };
+        result.AutoGeneratingColumn+=(_,e)=>{
+            if (e.Column is DataGridTextColumn col && col.Binding is Binding binding && e.PropertyType!=typeof(string))
+                binding.StringFormat=e.PropertyName=="数量"?"N0":"N2";
+        };
+        return new TabItem { Header="化矿计算",Content=panel };
+    }
+
     private TabItem BuildAppraisalTab()
     {
         var tab = new TabItem { Header = "物资估价" };
@@ -881,6 +944,8 @@ public sealed class AppraisalView : UserControl
         bar.Children.Add(_discountBox);
         bar.Children.Add(MakeLabel("   运费(ISK) "));
         bar.Children.Add(_freightBox);
+        bar.Children.Add(MakeLabel(" + 货值 % "));
+        bar.Children.Add(_freightPercent);
         bar.Children.Add(_refineOresCheck);
         bar.Children.Add(_refineOtherCheck);
 
@@ -1120,6 +1185,17 @@ public sealed class AppraisalView : UserControl
 
     private void RunAppraisal()
     {
+        try { CalculateAppraisal(); }
+        catch (Exception ex) { _appraisalGrid.ItemsSource=null; ShowError("物资估价",ex.Message); }
+    }
+
+    private void CalculateAppraisal()
+    {
+        if (!TryParseDouble(_freightPercent.Text,out var percent) || percent is <0 or >100)
+        {
+            ShowError("运费","百分比请输入 0 至 100。");
+            return;
+        }
         if (!TryReadSettingsFromUi(out var parsedSettings, out var settingsErr))
         {
             ShowError("精炼设置", settingsErr);
@@ -1158,7 +1234,7 @@ public sealed class AppraisalView : UserControl
             }
 
             if (merged.TryGetValue(item.TypeId, out var prev))
-                merged[item.TypeId] = (prev.Item, prev.Qty + qty);
+                merged[item.TypeId] = (prev.Item, checked(prev.Qty + qty));
             else
                 merged[item.TypeId] = (item, qty);
         }
@@ -1247,13 +1323,13 @@ public sealed class AppraisalView : UserControl
 
         var discSell = totalChosenSell * discount;
         var discBuy = totalChosenBuy * discount;
-        var netSell = discSell - freight;
-        var netBuy = discBuy - freight;
+        var netSell = AppraisalService.NetValue(discSell,freight,percent);
+        var netBuy = AppraisalService.NetValue(discBuy,freight,percent);
 
         _appraisalSummaryText.Text =
             $"原物品：卖 {FormatCompactIsk(totalRawSell)} / 买 {FormatCompactIsk(totalRawBuy)}      " +
             $"采用估值（折扣 {discount:F2}）：卖 {FormatCompactIsk(discSell)} / 买 {FormatCompactIsk(discBuy)}\n" +
-            $"净额（运费 {FormatIsk(freight)}）：卖 {FormatCompactIsk(netSell)} / 买 {FormatCompactIsk(netBuy)}      " +
+            $"净额（运费 {FormatIsk(freight)} + {percent:0.##}%）：卖 {FormatCompactIsk(netSell)} / 买 {FormatCompactIsk(netBuy)}      " +
             $"物品 {rows.Count} 种 / 数量 {totalQty:N0} / 总体积 {totalVolume:N2} m³";
 
         if (unresolved.Count > 0)

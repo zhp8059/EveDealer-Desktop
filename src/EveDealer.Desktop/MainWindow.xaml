@@ -23,11 +23,19 @@
                     <Button x:Name="MenuButton" Content="☰  导航" Click="ToggleNavigation" ToolTip="展开或收起导航    Ctrl+B"/>
                     <Button Content="‹  返回" Margin="4,0,0,0" Click="OnNavigateBack" ToolTip="Alt+←"/>
                 </StackPanel>
-                <StackPanel x:Name="Brand" Orientation="Horizontal" Width="204" VerticalAlignment="Center">
-                    <Path Fill="{DynamicResource SignalBrush}" Data="M0,3 H30 L25,9 H5 Z M7,12 H23 L18,18 H12 Z M13,21 H17 L15,25 Z"/>
-                    <TextBlock Text="EVE  DEALER" FontFamily="Segoe UI" FontWeight="Bold" FontSize="19" Margin="10,0"/>
-                </StackPanel>
-                <Button Content="刷新数据" Style="{DynamicResource PrimaryButtonStyle}" DockPanel.Dock="Right" Margin="6,0,0,0" Click="OnRefreshData"/>
+                <Image x:Name="Brand" Width="204" Height="34" Stretch="Uniform" AutomationProperties.Name="EVE Dealer">
+                    <Image.Style>
+                        <Style TargetType="Image">
+                            <Setter Property="Source"><Setter.Value><CroppedBitmap Source="brand-light.jpeg" SourceRect="123,181,740,194"/></Setter.Value></Setter>
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding IsChecked, ElementName=DarkThemeCheck}" Value="True">
+                                    <Setter Property="Source"><Setter.Value><CroppedBitmap Source="brand-dark.jpeg" SourceRect="123,181,740,194"/></Setter.Value></Setter>
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </Image.Style>
+                </Image>
+                <Button Content="刷新数据" ToolTip="同步行情及全部已登录角色" Style="{DynamicResource PrimaryButtonStyle}" DockPanel.Dock="Right" Margin="6,0,0,0" Click="OnRefreshData"/>
                 <Button x:Name="LoginButton" Content="登录 EVE" DockPanel.Dock="Right" Margin="6,0,0,0" Click="OnLoginEve"/>
                 <ComboBox x:Name="CharacterCombo" ToolTip="切换当前角色，联动库存、蓝图、任务、财富、人物档案与所属军团" Width="170" DockPanel.Dock="Right" Margin="8,0,0,0" VerticalAlignment="Center"/>
                 <Button Content="搜索" DockPanel.Dock="Right" Margin="6,0,0,0" Click="OnGlobalSearchClick"/>
@@ -84,6 +92,8 @@
                         <TreeViewItem Header="战况情报" ItemContainerStyle="{DynamicResource NavTreeItemStyle}" Uid="&#xE7B3;" IsExpanded="True">
                             <TreeViewItem Header="定向扫描" Tag="定向扫描"/>
                             <TreeViewItem Header="萨沙入侵" Tag="萨沙入侵"/>
+                            <TreeViewItem Header="工业系数" Tag="工业系数"/>
+                            <TreeViewItem Header="主权" Tag="主权"/>
                             <TreeViewItem Header="势力战争" Tag="势力战争"/><TreeViewItem Header="叛乱战役" Tag="叛乱"/>
                             <TreeViewItem Header="星图与跳跃" Tag="星图与跳跃"/>
                         </TreeViewItem>

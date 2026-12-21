@@ -132,6 +132,12 @@ public sealed class IndustryStore
                 note                   TEXT    NOT NULL DEFAULT ''
             );
 
+            CREATE TABLE IF NOT EXISTS cost_daily(
+                system INTEGER NOT NULL, day INTEGER NOT NULL, observed INTEGER NOT NULL,
+                manufacturing REAL, material REAL, duration REAL, copying REAL, invention REAL, reaction REAL,
+                PRIMARY KEY(system,day)) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS cost_day ON cost_daily(day);
+            DELETE FROM cost_daily WHERE day < unixepoch()/86400-364;
             CREATE TABLE IF NOT EXISTS cost_indices (
                 solar_system_id INTEGER NOT NULL,
                 activity        TEXT    NOT NULL,
@@ -399,6 +405,9 @@ public sealed class IndustryStore
 
     public void ReplaceCostIndices(IReadOnlyList<SystemCostIndexRow> rows)
     {
+        if (rows.Count==0 || rows.Any(x=>x.SolarSystemId<=0 || string.IsNullOrWhiteSpace(x.Activity)
+            || !double.IsFinite(x.CostIndex) || x.CostIndex<0))
+            throw new InvalidDataException("工业系数为空或无效，保留上次扫描。");
         using var conn = _db.OpenConnection();
         using var tx = conn.BeginTransaction();
         using (var del = conn.CreateCommand()) { del.Transaction = tx; del.CommandText = "DELETE FROM cost_indices;"; del.ExecuteNonQuery(); }
@@ -411,7 +420,41 @@ public sealed class IndustryStore
             var pI = ins.Parameters.Add("$idx", SqliteType.Real);
             foreach (var r in rows) { pS.Value = r.SolarSystemId; pA.Value = r.Activity; pI.Value = r.CostIndex; ins.ExecuteNonQuery(); }
         }
+        using var daily=conn.CreateCommand();
+        daily.Transaction=tx;
+        daily.CommandText="""
+            DELETE FROM cost_daily WHERE day < unixepoch()/86400-364;
+            INSERT OR REPLACE INTO cost_daily
+            SELECT solar_system_id,unixepoch()/86400,unixepoch(),
+              max(CASE WHEN activity='manufacturing' THEN cost_index END),
+              max(CASE WHEN activity='researching_material_efficiency' THEN cost_index END),
+              max(CASE WHEN activity='researching_time_efficiency' THEN cost_index END),
+              max(CASE WHEN activity='copying' THEN cost_index END),
+              max(CASE WHEN activity='invention' THEN cost_index END),
+              max(CASE WHEN activity='reaction' THEN cost_index END)
+            FROM cost_indices GROUP BY solar_system_id;
+            """;
+        daily.ExecuteNonQuery();
         tx.Commit();
+    }
+
+    public List<(int SystemId,long Stamp,double?[] Values)> CostSamples(int? system=null)
+    {
+        using var conn=_db.OpenConnection();
+        using var cmd=conn.CreateCommand();
+        cmd.CommandText=system.HasValue
+            ? "SELECT * FROM cost_daily WHERE system=$id AND day>=unixepoch()/86400-364 ORDER BY day"
+            : "SELECT * FROM cost_daily WHERE day=(SELECT max(day) FROM cost_daily) AND day>=unixepoch()/86400-364";
+        if(system.HasValue)cmd.Parameters.AddWithValue("$id",system.Value);
+        using var r=cmd.ExecuteReader();
+        var result=new List<(int,long,double?[])>();
+        while(r.Read())
+        {
+            var values=new double?[6];
+            for(int i=0;i<6;i++) if(!r.IsDBNull(i+3)) values[i]=r.GetDouble(i+3);
+            result.Add((r.GetInt32(0),r.GetInt64(2),values));
+        }
+        return result;
     }
 
     public double GetCostIndex(int solarSystemId, string activity, double fallback = 0.05)

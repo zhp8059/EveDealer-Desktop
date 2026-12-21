@@ -472,6 +472,7 @@ public sealed class HoldingsView : UserControl
             if (a.TypeId > 0) typeIds.Add(a.TypeId);
 
         var typeNames = QueryTypeNames(typeIds);
+        var containerNames = _services.Characters.GetUniverseNames(assets.Select(a=>a.LocationId));
 
         var temp = new List<(BlueprintInstanceRow Bp, string NormOwnerType, long RootId, List<string> Chain)>(blueprints.Count);
         var rootIds = new HashSet<long>();
@@ -487,7 +488,7 @@ public sealed class HoldingsView : UserControl
             {
                 var pName = typeNames.TryGetValue(parent.TypeId, out var tn) ? tn : "容器";
                 var pFlag = string.IsNullOrWhiteSpace(parent.LocationFlag) ? "—" : parent.LocationFlag;
-                chain.Add($"{pName} #{lid} · {pFlag}");
+                chain.Add($"{containerNames.GetValueOrDefault(lid,pName)} #{lid} · {EveDealer.Core.Storage.CharacterStore.Hangar(pFlag)}");
                 lid = parent.LocationId;
             }
 
@@ -648,7 +649,7 @@ public sealed class HoldingsView : UserControl
             parts.Add(chain[i]);
 
         if (!string.IsNullOrWhiteSpace(locationFlag))
-            parts.Add(locationFlag);
+            parts.Add(EveDealer.Core.Storage.CharacterStore.Hangar(locationFlag));
 
         return string.Join(" / ", parts);
     }

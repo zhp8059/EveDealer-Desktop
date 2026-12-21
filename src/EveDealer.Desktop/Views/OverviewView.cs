@@ -57,7 +57,7 @@ public sealed class OverviewView : UserControl
         bool KnownAssets, int MissingPrices, bool KnownJobs, bool KnownBlueprints, bool KnownOrders,
         IReadOnlyDictionary<int, int> Skills, long Plex = 0, double? PlexValue = null, bool AssetFailed = false)
     {
-        public string PlexText => AssetFailed ? "同步失败，见财富缓存" : !KnownAssets ? "—" : Plex == 0 ? "0" : $"{Plex:N0} 枚 / {PlexValue?.ToString("N2") ?? "缺价"}";
+        public string PlexText => AssetFailed ? "同步失败，见财富缓存" : !KnownAssets ? "—" : Plex == 0 ? "0 枚（不含金库）" : $"{Plex:N0} 枚 / {PlexValue?.ToString("N2") ?? "缺价"}";
         public bool HasAssetValue => KnownAssets && (MissingPrices == 0 || AssetsValue > 0);
         public bool HasValue => HasAssetValue || KnownCash || KnownOrders;
         public bool Complete => !AssetFailed && KnownAssets && MissingPrices == 0 && (IsCorporation || KnownCash && KnownOrders);
@@ -241,6 +241,13 @@ public sealed class OverviewView : UserControl
         bar.Children.Add(MakeButton("重读缓存", () => RefreshData(), primary: true));
         bar.Children.Add(MakeButton("记录所选对象今日快照", () => _ = SaveSelectedSnapshotAsync()));
         bar.Children.Add(MakeButton("资产定位", () => _host.NavigateTo("locations")));
+        bar.Children.Add(MakeButton("伊甸币金库", () => {
+            var quote=LoadMarketPriceMap(_services).GetValueOrDefault(44992);
+            var rows=_services.Characters.Vaults();
+            string detail=rows.Count==0?"尚未手动填写":string.Join("\n",rows.Select(x=>
+                $"{x.Label}  {x.Qty:N0} 枚  {(quote>0?(x.Qty*quote).ToString("N2")+" ISK":"缺价")}  {DateTimeOffset.FromUnixTimeSeconds(x.Stamp).LocalDateTime:g}"));
+            MessageBox.Show($"游戏钱包中的伊甸币属于账号金库，ESI 只返回角色实物。\n请在资产财富 → 核对伊甸币金库中填写。同一账号只记一次，不计入角色合计。\n\n{detail}","账号金库 · 手动记录");
+        }));
         bar.Children.Add(MakeButton("军团明细", () => _host.NavigateTo("corp-director")));
         Grid.SetRow(bar, 0);
         layout.Children.Add(bar);
@@ -248,7 +255,7 @@ public sealed class OverviewView : UserControl
         // Row 1: 说明文字
         var hint = new TextBlock
         {
-            Text = "— 表示未取得或不适用 · 估值只计已知库存、钱包和个人卖单，军团仅计库存 · 缺价物品未计入，蓝图拷贝估值可能偏高",
+            Text = "— 表示未取得或不适用 · 拷贝图及缺价物品不计入估值 · ESI 只返回实物伊甸币，账号共享金库需单独核对",
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(2, 0, 0, 6)
         };

@@ -192,27 +192,7 @@ public sealed class CharacterSyncService
             else if (!assetsVal.HasValue) missing.Add("部分物价");
             snapshotNotice = $"未更新今日净值快照，缺少{string.Join("、", missing)}。";
         }
-        // 10. 尽力解析空间站/星系 int32 ID 名称
-        var int32Ids = assets.Select(a => a.LocationId)
-            .Concat(blueprints.Select(b => b.LocationId))
-            .Where(id => id > 0 && id <= int.MaxValue)
-            .Distinct()
-            .ToList();
-        if (int32Ids.Count > 0)
-        {
-            try
-            {
-                var existing = _chars.GetUniverseNames(int32Ids);
-                var missing = int32Ids.Where(id => !existing.ContainsKey(id)).Take(500).ToList();
-                if (missing.Count > 0)
-                {
-                    var nResp = await _esi.PostAsync("/universe/names/", missing, ct: ct);
-                    var resolved = EsiClient.Deserialize<List<UniverseNameDto>>(nResp.Body);
-                    _chars.UpsertUniverseNames(resolved.Select(x => (x.Id, x.Name ?? "", x.Category ?? "")).ToList());
-                }
-            }
-            catch { }
-        }
+        await ResolvePlacesAsync(_esi,_chars,characterId,false,accessToken,ct);
 
         progress?.Report(($"角色 {tokenRec.CharacterName} 同步完成", 100));
         return new CharacterSyncSummary(
@@ -364,6 +344,59 @@ public sealed class CharacterSyncService
         [JsonPropertyName("duration")] public int Duration { get; set; }
         [JsonPropertyName("state")] public string? State { get; set; }
     }
+    internal static async Task ResolvePlacesAsync(IEsiClient esi, CharacterStore store,long owner,bool corp,string token,CancellationToken ct)
+    {
+        var kind = corp ? "corporation" : "character";
+        var assets = store.GetAssets(owner,kind);
+        var parents = assets.Select(a=>a.ItemId).ToHashSet();
+        var jobs = store.GetIndustryJobs(owner,kind);
+        var ids = assets.Select(a=>a.LocationId).Concat(store.GetBlueprints(owner,kind).Select(b=>b.LocationId))
+            .Concat(jobs.Select(j=>j.FacilityId)).Concat(jobs.Select(j=>j.StationId)).Where(id=>id>0).Distinct().ToArray();
+        var existing = store.GetUniverseNames(ids);
+        var found = new List<(long,string,string)>();
+        foreach (var batch in ids.Where(parents.Contains).Chunk(1000))
+        {
+            try
+            {
+                var res = await esi.PostAsync($"/{kind}s/{owner}/assets/names/",batch,bearerToken:token,ct:ct);
+                foreach (var entry in EsiClient.Deserialize<List<AssetName>>(res.Body))
+                    if (parents.Contains(entry.item_id) && !string.IsNullOrWhiteSpace(entry.name) && entry.name!="None")
+                        found.Add((entry.item_id,entry.name,"container"));
+            }
+            catch (Exception) when (!ct.IsCancellationRequested) { break; }
+        }
+        var roots = ids.Where(id=>!parents.Contains(id) && !existing.ContainsKey(id)).ToArray();
+        foreach (var batch in roots.Where(id=>id is >=30000000 and <40000000 or >=60000000 and <70000000).Chunk(500))
+        {
+            try
+            {
+                var res = await esi.PostAsync("/universe/names/",batch,ct:ct);
+                foreach (var entry in EsiClient.Deserialize<List<UniverseNameDto>>(res.Body))
+                    if (!string.IsNullOrWhiteSpace(entry.Name)) found.Add((entry.Id,entry.Name,entry.Category??""));
+            }
+            catch (Exception) when (!ct.IsCancellationRequested) { }
+        }
+        foreach (var id in roots.Where(id=>id>=1_000_000_000_000))
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                var res = await esi.GetAsync($"/universe/structures/{id}/",bearerToken:token,maxRetries:0,ct:ct);
+                var place = EsiClient.Deserialize<Structure>(res.Body);
+                if (string.IsNullOrWhiteSpace(place.name)) continue;
+                var system = store.GetSystemName(place.solar_system_id);
+                found.Add((id,$"{system} / {place.name}","structure"));
+            }
+            catch (EsiHttpException) when (!ct.IsCancellationRequested) { }
+            catch (Exception) when (!ct.IsCancellationRequested) { break; }
+        }
+        ct.ThrowIfCancellationRequested();
+        if (found.Count>0) store.UpsertUniverseNames(found);
+    }
+
+    private sealed record AssetName(long item_id,string name);
+    private sealed record Structure(string name,int solar_system_id);
+
     private sealed class UniverseNameDto
     {
         [JsonPropertyName("id")] public long Id { get; set; }
