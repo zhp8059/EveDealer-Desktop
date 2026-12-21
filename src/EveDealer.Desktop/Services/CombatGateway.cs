@@ -1,5 +1,11 @@
 using System.IO;
-using MaoshaPort;
+using EveDealer.Core.Services;
+using EveDealer.Core.Storage;
+using System.IO.Compression;
+using System.Text.Json;
+using MaoshaPort.Starmap;
+using System.Net.Http;
+using static EveDealer.Desktop.Services.PublicIntel;
 using MaoshaPort.FactionWarfare;
 using MaoshaPort.Incursion;
 
@@ -21,10 +27,25 @@ internal interface ICombatGateway
     Task<IncursionDetail> FetchDetailAsync(long id);
 }
 
-internal sealed class MaoshaCombatGateway : ICombatGateway
+internal sealed class CcpCombatGateway(DealerDb db) : ICombatGateway
 {
-    readonly MaoshaClient api;
-    internal MaoshaCombatGateway(MaoshaClient api)=>this.api=api;
+    readonly IntelHistory history=new(db);
+    Task<SdeAtlas>? atlas;
+    internal void InvalidateAtlas() => atlas=null;
+    internal Task<SdeAtlas> Atlas(bool reload=false)
+    {
+        if(reload || atlas==null || atlas.IsFaulted)
+            atlas=Task.Run(()=>
+            {
+                var json=db.GetSdeMeta("ccp_atlas");
+                if(json.Length>0)return JsonSerializer.Deserialize<SdeAtlas>(json)??throw new InvalidDataException("本地星图无效。");
+                using var input=typeof(CcpCombatGateway).Assembly.GetManifestResourceStream("ccp-atlas.json.gz");
+                using var gzip=new GZipStream(input!,CompressionMode.Decompress);
+                return JsonSerializer.Deserialize<SdeAtlas>(gzip)??throw new InvalidDataException("内置 SDE 无效。");
+            });
+        return atlas;
+    }
+
     public T? Cached<T>(string key) where T:class=>PublicIntel.Cached<T>(key)?.Value;
     public async Task Prime<T>(string key) where T:class
     {
@@ -33,13 +54,108 @@ internal sealed class MaoshaCombatGateway : ICombatGateway
     }
     public Task<T> Read<T>(string key,Func<Task<T>>? fetch=null) where T:class=>PublicIntel.Read(key,fetch);
     public Task<T> ReadDefault<T>(string key) where T:class=>PublicIntel.Read<T>(key);
-    public Task<FwOverview> FetchOverviewAsync()=>api.FactionWarfare.GetOverviewAsync();
-    public Task<FwSystemsResponse> FetchSystemsAsync()=>api.FactionWarfare.GetSystemsAsync();
-    public Task<FwFlipsResponse> FetchFlipsAsync(string range)=>api.FactionWarfare.GetFlipsAsync(range);
-    public Task<FwInsurgencyResponse> FetchInsurgencyAsync()=>api.FactionWarfare.GetInsurgencyAsync();
-    public Task<IncursionListResponse> FetchIncursionsAsync()=>api.Incursions.GetCurrentAsync();
-    public Task<IncursionHistoryResponse> FetchHistoryAsync(string? before)=>api.Incursions.GetHistoryAsync(before:before);
-    public Task<IncursionDetail> FetchDetailAsync(long id)=>api.Incursions.GetDetailAsync(id);
+    internal record Invasion(long constellation_id,long faction_id,bool has_boss,long[] infested_solar_systems,
+        double influence,long staging_solar_system_id,string state,string type);
+    internal record WarFeed(FwSystemsResponse Systems,List<FwSystemFlip> Flips);
+
+    async Task<WarFeed> War()=>await PublicIntel.Read("ccp_war",async ()=>
+    {
+        var rows=await PublicIntel.Read<Occupation[]>("fw/systems");
+        var time=PublicIntel.Cached<Occupation[]>("fw/systems")!.Time;
+        var data=await Atlas();
+        return await Task.Run(()=>BuildWar(data.Map,rows,time));
+    });
+
+    internal WarFeed BuildWar(StarmapResponse data,Occupation[] rows,DateTimeOffset time)
+    {
+        if(rows.Length==0)throw new InvalidDataException("ESI 未返回战区星系。");
+        var index=new StarmapIndex(data);
+        var owner=rows.ToDictionary(r=>r.solar_system_id,r=>r.occupier_faction_id);
+        var result=new FwSystemsResponse{UpdatedAt=time};
+        foreach(var r in rows)
+        {
+            var id=r.solar_system_id;
+            var s=index.SystemsById.GetValueOrDefault(id)??throw new InvalidDataException($"SDE 缺少星系 {id}，请更新静态数据。");
+            var enemies=index.GetNeighbourIds(id).Where(n=>owner.TryGetValue(n,out var faction)&&faction!=r.occupier_faction_id).ToList();
+            result.Systems.Add(new(){System=new(){Id=id,Name=s.Name,Security=s.Security,RegionId=s.RegionId,
+                Region=index.RegionsById.GetValueOrDefault(s.RegionId)?.Name??new(),ConstellationId=s.ConstellationId,
+                Constellation=index.ConstellationsById.GetValueOrDefault(s.ConstellationId)?.Name??new()},
+                OwnerFactionId=r.owner_faction_id,OccupierFactionId=r.occupier_faction_id,Contested=r.contested,
+                VictoryPoints=r.victory_points,VictoryPointsThreshold=r.victory_points_threshold,
+                Progress=r.victory_points_threshold>0?Math.Round(100d*r.victory_points/r.victory_points_threshold,2):0,
+                EnemyNeighbours=enemies});
+        }
+        var front=result.Systems.Where(x=>x.EnemyNeighbours.Count>0).Select(x=>x.System.Id).ToHashSet();
+        foreach(var x in result.Systems)
+            x.Line=front.Contains(x.System.Id)?"front":index.GetNeighbourIds(x.System.Id).Any(front.Contains)?"command":"rear";
+        return new(result,history.ObserveWar(result));
+    }
+
+    public async Task<FwOverview> FetchOverviewAsync()
+    {
+        var feed=await War();
+        var result=new FwOverview{UpdatedAt=feed.Systems.UpdatedAt};
+        foreach(var g in feed.Systems.Systems.GroupBy(s=>s.OccupierFactionId))
+        {
+            result.Summary.Add(new(){FactionId=g.Key,Held=g.Count(),Front=g.Count(x=>x.Line=="front"),
+                Command=g.Count(x=>x.Line=="command"),Rear=g.Count(x=>x.Line=="rear"),Critical=g.Count(x=>x.Progress>=80),
+                Contested=g.Count(x=>x.Contested=="contested"),Captured24h=feed.Flips.Count(x=>x.ToFactionId==g.Key && x.ObservedAt>=result.UpdatedAt.AddDays(-1))});
+        }
+        return result;
+    }
+    public async Task<FwSystemsResponse> FetchSystemsAsync()=>(await War()).Systems;
+    public async Task<FwFlipsResponse> FetchFlipsAsync(string range)
+    {
+        var feed=await War();
+        var since=feed.Systems.UpdatedAt.AddDays(range=="7d"?-7:-1);
+        return new(){Flips=feed.Flips.Where(x=>x.ObservedAt>=since).ToList()};
+    }
+    public Task<FwInsurgencyResponse> FetchInsurgencyAsync()=>Task.FromException<FwInsurgencyResponse>(
+        new NotSupportedException("ESI 未提供叛乱战役进度。"));
+
+    async Task<IncursionListResponse> Current()=>await PublicIntel.Read("ccp_active",async ()=>
+    {
+        var rows=await PublicIntel.Read<Invasion[]>("esi_incursions");
+        var time=PublicIntel.Cached<Invasion[]>("esi_incursions")!.Time;
+        var data=await Atlas();
+        return await Task.Run(()=>BuildIncursions(data.Map,rows,time));
+    });
+    internal IncursionListResponse BuildIncursions(StarmapResponse data,Invasion[] rows,DateTimeOffset time)
+    {
+        var index=new StarmapIndex(data);
+        StarSystem Star(long id)=>index.SystemsById.GetValueOrDefault(id)??throw new InvalidDataException($"SDE 缺少星系 {id}，请更新静态数据。");
+        var items=new List<IncursionDetail>();
+        foreach(var r in rows.Where(r=>r.faction_id==500019))
+        {
+            var s=Star(r.staging_solar_system_id);
+            var item=new IncursionDetail{Faction=new(){Id=r.faction_id},HasBoss=r.has_boss,State=r.state,Influence=r.influence,Type=r.type,
+                Staging=new(){Id=s.Id,Name=s.Name,Security=s.Security,ConstellationId=s.ConstellationId,RegionId=s.RegionId},
+                Constellation=new(){Id=s.ConstellationId,Name=index.ConstellationsById.GetValueOrDefault(s.ConstellationId)?.Name??new()},
+                Region=new(){Id=s.RegionId,Name=index.RegionsById.GetValueOrDefault(s.RegionId)?.Name??new()}};
+            foreach(var n in r.infested_solar_systems.Append(s.Id).Distinct().Select(Star))
+                item.Systems.Add(new(){System=new(){Id=n.Id,Name=n.Name,Security=n.Security,ConstellationId=n.ConstellationId,RegionId=n.RegionId},Staging=n.Id==s.Id});
+            item.InfestedCount=item.Systems.Count;
+            items.Add(item);
+        }
+        return history.ObserveIncursions(time,items);
+    }
+    public Task<IncursionListResponse> FetchIncursionsAsync()=>Current();
+    public async Task<IncursionHistoryResponse> FetchHistoryAsync(string? before)
+    {
+        try { await Current(); } catch(HttpRequestException){} catch(TaskCanceledException){}
+        return await Task.Run(()=>history.History(before));
+    }
+    public Task<IncursionDetail> FetchDetailAsync(long id)=>Task.Run(()=>history.Detail(id));
+    public async Task<IncursionSystemsResponse> Overlay()
+    {
+        var list=await Current();
+        var result=new IncursionSystemsResponse{UpdatedAt=list.UpdatedAt};
+        foreach(var item in list.Items)
+            foreach(var system in (await FetchDetailAsync(item.Id)).Systems)
+                result.Items.Add(new(){SolarSystemId=system.System.Id,IncursionId=item.Id,Role=system.Staging?"staging":"infested",
+                    HasBoss=item.HasBoss,State=item.State,Influence=item.Influence});
+        return result;
+    }
 }
 
 internal sealed record CombatRuntime(Func<DateTimeOffset> Clock,Func<bool>? AutoVisible=null,bool AutomaticTimers=true,bool LoadLogos=true)

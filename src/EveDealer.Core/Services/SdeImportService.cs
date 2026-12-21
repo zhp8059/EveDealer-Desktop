@@ -9,7 +9,7 @@ namespace EveDealer.Core.Services;
 
 public sealed record SdeImportResult(string BuildNumber, int GroupsCount, int TypesCount, int SystemsCount, int GatesCount);
 
-public sealed class SdeImportService
+public sealed partial class SdeImportService
 {
     private readonly DealerDb _db;
     private readonly IEsiClient _esi;
@@ -124,7 +124,9 @@ public sealed class SdeImportService
 
             progress?.Report(("正在写入 SQLite（单事务原子提交）...", 88));
             ct.ThrowIfCancellationRequested();
-            _db.ReplaceSdeData(build, groups, types, systems, gates, categories);
+            var atlas = BuildAtlas(zip, types, groups, gates, ct);
+            _db.ReplaceSdeData(build, groups, types, systems, gates, categories,
+                atlas == null ? "" : JsonSerializer.Serialize(atlas));
             if (_industry is not null && (bpActs.Count > 0 || typeMats.Count > 0))
             {
                 _industry.ReplaceSdeIndustryData(bpActs, bpMats, bpProds, bpSkills, typeMats);

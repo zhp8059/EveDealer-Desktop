@@ -5,11 +5,11 @@ using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
-using MaoshaPort;
+using EveDealer.Core.Services;
+using EveDealer.Desktop.Services;
 using MaoshaPort.Common;
 using MaoshaPort.Dscan;
 using MaoshaPort.FactionWarfare;
-using MaoshaPort.Http;
 using MaoshaPort.Incursion;
 using MaoshaPort.Starmap;
 
@@ -17,7 +17,7 @@ namespace EveDealer.Desktop.Views;
 
 internal sealed partial class PortalView : UserControl
 {
-    private readonly MaoshaClient api;
+    private readonly CcpCombatGateway api;
     private readonly IHostNavigator host;
     private readonly DockPanel body = new() { Margin = new Thickness(16) };
     private readonly WrapPanel bar = new();
@@ -28,7 +28,7 @@ internal sealed partial class PortalView : UserControl
     private StarmapIndex? map;
     private StarLayer? layer;
 
-    internal PortalView(MaoshaClient client, IHostNavigator navigator, string routeKey)
+    internal PortalView(CcpCombatGateway client, IHostNavigator navigator, string routeKey)
     {
         api = client;
         host = navigator;
@@ -112,12 +112,11 @@ internal sealed partial class PortalView : UserControl
     private FwSystemsResponse? warData;
     private IncursionSystemsResponse? raidData;
     private double tilt = 0.55;
-    private bool online;
-
-    private static T Snapshot<T>(string name) where T : class
+    private void ApplyAtlas(SdeAtlas atlas)
     {
-        using var stream = typeof(PortalView).Assembly.GetManifestResourceStream(name + ".json");
-        return JsonSerializer.Deserialize<T>(stream!,JsonOptions.Default) ?? throw new InvalidDataException(name);
+        LoadShips(atlas.Ships);
+        SetMap(atlas.Map);
+        Origin.Text = $"CCP SDE · {atlas.Map.BuildNumber}";
     }
 
     private void Starmap()
@@ -138,16 +137,8 @@ internal sealed partial class PortalView : UserControl
         };
         Jdc.ItemsSource = Jfc.ItemsSource = Enumerable.Range(0,6);
         Jdc.SelectedIndex = Jfc.SelectedIndex = 5;
-        LoadShips(Snapshot<JumpShipsResponse>("jump_ships"));
-        RefreshShips.Click += async (_,_) => await Request("刷新舰船",async ct => LoadShips(await api.Starmap.GetJumpShipsAsync(ct)));
         ShowRange.Click += (_,_) => UpdateRange();
         Start.TextChanged += (_,_) => UpdateRange();
-        Killboard.Click += (_,_) =>
-        {
-            if(selected == null || selected.Id <= 0) return;
-            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo($"https://zkillboard.com/system/{selected.Id}/") { UseShellExecute=true }); }
-            catch(System.ComponentModel.Win32Exception) { status.Text = "无法启动默认浏览器。"; }
-        };
         Ships.SelectionChanged += (_,_) => UpdateRange();
         Jdc.SelectionChanged += (_,_) => UpdateRange();
         UpdateRange();
@@ -166,12 +157,7 @@ internal sealed partial class PortalView : UserControl
         FindStar.Click += (_,_) => Search();
         Query.KeyDown += (_,e) => { if(e.Key == Key.Enter) Search(); };
         ResetMap.Click += (_,_) => { Camera.RenderTransform = Transform.Identity; ClearSelection(); Draw([]); Results.Visibility = Visibility.Collapsed; status.Text = ""; };
-        RefreshMap.Click += async (_,_) => await Request("刷新星图", async ct =>
-        {
-            SetMap(await api.Starmap.GetStarmapAsync(ct));
-            online = true;
-            Origin.Text = "在线底图";
-        });
+        RefreshMap.Click += async (_,_) => await Request("重读 SDE",async ct=>ApplyAtlas(await api.Atlas(true).WaitAsync(ct)));
         Plan.Click += async (_,_) => await Request("计算路线", Calculate);
         foreach(var option in new[]{Spatial,Flat,Security,Region})
             option.Checked += (_,_) => Rebuild();
@@ -183,8 +169,8 @@ internal sealed partial class PortalView : UserControl
                 bool ok = false;
                 await Request("加载战况图层", async ct =>
                 {
-                    if(option == War) warData = await api.FactionWarfare.GetSystemsAsync(cancellationToken:ct);
-                    else raidData = await api.Incursions.GetSystemsAsync(ct);
+                    if(option == War) warData = await api.FetchSystemsAsync().WaitAsync(ct);
+                    else raidData = await api.Overlay().WaitAsync(ct);
                     ok = true;
                 });
                 if (!ok) option.IsChecked = false;
@@ -202,11 +188,12 @@ internal sealed partial class PortalView : UserControl
         BindCamera();
         Loaded += async (_,_) =>
         {
-            if (map != null || Services.PublicIntel.Testing) return;
+            if (Services.PublicIntel.Testing) return;
             try
             {
-                var snapshot = await Task.Run(()=>Snapshot<StarmapResponse>("starmap"));
-                if (map == null) { SetMap(snapshot); Origin.Text = "内置快照"; }
+                var previous = map;
+                var atlas = await api.Atlas();
+                if (map == previous && map?.Data != atlas.Map) ApplyAtlas(atlas);
             }
             catch(Exception ex) { Origin.Text = "快照不可用"; status.Text = ex.Message; }
         };
@@ -231,7 +218,7 @@ internal sealed partial class PortalView : UserControl
         long start;
         try { start = Resolve(Start.Text); }
         catch(InvalidDataException) { RangeText.Text += " · 请核对起点"; return; }
-        if(map.SystemsById[start].Position is not { Length: >=3 } origin) return;
+        var origin=map.SystemsById[start];
         var scene = new DrawingGroup();
         var pen = new Pen(Brushes.Aqua,0.85);
         int count = 0;
@@ -240,9 +227,7 @@ internal sealed partial class PortalView : UserControl
             dc.DrawRectangle(Brushes.Transparent,null,new Rect(0,0,800,800));
             foreach(var (id,p) in layer.Points)
             {
-                if(id==start || map.SystemsById[id].Position is not { Length: >=3 } v) continue;
-                var x=v[0]-origin[0]; var y=v[1]-origin[1]; var z=v[2]-origin[2];
-                if(x*x+y*y+z*z <= range*range) { dc.DrawEllipse(null,pen,p,2.4,2.4); count++; }
+                if(id!=start && LocalNavigation.Distance(origin,map.SystemsById[id])<=range) { dc.DrawEllipse(null,pen,p,2.4,2.4); count++; }
             }
         }
         scene.Freeze();
@@ -255,7 +240,6 @@ internal sealed partial class PortalView : UserControl
         {
             Controls.IsEnabled = Inspector.IsEnabled = false;
             try { await action(ct); p.Report((title + "完成",100)); }
-            catch (MaoshaApiException ex) { throw new InvalidDataException($"公开服务返回 HTTP {(int)ex.StatusCode}，请稍后重试。"); }
             catch (HttpRequestException) { throw new InvalidDataException("无法连接公开服务，请检查网络。"); }
             finally { Controls.IsEnabled = Inspector.IsEnabled = true; }
         });
@@ -282,12 +266,8 @@ internal sealed partial class PortalView : UserControl
 
     private async Task Calculate(CancellationToken ct)
     {
-        if (!online)
-        {
-            SetMap(await api.Starmap.GetStarmapAsync(ct));
-            Origin.Text = "在线底图";
-            online = true;
-        }
+        if(map==null) ApplyAtlas(await api.Atlas().WaitAsync(ct));
+        var index=map!;
         long[] ListIds(TextBox box) => box.Text.Split([',','，','、'],StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(Resolve).ToArray();
         var from = Resolve(Start.Text);
         var to = Resolve(End.Text);
@@ -295,20 +275,21 @@ internal sealed partial class PortalView : UserControl
         var avoid = ListIds(Avoid);
         if (Modes.SelectedIndex == 1)
         {
-            var gates = await api.Starmap.GetRouteAsync(new MapRouteQuery { From=from, To=to, Waypoints=via, Avoid=avoid,
-                Prefer=(string)((ComboBoxItem)Prefer.SelectedItem).Tag },ct);
-            ShowPath(gates.Systems,$"星门路线 · {gates.Jumps} 跳");
+            var prefer=(string)((ComboBoxItem)Prefer.SelectedItem).Tag;
+            var gates=await Task.Run(()=>LocalNavigation.Gates(index,from,to,via,avoid,prefer,ct),ct);
+            ShowPath(gates,$"本地星门路线 · {gates.Count-1} 跳");
             return;
         }
-        var path = await api.Starmap.GetJumpRouteAsync(new JumpRouteQuery { From=from, To=to, Waypoints=via, Avoid=avoid,
-            Ship=((JumpShip)Ships.SelectedValue).TypeId, Jdc=Jdc.SelectedIndex, Jfc=Jfc.SelectedIndex },ct);
+        var ship=(JumpShip)Ships.SelectedValue;
+        var query=new JumpRouteQuery {From=from,To=to,Waypoints=via,Avoid=avoid,Ship=ship.TypeId,Jdc=Jdc.SelectedIndex,Jfc=Jfc.SelectedIndex};
+        var path=await Task.Run(()=>LocalNavigation.Jump(index,ship,query,ct),ct);
         var ids = StarmapAnalyzer.GetJumpRouteSystemIds(path);
         if(ids.Count == 0 || ids.Any(id => !map!.SystemsById.ContainsKey(id))) throw new InvalidDataException("跳跃路线不可用，请刷新星图。");
         Camera.RenderTransform = Transform.Identity;
         Draw(ids);
         Rows(path.Hops.Select(h => new { 出发 = map!.SystemsById[h.From].Name.Resolve(), 抵达 = map.SystemsById[h.To].Name.Resolve(),
             光年 = h.DistanceLy, 燃料 = h.Fuel, 冷却分钟 = h.CooldownMinutes, 疲劳分钟 = h.FatigueMinutes, ID=h.To }),
-            $"旗舰跳跃 · {path.TotalLy:N1} 光年 · {path.FuelName} {path.TotalFuel:N0} · 等待 {StarmapAnalyzer.FormatWait(path.WaitMinutes)}");
+            $"本地估算 · 初始无疲劳，跳货技能 V，未核验诱导与通行条件 · {path.TotalLy:N1} 光年 · {path.FuelName} {path.TotalFuel:N0} · 等待 {StarmapAnalyzer.FormatWait(path.WaitMinutes)}");
     }
 
     private void ClearSelection()
@@ -549,13 +530,15 @@ internal sealed partial class PortalView : UserControl
                 SetMap(new StarmapResponse { Systems = [new StarSystem { Id = 2, Position2d = [double.NaN,0] }] });
                 if (plot.Source != null || layer != null) throw new InvalidDataException("刷新后残留旧星图");
                 step("星图 · 解析样本");
-                var data = Snapshot<StarmapResponse>("starmap");
+                var atlas = api.Atlas().GetAwaiter().GetResult();
+                LoadShips(atlas.Ships);
+                var data = atlas.Map;
                 SetMap(data, step);
                 var original = layer ?? throw new InvalidDataException("星图未绘制");
                 if (plot.Source != original.Image || !original.Image.IsFrozen)
                     throw new InvalidDataException("星图底图错误");
                 step("星图 · 解析路线");
-                var gates=Sample<GateRouteResponse>("route_shortest");
+                var gates=new GateRouteResponse { Systems=LocalNavigation.Gates(map!,30000142,30002187,[],[],"shortest",default) };
                 step("星图 · 叠加路线");
                 ShowPath(gates.Systems,"样本路线");
                 if(grid.Items.Count!=gates.Systems.Count)throw new InvalidDataException("路线长度不符");
@@ -565,7 +548,7 @@ internal sealed partial class PortalView : UserControl
                 Draw([]);
                 if (plot.Source != original.Image) throw new InvalidDataException("路线未清除");
                 Draw(gates.Systems);
-                Origin.Text = "测试快照";
+                Origin.Text = $"CCP SDE · {data.BuildNumber}";
                 warData = Sample<FwSystemsResponse>("fw_systems");
                 raidData = Sample<IncursionSystemsResponse>("incursion_systems");
                 War.IsChecked = Raid.IsChecked = true;

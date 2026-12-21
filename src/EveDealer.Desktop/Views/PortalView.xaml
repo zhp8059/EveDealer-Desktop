@@ -31,7 +31,6 @@
                         <Button x:Name="SetStart" Content="设为起点"/>
                         <Button x:Name="SetEnd" Content="设为终点"/>
                     </UniformGrid>
-                    <Button x:Name="Killboard" Content="在 zKillboard 查看 ↗" Margin="0,6,0,0" ToolTip="在浏览器中打开所选星系的公开页面"/>
                     <TextBlock Text="相邻星系" Margin="0,12,0,6" Foreground="{DynamicResource TextMutedBrush}"/>
                     <ScrollViewer MaxHeight="130" VerticalScrollBarVisibility="Auto">
                         <WrapPanel x:Name="Neighbours"/>
@@ -62,7 +61,6 @@
                             </DockPanel>
                             <TextBlock x:Name="RangeText" TextWrapping="Wrap"/>
                             <DockPanel Margin="0,6,0,0">
-                                <Button x:Name="RefreshShips" Content="刷新舰船" DockPanel.Dock="Right"/>
                                 <CheckBox x:Name="ShowRange" Content="显示射程" ToolTip="按起点的三维距离标记范围内星系，不代表允许跳入"/>
                             </DockPanel>
                         </StackPanel>
@@ -99,7 +97,7 @@
                         <CheckBox x:Name="Raid" Content="萨沙入侵" Margin="12,0"/>
                     </WrapPanel>
                     <DockPanel>
-                        <Button x:Name="RefreshMap" Content="刷新星图" DockPanel.Dock="Right"/>
+                        <Button x:Name="RefreshMap" Content="重读 SDE" ToolTip="从本地数据库重载星图与舰船。在设置中更新 CCP SDE。" DockPanel.Dock="Right"/>
                         <TextBlock x:Name="Origin" Text="正在加载底图" VerticalAlignment="Center" Foreground="{DynamicResource TextMutedBrush}"/>
                     </DockPanel>
                     <ContentControl x:Name="Caption"/>

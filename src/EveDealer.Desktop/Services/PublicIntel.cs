@@ -9,22 +9,16 @@ namespace EveDealer.Desktop.Services;
 internal static class PublicIntel
 {
     internal static readonly bool Testing = Environment.GetCommandLineArgs().Contains("--verify-all-views");
-    static readonly string FeedHost = new MaoshaPort.Http.MaoshaClientOptions().BaseUri.Host;
-
-    internal static string DisplayError(Exception error)
+    internal static string DisplayError(Exception error) => error switch
     {
-        var text = error.Message;
-        if (!text.Contains(FeedHost, StringComparison.OrdinalIgnoreCase)) return text;
-        return error switch
-        {
-            TimeoutException => "公开服务请求超时，请稍后重试。",
-            HttpRequestException => "无法连接公开服务，请检查网络。",
-            _ => text.Replace(FeedHost, "公开服务", StringComparison.OrdinalIgnoreCase)
-        };
-    }
+        TimeoutException or TaskCanceledException => "CCP 服务请求超时，请稍后重试。",
+        HttpRequestException { StatusCode: {} code } => $"CCP 服务返回 HTTP {(int)code}。",
+        HttpRequestException => "无法连接 CCP 服务，请检查网络。",
+        _ => error.Message
+    };
 
     static readonly HttpClient Client = new() { Timeout=TimeSpan.FromSeconds(15) };
-    static readonly string DirectoryPath = Path.Combine(AppContext.BaseDirectory,"data","intel");
+    static readonly string DirectoryPath = Path.Combine(AppContext.BaseDirectory,"data","intel","ccp-v1");
     static readonly Dictionary<string,Task> Pending = new();
     static readonly Dictionary<string,object> Memory = new();
     internal record Snapshot<T>(T Value,DateTimeOffset Time,string? Tag,DateTimeOffset Until);
@@ -59,7 +53,7 @@ internal static class PublicIntel
         if(fetch!=null) next=new(await fetch(),now,null,now.AddMinutes(2));
         else
         {
-            using var request=new HttpRequestMessage(HttpMethod.Get,"https://esi.evetech.net/"+key);
+            using var request=new HttpRequestMessage(HttpMethod.Get,"https://esi.evetech.net/"+(key=="esi_incursions"?"incursions":key));
             request.Headers.Add("X-Compatibility-Date","2026-08-18");
             request.Headers.UserAgent.ParseAdd("EveDealer/3.2.0");
             if(old?.Tag!=null) request.Headers.IfNoneMatch.ParseAdd(old.Tag);
@@ -88,7 +82,7 @@ internal static class PublicIntel
         return next.Value;
     }
 
-    internal record Occupation(long solar_system_id,long owner_faction_id,long occupier_faction_id);
+    internal record Occupation(long solar_system_id,long owner_faction_id,long occupier_faction_id,string contested="uncontested",long victory_points=0,long victory_points_threshold=0);
     internal record Faction(long faction_id,string name);
     internal record Map(SystemClaim[] solar_systems);
     internal record SystemClaim(long solar_system_id,Claim? claim);

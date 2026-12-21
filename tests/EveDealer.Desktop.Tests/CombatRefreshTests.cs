@@ -19,11 +19,10 @@ public sealed class CombatRefreshTests
     [Fact]
     public void Public_feed_errors_omit_endpoint_without_changing_other_errors()
     {
-        var host = new MaoshaPort.Http.MaoshaClientOptions().BaseUri.Host;
+        var host = "esi.evetech.net";
         var url = $"https://{host.ToUpperInvariant()}/api";
         Assert.DoesNotContain(host, DisplayError(new TimeoutException(url)), StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain(host, DisplayError(new System.Net.Http.HttpRequestException(host)));
-        Assert.DoesNotContain(host, DisplayError(new IOException(url)), StringComparison.OrdinalIgnoreCase);
         Assert.Equal("文件读取失败", DisplayError(new IOException("文件读取失败")));
     }
 

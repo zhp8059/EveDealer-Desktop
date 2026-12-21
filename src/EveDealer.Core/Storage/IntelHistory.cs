@@ -1,0 +1,86 @@
+using System.Text.Json;
+using MaoshaPort.FactionWarfare;
+using MaoshaPort.Incursion;
+
+namespace EveDealer.Core.Storage;
+
+// Each ESI observation and its derived transitions commit together.
+public sealed class IntelHistory(DealerDb db)
+{
+    T WithStore<T>(Func<Func<string,object?[],List<string>>,T> action)
+    {
+        using var c=db.OpenConnection();
+        using var tx=c.BeginTransaction();
+        List<string> Sql(string sql,object?[] args)
+        {
+            using var cmd=c.CreateCommand();
+            cmd.Transaction=tx;
+            cmd.CommandText=sql;
+            for(int i=0;i<args.Length;i++)cmd.Parameters.AddWithValue("$"+i,args[i]??DBNull.Value);
+            using var reader=cmd.ExecuteReader();
+            var rows=new List<string>();
+            while(reader.Read())rows.Add(reader.GetString(0));
+            return rows;
+        }
+        Sql("""
+            CREATE TABLE IF NOT EXISTS intel_occupancy(id INTEGER PRIMARY KEY,observed INTEGER NOT NULL,payload TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS intel_flips(observed INTEGER NOT NULL,payload TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS intel_incursions(id INTEGER PRIMARY KEY,staging INTEGER NOT NULL,ended INTEGER,payload TEXT NOT NULL);
+            """,[]);
+        var result=action(Sql);
+        tx.Commit();
+        return result;
+    }
+
+    public List<FwSystemFlip> ObserveWar(FwSystemsResponse data)=>WithStore(sql=>
+    {
+        var now=data.UpdatedAt.ToUnixTimeSeconds();
+        var last=sql("SELECT payload FROM intel_occupancy WHERE id=1 AND observed<$0",[now]).FirstOrDefault();
+        var previous=last==null?[]:JsonSerializer.Deserialize<Dictionary<long,long>>(last)!;
+        foreach(var s in data.Systems)
+            if(previous.TryGetValue(s.System.Id,out long old)&&old!=s.OccupierFactionId)
+            {
+                var flip=new FwSystemFlip{System=s.System,ObservedAt=data.UpdatedAt,FromFactionId=old,ToFactionId=s.OccupierFactionId};
+                sql("INSERT INTO intel_flips VALUES($0,$1)",[now,JsonSerializer.Serialize(flip)]);
+            }
+        sql("INSERT INTO intel_occupancy VALUES(1,$0,$1) ON CONFLICT(id) DO UPDATE SET observed=$0,payload=$1 WHERE observed<$0",
+            [now,JsonSerializer.Serialize(data.Systems.ToDictionary(s=>s.System.Id,s=>s.OccupierFactionId))]);
+        sql("DELETE FROM intel_flips WHERE observed<$0",[now-7*86400]);
+        return sql("SELECT payload FROM intel_flips ORDER BY observed DESC",[]).Select(s=>JsonSerializer.Deserialize<FwSystemFlip>(s)!).ToList();
+    });
+
+    public IncursionListResponse ObserveIncursions(DateTimeOffset time,List<IncursionDetail> items)=>WithStore(sql=>
+    {
+        var active=sql("SELECT payload FROM intel_incursions WHERE ended IS NULL",[])
+            .Select(s=>JsonSerializer.Deserialize<IncursionDetail>(s)!).ToDictionary(s=>s.Staging.Id);
+        foreach(var item in items)
+        {
+            active.Remove(item.Staging.Id,out var old);
+            item.UpdatedAt=time;
+            item.FirstSeenAt=old?.FirstSeenAt??time;
+            item.BossSeenAt=old?.BossSeenAt??(item.HasBoss?time:null);
+            if(old==null)
+                item.Id=long.Parse(sql("INSERT INTO intel_incursions(staging,payload) VALUES($0,'') RETURNING CAST(id AS TEXT)",[item.Staging.Id]).Single());
+            else item.Id=old.Id;
+            sql("UPDATE intel_incursions SET payload=$0 WHERE id=$1",[JsonSerializer.Serialize(item),item.Id]);
+        }
+        foreach(var old in active.Values)
+        {
+            if(old.UpdatedAt>=time)continue;
+            old.EndedAt=time;
+            sql("UPDATE intel_incursions SET ended=$0,payload=$1 WHERE id=$2",[time.ToUnixTimeSeconds(),JsonSerializer.Serialize(old),old.Id]);
+        }
+        return new IncursionListResponse{UpdatedAt=time,Items=items.Cast<IncursionSummary>().ToList()};
+    });
+
+    public IncursionDetail Detail(long id)=>WithStore(sql=>
+        JsonSerializer.Deserialize<IncursionDetail>(sql("SELECT payload FROM intel_incursions WHERE id=$0",[id]).SingleOrDefault()
+            ??throw new InvalidDataException("本机未记录此入侵编号。"))!);
+
+    public IncursionHistoryResponse History(string? cursor)=>WithStore(sql=>
+    {
+        var rows=sql("SELECT payload FROM intel_incursions WHERE ended IS NOT NULL AND id<$0 ORDER BY id DESC LIMIT 51",
+            [long.TryParse(cursor,out var id)?id:long.MaxValue]).Select(s=>JsonSerializer.Deserialize<IncursionHistoryItem>(s)!).ToList();
+        return new IncursionHistoryResponse{Items=rows.Take(50).ToList(),NextBefore=rows.Count>50?rows[49].Id.ToString():null};
+    });
+}

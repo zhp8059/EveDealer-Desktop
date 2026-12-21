@@ -596,6 +596,7 @@ public sealed class SettingsView : UserControl
                 {
                     await _services.Sde.DownloadAndImportLatestAsync(cache, progress, linked.Token);
                 }
+                _services.Portal.InvalidateAtlas();
             });
         }
         finally
@@ -633,6 +634,7 @@ public sealed class SettingsView : UserControl
                     });
                 });
                 await _services.Sde.ImportFromZipAsync(dlg.FileName, null, progress, linked.Token);
+                _services.Portal.InvalidateAtlas();
             });
         }
         finally

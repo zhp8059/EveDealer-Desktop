@@ -26,7 +26,7 @@ public sealed class DesktopServices : IDisposable
     public AppraisalService Appraisal { get; }
     public IndustryEngine Industry { get; }
     public SsoAuthService Sso { get; }
-    public MaoshaPort.MaoshaClient Portal { get; } = new();
+    internal CcpCombatGateway Portal { get; }
     public CharacterSyncService CharacterSync { get; }
     public ExtendedServices Extended { get; }
 
@@ -64,6 +64,7 @@ public sealed class DesktopServices : IDisposable
         IndustryStore = new IndustryStore(Db);
         ExtendedStore = new ExtendedStore(Db);
         Esi = new EsiClient(Config.UserAgent);
+        Portal = new(Db);
         Sde = new SdeImportService(Db, Esi, IndustryStore, ExtendedStore);
         Icons = new IconPackService(FindIconPack(baseDir), () => typeof(Dealer.Shell).Assembly.GetManifestResourceStream("icons.pack"));
         MarketSync = new MarketSyncService(Esi, Db);
@@ -136,7 +137,6 @@ public sealed class DesktopServices : IDisposable
         lock(_iconGate){_iconCache.Clear();_iconLru.Clear();}
         Config.Save(ConfigPath);
         Icons.Dispose();
-        Portal.Dispose();
         Esi.Dispose();
         Db.Dispose();
     }

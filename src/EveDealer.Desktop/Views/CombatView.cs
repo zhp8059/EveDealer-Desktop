@@ -6,7 +6,6 @@ using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using MaoshaPort;
 using MaoshaPort.Common;
 using MaoshaPort.FactionWarfare;
 using MaoshaPort.Incursion;
@@ -79,7 +78,7 @@ internal sealed class CombatView : UserControl
         b.Click+=(_,_)=>action();
         return b;
     }
-    public CombatView(MaoshaClient api,IHostNavigator host,string route):this(new MaoshaCombatGateway(api),host,route,CombatRuntime.Production()){}
+    internal CombatView(CcpCombatGateway api,IHostNavigator host,string route):this(api,host,route,CombatRuntime.Production()){}
     internal CombatView(ICombatGateway gateway,IHostNavigator host,string route,CombatRuntime runtime)
     {
         this.gateway=gateway;
@@ -107,7 +106,7 @@ internal sealed class CombatView : UserControl
         Top(filters);
         if(route!="萨沙入侵")
         {
-            if(route=="叛乱") filters.Children.Add(campaign);
+            if(route=="叛乱" && gateway is not CcpCombatGateway) filters.Children.Add(campaign);
             filters.Children.Add(line);
             if(route=="势力战争") filters.Children.Add(state);
             filters.Children.Add(new TextBlock{Text="  星系  ",VerticalAlignment=VerticalAlignment.Center});
@@ -121,7 +120,7 @@ internal sealed class CombatView : UserControl
         }
         else
         {
-            filters.Children.Add(new TextBlock{Text="已结束  ·  双击查看详情   ",VerticalAlignment=VerticalAlignment.Center});
+            filters.Children.Add(new TextBlock{Text="本机记录  ·  双击查看详情   ",VerticalAlignment=VerticalAlignment.Center});
             filters.Children.Add(Btn("首页",()=>_=Page(null)));
             filters.Children.Add(Btn("下一页",()=>{if(before!=null)_=Page(before);}));
             search.ToolTip="入侵编号";
@@ -258,6 +257,11 @@ internal sealed class CombatView : UserControl
                     var requested=range;
                     Add("flips"+requested,()=>gateway.FetchFlipsAsync(requested),x=>{if(range==requested)Flips(x);});
                 }
+                else if(gateway is CcpCombatGateway)
+                    Add("fw_systems",()=>gateway.FetchSystemsAsync(),x=>{
+                        war=new FwSystemsResponse{UpdatedAt=x.UpdatedAt,Systems=x.Systems.Where(s=>s.OccupierFactionId is 500010 or 500011).ToList()};
+                        Filter();
+                    });
                 else Add("fw_insurgency",()=>gateway.FetchInsurgencyAsync(),Campaigns);
             }
             await Task.WhenAll(tasks);
@@ -266,7 +270,7 @@ internal sealed class CombatView : UserControl
             if(route!="萨沙入侵")Filter();
             var time=war?.UpdatedAt??rebellion?.UpdatedAt??gateway.Cached<IncursionListResponse>("incursions")?.UpdatedAt;
             status.ToolTip=string.Join(Environment.NewLine,errors);
-            status.Text=(time==null?"暂无快照":$"快照  {time.Value.LocalDateTime:g}")+(errors.Count>0?$"    {errors.Count} 项更新失败 · 悬停查看详情":"");
+            status.Text=(route=="叛乱"?"ESI · 仅列古斯塔斯或天使占领的战区星系，未公开战役腐蚀与镇压进度 · ":route=="势力战争"?"ESI · 战线按星门邻接推算 · ":"ESI · 入侵历史仅含本机观测 · ")+(time==null?"暂无快照":$"快照  {time.Value.LocalDateTime:g}")+(errors.Count>0?$"    {errors.Count} 项更新失败 · 悬停查看详情":"");
         }
         catch(Exception e){status.Text=DisplayError(e);}
         finally{ReleaseBusy();}
@@ -282,8 +286,7 @@ internal sealed class CombatView : UserControl
             cards.Children.Add(Card($"{F(x.AFactionId)}   {x.AHeld} : {x.BHeld}   {F(x.BFactionId)}",$"争夺  {x.AContested} : {x.BContested}    24h 易手 {x.Flips24h}",100d*x.AHeld/Math.Max(1,x.AHeld+x.BHeld)));
         foreach(var x in data.Summary)
         {
-            var name=MaoshaPort.FactionWarfare.FactionWarfareInsights.FactionName(data.Factions,x.FactionId);
-            cards.Children.Add(Card($"{name} · {F(x.FactionId)}",$"控制 {x.Held}    前线 {x.Front} / 指挥 {x.Command} / 后方 {x.Rear}\n争夺 {x.Contested}    ≥80%  {x.Critical}    24h 夺取 {x.Captured24h}  击杀 {x.Kills24h}",logo:Logo(x.FactionId)));
+            cards.Children.Add(Card($"{F(x.FactionId)}",$"控制 {x.Held}    前线 {x.Front} / 指挥 {x.Command} / 后方 {x.Rear}\n争夺 {x.Contested}    ≥80%  {x.Critical}    本机 24h 夺取 {x.Captured24h}",logo:Logo(x.FactionId)));
         }
     }
     void Flips(FwFlipsResponse data)
@@ -292,7 +295,7 @@ internal sealed class CombatView : UserControl
         if(signature==flipsSignature)return;
         flipsSignature=signature;
         FlipsRenderCount++;
-        extra.ItemsSource=data.Flips.Select(x=>new{时段=range,夺取时间=x.ObservedAt.LocalDateTime,星系=x.System?.Name.Resolve(),原占领=F(x.FromFactionId),新占领=F(x.ToFactionId)}).ToList();
+        extra.ItemsSource=data.Flips.Select(x=>new{时段=range,本机观测时间=x.ObservedAt.LocalDateTime,星系=x.System?.Name.Resolve(),原占领=F(x.FromFactionId),新占领=F(x.ToFactionId)}).ToList();
     }
 
     void Campaigns(FwInsurgencyResponse data)
@@ -324,7 +327,7 @@ internal sealed class CombatView : UserControl
         }
         Filter();
     }
-    record WarRow(string 星系,double 安等,string 占领者,double 进度百分比,string 战线,string 状态,string 拥有者,double 变化24h,int 击杀24h,string 星座,string 星域,long ID,string 英文);
+    record WarRow(string 星系,double 安等,string 占领者,double 进度百分比,string 战线,string 状态,string 拥有者,string 星座,string 星域,long ID,string 英文);
     HashSet<long> visibleIds=[];
     void Filter()
     {
@@ -335,8 +338,8 @@ internal sealed class CombatView : UserControl
         string Owner(long id,bool original=false)=>owners.TryGetValue(id,out var o)?F(original?o.owner_faction_id:o.occupier_faction_id):"未知";
         if(war!=null)
         {
-            var rows=war.Systems.Select(x=>new WarRow(x.System.Name.Resolve(),Math.Round(x.System.Security,1),Owner(x.System.Id),x.Progress,
-                LineLabel(x.Line),MaoshaPort.FactionWarfare.FactionWarfareInsights.StateLabel(x.Contested),Owner(x.System.Id,true),x.Progress24h,x.Kills24h,
+            var rows=war.Systems.Select(x=>new WarRow(x.System.Name.Resolve(),Math.Round(x.System.Security,1),F(x.OccupierFactionId),x.Progress,
+                LineLabel(x.Line),MaoshaPort.FactionWarfare.FactionWarfareInsights.StateLabel(x.Contested),F(x.OwnerFactionId),
                 x.System.Constellation.Resolve(),x.System.Region.Resolve(),x.System.Id,x.System.Name.En)).ToList();
             SetRows(rows);
             var ids=war.Systems.Where(x=>Match(x.System,x.Line)&&(state.SelectedIndex==0||states[state.SelectedIndex]==x.Contested))
@@ -399,13 +402,13 @@ internal sealed class CombatView : UserControl
             cards.Children.Add(button);
             void Render(string name,string? logo)
             {
-                string Body()=>$"{x.Constellation.Name} / {x.Region.Name}\n{name}\n{MaoshaPort.Incursion.IncursionInsights.StateLabel(x.State)}   {(x.HasBoss?"◆ 母舰":"")}   {x.InfestedCount} 星系   {FormatDuration(x,runtime.Clock())}\n24h 损失 {x.Losses24h.Count}   {x.Losses24h.Value:N0} ISK";
+                string Body()=>$"{x.Constellation.Name} / {x.Region.Name}\n{name}\n{MaoshaPort.Incursion.IncursionInsights.StateLabel(x.State)}   {(x.HasBoss?"◆ 母舰":"")}   {x.InfestedCount} 星系   {FormatDuration(x,runtime.Clock())}\n本机首次观测 {x.FirstSeenAt.LocalDateTime:g}";
                 var box=Card($"{x.Staging.Security:F1}   {x.Staging.Name}   {FormatInfluence(x.Influence)}",Body(),x.Influence*100,logo);
                 button.Content=box;
                 if(box.Children.Count>1 && box.Children[1] is TextBlock body)incursionClockRefreshers[x.Id]=()=>body.Text=Body();
             }
             Render("未知",null);
-            _=Resolve();
+            if(!PublicIntel.Testing)_=Resolve();
             async Task Resolve()
             {
                 try{var s=await Sovereignty(x.Staging.Id);if(version==cardVersion)Render(s.Name,s.Logo);}
@@ -414,7 +417,7 @@ internal sealed class CombatView : UserControl
         }
 
     }
-    record HistoryRow(long 编号,string 集结星系,string 星座,string 星域,string 历史主权,string 出现,DateTime 结束,string 持续,string 母舰,int 累计损失,double 累计ISK);
+    record HistoryRow(long 编号,string 集结星系,string 星座,string 星域,string 历史主权,string 首次观测,DateTime 发现结束,string 观测间隔,string 母舰);
     async void ShowHistory(IncursionHistoryResponse data,string? start)
     {
         var version=++historyVersion;
@@ -424,7 +427,7 @@ internal sealed class CombatView : UserControl
         try
         {
             var rows=await Task.WhenAll(data.Items.Select(async x=>new HistoryRow(x.Id,x.Staging.Name.Resolve(),x.Constellation.Name.Resolve(),x.Region.Name.Resolve(),
-                x.SpawnObserved?(await Sovereignty(x.Staging.Id,x.FirstSeenAt)).Name:"未知",SpawnLabel(x),x.EndedAt.LocalDateTime,FormatDuration(x),x.BossSeenAt==null?"—":"◆",x.LossesTotal.Count,x.LossesTotal.Value)));
+                x.SpawnObserved && !PublicIntel.Testing?(await Sovereignty(x.Staging.Id,x.FirstSeenAt)).Name:"未知",x.FirstSeenAt.LocalDateTime.ToString("g"),x.EndedAt.LocalDateTime,MaoshaPort.Common.GameFormat.FormatDuration((x.EndedAt-x.FirstSeenAt).TotalSeconds),x.BossSeenAt==null?"—":"◆")));
             if(version==historyVersion) SetRows(rows.ToList());
         }catch(Exception e){if(version==historyVersion)status.Text=DisplayError(e);}
     }
@@ -446,7 +449,7 @@ internal sealed class CombatView : UserControl
         try
         {
             var data=await gateway.Read("incursion_detail:"+id,()=>gateway.FetchDetailAsync(id));
-            var rows=await Task.WhenAll(data.Systems.Select(async x=>new{编号=id,星系=x.System.Name.Resolve(),安等=x.System.Security,集结=x.Staging,当前主权=(await Sovereignty(x.System.Id)).Name,损失24h=x.Losses24h.Count,金额24h=x.Losses24h.Value}));
+            var rows=await Task.WhenAll(data.Systems.Select(async x=>new{编号=id,星系=x.System.Name.Resolve(),安等=x.System.Security,集结=x.Staging,当前主权=(await Sovereignty(x.System.Id)).Name}));
             if(version==detailVersion)extra.ItemsSource=rows;
         }
         catch(Exception e){if(version==detailVersion)status.Text=DisplayError(e);}
@@ -471,7 +474,7 @@ internal sealed class CombatView : UserControl
                 if(grid.Items.Count!=1)throw new InvalidDataException("星系检索失败 "+q);
             }
             search.Text="";
-            grid.Items.SortDescriptions.Add(new("击杀24h",System.ComponentModel.ListSortDirection.Descending));
+            grid.Items.SortDescriptions.Add(new("进度百分比",System.ComponentModel.ListSortDirection.Descending));
             grid.SelectedIndex=25;
             grid.UpdateLayout();
             var scroll=FindScroll(grid)??throw new InvalidDataException("缺少滚动容器");
@@ -480,7 +483,14 @@ internal sealed class CombatView : UserControl
             savedOffset=scroll.VerticalOffset;
             if(savedOffset<=0)throw new InvalidDataException("未滚动");
         }
-        else if(route=="叛乱")Campaigns(Sample<FwInsurgencyResponse>("fw_insurgency"));
+        else if(route=="叛乱")
+        {
+            var example=Sample<FwSystemsResponse>("fw_systems");
+            example.Systems=example.Systems.Take(1).ToList();
+            example.Systems[0].OccupierFactionId=500010;
+            war=example;
+            Filter();
+        }
         else{ShowIncursions(Sample<IncursionListResponse>("incursions"));ShowHistory(Sample<IncursionHistoryResponse>("incursion_history"),null);}
         if(grid.Items.Count==0)throw new InvalidDataException(route+" 无样本");
     }

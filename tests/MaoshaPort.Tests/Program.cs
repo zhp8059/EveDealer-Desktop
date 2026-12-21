@@ -11,9 +11,6 @@ if (args.Contains("--eve-live", StringComparer.Ordinal))
 {
     EveSsoLiveTests.Register(runner);
 }
-if (args.Contains("--live", StringComparer.Ordinal))
-{
-    LiveTests.Register(runner);
-}
+
 
 return await runner.RunAsync();

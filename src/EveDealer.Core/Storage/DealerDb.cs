@@ -285,7 +285,7 @@ public sealed class DealerDb : IDisposable
         IReadOnlyList<SdeTypeRecord> types,
         IReadOnlyList<SdeSystemRecord> systems,
         IReadOnlyList<SdeStargateRecord> gates,
-        IReadOnlyList<SdeCategoryRecord>? categories = null)
+        IReadOnlyList<SdeCategoryRecord>? categories = null, string atlas = "")
     {
         using var conn = OpenConnection();
         using var tx = conn.BeginTransaction();
@@ -412,10 +412,11 @@ public sealed class DealerDb : IDisposable
         {
             meta.Transaction = tx;
             meta.CommandText = """
-                INSERT INTO sde_meta (key, value) VALUES ('build_number', $b)
+                INSERT INTO sde_meta (key, value) VALUES ('build_number', $b), ('ccp_atlas', $atlas)
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value;
                 """;
             meta.Parameters.AddWithValue("$b", buildNumber);
+            meta.Parameters.AddWithValue("$atlas", atlas);
             meta.ExecuteNonQuery();
         }
 

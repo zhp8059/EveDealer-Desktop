@@ -8,7 +8,7 @@ namespace MaoshaPort.Http;
 
 public sealed class MaoshaClientOptions
 {
-    public Uri BaseUri { get; init; } = new("https://maosha.dpdns.org/");
+    public Uri BaseUri { get; init; } = new("https://example.test/");
 
     /// <summary>The public web client uses a 10 second request timeout.</summary>
     public TimeSpan Timeout { get; init; } = TimeSpan.FromSeconds(10);
@@ -60,21 +60,7 @@ public sealed class MaoshaHttpClient : IDisposable
             throw new ArgumentOutOfRangeException(nameof(options), "Timeout must be positive.");
         }
 
-        if (_options.HttpMessageHandler is null)
-        {
-            var handler = new HttpClientHandler
-            {
-                UseCookies = false,
-                AllowAutoRedirect = true,
-                AutomaticDecompression = DecompressionMethods.All,
-            };
-            _http = new HttpClient(handler, disposeHandler: true);
-        }
-        else
-        {
-            _http = new HttpClient(_options.HttpMessageHandler, disposeHandler: false);
-        }
-
+        _http = new HttpClient(_options.HttpMessageHandler ?? throw new InvalidOperationException("Tests require a mock handler."),disposeHandler:false);
         _http.Timeout = Timeout.InfiniteTimeSpan;
         _http.DefaultRequestHeaders.UserAgent.ParseAdd(_options.UserAgent);
     }

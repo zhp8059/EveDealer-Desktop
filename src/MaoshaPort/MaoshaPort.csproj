@@ -7,7 +7,7 @@
     <RootNamespace>MaoshaPort</RootNamespace>
     <AssemblyName>MaoshaPort</AssemblyName>
     <Version>2.0.0</Version>
-    <Description>Typed C# port of public maomao modules (D-Scan, incursions, faction warfare, starmap) and official EVE SSO login.</Description>
+    <Description>Local EVE data models, analysis helpers and official EVE SSO login.</Description>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
   </PropertyGroup>

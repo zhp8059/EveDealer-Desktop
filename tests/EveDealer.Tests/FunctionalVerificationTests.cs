@@ -191,6 +191,10 @@ public sealed class FunctionalVerificationTests
             var sw = System.Diagnostics.Stopwatch.StartNew();
             var res = await sde.ImportFromZipAsync(sdeZip!);
             sw.Stop();
+            var atlas = System.Text.Json.JsonSerializer.Deserialize<SdeAtlas>(db.GetSdeMeta("ccp_atlas"))!;
+            Assert.Contains(atlas.Map.Systems, system => system.Id == 30000142);
+            Assert.NotEmpty(atlas.Map.Jumps);
+            Assert.Contains(atlas.Ships.Ships, ship => ship.TypeId == 23757);
             _output.WriteLine($"Import completed in {sw.Elapsed.TotalSeconds:F2}s: build={res.BuildNumber}, groups={res.GroupsCount}, types={res.TypesCount}, systems={res.SystemsCount}, gates={res.GatesCount}");
 
             long Count(string sql)

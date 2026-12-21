@@ -76,7 +76,7 @@ public sealed class LogisticsRouteGraph
         return ids;
     }
 
-    public IReadOnlyList<LogisticsHop> Route(string origin,string destination,bool preferHigh=false,IReadOnlySet<int>? avoid=null)
+    public IReadOnlyList<LogisticsHop> Route(string origin,string destination,bool preferHigh=false,IReadOnlySet<int>? avoid=null,bool preferLow=false,CancellationToken ct=default)
     {
         int a=Resolve(origin),b=Resolve(destination);
         if(avoid is not null && (avoid.Contains(a)||avoid.Contains(b)))throw new ArgumentException("避让列表包含起点或终点，请先移除。");
@@ -86,6 +86,7 @@ public sealed class LogisticsRouteGraph
         int sequence=0;queue.Enqueue(a,(0,0,sequence++));
         while(queue.TryDequeue(out int current,out var rank))
         {
+            ct.ThrowIfCancellationRequested();
             if(best[current]!=(rank.Risk,rank.Jumps))continue;
             if(current==b)
             {
@@ -98,7 +99,8 @@ public sealed class LogisticsRouteGraph
             foreach(int nextId in links)
             {
                 if(avoid?.Contains(nextId)==true || !_systems.TryGetValue(nextId,out var system))continue;
-                int risk=rank.Risk+(preferHigh&&system.Security is not (>=0.45 and <=1)?1:0);
+                bool penalize = preferHigh && system.Security is not (>=0.45 and <=1) || preferLow && system.Security is not (>0 and <0.45);
+                int risk=rank.Risk+(penalize?1:0);
                 var next=(risk,rank.Jumps+1);
                 if(best.TryGetValue(nextId,out var known)&&known.CompareTo(next)<=0)continue;
                 best[nextId]=next;previous[nextId]=current;queue.Enqueue(nextId,(risk,rank.Jumps+1,sequence++));

@@ -259,7 +259,7 @@ public sealed class DashboardView : UserControl
             linksBar.Children.Add(b);
         }
         var feeds = new WrapPanel { Margin = new Thickness(2,0,2,0) };
-        foreach(var (text,key) in new[] { ("星图与跳跃","星图与跳跃"), ("定向扫描","定向扫描") })
+        foreach(var (text,key) in new[] { ("星图与跳跃","星图与跳跃"), ("定向扫描","定向扫描"), ("叛乱战役","叛乱") })
         {
             var shortcut = new Button { Content = text, Margin = new Thickness(2) };
             shortcut.Click += (_,_) => host.NavigateTo(key);
@@ -290,9 +290,8 @@ public sealed class DashboardView : UserControl
             Loaded+=(_,_)=>_=Update();
             refreshBtn.Click+=(_,_)=>_=Update();
         }
-        Feed("fw_overview","24h 易手","势力战争",()=>api.FactionWarfare.GetOverviewAsync(),x=>$"{x.Fronts.Sum(f=>f.Flips24h)}  ·  {x.UpdatedAt.LocalDateTime:HH:mm}");
-        Feed("fw_insurgency","叛乱","叛乱",()=>api.FactionWarfare.GetInsurgencyAsync(),x=>$"{x.Campaigns.Count}  ·  {x.UpdatedAt.LocalDateTime:HH:mm}");
-        Feed("incursions","入侵","萨沙入侵",()=>api.Incursions.GetCurrentAsync(),x=>$"{x.Items.Count}  ·  {x.UpdatedAt.LocalDateTime:HH:mm}");
+        Feed("fw_overview","本机 24h 易手","势力战争",api.FetchOverviewAsync,x=>$"{x.Summary.Sum(f=>f.Captured24h)}  ·  {x.UpdatedAt.LocalDateTime:HH:mm}");
+        Feed("incursions","入侵","萨沙入侵",api.FetchIncursionsAsync,x=>$"{x.Items.Count}  ·  {x.UpdatedAt.LocalDateTime:HH:mm}");
         Loaded+=(_,_)=>{
             AttachObservedWindow();pulse.Start();ExpireSlots();
             if(_refreshInterrupted){_refreshInterrupted=false;_=RefreshStatsAsync();}
