@@ -62,6 +62,37 @@ public sealed class CorporationTests
     }
 
     [Fact]
+    public async Task OrderHistoryRequiresAllPagesAndUniqueOrders()
+    {
+        var dir=Directory.CreateTempSubdirectory("eve-orders-");
+        try
+        {
+            using var db=new DealerDb(Path.Combine(dir.FullName,"dealer.db"));
+            var store=new CharacterStore(db);
+            db.SaveToken(new(102,"P102","esi-markets.read_character_orders.v1",TokenProtector.Protect("refresh"),
+                TokenProtector.Protect("pilot-102"),DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds(),false));
+            using var esi=new Pages{History=true};
+            var service=new CharacterSyncService(esi,new SsoAuthService(new AppConfig(),db),db,store);
+            await service.SyncCharacterAsync(102);
+            Assert.Equal(2,store.GetCharacterOrders(102,false).Count);
+            esi.Recover=true;
+            foreach(bool fail in new[]{true,false})
+            {
+                esi.FailSecond=fail;
+                esi.Duplicate=!fail;
+                Assert.Contains((await service.SyncCharacterAsync(102)).Warnings,x=>x.Contains("个人挂单"));
+                var old=store.GetCharacterOrders(102,false);
+                Assert.Equal(2,old.Count);
+                Assert.All(old,x=>Assert.Equal(9,x.Price));
+            }
+            esi.Duplicate=false;
+            await service.SyncCharacterAsync(102);
+            Assert.All(store.GetCharacterOrders(102,false),x=>Assert.Equal(5,x.Price));
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Fact]
     public async Task OneOriginalTwoCopiesAreThreeItemsAndOneValuation()
     {
         var dir=Directory.CreateTempSubdirectory("eve-mixed-");
@@ -334,7 +365,7 @@ public sealed class CorporationTests
 
     private sealed class Pages : IEsiClient
     {
-        public bool Many,Recover,Mixed;
+        public bool Many,Recover,Mixed,History;
         public string? Indices;
         public CancellationTokenSource? Stop;
         public bool FailSecond {get;set;}
@@ -383,6 +414,11 @@ public sealed class CorporationTests
                 ct.ThrowIfCancellationRequested();
             }
             if(FailSecond && page==2)throw new IOException("page two");
+            if(History && path=="/characters/102/orders/history/")
+            {
+                var result=System.Text.Json.JsonSerializer.Serialize(new[]{new {order_id=10+(Duplicate?1:page),type_id=34,price=Recover?5:9,state="expired"}});
+                return Task.FromResult(new EsiResponse(System.Net.HttpStatusCode.OK,result,2,null,null,null,null));
+            }
             if(Plex && path=="/characters/102/assets/")
             {
                 var bodyPage=page switch {

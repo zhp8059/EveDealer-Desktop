@@ -706,7 +706,7 @@ internal sealed partial class PortalView : UserControl
                 step("星图 · 检查缺失坐标");
                 SetMap(new StarmapResponse { Systems = [new StarSystem { Id = 1, Position2d = [1,2] }] });
                 if (plot.Source == null) throw new InvalidDataException("单星系绘制失败");
-                SetMap(new StarmapResponse { Systems = [new StarSystem { Id = 2, Position2d = [double.NaN,0] }] });
+                SetMap(new StarmapResponse { Systems = [new StarSystem { Id = 2, Position2d = [double.NaN,0], Position = [double.NaN,0,0] }] });
                 if (plot.Source != null || layer != null) throw new InvalidDataException("刷新后残留旧星图");
                 step("星图 · 解析样本");
                 var atlas = api.Atlas().GetAwaiter().GetResult();

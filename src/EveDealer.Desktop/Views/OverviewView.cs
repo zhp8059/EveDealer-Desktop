@@ -61,8 +61,8 @@ public sealed class OverviewView : UserControl
         public bool HasAssetValue => KnownAssets && (MissingPrices == 0 || AssetsValue > 0);
         public bool HasValue => HasAssetValue || KnownCash || KnownOrders;
         public bool Complete => !AssetFailed && KnownAssets && MissingPrices == 0 && (IsCorporation || KnownCash && KnownOrders);
-        public string TotalValueText => HasValue ? TotalValue.ToString("N0", CultureInfo.InvariantCulture) : "—";
-        public string InventoryText => HasAssetValue ? AssetsValue.ToString("N0", CultureInfo.InvariantCulture) : "—";
+        public string TotalValueText => HasValue ? TotalValue.ToString("N2", CultureInfo.InvariantCulture) : "—";
+        public string InventoryText => HasAssetValue ? AssetsValue.ToString("N2", CultureInfo.InvariantCulture) : "—";
         public string CapitalRatioText => !IsCorporation && Complete && TotalValue > 0
             ? ((AssetsValue + OrdersValue) / TotalValue).ToString("P1", CultureInfo.InvariantCulture) : "—";
         public string Coverage
@@ -79,7 +79,7 @@ public sealed class OverviewView : UserControl
             }
         }
         public string CashText => KnownCash ? Cash.ToString("N2", CultureInfo.InvariantCulture) : "—";
-        public string OrdersValueText => KnownOrders ? OrdersValue.ToString("N0", CultureInfo.InvariantCulture) : "—";
+        public string OrdersValueText => KnownOrders ? OrdersValue.ToString("N2", CultureInfo.InvariantCulture) : "—";
         public string RunningText => KnownJobs ? RunningJobs.ToString(CultureInfo.InvariantCulture) : "—";
         public string FreeText => KnownBlueprints && (KnownJobs || FreeBlueprints == 0) ? FreeBlueprints.ToString(CultureInfo.InvariantCulture) : "—";
         public string IndustrySkillText => FormatSkill(SkillIndustry);
@@ -264,8 +264,8 @@ public sealed class OverviewView : UserControl
         ConfigureGrid(_peopleGrid);
         var rightAlign = CreateRightAlignStyle();
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "对象", Binding = new Binding(nameof(OverviewRow.Name)), Width = 140 });
-        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "库存估值", SortMemberPath=nameof(OverviewRow.AssetsValue), Binding = new Binding(nameof(OverviewRow.InventoryText)), Width = 115, ElementStyle = rightAlign });
-        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "已知估值", SortMemberPath=nameof(OverviewRow.TotalValue), Binding = new Binding(nameof(OverviewRow.TotalValueText)), Width = 125, ElementStyle = rightAlign });
+        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "库存估值", SortMemberPath=nameof(OverviewRow.AssetsValue), Binding = new Binding(nameof(OverviewRow.InventoryText)), Width = 170, ElementStyle = rightAlign });
+        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "已知估值", SortMemberPath=nameof(OverviewRow.TotalValue), Binding = new Binding(nameof(OverviewRow.TotalValueText)), Width = 170, ElementStyle = rightAlign });
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "钱包 ISK", SortMemberPath=nameof(OverviewRow.Cash), Binding = new Binding(nameof(OverviewRow.CashText)), Width = 165, ElementStyle = rightAlign });
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "实物伊甸币 / ISK（含在库存）", SortMemberPath=nameof(OverviewRow.Plex), Binding = new Binding(nameof(OverviewRow.PlexText)), Width = 235, ElementStyle = rightAlign });
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "范围", Binding = new Binding(nameof(OverviewRow.ScopeLabel)), Width = 70 });

@@ -28,7 +28,7 @@ public sealed class WealthView : UserControl
     private readonly ComboBox _charCombo = new() { Width = 220, Margin = new Thickness(4, 0, 10, 0) };
     private readonly Button _refreshAssetsBtn = new() { Content = "刷新资产/当前订单", Margin = new Thickness(2, 0, 2, 0) };
     private readonly Button _refreshHistoryBtn = new() { Content = "刷新订单历史", Margin = new Thickness(2, 0, 2, 0) };
-    private readonly Button _cashBtn = new() { Content = "设置现金", Margin = new Thickness(2, 0, 2, 0) };
+    private readonly Button _cashBtn = new() { Content = "设置钱包 ISK", Margin = new Thickness(2, 0, 2, 0) };
 
     private readonly ComboBox _priceModeCombo = new() { Width = 96, Margin = new Thickness(4, 0, 10, 0) };
     private readonly TextBox _discountBox = new() { Text = "1.0", Width = 64, Margin = new Thickness(4, 0, 10, 0) };
@@ -130,62 +130,21 @@ public sealed class WealthView : UserControl
         string GroupName,
         string CategoryName, long Quantity, double UnitPrice, double Value);
 
-    public sealed record SnapshotViewRow(
-        string SnapshotDate,
-        double TotalValue,
-        string TotalText,
-        string InventoryText,
-        string ProductionText,
-        string OrdersText,
-        string CashText,
-        string PlexText,
-        string BlueprintText);
+    public sealed record SnapshotViewRow(string SnapshotDate, double TotalValue, double Inventory,
+        double? Production, double Orders, double Cash, double? Plex, double? Blueprint);
 
-    public sealed record MoneyOrderSummaryRow(
-        int TypeId,
-        string Name,
-        string SellQtyText,
-        string SellValueText,
-        string BuyQtyText,
-        string BuyValueText,
-        string CountText);
+    public sealed record MoneyOrderSummaryRow(int TypeId, string Name, long SellQty, double SellValue,
+        long BuyQty, double BuyValue, int Count);
 
-    public sealed record OrderDetailRow(
-        long OrderId,
-        int TypeId,
-        string Name,
-        string SideText,
-        string PriceText,
-        string TotalText,
-        string RemainText,
-        string LocationText,
-        string ExpiresText,
-        string CostText,
-        string MarginText,
-        string StateText,
-        double? CostValue,
-        int ProfitSign);
+    public sealed record OrderDetailRow(long OrderId, int TypeId, string Name, string SideText, double Price,
+        long Total, long Remain, string LocationText, string ExpiresText, double? CostValue, double? Margin,
+        string StateText, int ProfitSign);
 
-    public sealed record SalesHistoryRow(
-        int TypeId,
-        string Name,
-        string QuantityText,
-        string RevenueText,
-        string CostText,
-        string ProfitText,
-        string OrderCountText);
+    public sealed record SalesHistoryRow(int TypeId, string Name, long Quantity, double Revenue,
+        double? Cost, double? Profit, int OrderCount);
 
-    public sealed record EffectiveFillRow(
-        long OrderId,
-        string Name,
-        string StateText,
-        string TotalText,
-        string RemainText,
-        string SoldText,
-        string PriceText,
-        string AmountText,
-        string IssuedText,
-        string CostText);
+    public sealed record EffectiveFillRow(long OrderId, string Name, string StateText, long Total, long Remain,
+        long Sold, double Price, double Amount, string IssuedText, double? Cost);
 
     public WealthView(DesktopServices services, IHostNavigator host)
     {
@@ -374,13 +333,13 @@ public sealed class WealthView : UserControl
         ConfigureGrid(_historyGrid,
         [
             ("日期", nameof(SnapshotViewRow.SnapshotDate), 100, false),
-            ("总资产", nameof(SnapshotViewRow.TotalText), 120, true),
-            ("库存", nameof(SnapshotViewRow.InventoryText), 110, true),
-            ("生产", nameof(SnapshotViewRow.ProductionText), 110, true),
-            ("订单", nameof(SnapshotViewRow.OrdersText), 110, true),
-            ("现金", nameof(SnapshotViewRow.CashText), 110, true),
-            ("PLEX", nameof(SnapshotViewRow.PlexText), 110, true),
-            ("蓝图", nameof(SnapshotViewRow.BlueprintText), 110, true)
+            ("总资产", nameof(SnapshotViewRow.TotalValue), 120, true),
+            ("库存", nameof(SnapshotViewRow.Inventory), 110, true),
+            ("生产", nameof(SnapshotViewRow.Production), 110, true),
+            ("订单", nameof(SnapshotViewRow.Orders), 110, true),
+            ("钱包 ISK", nameof(SnapshotViewRow.Cash), 110, true),
+            ("实物伊甸币 ISK", nameof(SnapshotViewRow.Plex), 110, true),
+            ("蓝图", nameof(SnapshotViewRow.Blueprint), 110, true)
         ]);
         _historyGrid.Margin = new Thickness(8, 0, 8, 8);
         Grid.SetRow(_historyGrid, 2);
@@ -413,11 +372,11 @@ public sealed class WealthView : UserControl
         ConfigureGrid(_moneyGrid,
         [
             ("物品", nameof(MoneyOrderSummaryRow.Name), 270, false),
-            ("卖单数量", nameof(MoneyOrderSummaryRow.SellQtyText), 100, true),
-            ("卖单价值", nameof(MoneyOrderSummaryRow.SellValueText), 140, true),
-            ("买单数量", nameof(MoneyOrderSummaryRow.BuyQtyText), 100, true),
-            ("买单价值", nameof(MoneyOrderSummaryRow.BuyValueText), 140, true),
-            ("订单数", nameof(MoneyOrderSummaryRow.CountText), 80, true)
+            ("卖单数量", nameof(MoneyOrderSummaryRow.SellQty), 100, true),
+            ("卖单价值", nameof(MoneyOrderSummaryRow.SellValue), 140, true),
+            ("买单数量", nameof(MoneyOrderSummaryRow.BuyQty), 100, true),
+            ("买单价值", nameof(MoneyOrderSummaryRow.BuyValue), 140, true),
+            ("订单数", nameof(MoneyOrderSummaryRow.Count), 80, true)
         ]);
         _moneyGrid.Margin = new Thickness(8, 2, 8, 8);
         _moneyGrid.MouseDoubleClick += (_, _) =>
@@ -451,13 +410,13 @@ public sealed class WealthView : UserControl
         [
             ("物品", nameof(OrderDetailRow.Name), 240, false),
             ("方向", nameof(OrderDetailRow.SideText), 60, false),
-            ("价格", nameof(OrderDetailRow.PriceText), 90, true),
-            ("总量", nameof(OrderDetailRow.TotalText), 70, true),
-            ("剩余", nameof(OrderDetailRow.RemainText), 70, true),
+            ("价格", nameof(OrderDetailRow.Price), 90, true),
+            ("总量", nameof(OrderDetailRow.Total), 70, true),
+            ("剩余", nameof(OrderDetailRow.Remain), 70, true),
             ("地点", nameof(OrderDetailRow.LocationText), 200, false),
             ("到期", nameof(OrderDetailRow.ExpiresText), 130, false),
-            ("成本", nameof(OrderDetailRow.CostText), 90, true),
-            ("利润率", nameof(OrderDetailRow.MarginText), 80, true),
+            ("成本", nameof(OrderDetailRow.CostValue), 90, true),
+            ("利润率", nameof(OrderDetailRow.Margin), 80, true),
             ("状态", nameof(OrderDetailRow.StateText), 70, false)
         ]);
         _orderGrid.Margin = new Thickness(8, 2, 8, 8);
@@ -496,11 +455,11 @@ public sealed class WealthView : UserControl
         ConfigureGrid(_salesGrid,
         [
             ("物品", nameof(SalesHistoryRow.Name), 280, false),
-            ("估算成交数量", nameof(SalesHistoryRow.QuantityText), 120, true),
-            ("成交额", nameof(SalesHistoryRow.RevenueText), 130, true),
-            ("成本", nameof(SalesHistoryRow.CostText), 130, true),
-            ("利润", nameof(SalesHistoryRow.ProfitText), 130, true),
-            ("订单数", nameof(SalesHistoryRow.OrderCountText), 80, true)
+            ("估算成交数量", nameof(SalesHistoryRow.Quantity), 120, true),
+            ("成交额", nameof(SalesHistoryRow.Revenue), 130, true),
+            ("成本", nameof(SalesHistoryRow.Cost), 130, true),
+            ("利润", nameof(SalesHistoryRow.Profit), 130, true),
+            ("订单数", nameof(SalesHistoryRow.OrderCount), 80, true)
         ]);
         _salesGrid.Margin = new Thickness(8, 2, 8, 8);
         _salesGrid.MouseDoubleClick += (_, _) =>
@@ -527,13 +486,13 @@ public sealed class WealthView : UserControl
         [
             ("物品", nameof(EffectiveFillRow.Name), 240, false),
             ("状态", nameof(EffectiveFillRow.StateText), 70, false),
-            ("总量", nameof(EffectiveFillRow.TotalText), 70, true),
-            ("剩余", nameof(EffectiveFillRow.RemainText), 70, true),
-            ("估算成交", nameof(EffectiveFillRow.SoldText), 80, true),
-            ("价格", nameof(EffectiveFillRow.PriceText), 90, true),
-            ("金额", nameof(EffectiveFillRow.AmountText), 120, true),
+            ("总量", nameof(EffectiveFillRow.Total), 70, true),
+            ("剩余", nameof(EffectiveFillRow.Remain), 70, true),
+            ("估算成交", nameof(EffectiveFillRow.Sold), 80, true),
+            ("价格", nameof(EffectiveFillRow.Price), 90, true),
+            ("金额", nameof(EffectiveFillRow.Amount), 120, true),
             ("发出时间", nameof(EffectiveFillRow.IssuedText), 130, false),
-            ("成本", nameof(EffectiveFillRow.CostText), 90, true)
+            ("成本", nameof(EffectiveFillRow.Cost), 90, true)
         ]);
         _fillsGrid.Margin = new Thickness(8, 2, 8, 8);
         _fillsGrid.MouseDoubleClick += (_, _) =>
@@ -604,7 +563,14 @@ public sealed class WealthView : UserControl
                 Width = width
             };
             if (grid == _assetGrid && alignRight) col.SortMemberPath = path.Replace("Text","");
-            if (grid == _historyGrid && path == nameof(SnapshotViewRow.TotalText)) col.SortMemberPath = nameof(SnapshotViewRow.TotalValue);
+            if (alignRight && grid!=_assetGrid)
+            {
+                bool count=path is "SellQty" or "BuyQty" or "Count" or "Total" or "Remain" or "Sold" or "Quantity" or "OrderCount";
+                string format=count?"N0":path=="Margin"?"P1":"N2";
+                col.Binding=new Binding(path){StringFormat=format,ConverterCulture=CultureInfo.InvariantCulture,TargetNullValue="—"};
+                col.SortMemberPath=path;
+                if(format=="N2")col.Width=Math.Max(width,168);
+            }
             if (alignRight) col.ElementStyle = rightStyle;
             grid.Columns.Add(col);
         }
@@ -882,18 +848,18 @@ public sealed class WealthView : UserControl
         var totalVal = invVal + prodVal + plexVal + bpVal + ordersSellVal + cash;
 
         _assetSummaryTexts["cash"].Text = cashSource is null ? "—" : FormatIsk(cash);
-        _assetSummaryTexts["inventory"].Text = CompactIsk(invVal);
-        _assetSummaryTexts["orders"].Text = CompactIsk(ordersSellVal);
-        _assetSummaryTexts["production"].Text = CompactIsk(prodVal);
+        _assetSummaryTexts["inventory"].Text = FormatIsk(invVal);
+        _assetSummaryTexts["orders"].Text = FormatIsk(ordersSellVal);
+        _assetSummaryTexts["production"].Text = FormatIsk(prodVal);
         var plexQty = assets.Where(a => a.TypeId == 44992 && a.Quantity > 0).Sum(a => a.Quantity);
         var times = _services.Characters.SnapshotTimes();
         var plexKnown = times.TryGetValue((charId,"assets"),out var stamp);
         var source = times.ContainsKey((charId,"assets.cancelled")) ? "同步已取消" :
             times.ContainsKey((charId,"assets.failed")) ? "同步失败" : "ESI 资产缓存";
-        if (plexKnown && times.ContainsKey((charId,"assets.failed"))) source+=" · 旧缓存";
+        if (plexKnown && (times.ContainsKey((charId,"assets.failed")) || times.ContainsKey((charId,"assets.cancelled")))) source+=" · 旧缓存";
         _assetSummaryTexts["plex"].Text = !plexKnown ? "未知" :
-            $"{plexQty:N0} 枚 / {(plexQty > 0 && unitPrices.GetValueOrDefault(44992) <= 0 ? "缺价" : CompactIsk(plexVal)+" ISK")}";
-        _assetSummaryTexts["blueprint"].Text = CompactIsk(bpVal);
+            $"{plexQty:N0} 枚 / {(plexQty > 0 && unitPrices.GetValueOrDefault(44992) <= 0 ? "缺价" : FormatIsk(plexVal)+" ISK")}";
+        _assetSummaryTexts["blueprint"].Text = FormatIsk(bpVal);
         if (!plexKnown)
             foreach (var key in new[] { "inventory", "production", "blueprint" }) _assetSummaryTexts[key].Text = "—";
         bool ordersKnown = activeOrders.Count > 0 || times.ContainsKey((charId,"orders"));
@@ -938,13 +904,12 @@ public sealed class WealthView : UserControl
                 viewRows.Add(new SnapshotViewRow(
                     s.DateUtc,
                     s.TotalWealth,
-                    CompactIsk(s.TotalWealth),
-                    CompactIsk(bd.Inventory),
-                    CompactIsk(bd.Production),
-                    CompactIsk(bd.Orders),
-                    CompactIsk(bd.Cash),
-                    CompactIsk(bd.Plex),
-                    CompactIsk(bd.Blueprint)));
+                    bd.Inventory,
+                    bd.Production,
+                    bd.Orders,
+                    bd.Cash,
+                    bd.Plex,
+                    bd.Blueprint));
             }
             else if (s.DateUtc == today && currentBreakdown.Total > 0 &&
                      Math.Abs(currentBreakdown.Total - s.TotalWealth) < 0.01 &&
@@ -954,26 +919,24 @@ public sealed class WealthView : UserControl
                 viewRows.Add(new SnapshotViewRow(
                     s.DateUtc,
                     s.TotalWealth,
-                    CompactIsk(s.TotalWealth),
-                    CompactIsk(currentBreakdown.Inventory),
-                    CompactIsk(currentBreakdown.Production),
-                    CompactIsk(s.OrdersSell),
-                    CompactIsk(s.Wallet),
-                    CompactIsk(currentBreakdown.Plex),
-                    CompactIsk(currentBreakdown.Blueprint)));
+                    currentBreakdown.Inventory,
+                    currentBreakdown.Production,
+                    s.OrdersSell,
+                    s.Wallet,
+                    currentBreakdown.Plex,
+                    currentBreakdown.Blueprint));
             }
             else
             {
                 viewRows.Add(new SnapshotViewRow(
                     s.DateUtc,
                     s.TotalWealth,
-                    CompactIsk(s.TotalWealth),
-                    CompactIsk(s.AssetsValue),
-                    "—",
-                    CompactIsk(s.OrdersSell),
-                    CompactIsk(s.Wallet),
-                    "—",
-                    "—"));
+                    s.AssetsValue,
+                    null,
+                    s.OrdersSell,
+                    s.Wallet,
+                    null,
+                    null));
             }
         }
 
@@ -1065,7 +1028,7 @@ public sealed class WealthView : UserControl
                 Width = 6,
                 Height = 6,
                 Fill = lineBrush,
-                ToolTip = $"{labels[i]}：{CompactIsk(values[i])}"
+                ToolTip = $"{labels[i]}：{FormatIsk(values[i])}"
             };
             Canvas.SetLeft(dot, pt.X - 3);
             Canvas.SetTop(dot, pt.Y - 3);
@@ -1073,13 +1036,13 @@ public sealed class WealthView : UserControl
         }
 
         // Y 轴高低标签
-        var hiLbl = new TextBlock { Text = CompactIsk(hi), Foreground = mutedBrush, FontSize = 11 };
+        var hiLbl = new TextBlock { Text = FormatIsk(hi), Foreground = mutedBrush, FontSize = 11 };
         hiLbl.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
         Canvas.SetLeft(hiLbl, Math.Max(4, left - 6 - hiLbl.DesiredSize.Width));
         Canvas.SetTop(hiLbl, top - 6);
         _historyCanvas.Children.Add(hiLbl);
 
-        var loLbl = new TextBlock { Text = CompactIsk(lo), Foreground = mutedBrush, FontSize = 11 };
+        var loLbl = new TextBlock { Text = FormatIsk(lo), Foreground = mutedBrush, FontSize = 11 };
         loLbl.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
         Canvas.SetLeft(loLbl, Math.Max(4, left - 6 - loLbl.DesiredSize.Width));
         Canvas.SetTop(loLbl, top + plotH - 10);
@@ -1173,8 +1136,8 @@ public sealed class WealthView : UserControl
         }
 
         _moneySummaryTexts["cash"].Text = cashSource is null ? "—" : FormatIsk(cash);
-        _moneySummaryTexts["sell"].Text = CompactIsk(sellTotal);
-        _moneySummaryTexts["buy"].Text = CompactIsk(buyTotal);
+        _moneySummaryTexts["sell"].Text = FormatIsk(sellTotal);
+        _moneySummaryTexts["buy"].Text = FormatIsk(buyTotal);
         _moneySummaryTexts["count"].Text = activeOrders.Count.ToString(CultureInfo.InvariantCulture);
 
         _moneyNoteText.Text = $"现金来源：{(string.IsNullOrWhiteSpace(cashSource) ? "未设置" : cashSource)}；订单统计来自 ESI 当前订单。";
@@ -1184,11 +1147,7 @@ public sealed class WealthView : UserControl
             .Select(kv => new MoneyOrderSummaryRow(
                 kv.Key,
                 metaMap.TryGetValue(kv.Key, out var m) ? m.Name : $"物品 {kv.Key}",
-                FormatQty(kv.Value.SellQty),
-                FormatIsk(kv.Value.SellVal),
-                FormatQty(kv.Value.BuyQty),
-                FormatIsk(kv.Value.BuyVal),
-                kv.Value.Count.ToString(CultureInfo.InvariantCulture)))
+                kv.Value.SellQty,kv.Value.SellVal,kv.Value.BuyQty,kv.Value.BuyVal,kv.Value.Count))
             .ToList();
 
         _moneyGrid.ItemsSource = rows;
@@ -1224,16 +1183,7 @@ public sealed class WealthView : UserControl
                 o.TypeId,
                 metaMap.TryGetValue(o.TypeId, out var m) ? m.Name : $"物品 {o.TypeId}",
                 o.IsBuyOrder ? "买单" : "卖单",
-                FormatIsk(o.Price),
-                FormatQty(o.VolumeTotal),
-                FormatQty(o.VolumeRemain),
-                locName,
-                expiresText,
-                cost.HasValue ? FormatIsk(cost.Value) : "",
-                margin.HasValue ? $"{margin.Value * 100:F1}%" : "",
-                StateLabel(o.State),
-                cost,
-                sign));
+                o.Price, o.VolumeTotal, o.VolumeRemain, locName, expiresText, cost, margin, StateLabel(o.State), sign));
         }
 
         _orderGrid.ItemsSource = rows;
@@ -1284,11 +1234,7 @@ public sealed class WealthView : UserControl
                 return new SalesHistoryRow(
                     kv.Key,
                     metaMap.TryGetValue(kv.Key, out var m) ? m.Name : $"物品 {kv.Key}",
-                    FormatQty(g.Qty),
-                    FormatIsk(g.Revenue),
-                    g.CostKnown ? FormatIsk(g.Cost) : "-",
-                    profit.HasValue ? FormatIsk(profit.Value) : "-",
-                    g.Count.ToString(CultureInfo.InvariantCulture));
+                    g.Qty,g.Revenue,g.CostKnown ? g.Cost : null,profit,g.Count);
             })
             .ToList();
 
@@ -1321,13 +1267,8 @@ public sealed class WealthView : UserControl
                 o.OrderId,
                 metaMap.TryGetValue(o.TypeId, out var m) ? m.Name : $"物品 {o.TypeId}",
                 StateLabel(o.State),
-                FormatQty(o.VolumeTotal),
-                FormatQty(o.VolumeRemain),
-                FormatQty(sold),
-                FormatIsk(o.Price),
-                FormatIsk(o.Price * sold),
-                FormatIssued(o.Issued),
-                hasCost ? FormatIsk(unitCost) : ""));
+                o.VolumeTotal, o.VolumeRemain, sold, o.Price, o.Price*sold,
+                FormatIssued(o.Issued), hasCost ? unitCost : null));
 
             if (rows.Count >= 2000) break;
         }
@@ -1361,7 +1302,7 @@ public sealed class WealthView : UserControl
                     progress.Report(("正在更新全服物价缓存...", 15));
                     await _services.MarketSync.SyncGlobalPricesAsync(ct);
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (!ct.IsCancellationRequested)
                 {
                     warnings.Add($"物价更新：{ex.Message}");
                 }
@@ -1415,12 +1356,18 @@ public sealed class WealthView : UserControl
         SetActionButtonsEnabled(true);
         try
         {
+            CharacterSyncSummary? summary=null;
             await _host.RunTaskAsync("刷新订单历史", async (progress, ct) =>
             {
-                await _services.CharacterSync.SyncCharacterAsync(cid.Value, progress, ct);
+                summary=await _services.CharacterSync.SyncCharacterAsync(cid.Value, progress, ct);
             }, refreshSnapshots: true);
 
             if(SelectedCharacterId()!=cid)return;
+            if(summary==null || summary.Warnings.Any(w=>w.StartsWith("个人挂单",StringComparison.Ordinal)))
+            {
+                _statusText.Text="订单历史未更新，显示本地记录。";
+                return;
+            }
             var histCount = _services.Characters.GetCharacterOrders(cid.Value, activeOnly: false).Count;
             _statusText.Text = $"订单历史刷新完成：{histCount} 条。";
         }
@@ -1442,12 +1389,11 @@ public sealed class WealthView : UserControl
         var cid = SelectedCharacterId();
         if (!cid.HasValue) return;
 
-        var current = _prefs.ManualCash.TryGetValue(cid.Value, out var manual)
-            ? manual
-            : (_services.Characters.ListCharacters().FirstOrDefault(c => c.CharacterId == cid.Value)?.WalletBalance ?? 0);
-
-        var initial = current > 0 ? Math.Round(current).ToString("F0", CultureInfo.InvariantCulture) : "";
-        var raw = ShowInputDialog("设置现金", "输入当前现金（ISK），留空清除：", initial);
+        var profile = _services.Characters.ListCharacters().FirstOrDefault(c => c.CharacterId == cid.Value);
+        var initial = _prefs.ManualCash.TryGetValue(cid.Value, out var manual) ? FormatIsk(manual) :
+            profile!=null && (profile.WalletBalance!=0 || _services.Characters.SnapshotTimes().ContainsKey((cid.Value,"wallet")))
+                ? FormatIsk(profile.WalletBalance) : "";
+        var raw = ShowInputDialog("设置钱包 ISK", "手动覆盖钱包余额（ISK），留空恢复 ESI 数据", initial);
         if (raw is null) return;
 
         raw = raw.Trim();
@@ -1460,7 +1406,7 @@ public sealed class WealthView : UserControl
             return;
         }
 
-        if (!double.TryParse(raw.Replace(",", ""), NumberStyles.Float, CultureInfo.InvariantCulture, out var value))
+        if (!double.TryParse(raw.Replace(",", ""), NumberStyles.Float, CultureInfo.InvariantCulture, out var value) || !double.IsFinite(value))
         {
             MessageBox.Show("请输入数字。", "输入错误", MessageBoxButton.OK, MessageBoxImage.Error);
             return;
@@ -1481,7 +1427,7 @@ public sealed class WealthView : UserControl
         }
 
         var initial = row.CostValue.HasValue
-            ? Math.Round(row.CostValue.Value).ToString("F0", CultureInfo.InvariantCulture)
+            ? FormatIsk(row.CostValue.Value)
             : "";
 
         var raw = ShowInputDialog(
@@ -1497,9 +1443,9 @@ public sealed class WealthView : UserControl
         }
         else
         {
-            if (!double.TryParse(raw.Replace(",", ""), NumberStyles.Float, CultureInfo.InvariantCulture, out var cost))
+            if (!double.TryParse(raw.Replace(",", ""), NumberStyles.Float, CultureInfo.InvariantCulture, out var cost) || !double.IsFinite(cost) || cost<0)
             {
-                MessageBox.Show("请输入数字。", "输入错误", MessageBoxButton.OK, MessageBoxImage.Error);
+                MessageBox.Show("请输入非负金额。", "输入错误", MessageBoxButton.OK, MessageBoxImage.Error);
                 return;
             }
             _prefs.OrderCosts[row.OrderId] = cost;
@@ -1837,11 +1783,7 @@ public sealed class WealthView : UserControl
 
     private static string FormatIsk(double value) => value.ToString("N2", CultureInfo.InvariantCulture);
 
-    private static string CompactIsk(double value)
-    {
-        var abs = Math.Abs(value);
-        return value.ToString("N0", CultureInfo.InvariantCulture);
-    }
+
 
     private static bool TryParseIssued(string? issued, out DateTimeOffset dt)
     {

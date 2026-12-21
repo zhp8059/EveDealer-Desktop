@@ -27,7 +27,7 @@ internal sealed class PlexWindow : Window
         Title="伊甸币 · 账号分组与金库核对";
         Width=Math.Min(940,SystemParameters.WorkArea.Width);
         Height=Math.Min(620,SystemParameters.WorkArea.Height);
-        MinWidth=580;MinHeight=450;
+        MinWidth=580;MinHeight=480;
         WindowStartupLocation=WindowStartupLocation.CenterOwner;
         SetResourceReference(BackgroundProperty,"PanelBgBrush");
         SetResourceReference(ForegroundProperty,"TextPrimaryBrush");
@@ -57,16 +57,23 @@ internal sealed class PlexWindow : Window
         Col(accounts,"实物 / 枚","PhysicalText",90,"Physical");
         Col(accounts,"金库 / 枚","VaultText",92,"Vault");
         Col(accounts,"估算 / 枚","TotalText",96,"Total");
-        Col(accounts,"估算 / ISK","ValueText",170,"Value");
+        Col(accounts,"估算 / ISK","ValueText",182,"Value");
         Col(accounts,"核对时间","Checked",110,"Stamp");
         Col(accounts,"状态","Status",112);
         Row(accounts,true);
+        var target=Text("先选择账号",true);
+        target.MaxWidth=185;
+        target.TextTrimming=TextTrimming.CharacterEllipsis;
+        System.Windows.Automation.AutomationProperties.SetName(amount,"手动金库余额（枚）");
+        System.Windows.Automation.AutomationProperties.SetName(label,"角色所属账号标签");
+        PreviewKeyDown+=(_,e)=>{if(e.Key==System.Windows.Input.Key.Escape){e.Handled=true;Close();}};
         var vault=new WrapPanel{Margin=new Thickness(0,4,0,10)};
-        vault.Children.Add(Text("手动金库 · 枚"));
+        vault.Children.Add(target);
+        vault.Children.Add(Text("金库 / 枚"));
         vault.Children.Add(amount);
         ButtonFor(vault,"保存并确认",()=>Save(false));
         ButtonFor(vault,"清除余额",()=>Save(true));
-        vault.Children.Add(Text("选中上表账号操作，0 表示已核对为零"));
+        vault.Children.Add(Text("手动填写，0 表示已核对为零"));
         Row(vault);
         Row(Text("角色实物   /   ESI 资产快照",true));
         Col(pilots,"角色","Name",166);
@@ -87,7 +94,14 @@ internal sealed class PlexWindow : Window
         ButtonFor(assign,"关闭",Close);
         Row(assign);
         Row(message);
-        accounts.SelectionChanged+=(_,_)=>amount.Text=(accounts.SelectedItem as AccountRow)?.Vault?.ToString()??"";
+        accounts.SelectionChanged+=(_,_)=>{
+            var row=accounts.SelectedItem as AccountRow;
+            target.Text=row?.Label??"先选择账号";
+            target.ToolTip=target.Text;
+            amount.IsEnabled=row!=null;
+            amount.Text=row?.Vault?.ToString(CultureInfo.InvariantCulture)??"";
+            if(row!=null)accounts.ScrollIntoView(row);
+        };
         pilots.SelectionChanged+=(_,_)=>
         {
             label.Text=(pilots.SelectedItem as PilotRow)?.Label??"";
@@ -133,13 +147,15 @@ internal sealed class PlexWindow : Window
         quote.Text=$"全球最低卖价  {data.Price?.ToString("N2")??"缺价"} ISK    {Time(data.PriceTime)}    ·    金库需手动核对，账号估值不重复计入角色净值。";
         accounts.ItemsSource=rows;
         accounts.SelectedItem=rows.FirstOrDefault(a=>string.Equals(account,a.Label,StringComparison.OrdinalIgnoreCase))??rows.FirstOrDefault();
-        if(accounts.SelectedItem!=null)accounts.ScrollIntoView(accounts.SelectedItem);
 
         pilots.ItemsSource=people;
         pilots.SelectedItem=people.FirstOrDefault(p=>p.P.Id==id)??people.FirstOrDefault();
         if(pilots.SelectedItem!=null)pilots.ScrollIntoView(pilots.SelectedItem);
         if (account!=null) accounts.SelectedItem=rows.FirstOrDefault(a=>string.Equals(account,a.Label,StringComparison.OrdinalIgnoreCase))??accounts.SelectedItem;
-        message.Text="选择角色，输入本地标签或使用上表标签。请勿填写登录凭据。数据不完整时只列明细。";
+        Dispatcher.InvokeAsync(()=>{
+            if(accounts.SelectedItem!=null)accounts.ScrollIntoView(accounts.SelectedItem);
+        },System.Windows.Threading.DispatcherPriority.Loaded);
+        message.Text="选择角色并分配本地标签。请勿填写登录凭据。数据不完整时只列明细。";
     }
 
     void Assign(bool remove)

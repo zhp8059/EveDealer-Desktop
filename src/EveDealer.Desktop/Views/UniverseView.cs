@@ -154,9 +154,18 @@ internal sealed class UniverseView : UserControl
             if(sovereignty)
             {
                 try { await Claims(refresh); }
+                catch(FileNotFoundException) when(!refresh)
+                {
+                    status.Text="本机暂无主权快照。联网后点击「刷新主权」建立基线。";
+                }
                 catch(Exception ex) when(refresh)
                 {
-                    await Claims(false);
+                    try { await Claims(false); }
+                    catch(FileNotFoundException)
+                    {
+                        status.Text="刷新失败 · "+PublicIntel.DisplayError(ex)+" · 本机暂无主权快照。";
+                        return;
+                    }
                     status.Text="刷新失败，显示缓存 · "+PublicIntel.DisplayError(ex)+" · "+status.Text;
                 }
             }

@@ -199,6 +199,7 @@ public sealed class HoldingsView : UserControl
             Header = "星系 / 位置 / 容器 / 机库",
             Binding = new Binding(nameof(BlueprintHoldingRow.Place)),
             SortMemberPath = nameof(BlueprintHoldingRow.Place),
+            MinWidth = 236,
             Width = new DataGridLength(380, DataGridLengthUnitType.Star)
         });
         _grid.Columns.Add(MakeColumn("实例 ID", nameof(BlueprintHoldingRow.ItemId), 135));

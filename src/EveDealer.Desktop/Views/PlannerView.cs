@@ -656,9 +656,9 @@ public sealed class PlannerView : UserControl
             store.ReplaceCharacterOrders(102,true,[]);
             store.UpsertCharacter(new(102,"P102",9001,"Corp",0,0,"[]",0,0,1),walletSynced:true);
             var zero = OverviewView.BuildOverviewSnapshot(services).Rows.Single(x => x.OwnerId == 102);
-            if (!zero.Complete || zero.TotalValueText != "0" || zero.CashText != "0.00" ||
-                zero.InventoryText != "0" || zero.FreeText != "0" || zero.RunningText != "0" ||
-                zero.OrdersValueText != "0" || zero.CapitalRatioText != "—")
+            if (!zero.Complete || zero.TotalValueText != "0.00" || zero.CashText != "0.00" ||
+                zero.InventoryText != "0.00" || zero.FreeText != "0" || zero.RunningText != "0" ||
+                zero.OrdersValueText != "0.00" || zero.CapitalRatioText != "—")
                 throw new System.IO.InvalidDataException("已同步零值或占用率错误");
             store.ReplaceAssets(102,"character",[new(102,"character",3,35,55,"station","Hangar",2,false,false)]);
             var unpriced = OverviewView.BuildOverviewSnapshot(services).Rows.Single(x => x.OwnerId == 102);

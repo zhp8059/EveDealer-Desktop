@@ -172,6 +172,7 @@ public sealed class AssetsLocationView : UserControl
             Header = "星系 / 位置 / 容器 / 机库",
             Binding = new Binding(nameof(AssetLocationRow.Place)),
             SortMemberPath = nameof(AssetLocationRow.Place),
+            MinWidth = 236,
             Width = new DataGridLength(380, DataGridLengthUnitType.Star)
         });
         _grid.Columns.Add(new DataGridTextColumn

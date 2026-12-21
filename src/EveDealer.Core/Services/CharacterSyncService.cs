@@ -198,8 +198,11 @@ public sealed class CharacterSyncService
             _chars.ReplaceCharacterOrders(characterId, true, activeOrders);
             ordersSynced = true;
 
-            var hResp = await _esi.GetAsync($"/characters/{characterId}/orders/history/", bearerToken: accessToken, ct: ct);
-            var histOrders = EsiClient.Deserialize<List<EsiOrderDto>>(hResp.Body).Select(o => NormalizeOrder(characterId, o, false)).ToList();
+            var history = await ReadPagesAsync<EsiOrderDto>(_esi,$"/characters/{characterId}/orders/history/",accessToken,ct);
+            if(history.Any(o=>o.OrderId<=0 || o.TypeId<=0 || o.State=="active") ||
+               history.DistinctBy(o=>o.OrderId).Count()!=history.Count)
+                throw new InvalidDataException("订单历史存在无效或重复记录，保留上次历史");
+            var histOrders = history.Select(o => NormalizeOrder(characterId, o, false)).ToList();
             _chars.ReplaceCharacterOrders(characterId, false, histOrders);
         }
         catch (Exception ex) when(!ct.IsCancellationRequested) { warnings.Add($"个人挂单：{ex.Message}"); }
@@ -284,8 +287,8 @@ public sealed class CharacterSyncService
             var query=new Dictionary<string,string>{{"page",page.ToString()}};
             if(completed)query["include_completed"]="true";
             var response=await esi.GetAsync(path,query,token,ct:ct);
-            if (typeof(T)==typeof(EsiAssetDto) && response.XPages is null)
-                throw new InvalidDataException("资产分页数缺失，保留上次快照");
+            if (response.XPages is null && (typeof(T)==typeof(EsiAssetDto) || typeof(T)==typeof(EsiOrderDto) || typeof(T)==typeof(EsiBlueprintDto)))
+                throw new InvalidDataException("分页数缺失，保留上次快照");
             var total=response.XPages??1;
             if(total<1 || total>10000 || (page>1 && total!=pages))
                 throw new InvalidDataException("分页总数异常或发生变化，保留上次快照");

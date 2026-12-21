@@ -280,6 +280,7 @@ public sealed class InventoryView : UserControl
             SortMemberPath = "location_name",
             Binding = new Binding(nameof(InventoryRowVm.LocationName)),
             ElementStyle = leftAlignStyle,
+            MinWidth = 236,
             Width = new DataGridLength(1, DataGridLengthUnitType.Star)
         });
 
