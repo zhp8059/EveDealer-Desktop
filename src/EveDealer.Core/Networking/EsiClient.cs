@@ -55,6 +55,8 @@ public sealed class EsiClient : IEsiClient
     {
         var handler = new SocketsHttpHandler
         {
+            AllowAutoRedirect = false,
+            UseCookies = false,
             AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
             PooledConnectionLifetime = TimeSpan.FromMinutes(5),
             MaxConnectionsPerServer = 12
@@ -107,7 +109,11 @@ public sealed class EsiClient : IEsiClient
                 if ((code == 420 || code == 429 || code >= 500) && attempt < maxRetries)
                 {
                     var backoffMs = (int)(800 * Math.Pow(2, attempt)) + Random.Shared.Next(100, 400);
-                    await Task.Delay(backoffMs, ct);
+                    var retry = resp.Headers.RetryAfter;
+                    var wait = retry?.Delta ?? (retry?.Date - DateTimeOffset.UtcNow);
+                    if (wait > TimeSpan.FromMinutes(5))
+                        throw new EsiHttpException(resp.StatusCode, "ESI 请求过于频繁，请稍后重试。");
+                    await Task.Delay(Math.Max(backoffMs, (int)(wait?.TotalMilliseconds ?? 0)), ct);
                     continue;
                 }
 
@@ -189,9 +195,10 @@ public sealed class EsiClient : IEsiClient
 
     private static string BuildUrl(string path, Dictionary<string, string>? query)
     {
-        var basePath = path.StartsWith("http", StringComparison.OrdinalIgnoreCase)
-            ? path
-            : $"{AppConfig.EsiBaseUrl}{(path.StartsWith('/') ? path : "/" + path)}";
+        if (string.IsNullOrWhiteSpace(path) || path.StartsWith("//") || path.Contains('\\') ||
+            path.Contains(':') || path.Contains('#') || path.Any(char.IsControl))
+            throw new ArgumentException("ESI 仅接受站内路径。", nameof(path));
+        var basePath = $"{AppConfig.EsiBaseUrl}/{path.TrimStart('/')}";
 
         var merged = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {

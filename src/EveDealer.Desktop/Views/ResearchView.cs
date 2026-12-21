@@ -161,6 +161,7 @@ public sealed class ResearchView : UserControl
     private readonly TextBox _metallurgyBox = new() { Width = 38, Text = "5" };
     private readonly TextBox _researchSkillBox = new() { Width = 38, Text = "5" };
     private readonly TextBox _advIndustryBox = new() { Width = 38, Text = "5" };
+    private readonly TextBox _teIndexBox = new() { Width = 68, Text = "5.0" };
     private readonly TextBox _sysIndexBox = new() { Width = 54, Text = "5.0" };
     private readonly TextBox _facTaxBox = new() { Width = 54, Text = "0.25" };
     private readonly TextBox _sccTaxBox = new() { Width = 48, Text = "4.0" };
@@ -353,11 +354,13 @@ public sealed class ResearchView : UserControl
         rSkill.Children.Add(Lbl("冶金学 ")); rSkill.Children.Add(_metallurgyBox);
         rSkill.Children.Add(Lbl("  研究概论 ")); rSkill.Children.Add(_researchSkillBox);
         rSkill.Children.Add(Lbl("  高级工业理论 ")); rSkill.Children.Add(_advIndustryBox);
-        rSkill.Children.Add(Lbl("  系统指数 % ")); rSkill.Children.Add(_sysIndexBox);
+        rSkill.Children.Add(Lbl("  ME 指数 % ")); rSkill.Children.Add(_sysIndexBox);
+        rSkill.Children.Add(Lbl("  TE 指数 % ")); rSkill.Children.Add(_teIndexBox);
         rSkill.Children.Add(Lbl("  设施税 % ")); rSkill.Children.Add(_facTaxBox);
         rSkill.Children.Add(Lbl("  SCC 税 % ")); rSkill.Children.Add(_sccTaxBox);
         BusinessWorkspace.PairFields(rSkill);
         advanced.Children.Add(rSkill);
+        advanced.Children.Add(new IndustrySystemPicker(_services,_sysIndexBox,_teIndexBox));
         var settings = new Expander { Header = "设施、改装件、技能与税费", Content = advanced, IsExpanded = false };
         paramStack.Children.Add(settings);
         paramBox.SizeChanged += (_, _) => root.MinHeight = 210 + paramBox.ActualHeight;
@@ -511,6 +514,7 @@ public sealed class ResearchView : UserControl
         var researchSkill = Math.Clamp(ParseInt(_researchSkillBox.Text, 5), 0, 5);
         var advIndustry = Math.Clamp(ParseInt(_advIndustryBox.Text, 5), 0, 5);
 
+        var teIndex = Math.Max(0, ParseDouble(_teIndexBox.Text, 5.0));
         var sysIndex = Math.Max(0, ParseDouble(_sysIndexBox.Text, 5.0));
         var facTax = Math.Max(0, ParseDouble(_facTaxBox.Text, 0.25));
         var sccTax = Math.Max(0, ParseDouble(_sccTaxBox.Text, 4.0));
@@ -573,7 +577,7 @@ public sealed class ResearchView : UserControl
             if (fromMe < toMe)
                 meRes = _services.Industry.SimulateResearch(bp.BlueprintTypeId, false, fromMe, toMe, meMult, eiv, sysIndex, sccTax, facTax);
             if (fromTe < toTe)
-                teRes = _services.Industry.SimulateResearch(bp.BlueprintTypeId, true, fromTe, toTe, teMult, eiv, sysIndex, sccTax, facTax);
+                teRes = _services.Industry.SimulateResearch(bp.BlueprintTypeId, true, fromTe, toTe, teMult, eiv, teIndex, sccTax, facTax);
 
             if (meRes is not null || teRes is not null) anyData = true;
 
@@ -616,7 +620,7 @@ public sealed class ResearchView : UserControl
         _resTitle.Text = $"研究模拟：{bp.Name}　（共 {ordered.Count} 种设施方案）";
         _resSummary.Text =
             $"最快：ME {FormatDuration(bestMe)}　TE {FormatDuration(bestTe)}　｜　估算 EIV：{FormatIsk(eiv)} ISK　｜　最快方案合计费用：{FormatIsk(bestTotalCost)} ISK\n" +
-            $"参数：安等 {sec.Label} · 冶金学 {metallurgy} / 研究概论 {researchSkill} / 高级工业 {advIndustry} · 指数 {sysIndex:F2}% + 设施税 {facTax:F2}% + SCC {sccTax:F2}%";
+            $"参数：安等 {sec.Label} · 冶金学 {metallurgy} / 研究概论 {researchSkill} / 高级工业 {advIndustry} · ME {sysIndex:F2}% / TE {teIndex:F2}% + 设施税 {facTax:F2}% + SCC {sccTax:F2}%";
 
         _footerText.Text = $"研究模拟完成：{bp.Name}，共 {ordered.Count} 种设施方案";
     }

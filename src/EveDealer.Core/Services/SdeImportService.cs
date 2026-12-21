@@ -53,20 +53,24 @@ public sealed partial class SdeImportService
             var stats = _db.SdeCounts();
             if (stats.Types > 1000)
             {
-                // Older installations have the matching archive but no localized station index.
+                // Backfill newly indexed SDE sections without importing the full archive again.
                 if (File.Exists(zipPath))
                 {
                     using var conn = _db.OpenConnection();
                     using var check = conn.CreateCommand();
                     check.CommandText = "SELECT 1 FROM sde_station_names LIMIT 1";
-                    if (check.ExecuteScalar() is null)
+                    bool noNames=check.ExecuteScalar() is null;
+                    check.CommandText = "SELECT 1 FROM sde_compression LIMIT 1";
+                    bool noCompression=check.ExecuteScalar() is null;
+                    if (noNames || noCompression)
                         await Task.Run(() =>
                         {
                             using var zip = ZipFile.OpenRead(zipPath);
                             if (ReadBuildFromZip(zip) is string build && build != latestBuild) return;
-                            var names = StationNames(zip, ParseSystems(zip, ct), ParseNpcCorporations(zip, ct), ct);
+                            var names = noNames?StationNames(zip, ParseSystems(zip, ct), ParseNpcCorporations(zip, ct), ct):null;
                             using var tx = conn.BeginTransaction();
-                            WriteStations(tx, names, ct);
+                            if(names!=null)WriteStations(tx, names, ct);
+                            if(noCompression)WriteCompression(zip,tx,ct);
                             tx.Commit();
                         }, ct);
                 }
@@ -161,6 +165,7 @@ public sealed partial class SdeImportService
             DealerDb.WriteSdeData(tx,build, groups, types, systems, gates, categories,
                 atlasJson);
             WriteStations(tx, stations, ct);
+            WriteCompression(zip,tx,ct);
             ct.ThrowIfCancellationRequested();
             if (_industry is not null && (bpActs.Count > 0 || typeMats.Count > 0))
             {
@@ -522,6 +527,26 @@ public sealed partial class SdeImportService
             stations.Add(id,$"{star} {planet} 号行星{moon} - {corp}{operation}");
         }
         return stations;
+    }
+
+    private static void WriteCompression(ZipArchive zip,Microsoft.Data.Sqlite.SqliteTransaction tx,CancellationToken ct)
+    {
+        if(FindEntry(zip,"compressibleTypes.jsonl") is not {} entry)return;
+        using var reader=new StreamReader(entry.Open());
+        using var cmd=tx.Connection!.CreateCommand();
+        cmd.Transaction=tx;
+        cmd.CommandText="INSERT INTO sde_compression VALUES ($id,$target)";
+        var id=cmd.Parameters.AddWithValue("$id",0);
+        var target=cmd.Parameters.AddWithValue("$target",0);
+        while(reader.ReadLine() is {} line)
+        {
+            ct.ThrowIfCancellationRequested();
+            if(string.IsNullOrWhiteSpace(line))continue;
+            using var doc=JsonDocument.Parse(line);
+            id.Value=doc.RootElement.GetProperty("_key").GetInt32();
+            target.Value=doc.RootElement.GetProperty("compressedTypeID").GetInt32();
+            cmd.ExecuteNonQuery();
+        }
     }
 
     private static void WriteStations(Microsoft.Data.Sqlite.SqliteTransaction tx, Dictionary<int,string> names, CancellationToken ct)

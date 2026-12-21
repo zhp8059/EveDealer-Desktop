@@ -103,6 +103,7 @@ public sealed class PlannerView : UserControl
         Dictionary<int, long> BaseMaterials,
         List<string> Notes, double MaterialBonus=0, double TimeBonus=0);
 
+    static readonly string[] Stages=["待核对","缺料","可启动","可交付","已交付"];
     public sealed record PlanBatchRowVm(
         long Id,
         int BlueprintTypeId,
@@ -111,7 +112,10 @@ public sealed class PlannerView : UserControl
         int Me,
         int Te,
         ProductionPlanItem Plan, string ActivityLabel,
-        string Note);
+        string Note)
+    {
+        public string Stage=>Stages[Math.Clamp(Plan.Stage,0,Stages.Length-1)];
+    }
 
     public sealed record ShoppingRowVm(
         int TypeId,
@@ -259,6 +263,32 @@ public sealed class PlannerView : UserControl
 
         right.Children.Add(_copyMultibuyButton);
         right.Children.Add(_sumAllBatchButton);
+        var menu=new ContextMenu();
+        void Command(string text,int move=0,int? stage=null)
+        {
+            var item=new MenuItem{Header=text};
+            item.Click+=(_,_)=>{
+                if(_planListGrid.SelectedItem is not PlanBatchRowVm row || !_planListGrid.IsVisible)
+                {_summaryText.Text="先在生产批次表选中一项。";return;}
+                try
+                {
+                    _services.IndustryStore.UpdatePlanDisplay(row.Id,move,stage);
+                    _planListGrid.Items.SortDescriptions.Clear();
+                    ReloadBatchList();
+                    _planListGrid.SelectedItem=_planListGrid.Items.Cast<PlanBatchRowVm>().FirstOrDefault(p=>p.Id==row.Id);
+                    _planListGrid.ScrollIntoView(_planListGrid.SelectedItem);
+                    _summaryText.Text="已保存本地批次顺序与手动状态。汇总仍包含全部批次。";
+                }
+                catch(Exception ex){_summaryText.Text=ex.Message;}
+            };
+            menu.Items.Add(item);
+        }
+        Command("移至最前",int.MinValue);Command("上移一位",-1);Command("下移一位",1);Command("移至最后",int.MaxValue);
+        menu.Items.Add(new Separator());
+        for(int i=0;i<Stages.Length;i++)Command("标为"+Stages[i],stage:i);
+        var arrange=new Button{Content="批次顺序与状态 ▾",Margin=new Thickness(6,0,0,0)};
+        arrange.Click+=(_,_)=>{menu.PlacementTarget=arrange;menu.Placement=System.Windows.Controls.Primitives.PlacementMode.Bottom;menu.IsOpen=true;};
+        right.Children.Add(arrange);
         right.Children.Add(_removePlanButton);
         right.Children.Add(_clearPlansButton);
         right.Children.Add(_addBatchButton);
@@ -318,6 +348,18 @@ public sealed class PlannerView : UserControl
             Width = new DataGridLength(160)
         });
 
+        var stageStyle=new Style(typeof(DataGridCell),Application.Current.TryFindResource(typeof(DataGridCell)) as Style);
+        string[] colors=["","#FFE0D9","#FFE7AC","#CEF1CA","#D7E0EC"];
+        for(int i=1;i<Stages.Length;i++)
+        {
+            var rule=new MultiDataTrigger();
+            rule.Conditions.Add(new Condition(new Binding("Stage"),Stages[i]));
+            rule.Conditions.Add(new Condition(new Binding("IsSelected"){RelativeSource=RelativeSource.Self},false));
+            rule.Setters.Add(new Setter(BackgroundProperty,(Brush)new BrushConverter().ConvertFromString(colors[i])!));
+            rule.Setters.Add(new Setter(ForegroundProperty,Brushes.Black));
+            stageStyle.Triggers.Add(rule);
+        }
+        _planListGrid.Columns.Insert(2,new DataGridTextColumn{Header="手动状态",Binding=new Binding("Stage"),CellStyle=stageStyle,Width=94});
         _planListGrid.MouseDoubleClick += (_, _) =>
         {
             if (_planListGrid.SelectedItem is not PlanBatchRowVm row) return;

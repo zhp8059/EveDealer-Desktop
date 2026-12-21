@@ -94,10 +94,11 @@
                         <TreeViewItem Header="战况情报" ItemContainerStyle="{DynamicResource NavTreeItemStyle}" Uid="&#xE7B3;" IsExpanded="True">
                             <TreeViewItem Header="定向扫描" Tag="定向扫描"/>
                             <TreeViewItem Header="萨沙入侵" Tag="萨沙入侵"/>
-                            <TreeViewItem Header="工业系数" Tag="工业系数"/>
-                            <TreeViewItem Header="主权" Tag="主权"/>
                             <TreeViewItem Header="势力战争" Tag="势力战争"/><TreeViewItem Header="叛乱战役" Tag="叛乱"/>
                             <TreeViewItem Header="星图与跳跃" Tag="星图与跳跃"/>
+                            <TreeViewItem Header="战场复盘" Tag="战场复盘"/>
+                            <TreeViewItem Header="主权" Tag="主权"/>
+                            <TreeViewItem Header="工业系数" Tag="工业系数"/>
                         </TreeViewItem>
                         <TreeViewItem Header="物品数据库" ItemContainerStyle="{DynamicResource NavTreeItemStyle}" Uid="&#xE8F1;" IsExpanded="False">
                             <TreeViewItem Header="物品" Tag="物品"/>

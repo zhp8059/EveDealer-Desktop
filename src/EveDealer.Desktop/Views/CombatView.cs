@@ -307,17 +307,28 @@ internal sealed class CombatView : UserControl
         if(ReferenceEquals(window,observedWindow))return;
         DetachWindow();
         observedWindow=window;
-        if(window!=null)window.StateChanged+=WindowStateChanged;
+        if(window!=null)
+        {
+            window.StateChanged+=WindowStateChanged;
+            window.Activated+=WindowStateChanged;
+            window.Deactivated+=StopWhileInactive;
+        }
     }
+    void StopWhileInactive(object? sender,EventArgs e)=>timer.Stop();
     void DetachWindow()
     {
-        if(observedWindow!=null)observedWindow.StateChanged-=WindowStateChanged;
+        if(observedWindow!=null)
+        {
+            observedWindow.StateChanged-=WindowStateChanged;
+            observedWindow.Activated-=WindowStateChanged;
+            observedWindow.Deactivated-=StopWhileInactive;
+        }
         observedWindow=null;
     }
     void WindowStateChanged(object? sender,EventArgs e)
     {
         timer.IsEnabled=observedWindow?.WindowState!=WindowState.Minimized;
-        if(timer.IsEnabled) Tick();
+        if(timer.IsEnabled && !busy) Tick();
     }
     void ReleaseBusy(bool completedRefresh=true)
     {

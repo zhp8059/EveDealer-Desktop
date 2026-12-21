@@ -343,8 +343,8 @@ internal static class EveSsoTests
 
         var badMeta = new MockHandler().Json(new Dictionary<string, object?>
         {
-            ["issuer"] = "https://evil.example",
-            ["authorization_endpoint"] = "http://evil.example/authorize",
+            ["issuer"] = "https://login.eveonline.com",
+            ["authorization_endpoint"] = "https://login.eveonline.com/v2/oauth/authorize",
             ["token_endpoint"] = "https://evil.example/token",
             ["jwks_uri"] = "https://evil.example/jwks",
         });

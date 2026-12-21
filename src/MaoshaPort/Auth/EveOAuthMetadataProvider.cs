@@ -152,9 +152,10 @@ internal sealed class EveOAuthMetadataProvider
 
     private static void RequireHttps(string value, string field)
     {
-        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps)
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps ||
+            !uri.IsDefaultPort || uri.UserInfo.Length != 0 || uri.IdnHost != "login.eveonline.com")
         {
-            throw new EveSsoException("invalid_metadata", $"EVE SSO metadata field '{field}' is not an HTTPS URL.");
+            throw new EveSsoException("invalid_metadata", $"EVE SSO metadata field '{field}' must use HTTPS on login.eveonline.com.");
         }
     }
 

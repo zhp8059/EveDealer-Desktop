@@ -10,6 +10,17 @@ namespace EveDealer.Desktop.Tests;
 public sealed class CcpDataTests
 {
     [Fact]
+    public void SovereigntyCountdownAndSystemSelection()
+    {
+        Assert.Equal("已到时",Views.UniverseView.RemainingTime(TimeSpan.Zero));
+        Assert.Equal("01小时02分03秒",Views.UniverseView.RemainingTime(new TimeSpan(1,2,3)));
+        Assert.Equal("1天01小时02分03秒",Views.UniverseView.RemainingTime(new TimeSpan(1,1,2,3)));
+        var star=new StarSystem{Id=30000142};
+        Assert.Same(star,Views.IndustrySystemPicker.Match([star]," 30000142 "));
+        Assert.Null(Views.IndustrySystemPicker.Match([star],""));
+    }
+
+    [Fact]
     public async Task OfficialAtlasSupportsOfflineRoutingAndPersistentObservations()
     {
         var file=Path.Combine(Path.GetTempPath(),Guid.NewGuid()+".db");

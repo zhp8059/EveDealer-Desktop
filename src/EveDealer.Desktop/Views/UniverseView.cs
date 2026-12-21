@@ -21,6 +21,7 @@ internal sealed class UniverseView : UserControl
         EnableRowVirtualization=true,SelectionMode=DataGridSelectionMode.Single };
     readonly TextBox search = new(){Width=175,Margin=new Thickness(5,0,8,0)};
     readonly ComboBox filter = new(){MinWidth=108,SelectedIndex=0};
+    readonly ComboBox party = new(){MinWidth=112,Margin=new Thickness(6,0,0,0),ItemsSource=new[]{"全部归属","主权所有者","失去者"},SelectedIndex=0};
     readonly Button scan = new(){Margin=new Thickness(6,0,0,0)};
     readonly TextBlock status = new(){Margin=new Thickness(0,6,0,8),TextWrapping=TextWrapping.Wrap};
     readonly Canvas chart = new(){Height=128,ClipToBounds=true};
@@ -37,10 +38,14 @@ internal sealed class UniverseView : UserControl
     record Cost(SystemRow Place,double?[] Values);
     record Campaign(long solar_system_id,long defender_id,DateTimeOffset start_time,string event_type);
     record Owner(long id,string name);
+    internal static string RemainingTime(TimeSpan t) => t<=TimeSpan.Zero?"已到时":
+        (t.Days>0?$"{t.Days}天":"")+$"{t.Hours:D2}小时{t.Minutes:D2}分{t.Seconds:D2}秒";
+
     record ClaimRow(SystemRow Place,string Kind,string From,string To,string? OldLogo,string? NewLogo,DateTimeOffset When)
     {
         public string Beijing=>When.ToOffset(TimeSpan.FromHours(8)).ToString("yyyy-MM-dd HH:mm:ss");
-        public string Remaining=>Kind=="变更"?"—":When<=DateTimeOffset.UtcNow?"已到时":(When-DateTimeOffset.UtcNow).ToString(@"d\.hh\:mm\:ss");
+        public string Remaining=>Kind=="变更"?"—":RemainingTime(When-DateTimeOffset.UtcNow);
+        public string Eve=>When.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss");
     }
 
     public UniverseView(DesktopServices services,bool sovereignty)
@@ -59,6 +64,15 @@ internal sealed class UniverseView : UserControl
         filter.ToolTip=sovereignty?"主权状态":"安全等级 · 00 为零安，低安大于 0 且小于 0.45，高安从 0.45 起";
         System.Windows.Automation.AutomationProperties.SetName(filter,sovereignty?"主权状态":"安全等级");
         bar.Children.Add(filter);
+        if(sovereignty)
+        {
+            party.ToolTip="按主权所有者或失去者搜索联盟，失去者只适用于变更";
+            bar.Children.Add(party);
+            party.SelectionChanged+=(_,_)=>{
+                if(party.SelectedIndex==2)filter.SelectedIndex=2;
+                Filter();
+            };
+        }
         scan.Content=sovereignty?"刷新主权":"扫描全宇宙";
         bar.Children.Add(scan);
         Top(status);
@@ -66,14 +80,14 @@ internal sealed class UniverseView : UserControl
         {
             table.Columns.Add(new DataGridTextColumn{Header=title,
                 Width=new DataGridLength(width,DataGridLengthUnitType.Star),
-                MinWidth=title switch { "出增强 / 观测变更（北京时间）"=>191, "材料效率研究" or "时间效率研究"=>99,
-                    "剩余时间"=>94,"主权所有者" or "失去者"=>96,"星系" or "星座" or "星域"=>77,_=>60 },
+                MinWidth=title switch { "北京时间"=>138, "材料效率研究" or "时间效率研究"=>99,
+                    "EVE 时间（UTC）"=>138,"剩余时间"=>139,"主权所有者" or "失去者"=>83,"星系" or "星座" or "星域"=>sovereignty?61:77,_=>51 },
                 SortMemberPath=path,
                 Binding=new Binding(path){StringFormat=format,TargetNullValue="—"}});
         }
-        Col("星域","Place.Region",115);
-        Col("星座","Place.Constellation",110);
-        Col("星系","Place.System",110);
+        Col("星域","Place.Region",sovereignty?90:115);
+        Col("星座","Place.Constellation",sovereignty?86:110);
+        Col("星系","Place.System",sovereignty?86:110);
         if(sovereignty)
         {
             void Icon(string path)
@@ -94,14 +108,16 @@ internal sealed class UniverseView : UserControl
                 var empty=new DataTrigger{Binding=new Binding(path),Value=null};
                 empty.Setters.Add(new Setter(VisibilityProperty,Visibility.Collapsed));
                 template.Triggers.Add(empty);
-                table.Columns.Add(new DataGridTemplateColumn{Width=34,CellTemplate=template});
+                table.Columns.Add(new DataGridTemplateColumn{Width=26,CellTemplate=template});
             }
             Col("状态","Kind",65);
-            Icon("OldLogo");Col("失去者","From",175);
-            Icon("NewLogo");Col("主权所有者","To",175);
-            Col("剩余时间","Remaining",112);
-            Col("出增强 / 观测变更（北京时间）","Beijing",205);
-            var remaining=table.Columns.Single(c=>c.SortMemberPath=="Remaining");
+            Icon("OldLogo");Col("失去者","From",120);
+            Icon("NewLogo");Col("主权所有者","To",135);
+            Col("剩余时间","Remaining",154);
+            table.Columns.Last().SortMemberPath="When";
+            Col("北京时间","Beijing",163);
+            var remaining=table.Columns.Single(c=>c.SortMemberPath=="When");
+            Col("EVE 时间（UTC）","Eve",163);
             var visible=new HashSet<DataGridRow>();
             table.LoadingRow+=(_,e)=>visible.Add(e.Row);
             table.UnloadingRow+=(_,e)=>visible.Remove(e.Row);
@@ -134,21 +150,35 @@ internal sealed class UniverseView : UserControl
         Content=root;
         scan.Click+=async (_,_)=>await Load(true);
         search.TextChanged+=(_,_)=>Filter();
-        filter.SelectionChanged+=(_,_)=>Filter();
+        filter.SelectionChanged+=(_,_)=>{
+            if(filter.SelectedIndex==1 && party.SelectedIndex==2)party.SelectedIndex=0;
+            Filter();
+        };
         Window? owner=null;
-        void UpdateTimer(object? sender,EventArgs e)=>timer.IsEnabled=owner is { WindowState:not WindowState.Minimized } && IsVisible;
+        void UpdateTimer(object? sender,EventArgs e)
+        {
+            timer.IsEnabled=owner is { WindowState:not WindowState.Minimized } && IsVisible;
+            timer.Interval=TimeSpan.FromSeconds(owner?.IsActive==true?1:15);
+        }
         IsVisibleChanged+=(_,_)=>UpdateTimer(null,EventArgs.Empty);
         Loaded+=async (_,_)=>{
             if(sovereignty && Window.GetWindow(this) is Window host)
             {
                 owner=host;
                 host.StateChanged+=UpdateTimer;
+                host.Activated+=UpdateTimer;
+                host.Deactivated+=UpdateTimer;
                 UpdateTimer(null,EventArgs.Empty);
             }
             if(!PublicIntel.Testing)await Load(sovereignty);
         };
         Unloaded+=(_,_)=>{
-            if(owner!=null)owner.StateChanged-=UpdateTimer;
+            if(owner!=null)
+            {
+                owner.StateChanged-=UpdateTimer;
+                owner.Activated-=UpdateTimer;
+                owner.Deactivated-=UpdateTimer;
+            }
             owner=null;
             timer.Stop();
         };
@@ -169,6 +199,12 @@ internal sealed class UniverseView : UserControl
         table.Items.Filter=item=>{
             var claim=item as ClaimRow;
             var p=claim?.Place??((Cost)item).Place;
+            if(claim!=null && party.SelectedIndex>0)
+            {
+                if(party.SelectedIndex==2 && claim.Kind!="变更")return false;
+                return (selected==null || selected==claim.Kind) &&
+                    (party.SelectedIndex==1?claim.To:claim.From).Contains(query,StringComparison.OrdinalIgnoreCase);
+            }
             return (selected==null || (sovereignty?claim?.Kind:p.Zone)==selected) &&
                 (query.Length==0 || $"{p.System} {p.Constellation} {p.Region} {p.Id} {claim?.From} {claim?.To}".Contains(query,StringComparison.OrdinalIgnoreCase)
                  || map!.SystemsById.GetValueOrDefault(p.Id)?.Name.En?.Contains(query,StringComparison.OrdinalIgnoreCase)==true);
@@ -192,6 +228,12 @@ internal sealed class UniverseView : UserControl
             map=new StarmapIndex((await services.Portal.Atlas()).Map);
             if(sovereignty)
             {
+                bool HasData()=>PublicIntel.Available("sovereignty/campaigns") && PublicIntel.Available("sovereignty/systems");
+                if(!refresh && !HasData())
+                {
+                    status.Text="本机暂无主权快照。联网后点击「刷新主权」建立基线。";
+                    return;
+                }
                 try { await Claims(refresh); }
                 catch(FileNotFoundException) when(!refresh)
                 {
@@ -199,6 +241,11 @@ internal sealed class UniverseView : UserControl
                 }
                 catch(Exception ex) when(refresh)
                 {
+                    if(!HasData())
+                    {
+                        status.Text="刷新失败 · "+PublicIntel.DisplayError(ex)+" · 本机暂无主权快照。";
+                        return;
+                    }
                     try { await Claims(false); }
                     catch(FileNotFoundException)
                     {
@@ -278,7 +325,7 @@ internal sealed class UniverseView : UserControl
         int count=rows.Count;
         rows.AddRange(changes.Select(x=>new ClaimRow(Place(x.SystemId),"变更",Name(x.Previous),Name(x.Current),Logo(x.Previous),Logo(x.Current),DateTimeOffset.FromUnixTimeSeconds(x.Time))));
         table.ItemsSource=rows;
-        status.Text=$"增强 {count} · 变更 {changes.Count} · 首次扫描建立基线，变更时间为本机观测时间。快照 {stamp.LocalDateTime:g}";
+        status.Text=$"增强 {count} · 变更 {changes.Count} · 首次扫描建立基线，时间列为出增强 / 本机观测变更。快照 {stamp.LocalDateTime:g}";
     }
 
     void Chart()

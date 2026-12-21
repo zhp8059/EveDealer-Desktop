@@ -351,6 +351,16 @@ internal sealed partial class PortalView : UserControl
     private bool framePending, showingPreview;
     private int rotationVersion;
     private int[]? pixels;
+    private readonly System.Windows.Threading.DispatcherTimer releaseBuffers = new(){Interval=TimeSpan.FromSeconds(5)};
+
+    private void ReleasePreview()
+    {
+        releaseBuffers.Stop();
+        if (showingPreview || framePending || plot.Source == preview && preview != null) return;
+        pixels = null;
+        preview = null;
+        previousPixels = Rect.Empty;
+    }
     private Rect previousPixels = Rect.Empty;
     private System.Windows.Media.Imaging.WriteableBitmap? preview;
 
@@ -371,8 +381,13 @@ internal sealed partial class PortalView : UserControl
         Reach.Visibility = Visibility.Visible;
     }
 
+    private long lastFrame;
     private void RotationFrame(object? sender, EventArgs e)
     {
+        // High-refresh monitors must not drive a full atlas redraw on every mouse sample.
+        var now = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (System.Diagnostics.Stopwatch.GetElapsedTime(lastFrame, now).TotalMilliseconds < 15) return;
+        lastFrame = now;
         CompositionTarget.Rendering -= RotationFrame;
         framePending = false;
         PreviewRotation();
@@ -410,7 +425,7 @@ internal sealed partial class PortalView : UserControl
     {
         if (map == null || layer == null || Spatial.IsChecked != true) return;
         // Only the live drag bitmap is smaller. Marker positions and the final vector layer use the 800-unit canvas.
-        const int size = 600;
+        const int size = 512;
         const double scale = size / 800d;
         preview ??= new(size,size,96,96,PixelFormats.Pbgra32,null);
         pixels ??= new int[size*size];
@@ -466,6 +481,7 @@ internal sealed partial class PortalView : UserControl
             plot.Source = preview;
         }
         showingPreview = true;
+        if (releaseBuffers.IsEnabled) releaseBuffers.Stop();
         Reach.Visibility = Visibility.Hidden;
         if (selected != null) PositionMarker(selected,false);
     }
@@ -476,6 +492,7 @@ internal sealed partial class PortalView : UserControl
     private double anchorScale;
     private void BindCamera()
     {
+        releaseBuffers.Tick += (_,_) => ReleasePreview();
         Viewport.MouseWheel += (_,e) =>
         {
             if (Viewport.IsMouseCaptured) { e.Handled = true; return; }
@@ -568,9 +585,7 @@ internal sealed partial class PortalView : UserControl
             bool restore = showingPreview || framePending;
             StopRotation();
             if (restore) plot.Source = null;
-            pixels = null;
-            preview = null;
-            previousPixels = Rect.Empty;
+            ReleasePreview();
         };
         Loaded += (_,_) =>
         {
@@ -751,6 +766,7 @@ internal sealed partial class PortalView : UserControl
             plot.Visibility = Visibility.Collapsed;
             return;
         }
+        if (!showingPreview && pixels != null) releaseBuffers.Start();
         // Points already belong to the rotating preview. Never overlay them on the older vector image.
         if (showingPreview)
         {

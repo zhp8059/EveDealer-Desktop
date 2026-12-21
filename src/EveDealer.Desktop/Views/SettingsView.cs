@@ -20,7 +20,7 @@ public sealed class SettingsView : UserControl
 {
     private const string AboutText =
         "EVE工具集 · 欧服本地版\n\n" +
-        "本地桌面程序（.NET 9 + WPF），不再需要常驻的本地网页服务：\n" +
+        "本地桌面程序（.NET 10 + WPF），不再需要常驻的本地网页服务：\n" +
         "计算、研究模拟、市场浏览全部在本进程内完成；首次登录仍需浏览器完成 EVE SSO。\n\n" +
         "数据来源\n" +
         "  · 静态数据（SDE）：CCP 官方 JSONL 导出，下载后单事务导入本地 SQLite\n" +
@@ -32,7 +32,7 @@ public sealed class SettingsView : UserControl
         "  本版本基于 MIT 许可的 eve-industry-calculator 内核重构，许可证见 LICENSE / NOTICE.md。\n\n" +
         "隐私\n" +
         "  登录使用 EVE 官方 SSO（PKCE，公开客户端）；令牌经 Windows DPAPI 加密保存在本机 data/ 目录，\n" +
-        "不上传到任何第三方服务器。除访问 CCP 官方接口外不发任何网络请求。";
+        "不会提供给第三方。仅在战场复盘中手动选择 zKillboard 并点击导入，才向该站发送星系 ID、年月与页码。\n该站可见 IP。资产、钱包和备份等本地文件可能包含隐私，请勿分享整个数据目录。";
 
     private static readonly string[] ExtendedCorpScopes =
     [
@@ -456,7 +456,7 @@ public sealed class SettingsView : UserControl
         panel.Children.Add(SectionTitle("日志 / 报错信息"));
         panel.Children.Add(_logInfo);
         var logBtns = new WrapPanel { Margin = new Thickness(0, 2, 0, 14) };
-        logBtns.Children.Add(Btn("打开日志文件夹（出问题请把这个目录发我）", () =>
+        logBtns.Children.Add(Btn("打开日志文件夹（分享前请先检查隐私）", () =>
         {
             var logDir = Path.Combine(_services.Config.DataDirectory, "logs");
             Directory.CreateDirectory(logDir);

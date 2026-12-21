@@ -43,10 +43,29 @@ public partial class App : Application
         }
     }
 
+    // Do not collect exception messages, arguments, paths or credentials.
+    void RecordFailure(Exception error,string stage)
+    {
+        try
+        {
+            if(Services==null)return;
+            var dir=Directory.CreateDirectory(Path.Combine(Services.Config.DataDirectory,"logs"));
+            var file=Path.Combine(dir.FullName,"runtime-events.log");
+            if(File.Exists(file) && new FileInfo(file).Length>65536)File.Move(file,file+".previous",true);
+            var page=Dispatcher.CheckAccess() && MainWindow is MainWindow main?main.PageHost.Content?.GetType().Name:"worker";
+            File.AppendAllText(file,$"{DateTimeOffset.UtcNow:O} {VersionLabel} CLR={Environment.Version} {stage} {page} {error.GetType().FullName} 0x{error.HResult:X8}{Environment.NewLine}");
+        }
+        catch(Exception) { /* Keep the original failure. */ }
+    }
+
     protected override void OnStartup(StartupEventArgs e)
     {
+        AppDomain.CurrentDomain.UnhandledException+=(_,args)=>{
+            if(args.ExceptionObject is Exception ex)RecordFailure(ex,"unhandled");
+        };
         DispatcherUnhandledException += (_, args) =>
         {
+            RecordFailure(args.Exception,"dispatcher");
             if (e.Args.Contains("--verify-all-views"))
             {
                 Console.Error.WriteLine(args.Exception);
@@ -93,7 +112,7 @@ public partial class App : Application
     {
         string[] routes =
         [
-            "home", "定向扫描", "萨沙入侵", "势力战争", "叛乱", "星图与跳跃", "工业系数", "主权", "物品", "蓝图计算", "blueprint-library", "instances", "研究模拟", "生产规划",
+            "home", "定向扫描", "萨沙入侵", "势力战争", "叛乱", "星图与跳跃", "战场复盘", "工业系数", "主权", "物品", "蓝图计算", "blueprint-library", "instances", "研究模拟", "生产规划",
             "batch", "工业项目", "refining", "smelting", "planets", "routes", "product-analysis", "利润排行",
             "价格对比", "appraisal", "contracts", "lp-store", "macro-economy", "custom-prices",
             "库存", "locations", "asset-wealth", "overview", "character-profile", "corp-director",
@@ -111,6 +130,7 @@ public partial class App : Application
             lines.Add($"VERIFY START {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
             lines.Add($"VERSION={VersionLabel}");
             lines.Add($"DB_QUICK_CHECK={Services.Db.QuickCheck()}");
+            lines.Add($"CLR={Environment.Version} logical={Environment.ProcessorCount}");
             // Preserve the last attempted step if a native failure prevents the final report.
             Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(logPath))!);
             File.WriteAllLines(logPath, lines);
@@ -178,7 +198,7 @@ public partial class App : Application
                     lines.Add($"SAMPLE PASS {r}");
                 }
                 if (r == "星图与跳跃") Step(r + " · 已完成");
-                if (routes.Skip(8).Contains(r))
+                if (routes.SkipWhile(route=>route!="物品").Contains(r))
                 {
                     await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.Loaded);
                     main.UpdateLayout();

@@ -15,12 +15,8 @@ public sealed class IndustryEngine
     private readonly IndustryStore _industry;
     private readonly IEsiClient _esi;
 
-    // EVE ME/TE 研究等级倍率（L1..L10 相对基础秒数）
-    private static readonly double[] ResearchLevelMultipliers =
-    [
-        1.0, 29.0 / 21.0, 23.0 / 7.0, 39.0 / 5.0, 278.0 / 15.0,
-        928.0 / 21.0, 2200.0 / 21.0, 5251.0 / 21.0, 4163.0 / 7.0, 29660.0 / 21.0
-    ];
+    // CCP Researching, the Future. Rank 1 cumulative seconds, SDE time is level one.
+    private static readonly int[] ResearchSeconds = [0,105,250,595,1414,3360,8000,19000,45255,107700,256000];
 
     public static readonly IReadOnlyList<DecryptorSpec> Decryptors =
     [
@@ -51,6 +47,8 @@ public sealed class IndustryEngine
         return Math.Max(runs, (long)Math.Ceiling(raw - 1e-9));
     }
 
+    public enum Pricing { Auto,Sell,Midpoint,Buy }
+
     public BlueprintCalcResult? CalculateBlueprint(
         int blueprintTypeId,
         string activity = "manufacturing",
@@ -64,19 +62,59 @@ public sealed class IndustryEngine
         double sccTaxPercent = 4.0,
         double salesTaxPercent = 1.5,
         double brokerFeePercent = 1.0,
-        int priceRegionId = 10000002)
+        int priceRegionId = 10000002, Pricing materials=Pricing.Auto, Pricing product=Pricing.Auto,
+        double materialPercent=100,double productPercent=100)
     {
+        if(!double.IsFinite(materialPercent) || !double.IsFinite(productPercent) ||
+            materialPercent is <=0 or >1000 || productPercent is <=0 or >1000)
+            throw new ArgumentOutOfRangeException(nameof(materialPercent));
         using var conn = _db.OpenConnection();
-        return CalculateBlueprint(conn, LoadPriceMap(conn, priceRegionId), LoadAdjustedPriceMap(conn), LoadCraftableProducts(conn),
+        using var cmd=conn.CreateCommand();
+        cmd.CommandText="SELECT 1 FROM sqlite_master WHERE type='table' AND name='custom_prices'";
+        string custom=cmd.ExecuteScalar()==null?"NULL":"(SELECT price FROM custom_prices WHERE type_id=i.id AND price>0)";
+        // A production tree may call this for every component. Only the ranking needs full market maps.
+        cmd.CommandText=$"""
+            WITH ids(id) AS (
+                SELECT material_type_id FROM sde_activity_materials WHERE blueprint_type_id=$bp AND activity=$act
+                UNION SELECT product_type_id FROM sde_activity_products WHERE blueprint_type_id=$bp AND activity=$act
+            )
+            SELECT i.id, COALESCE(p.average_price,p.adjusted_price,0), COALESCE(p.adjusted_price,p.average_price),
+              (SELECT min(price) FROM hub_orders WHERE region_id=$reg AND type_id=i.id AND is_buy=0),
+              (SELECT max(price) FROM hub_orders WHERE region_id=$reg AND type_id=i.id AND is_buy=1),
+              {custom}, EXISTS(SELECT 1 FROM sde_activity_products WHERE product_type_id=i.id AND activity IN ('manufacturing','reaction'))
+            FROM ids i LEFT JOIN market_prices p ON p.type_id=i.id
+            """;
+        cmd.Parameters.AddWithValue("$reg",priceRegionId);
+        cmd.Parameters.AddWithValue("$bp",blueprintTypeId);
+        cmd.Parameters.AddWithValue("$act",activity);
+        Dictionary<int,double> inputs=[],outputs=[],adjusted=[];
+        HashSet<int> craftable=[];
+        using(var r=cmd.ExecuteReader())
+        while(r.Read())
+        {
+            int id=r.GetInt32(0);
+            double Value(int i)=>r.IsDBNull(i)?0:Math.Max(0,r.GetDouble(i));
+            double sell=Value(3),buy=Value(4),manual=Value(5);
+            var fallback=manual>0?manual:sell>0?sell:Value(1);
+            double Price(Pricing mode)=>manual>0?manual:mode switch
+            {
+                Pricing.Sell=>sell,Pricing.Buy=>buy,Pricing.Midpoint=>buy>0 && sell>0?(sell+buy)/2:0,_=>fallback
+            };
+            inputs[id]=Price(materials)*(materialPercent/100);
+            outputs[id]=Price(product)*(productPercent/100);
+            adjusted[id]=r.IsDBNull(2)?fallback:r.GetDouble(2);
+            if(r.GetBoolean(6))craftable.Add(id);
+        }
+        return CalculateBlueprint(conn, inputs, adjusted, craftable,
             blueprintTypeId, activity, runs, me, te, facilityMaterialBonusPercent, facilityTimeBonusPercent,
-            systemCostIndexPercent, facilityTaxPercent, sccTaxPercent, salesTaxPercent, brokerFeePercent);
+            systemCostIndexPercent, facilityTaxPercent, sccTaxPercent, salesTaxPercent, brokerFeePercent,outputs);
     }
 
     private static BlueprintCalcResult? CalculateBlueprint(Microsoft.Data.Sqlite.SqliteConnection conn,
         Dictionary<int,double> priceMap, Dictionary<int,double> adjMap, HashSet<int> craftable,
         int blueprintTypeId, string activity, int runs, int me, int te, double facilityMaterialBonusPercent,
         double facilityTimeBonusPercent, double systemCostIndexPercent, double facilityTaxPercent,
-        double sccTaxPercent, double salesTaxPercent, double brokerFeePercent)
+        double sccTaxPercent, double salesTaxPercent, double brokerFeePercent,Dictionary<int,double>? productPrices=null)
     {
         runs = Math.Max(1, runs);
         var isReaction = activity.Equals("reaction", StringComparison.OrdinalIgnoreCase);
@@ -162,7 +200,7 @@ public sealed class IndustryEngine
         var installFee = eiv * ((systemCostIndexPercent + facilityTaxPercent + sccTaxPercent) / 100.0);
         var totalCost = matCost + installFee;
 
-        var unitProdPrice = prodTypeId > 0 && priceMap.TryGetValue(prodTypeId, out var pp) ? pp : 0;
+        var unitProdPrice = prodTypeId > 0 && (productPrices??priceMap).TryGetValue(prodTypeId, out var pp) ? pp : 0;
         var grossRev = unitProdPrice * totalProdQty;
         var netRev = grossRev * (1.0 - (salesTaxPercent + brokerFeePercent) / 100.0);
         var profit = netRev - totalCost;
@@ -209,9 +247,7 @@ public sealed class IndustryEngine
 
         for (var lvl = startLevel; lvl < targetLevel; lvl++)
         {
-            var prevMult = lvl == 0 ? 0.0 : ResearchLevelMultipliers[lvl - 1];
-            var nextMult = ResearchLevelMultipliers[lvl];
-            var deltaBase = baseTime * (nextMult - prevMult);
+            var deltaBase = baseTime * (double)(ResearchSeconds[lvl + 1] - ResearchSeconds[lvl]) / ResearchSeconds[1];
             var effSec = deltaBase * Math.Max(0.01, timeMultiplier);
             // EVE 官方研究费用公式：EIV * 2% * 该级基础秒数 / 105 * (系统指数 + SCC + 设施税)
             var stepCost = eiv * 0.02 * (deltaBase / 105.0) * feeRate;

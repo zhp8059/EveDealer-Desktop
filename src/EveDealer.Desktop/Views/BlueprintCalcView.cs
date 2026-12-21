@@ -8,6 +8,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using EveDealer.Core.Configuration;
 using EveDealer.Core.Models;
+using EveDealer.Core.Services;
 using EveDealer.Desktop.Services;
 
 namespace EveDealer.Desktop.Views;
@@ -37,6 +38,10 @@ public sealed class BlueprintCalcView : UserControl
     // 蓝图与基础参数控件
     private readonly TextBox _searchBox = new() { Width = 180 };
     private readonly ComboBox _blueprintCombo = new() { Width = 290 };
+    static ComboBox PriceBasis()=>new(){Width=99,ItemsSource=new[]{"自动","最低卖价","中间价","最高买价"},SelectedIndex=0,
+        ToolTip="自定义价优先。自动按最低卖价、官方估值回退，其余模式缺少所需盘口时不估利润。"};
+    readonly ComboBox materials=PriceBasis(),product=PriceBasis();
+    readonly TextBox materialPercent=new(){Width=50,Text="100"},productPercent=new(){Width=50,Text="100"};
     private readonly ComboBox _activityCombo = new() { Width = 78 };
     private readonly ComboBox _regionCombo = new() { Width = 175 };
 
@@ -338,6 +343,8 @@ public sealed class BlueprintCalcView : UserControl
         var stack = new StackPanel();
         var row = new WrapPanel();
 
+        stack.Children.Add(new WrapPanel{Children={Lbl("原料定价 "),materials,materialPercent,Lbl("%   产品定价 "),product,productPercent,Lbl("%   自定义单价优先")}});
+        stack.Children.Add(new IndustrySystemPicker(_services,_costIndexBox,activity:_activityCombo));
         row.Children.Add(Lbl("设施材料加成 % "));
         _matBonusBox.KeyDown += OnParamEnterKeyDown;
         row.Children.Add(_matBonusBox);
@@ -553,6 +560,12 @@ public sealed class BlueprintCalcView : UserControl
         var activity = (_activityCombo.SelectedItem as ActivityOption)?.Activity ?? bp.Activity;
         var regionId = (_regionCombo.SelectedItem as HubInfo)?.RegionId ?? 10000002;
 
+        if(!double.TryParse(materialPercent.Text,NumberStyles.AllowDecimalPoint,CultureInfo.InvariantCulture,out var mp) ||
+           !double.TryParse(productPercent.Text,NumberStyles.AllowDecimalPoint,CultureInfo.InvariantCulture,out var pp) ||
+           mp is <=0 or >1000 || pp is <=0 or >1000)
+        {
+            _actionHint.Text="原料和产品价格比例应大于 0 且不超过 1,000%。";return;
+        }
         var res = _services.Industry.CalculateBlueprint(
             blueprintTypeId: bp.BlueprintTypeId,
             activity: activity,
@@ -566,7 +579,8 @@ public sealed class BlueprintCalcView : UserControl
             sccTaxPercent: sccTax,
             salesTaxPercent: salesTax,
             brokerFeePercent: brokerFee,
-            priceRegionId: regionId);
+            priceRegionId: regionId,materials:(IndustryEngine.Pricing)materials.SelectedIndex,
+            product:(IndustryEngine.Pricing)product.SelectedIndex,materialPercent:mp,productPercent:pp);
 
         if (res is null)
         {
@@ -705,6 +719,8 @@ public sealed class BlueprintCalcView : UserControl
 
     private void ResetFeeParams()
     {
+        materials.SelectedIndex=product.SelectedIndex=0;
+        materialPercent.Text=productPercent.Text="100";
         _matBonusBox.Text = "0";
         _timeBonusBox.Text = "0";
         _costIndexBox.Text = "5.0";

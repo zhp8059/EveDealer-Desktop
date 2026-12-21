@@ -35,7 +35,34 @@ public sealed class IndustryStore
         return ores;
     }
 
-    public sealed record RefiningRecipe(bool IsOre, int Portion, List<(int MaterialId, int Qty)> Materials);
+    public Dictionary<int,string> ShipNames(int[] types)
+    {
+        var names=new Dictionary<int,string>();
+        using var c=_db.OpenConnection();
+        using var cmd=c.CreateCommand();
+        cmd.CommandText="""
+            SELECT t.type_id,COALESCE(NULLIF(t.name_zh,''),t.name_en),COALESCE(NULLIF(g.name_zh,''),g.name_en,'')
+            FROM active_item_types t LEFT JOIN sde_groups g ON g.group_id=t.group_id
+            WHERE t.type_id IN (SELECT value FROM json_each($ids))
+            """;
+        cmd.Parameters.AddWithValue("$ids",System.Text.Json.JsonSerializer.Serialize(types));
+        using var r=cmd.ExecuteReader();
+        while(r.Read())names[r.GetInt32(0)]=r.GetString(1)+" · "+r.GetString(2);
+        return names;
+    }
+
+    public Dictionary<int,int> CompressibleTypes()
+    {
+        var result=new Dictionary<int,int>();
+        using var conn=_db.OpenConnection();
+        using var cmd=conn.CreateCommand();
+        cmd.CommandText="SELECT type_id, compressed_id FROM sde_compression";
+        using var r=cmd.ExecuteReader();
+        while(r.Read())result.Add(r.GetInt32(0),r.GetInt32(1));
+        return result;
+    }
+
+    public sealed record RefiningRecipe(bool IsOre, int Portion, List<(int MaterialId, int Qty)> Materials, bool Gas=false);
 
     public Dictionary<int, RefiningRecipe> RefiningRecipes(IEnumerable<int> typeIds)
     {
@@ -45,7 +72,7 @@ public sealed class IndustryStore
         using var conn = _db.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            SELECT m.type_id, g.category_id, t.portion_size, m.material_type_id, m.quantity
+            SELECT m.type_id, g.category_id, t.portion_size, m.material_type_id, m.quantity, t.group_id
               FROM sde_type_materials m JOIN sde_types t ON t.type_id = m.type_id
               JOIN sde_groups g ON g.group_id = t.group_id
              WHERE m.type_id IN (SELECT value FROM json_each($ids)) AND t.portion_size > 0
@@ -56,7 +83,7 @@ public sealed class IndustryStore
         {
             var id = r.GetInt32(0);
             if (!recipes.TryGetValue(id, out var recipe))
-                recipes[id] = recipe = new(r.GetInt32(1) == 25, r.GetInt32(2), []);
+                recipes[id] = recipe = new(r.GetInt32(1) == 25, r.GetInt32(2), [], r.GetInt32(5)==4168);
             recipe.Materials.Add((r.GetInt32(3), r.GetInt32(4)));
         }
         return recipes;
@@ -131,6 +158,11 @@ public sealed class IndustryStore
                 activity               TEXT    NOT NULL,
                 note                   TEXT    NOT NULL DEFAULT ''
             );
+
+            CREATE TABLE IF NOT EXISTS plan_display(
+                plan_id INTEGER PRIMARY KEY,position INTEGER NOT NULL,stage INTEGER NOT NULL DEFAULT 0);
+            CREATE TRIGGER IF NOT EXISTS clear_plan_display AFTER DELETE ON production_plans
+                BEGIN DELETE FROM plan_display WHERE plan_id=OLD.id; END;
 
             CREATE TABLE IF NOT EXISTS cost_daily(
                 system INTEGER NOT NULL, day INTEGER NOT NULL, observed INTEGER NOT NULL,
@@ -384,6 +416,36 @@ public sealed class IndustryStore
         return Convert.ToInt64(cmd.ExecuteScalar());
     }
 
+    public void UpdatePlanDisplay(long id,int move=0,int? stage=null)
+    {
+        if(stage is <0 or >4)throw new ArgumentOutOfRangeException(nameof(stage));
+        using var conn=_db.OpenConnection();
+        using var tx=conn.BeginTransaction();
+        using var cmd=conn.CreateCommand();
+        cmd.Transaction=tx;
+        cmd.CommandText="SELECT id FROM production_plans LEFT JOIN plan_display ON id=plan_id ORDER BY position IS NULL,position,id";
+        var ids=new List<long>();
+        using(var r=cmd.ExecuteReader())while(r.Read())ids.Add(r.GetInt64(0));
+        int old=ids.IndexOf(id);
+        if(old<0)throw new InvalidOperationException("批次已移除，请重读清单。");
+        ids.RemoveAt(old);
+        ids.Insert((int)Math.Clamp((long)old+move,0,ids.Count),id);
+        cmd.CommandText="""
+            INSERT INTO plan_display(plan_id,position,stage) VALUES($id,$pos,coalesce($stage,0))
+            ON CONFLICT(plan_id) DO UPDATE SET position=$pos,stage=coalesce($stage,stage)
+            """;
+        var key=cmd.Parameters.AddWithValue("$id",0);
+        var pos=cmd.Parameters.AddWithValue("$pos",0);
+        var state=cmd.Parameters.AddWithValue("$stage",0);
+        for(int i=0;i<ids.Count;i++)
+        {
+            key.Value=ids[i];pos.Value=i;
+            state.Value=ids[i]==id && stage.HasValue?stage.Value:DBNull.Value;
+            cmd.ExecuteNonQuery();
+        }
+        tx.Commit();
+    }
+
     public void DeleteProductionPlan(long id)
     {
         using var conn = _db.OpenConnection();
@@ -405,11 +467,11 @@ public sealed class IndustryStore
     {
         using var conn = _db.OpenConnection();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT id, blueprint_type_id, blueprint_name, runs, me, te, material_bonus_percent, time_bonus_percent, activity, note FROM production_plans ORDER BY id;";
+        cmd.CommandText = "SELECT id, blueprint_type_id, blueprint_name, runs, me, te, material_bonus_percent, time_bonus_percent, activity, note, coalesce(stage,0) FROM production_plans LEFT JOIN plan_display ON id=plan_id ORDER BY position IS NULL,position,id;";
         using var r = cmd.ExecuteReader();
         var list = new List<ProductionPlanItem>();
         while (r.Read())
-            list.Add(new ProductionPlanItem(r.GetInt64(0), r.GetInt32(1), r.GetString(2), r.GetInt32(3), r.GetInt32(4), r.GetInt32(5), r.GetDouble(6), r.GetDouble(7), r.GetString(8), r.GetString(9)));
+            list.Add(new ProductionPlanItem(r.GetInt64(0), r.GetInt32(1), r.GetString(2), r.GetInt32(3), r.GetInt32(4), r.GetInt32(5), r.GetDouble(6), r.GetDouble(7), r.GetString(8), r.GetString(9)){Stage=r.GetInt32(10)});
         return list;
     }
 

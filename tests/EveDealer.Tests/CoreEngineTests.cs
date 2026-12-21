@@ -420,6 +420,14 @@ public sealed class CoreEngineTests
             Assert.True(calc.CanEstimateProfit && calc.Profit > 0);
             Assert.False((calc with {UnitProductPrice=0}).CanEstimateProfit);
             Assert.False((calc with {Materials=[calc.Materials[0] with {UnitPrice=0}]}).CanEstimateProfit);
+            Assert.False(engine.CalculateBlueprint(683,materials:IndustryEngine.Pricing.Midpoint)!.CanEstimateProfit);
+            db.ReplaceHubOrders(10000002, 1, [new(10000002,1,34,true,2,300,1),new(10000002,2,34,false,6,20,1),
+                new(10000002,3,587,true,8000,5,1),new(10000002,4,587,false,12000,5,1)]);
+            var chosen=engine.CalculateBlueprint(683,materials:IndustryEngine.Pricing.Midpoint,product:IndustryEngine.Pricing.Buy,
+                materialPercent:90,productPercent:110)!;
+            Assert.Equal(3.6,chosen.Materials.Single().UnitPrice,6);
+            Assert.Equal(8800,chosen.UnitProductPrice,6);
+            Assert.Equal(4000,chosen.Eiv,6);
             OrderLevel[] asks=[new(4,3,1),new(5,2,1)];
             Assert.Equal(22.0,AppraisalService.WalkDepth(asks,5));
             Assert.Null(AppraisalService.WalkDepth(asks,6));
@@ -427,7 +435,11 @@ public sealed class CoreEngineTests
             var resSim = engine.SimulateResearch(683, isTimeEfficiency: false, startLevel: 0, targetLevel: 5, timeMultiplier: 1.0, eiv: 10000);
             Assert.NotNull(resSim);
             Assert.Equal(5, resSim!.Steps.Count);
-            Assert.True(resSim.TotalSeconds > 0);
+            Assert.Equal(6720, resSim.TotalSeconds);
+            var te8 = engine.SimulateResearch(683, true, 7, 8, .75)!;
+            Assert.Equal(52510, te8.Steps.Single().BaseSeconds);
+            Assert.Equal(39382.5, te8.TotalSeconds);
+            Assert.Equal(512000, engine.SimulateResearch(683, false, 0, 10)!.TotalSeconds);
 
             var inv = IndustryEngine.SimulateInvention(0.34, 10, 500_000, 1.0, 10);
             Assert.Equal(9, inv.Count);
@@ -443,6 +455,14 @@ public sealed class CoreEngineTests
             Assert.Single(indStore.ListMyBlueprints());
             var pid = indStore.AddProductionPlan(new ProductionPlanItem(0, 683, "裂谷级蓝图", 5, 10, 20, 0, 0, "manufacturing", ""));
             Assert.Single(indStore.ListProductionPlans());
+            var second=indStore.AddProductionPlan(new ProductionPlanItem(0,683,"B",2,0,0,0,0,"manufacturing","keep"));
+            indStore.UpdatePlanDisplay(second,int.MinValue,2);
+            Assert.Equal(second,indStore.ListProductionPlans()[0].Id);
+            indStore.UpdatePlanDisplay(pid,-1,3);
+            Assert.Equal(2,indStore.ListProductionPlans()[1].Stage);
+            Assert.Equal("keep",indStore.ListProductionPlans()[1].Note);
+            Assert.Equal(3,indStore.ListProductionPlans()[0].Stage);
+            indStore.DeleteProductionPlan(second);
             indStore.DeleteProductionPlan(pid);
             Assert.Empty(indStore.ListProductionPlans());
         }

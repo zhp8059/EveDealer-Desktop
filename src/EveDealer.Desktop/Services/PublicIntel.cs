@@ -17,11 +17,14 @@ internal static class PublicIntel
         _ => error.Message
     };
 
-    static readonly HttpClient Client = new() { Timeout=TimeSpan.FromSeconds(15) };
+    static readonly HttpClient Client = new(new SocketsHttpHandler { AllowAutoRedirect=false, UseCookies=false, AutomaticDecompression=DecompressionMethods.All }) { Timeout=TimeSpan.FromSeconds(15) };
     static readonly string DirectoryPath = Path.Combine(AppContext.BaseDirectory,"data","intel","ccp-v1");
     static readonly Dictionary<string,Task> Pending = new();
     static readonly Dictionary<string,object> Memory = new();
     internal record Snapshot<T>(T Value,DateTimeOffset Time,string? Tag,DateTimeOffset Until);
+    static string CachePath(string key)=>Path.Combine(DirectoryPath,Uri.EscapeDataString(key)+".json");
+    internal static bool Available(string key)=>Memory.ContainsKey(key) || File.Exists(CachePath(key));
+
     internal static Snapshot<T>? Cached<T>(string key) => Memory.GetValueOrDefault(key) as Snapshot<T>;
 
     // UI dispatcher owns the in-flight registry. Only public feeds are persisted.
@@ -38,7 +41,7 @@ internal static class PublicIntel
 
     static async Task<T> Load<T>(string key,Func<Task<T>>? fetch,bool diskOnly)
     {
-        var file=Path.Combine(DirectoryPath,Uri.EscapeDataString(key)+".json");
+        var file=CachePath(key);
         var old=Cached<T>(key);
         if(old==null && File.Exists(file))
         {

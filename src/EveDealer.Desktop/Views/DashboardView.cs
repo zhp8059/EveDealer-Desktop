@@ -293,10 +293,10 @@ public sealed class DashboardView : UserControl
         Feed("fw_overview","本机 24h 易手","势力战争",api.FetchOverviewAsync,x=>$"{x.Summary.Sum(f=>f.Captured24h)}  ·  {x.UpdatedAt.LocalDateTime:HH:mm}");
         Feed("incursions","入侵","萨沙入侵",api.FetchIncursionsAsync,x=>$"{x.Items.Count}  ·  {x.UpdatedAt.LocalDateTime:HH:mm}");
         Loaded+=(_,_)=>{
-            AttachObservedWindow();pulse.IsEnabled=_observedWindow?.WindowState!=WindowState.Minimized;ExpireSlots();
+            AttachObservedWindow();pulse.IsEnabled=_observedWindow is { IsActive:true, WindowState:not WindowState.Minimized };ExpireSlots();
             if(_refreshInterrupted){_refreshInterrupted=false;_=RefreshStatsAsync();}
         };
-        pulse.Tick+=(_,_)=>{foreach(var update in _feedUpdates.ToArray())_=update();ExpireSlots();};
+        pulse.Tick+=(_,_)=>{nextFeedResume=DateTime.UtcNow.AddMinutes(2);foreach(var update in _feedUpdates.ToArray())_=update();ExpireSlots();};
         Unloaded+=(_,_)=>{pulse.Stop();CancelRefresh(markInterrupted:true);DetachObservedWindow();};
         var shortcuts = new StackPanel();
         shortcuts.Children.Add(linksBar);
@@ -387,17 +387,31 @@ public sealed class DashboardView : UserControl
         if(ReferenceEquals(window,_observedWindow))return;
         DetachObservedWindow();
         _observedWindow=window;
-        if(window!=null)window.StateChanged+=ObservedWindowStateChanged;
+        if(window!=null)
+        {
+            window.StateChanged+=ObservedWindowStateChanged;
+            window.Activated+=ObservedWindowStateChanged;
+            window.Deactivated+=ObservedWindowStateChanged;
+        }
     }
     void DetachObservedWindow()
     {
-        if(_observedWindow!=null)_observedWindow.StateChanged-=ObservedWindowStateChanged;
+        if(_observedWindow!=null)
+        {
+            _observedWindow.StateChanged-=ObservedWindowStateChanged;
+            _observedWindow.Activated-=ObservedWindowStateChanged;
+            _observedWindow.Deactivated-=ObservedWindowStateChanged;
+        }
         _observedWindow=null;
     }
+    DateTime nextFeedResume=DateTime.UtcNow.AddMinutes(2);
     void ObservedWindowStateChanged(object? sender,EventArgs e)
     {
-        pulse.IsEnabled=_observedWindow?.WindowState!=WindowState.Minimized;
+        bool wasRunning=pulse.IsEnabled;
+        pulse.IsEnabled=_observedWindow is { IsActive:true, WindowState:not WindowState.Minimized };
+        if(wasRunning || DateTime.UtcNow<nextFeedResume)return;
         if(PublicIntel.Testing || !pulse.IsEnabled || !IsVisible)return;
+        nextFeedResume=DateTime.UtcNow.AddMinutes(2);
         ExpireSlots();
         foreach(var update in _feedUpdates.ToArray())_=update();
     }

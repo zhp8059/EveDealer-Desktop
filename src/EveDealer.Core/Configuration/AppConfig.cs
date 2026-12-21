@@ -63,6 +63,7 @@ public sealed class AppConfig
         [10000042] = new(10000042, 60005686, "赫克 (Hek VIII-12)", "赫克"),
     };
 
+    public List<string> IndustrySystems { get; set; } = [];
     public string DbPath => Path.Combine(DataDirectory, "dealer.db");
 
     public string ResolveClientId() =>

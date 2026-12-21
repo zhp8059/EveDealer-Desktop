@@ -26,7 +26,10 @@ public sealed record ProductionPlanItem(
     double MaterialBonusPercent,
     double TimeBonusPercent,
     string Activity,
-    string Note);
+    string Note)
+{
+    public int Stage { get; init; }
+}
 
 public sealed record SystemCostIndexRow(int SolarSystemId, string Activity, double CostIndex);
 

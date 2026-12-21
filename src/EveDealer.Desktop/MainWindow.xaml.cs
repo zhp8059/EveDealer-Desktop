@@ -527,6 +527,10 @@ public partial class MainWindow : Window, IHostNavigator
 
         switch (routeKey)
         {
+            case "战场复盘":
+                PageHost.Content = GetOrCreateView(routeKey, () => new BattleView(_services));
+                StatusText.Text = "战况情报 · 战场复盘";
+                break;
             case "工业系数":
             case "主权":
                 PageHost.Content = GetOrCreateView(routeKey, () => new UniverseView(_services,routeKey=="主权"));

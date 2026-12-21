@@ -1,7 +1,7 @@
 namespace EveDealer.Core.Services;
 
 // Percent throughout. Round the mineral output only after processing all full portions of one input type.
-public readonly record struct RefiningRates(decimal Ore, decimal Scrap)
+public readonly record struct RefiningRates(decimal Ore, decimal Scrap,decimal Gas=95m)
 {
     public static decimal Facility(decimal structureBonus, int rigTier, decimal securityMultiplier)
     {

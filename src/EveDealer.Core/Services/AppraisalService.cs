@@ -20,6 +20,13 @@ public sealed partial class AppraisalService
     [GeneratedRegex(@"^(?<name>.+?)\s+(?<qty>[\d,]+)\s+(?=\S).*[*＊].*$")]
     private static partial Regex InventoryColumns();
 
+    public static double VolumeFreight(double volume,double rate)
+    {
+        var total=volume*rate;
+        if(volume<0 || rate<0 || !double.IsFinite(total))throw new ArgumentOutOfRangeException(nameof(rate));
+        return total;
+    }
+
     public static double NetValue(double discounted, double freight, double percent)
     {
         if (!double.IsFinite(percent) || percent is <0 or >100 || !double.IsFinite(freight) || freight<0)

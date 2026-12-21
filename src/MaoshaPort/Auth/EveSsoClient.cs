@@ -43,9 +43,10 @@ public sealed class EveSsoClient : IDisposable
         }
 
         ValidateRedirectUri(options.RedirectUri);
-        if (!options.MetadataUri.IsAbsoluteUri || options.MetadataUri.Scheme != Uri.UriSchemeHttps)
+        if (!options.MetadataUri.IsAbsoluteUri || options.MetadataUri.Scheme != Uri.UriSchemeHttps ||
+            !options.MetadataUri.IsDefaultPort || options.MetadataUri.UserInfo.Length != 0 || options.MetadataUri.IdnHost != "login.eveonline.com")
         {
-            throw new ArgumentException("MetadataUri must be an absolute HTTPS URI.", nameof(options));
+            throw new ArgumentException("MetadataUri must be an HTTPS URI on login.eveonline.com.", nameof(options));
         }
 
         ValidatePositive(options.CallbackTimeout, nameof(options.CallbackTimeout));
