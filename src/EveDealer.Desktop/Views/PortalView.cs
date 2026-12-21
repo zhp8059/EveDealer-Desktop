@@ -332,7 +332,7 @@ internal sealed partial class PortalView : UserControl
         Camera.RenderTransform = new MatrixTransform(m);
     }
 
-    private bool framePending;
+    private bool framePending, showingPreview;
     private int rotationVersion;
     private int[]? pixels;
     private System.Windows.Media.Imaging.WriteableBitmap? preview;
@@ -348,6 +348,7 @@ internal sealed partial class PortalView : UserControl
     private void StopRotation()
     {
         rotationVersion++;
+        showingPreview = false;
         if (framePending) CompositionTarget.Rendering -= RotationFrame;
         framePending = false;
         Reach.Visibility = Visibility.Visible;
@@ -367,12 +368,13 @@ internal sealed partial class PortalView : UserControl
         PreviewRotation();
         var version = rotationVersion;
         // Collapse repeated clicks before rebuilding labels and the high-resolution vector layer.
-        await Task.Delay(90);
-        if (version != rotationVersion) return;
+        await Task.Delay(65);
+        if (version != rotationVersion || !IsLoaded) return;
         try
         {
             var detail = await Task.Run(LayerSnapshot(map));
             if (version != rotationVersion) return;
+            showingPreview = false;
             layer = detail;
             Draw(currentPath);
             Reach.Visibility = Visibility.Visible;
@@ -418,6 +420,7 @@ internal sealed partial class PortalView : UserControl
             if (points.TryGetValue(currentPath[i-1],out var from) && points.TryGetValue(currentPath[i],out var to))
                 Line(from,to,unchecked((int)0xffffd700));
         preview.WritePixels(new Int32Rect(0,0,size,size),pixels,size*4,0);
+        showingPreview = true;
         plot.Source = preview;
         Reach.Visibility = Visibility.Hidden;
         if (selected != null) PositionMarker(selected,false);
@@ -462,7 +465,20 @@ internal sealed partial class PortalView : UserControl
             rotating = false;
             if (dragged) FinishRotation();
         };
-        Unloaded += (_,_) => { if (Viewport.IsMouseCaptured) Viewport.ReleaseMouseCapture(); };
+        Unloaded += (_,_) =>
+        {
+            rotating = false;
+            if (Viewport.IsMouseCaptured) Viewport.ReleaseMouseCapture();
+            bool restore = showingPreview || framePending;
+            StopRotation();
+            if (restore) plot.Source = null;
+            pixels = null;
+            preview = null;
+        };
+        Loaded += (_,_) =>
+        {
+            if (plot.Source == null && layer != null && Spatial.IsChecked == true) FinishRotation();
+        };
         Viewport.MouseLeftButtonDown += (_,e) => { if (rotating) return; down = last = e.GetPosition(Viewport); Viewport.CaptureMouse(); };
         Viewport.MouseMove += (_,e) =>
         {
@@ -601,6 +617,7 @@ internal sealed partial class PortalView : UserControl
                 var hex = StarmapAnalyzer.GetPointColor(star,mode,fw,incursionOverlay:raid);
                 if(!palette.TryGetValue(hex,out var brush))
                     palette[hex] = brush = new SolidColorBrush((Color)ColorConverter.ConvertFromString(hex));
+                if (!brush.IsFrozen) brush.Freeze();
                 var c = brush.Color;
                 colors[id] = unchecked((int)0xff000000) | c.R << 16 | c.G << 8 | c.B;
                 dc.DrawEllipse(brush,null,p,1.32,1.32);
@@ -634,6 +651,12 @@ internal sealed partial class PortalView : UserControl
         {
             plot.Source = null;
             plot.Visibility = Visibility.Collapsed;
+            return;
+        }
+        // Points already belong to the rotating preview. Never overlay them on the older vector image.
+        if (showingPreview)
+        {
+            PreviewRotation();
             return;
         }
         if (routeIds.Count == 0)
@@ -717,6 +740,8 @@ internal sealed partial class PortalView : UserControl
                 var rotated = layer.Points[30000142];
                 if (oldPoint == rotated || plot.Source != preview || Math.Abs(Canvas.GetLeft(Marker)+8-rotated.X)>0.01)
                     throw new InvalidDataException("旋转预览或标记异常");
+                Draw(gates.Systems);
+                if(plot.Source!=preview) throw new InvalidDataException("旋转中切换路线回退旧底图");
                 var detail = Task.Run(LayerSnapshot(map)).GetAwaiter().GetResult();
                 if (detail?.Points[30000142] != rotated || !detail.Image.IsFrozen)
                     throw new InvalidDataException("旋转后底图投影不一致");
