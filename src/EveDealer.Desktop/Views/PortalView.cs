@@ -1,4 +1,5 @@
 using System.IO;
+using System.Windows.Input;
 using System.Net.Http;
 using System.Text.Json;
 using System.Windows;
@@ -14,7 +15,7 @@ using MaoshaPort.Starmap;
 
 namespace EveDealer.Desktop.Views;
 
-internal sealed class PortalView : UserControl
+internal sealed partial class PortalView : UserControl
 {
     private readonly MaoshaClient api;
     private readonly IHostNavigator host;
@@ -26,7 +27,6 @@ internal sealed class PortalView : UserControl
     private readonly string route;
     private StarmapIndex? map;
     private StarLayer? layer;
-    private readonly Image plot = new() { Height = 220, Visibility = Visibility.Collapsed, Stretch = Stretch.Uniform };
 
     internal PortalView(MaoshaClient client, IHostNavigator navigator, string routeKey)
     {
@@ -38,8 +38,8 @@ internal sealed class PortalView : UserControl
         Top(bar);
         switch (route)
         {
-            case "方向扫描": Dscan(); break;
-            case "星图与跳跃": Starmap(); break;
+            case "定向扫描": Dscan(); break;
+            case "星图与跳跃": Starmap(); return;
             default: throw new ArgumentOutOfRangeException(nameof(routeKey));
         }
         Top(status);
@@ -54,62 +54,44 @@ internal sealed class PortalView : UserControl
         body.Children.Add(element);
     }
 
-    private TextBox Field(string label, string initial = "", int width = 115)
-    {
-        bar.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4) });
-        var box = new TextBox { Text = initial, Width = width, Margin = new Thickness(3), VerticalContentAlignment = VerticalAlignment.Center };
-        System.Windows.Automation.AutomationProperties.SetName(box, label);
-        bar.Children.Add(box);
-        return box;
-    }
-
-    private void ActionButton(string title, Func<CancellationToken,Task> action)
-    {
-        var button = new Button { Content = title, Margin = new Thickness(3) };
-        button.Click += async (_,_) => await host.RunTaskAsync(title, async (p,ct) =>
-        {
-            bar.IsEnabled = false;
-            try
-            {
-                await action(ct);
-                p.Report((title + "完成", 100));
-            }
-            catch (MaoshaApiException ex) { throw new InvalidDataException($"公开服务返回 HTTP {(int)ex.StatusCode}，请稍后重试。"); }
-            catch (HttpRequestException) { throw new InvalidDataException("无法连接公开服务，请检查网络。"); }
-            finally { bar.IsEnabled = true; }
-        });
-        bar.Children.Add(button);
-    }
-
     private void Rows<T>(IEnumerable<T> rows, string caption)
     {
         var list = rows.ToList();
+        if (route == "星图与跳跃") Results.Visibility = Visibility.Visible;
         grid.ItemsSource = list;
         status.Text = $"{caption}  ·  {list.Count:N0} 条";
     }
 
     private void Dscan()
     {
-        var input = new TextBox { Height = 110, AcceptsReturn = true, AcceptsTab = true,
+        var input = new TextBox { Height = 160, VerticalContentAlignment = VerticalAlignment.Top, AcceptsReturn = true, AcceptsTab = true,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            Margin = new Thickness(0,8,0,0), ToolTip = "粘贴游戏中的方向扫描表格或本地成员名单" };
+            Margin = new Thickness(0,8,0,0), ToolTip = "粘贴游戏中的定向扫描表格或本地成员名单" };
         System.Windows.Automation.AutomationProperties.SetName(input, "扫描文本");
         Top(input);
-        status.Text = "粘贴方向扫描或本地成员名单。分析仅在本机运行，分享会把原文发送到 " + api.Http.BaseUri.Host + "。";
-        ActionButton("本地分析", _ => { Analyze(input.Text); return Task.CompletedTask; });
-        var id = Field("分享 ID");
-        ActionButton("读取分享", async ct => DisplayScan(await api.Dscan.GetAsync(id.Text.Trim(), ct)));
-        ActionButton("创建分享…", async ct =>
+        var analyze = new Button { Content = "本地分析", ToolTip = "Ctrl + Enter", IsEnabled = false };
+        analyze.SetResourceReference(StyleProperty, "PrimaryButtonStyle");
+        var clear = new Button { Content = "清空", Margin = new Thickness(8,0,12,0) };
+        var count = new TextBlock { VerticalAlignment = VerticalAlignment.Center, Text = "Ctrl + V   粘贴游戏文本" };
+        count.SetResourceReference(ForegroundProperty, "TextMutedBrush");
+        bar.Children.Add(analyze);
+        bar.Children.Add(clear);
+        bar.Children.Add(count);
+        input.TextChanged += (_,_) =>
         {
-            var text = input.Text.Trim();
-            if (text.Length == 0) throw new InvalidDataException("请先粘贴扫描内容。");
-            if (MessageBox.Show(Window.GetWindow(this), $"将扫描原文上传至 {api.Http.BaseUri.Host} 并生成分享 ID。\n其中可能含有角色、舰船或地点信息。确定上传？",
-                "分享扫描", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
-                throw new OperationCanceledException();
-            var result = await api.Dscan.CreateAsync(new DscanCreateRequest { Data = text }, ct);
-            id.Text = result.Id;
-            DisplayScan(result.Scan);
-        });
+            analyze.IsEnabled = !string.IsNullOrWhiteSpace(input.Text);
+            count.Text = analyze.IsEnabled ? $"{input.LineCount:N0} 行    ·    Ctrl + Enter 分析" : "Ctrl + V   粘贴游戏文本";
+            grid.ItemsSource = null;
+            status.Text = "";
+        };
+        input.PreviewKeyDown += (_,e) =>
+        {
+            if (e.Key != Key.Enter || Keyboard.Modifiers != ModifierKeys.Control) return;
+            e.Handled = true;
+            if (analyze.IsEnabled) Analyze(input.Text);
+        };
+        analyze.Click += (_,_) => Analyze(input.Text);
+        clear.Click += (_,_) => { input.Clear(); input.Focus(); };
     }
 
     private void Analyze(string text)
@@ -125,72 +107,280 @@ internal sealed class PortalView : UserControl
         else Rows(values.Distinct(StringComparer.OrdinalIgnoreCase).Select(x => new { 名称 = x }), $"本地名单 · 输入 {info.LineCount} 行，已去重");
     }
 
-    private void DisplayScan(DscanScan scan)
+    private IReadOnlyList<long> currentPath = [];
+    private StarSystem? selected;
+    private FwSystemsResponse? warData;
+    private IncursionSystemsResponse? raidData;
+    private double tilt = 0.55;
+    private bool online;
+
+    private static T Snapshot<T>(string name) where T : class
     {
-        if (scan.Ship is { } ship)
-        {
-            var counts = DscanAnalyzer.Aggregate(ship.Items).Totals;
-            Rows(ship.Items.OrderByDescending(x => x.Total).Select(x => new { 类型 = x.Name.Resolve(), 分组 = x.GroupName.Resolve(),
-                数量 = x.Total, 同网格 = x.OnGrid, 手动 = x.Manual }),
-                $"{ship.System?.Name} · 舰船 {counts.Ships} · 旗舰 {counts.Capitals} · 建筑 {counts.Structures}");
-        }
-        else if (scan.Local is { } local)
-            Rows(local.Characters.Select(c => new { 角色 = c.Name, 军团ID = c.CorporationId, 联盟ID = c.AllianceId }), "本地成员");
-        else Rows(Array.Empty<string>(), "未返回可用的扫描结果");
+        using var stream = typeof(PortalView).Assembly.GetManifestResourceStream(name + ".json");
+        return JsonSerializer.Deserialize<T>(stream!,JsonOptions.Default) ?? throw new InvalidDataException(name);
     }
 
     private void Starmap()
     {
-        status.Text = "查询星图或路线时将请求公开服务。支持星系 ID、中英文名。跃迁舰船填写类型 ID，技能按 V 级估算。";
-        var start = Field("起点", "30000142");
-        var end = Field("终点", "30002187");
-        ActionButton("刷新星图", async ct => SetMap(await api.Starmap.GetStarmapAsync(ct)));
-        async Task<StarmapIndex> GetMap(CancellationToken ct)
+        InitializeComponent();
+        Caption.Content = status;
+        Results.Content = grid;
+        grid.MinColumnWidth = 56;
+        grid.AutoGeneratingColumn += (_,e) =>
         {
-            if (map == null) SetMap(await api.Starmap.GetStarmapAsync(ct));
-            return map!;
+            e.Column.Width = new DataGridLength(e.PropertyName is "ID" or "星系" or "英文" ? 84 : 66);
+        };
+        grid.ColumnWidth = DataGridLength.SizeToCells;
+        grid.SelectedValuePath = "ID";
+        grid.SelectionChanged += (_,_) =>
+        {
+            if (grid.SelectedValue is long id && map!.SystemsById.TryGetValue(id,out var star)) Inspect(star,true);
+        };
+        Jdc.ItemsSource = Jfc.ItemsSource = Enumerable.Range(0,6);
+        Jdc.SelectedIndex = Jfc.SelectedIndex = 5;
+        LoadShips(Snapshot<JumpShipsResponse>("jump_ships"));
+        RefreshShips.Click += async (_,_) => await Request("刷新舰船",async ct => LoadShips(await api.Starmap.GetJumpShipsAsync(ct)));
+        ShowRange.Click += (_,_) => UpdateRange();
+        Start.TextChanged += (_,_) => UpdateRange();
+        Killboard.Click += (_,_) =>
+        {
+            if(selected == null || selected.Id <= 0) return;
+            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo($"https://zkillboard.com/system/{selected.Id}/") { UseShellExecute=true }); }
+            catch(System.ComponentModel.Win32Exception) { status.Text = "无法启动默认浏览器。"; }
+        };
+        Ships.SelectionChanged += (_,_) => UpdateRange();
+        Jdc.SelectionChanged += (_,_) => UpdateRange();
+        UpdateRange();
+        Modes.SelectionChanged += (_,_) =>
+        {
+            UpdateRange();
+            Browse.Visibility = Modes.SelectedIndex == 0 ? Visibility.Visible : Visibility.Collapsed;
+            Planner.Visibility = Modes.SelectedIndex == 0 ? Visibility.Collapsed : Visibility.Visible;
+            JumpOptions.Visibility = Modes.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
+            Prefer.Visibility = Modes.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
+        };
+        Swap.Click += (_,_) => (Start.Text,End.Text) = (End.Text,Start.Text);
+        SetStart.Click += (_,_) => Start.Text = selected!.Id.ToString();
+        SetEnd.Click += (_,_) => End.Text = selected!.Id.ToString();
+        CloseInfo.Click += (_,_) => ClearSelection();
+        FindStar.Click += (_,_) => Search();
+        Query.KeyDown += (_,e) => { if(e.Key == Key.Enter) Search(); };
+        ResetMap.Click += (_,_) => { Camera.RenderTransform = Transform.Identity; ClearSelection(); Draw([]); Results.Visibility = Visibility.Collapsed; status.Text = ""; };
+        RefreshMap.Click += async (_,_) => await Request("刷新星图", async ct =>
+        {
+            SetMap(await api.Starmap.GetStarmapAsync(ct));
+            online = true;
+            Origin.Text = "在线底图";
+        });
+        Plan.Click += async (_,_) => await Request("计算路线", Calculate);
+        foreach(var option in new[]{Spatial,Flat,Security,Region})
+            option.Checked += (_,_) => Rebuild();
+        foreach(var option in new[]{War,Raid})
+        {
+            option.Click += async (_,_) =>
+            {
+                if (option.IsChecked != true) { Rebuild(); return; }
+                bool ok = false;
+                await Request("加载战况图层", async ct =>
+                {
+                    if(option == War) warData = await api.FactionWarfare.GetSystemsAsync(cancellationToken:ct);
+                    else raidData = await api.Incursions.GetSystemsAsync(ct);
+                    ok = true;
+                });
+                if (!ok) option.IsChecked = false;
+                Rebuild();
+            };
         }
-        long Resolve(StarmapIndex stars, TextBox field)
+        MapArea.SizeChanged += (_,e) =>
         {
-            var text = field.Text.Trim();
-            if (long.TryParse(text, out var id) && stars.SystemsById.ContainsKey(id)) return id;
-            var found = stars.SearchSystems(text).Where(s => text.Equals(s.Name.Zh, StringComparison.OrdinalIgnoreCase)
-                || text.Equals(s.Name.En, StringComparison.OrdinalIgnoreCase)).ToList();
-            return found.Count == 1 && text.Length > 0 ? found[0].Id : throw new InvalidDataException("找不到唯一星系，请核对完整名称或 ID。");
+            bool narrow = e.NewSize.Width < 640;
+            if (narrow == (Inspector.Parent == Controls)) return;
+            ((Panel)Inspector.Parent).Children.Remove(Inspector);
+            if (narrow) Controls.Children.Insert(1,Inspector);
+            else MapArea.Children.Add(Inspector);
+        };
+        BindCamera();
+        Loaded += async (_,_) =>
+        {
+            if (map != null || Services.PublicIntel.Testing) return;
+            try
+            {
+                var snapshot = await Task.Run(()=>Snapshot<StarmapResponse>("starmap"));
+                if (map == null) { SetMap(snapshot); Origin.Text = "内置快照"; }
+            }
+            catch(Exception ex) { Origin.Text = "快照不可用"; status.Text = ex.Message; }
+        };
+    }
+
+    private void LoadShips(JumpShipsResponse response)
+    {
+        if(response.Ships.Count == 0) throw new InvalidDataException("舰船列表为空。");
+        var id = (Ships.SelectedValue as JumpShip)?.TypeId ?? 23757;
+        Ships.ItemsSource = response.Ships.Select(x=>new { Label=x.Name.Resolve(), Ship=x }).ToList();
+        Ships.SelectedIndex = Math.Max(0,response.Ships.FindIndex(x=>x.TypeId==id));
+        UpdateRange();
+    }
+
+    private void UpdateRange()
+    {
+        Reach.Source = null;
+        if(Ships.SelectedValue is not JumpShip ship) return;
+        var range = StarmapAnalyzer.GetDisplayedRangeLy(ship,Jdc.SelectedIndex);
+        RangeText.Text = $"射程 {range:F2} ly  ·  {ship.FuelName.Resolve()}";
+        if(Modes.SelectedIndex != 2 || ShowRange.IsChecked != true || layer == null || map == null) return;
+        long start;
+        try { start = Resolve(Start.Text); }
+        catch(InvalidDataException) { RangeText.Text += " · 请核对起点"; return; }
+        if(map.SystemsById[start].Position is not { Length: >=3 } origin) return;
+        var scene = new DrawingGroup();
+        var pen = new Pen(Brushes.Aqua,0.85);
+        int count = 0;
+        using(var dc = scene.Open())
+        {
+            dc.DrawRectangle(Brushes.Transparent,null,new Rect(0,0,800,800));
+            foreach(var (id,p) in layer.Points)
+            {
+                if(id==start || map.SystemsById[id].Position is not { Length: >=3 } v) continue;
+                var x=v[0]-origin[0]; var y=v[1]-origin[1]; var z=v[2]-origin[2];
+                if(x*x+y*y+z*z <= range*range) { dc.DrawEllipse(null,pen,p,2.4,2.4); count++; }
+            }
         }
-        ActionButton("起点邻接", async ct =>
+        scene.Freeze();
+        Reach.Source = new DrawingImage(scene);
+        RangeText.Text += $" · 范围内 {count} 个星系（仅距离）";
+    }
+
+    private Task Request(string title, Func<CancellationToken,Task> action) =>
+        host.RunTaskAsync(title, async (p,ct) =>
         {
-            var stars = await GetMap(ct);
-            var id = Resolve(stars,start);
-            ShowStars(stars.GetNeighboursBySecurity(id), $"{stars.SystemsById[id].Name} · 邻接星系");
+            Controls.IsEnabled = Inspector.IsEnabled = false;
+            try { await action(ct); p.Report((title + "完成",100)); }
+            catch (MaoshaApiException ex) { throw new InvalidDataException($"公开服务返回 HTTP {(int)ex.StatusCode}，请稍后重试。"); }
+            catch (HttpRequestException) { throw new InvalidDataException("无法连接公开服务，请检查网络。"); }
+            finally { Controls.IsEnabled = Inspector.IsEnabled = true; }
         });
-        ActionButton("星门最短路", async ct =>
+
+    private void Search()
+    {
+        if(map == null) return;
+        var text = Query.Text.Trim();
+        var stars = long.TryParse(text,out var id)
+            ? map.Data.Systems.Where(x=>x.Id==id).ToList() : map.SearchSystems(text);
+        ClearSelection();
+        ShowStars(stars,"搜索结果");
+        if(stars.Count == 1) grid.SelectedIndex = 0;
+    }
+
+    private long Resolve(string value)
+    {
+        string text = value.Trim();
+        if(long.TryParse(text,out var id) && map!.SystemsById.ContainsKey(id)) return id;
+        var matches = map!.SearchSystems(text).Where(s=>text.Equals(s.Name.Zh,StringComparison.OrdinalIgnoreCase)
+            || text.Equals(s.Name.En,StringComparison.OrdinalIgnoreCase)).ToList();
+        return matches.Count == 1 && text.Length != 0 ? matches[0].Id : throw new InvalidDataException($"请核对星系全名或 ID「{text}」。");
+    }
+
+    private async Task Calculate(CancellationToken ct)
+    {
+        if (!online)
         {
-            var stars = await GetMap(ct);
-            var path = await api.Starmap.GetRouteAsync(new MapRouteQuery { From=Resolve(stars,start), To=Resolve(stars,end) },ct);
-            ShowPath(path.Systems, $"星门路线 · {path.Jumps} 跳");
-        });
-        var type = Field("舰船", "23757", 85);
-        ActionButton("舰船列表", async ct =>
+            SetMap(await api.Starmap.GetStarmapAsync(ct));
+            Origin.Text = "在线底图";
+            online = true;
+        }
+        long[] ListIds(TextBox box) => box.Text.Split([',','，','、'],StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(Resolve).ToArray();
+        var from = Resolve(Start.Text);
+        var to = Resolve(End.Text);
+        var via = ListIds(Waypoints);
+        var avoid = ListIds(Avoid);
+        if (Modes.SelectedIndex == 1)
         {
-            var ships = await api.Starmap.GetJumpShipsAsync(ct);
-            plot.Visibility = Visibility.Collapsed;
-            Rows(ships.Ships.Select(x => new { 编号=x.TypeId, 舰船=x.Name.Resolve(), 舰船组=x.GroupName.Resolve(),
-                最大光年=StarmapAnalyzer.GetDisplayedRangeLy(x,5), 燃料=x.FuelName.Resolve() }), "可跳跃舰船 · 跳跃引擎校对理论 V");
-        });
-        ActionButton("跳跃路线", async ct =>
+            var gates = await api.Starmap.GetRouteAsync(new MapRouteQuery { From=from, To=to, Waypoints=via, Avoid=avoid,
+                Prefer=(string)((ComboBoxItem)Prefer.SelectedItem).Tag },ct);
+            ShowPath(gates.Systems,$"星门路线 · {gates.Jumps} 跳");
+            return;
+        }
+        var path = await api.Starmap.GetJumpRouteAsync(new JumpRouteQuery { From=from, To=to, Waypoints=via, Avoid=avoid,
+            Ship=((JumpShip)Ships.SelectedValue).TypeId, Jdc=Jdc.SelectedIndex, Jfc=Jfc.SelectedIndex },ct);
+        var ids = StarmapAnalyzer.GetJumpRouteSystemIds(path);
+        if(ids.Count == 0 || ids.Any(id => !map!.SystemsById.ContainsKey(id))) throw new InvalidDataException("跳跃路线不可用，请刷新星图。");
+        Camera.RenderTransform = Transform.Identity;
+        Draw(ids);
+        Rows(path.Hops.Select(h => new { 出发 = map!.SystemsById[h.From].Name.Resolve(), 抵达 = map.SystemsById[h.To].Name.Resolve(),
+            光年 = h.DistanceLy, 燃料 = h.Fuel, 冷却分钟 = h.CooldownMinutes, 疲劳分钟 = h.FatigueMinutes, ID=h.To }),
+            $"旗舰跳跃 · {path.TotalLy:N1} 光年 · {path.FuelName} {path.TotalFuel:N0} · 等待 {StarmapAnalyzer.FormatWait(path.WaitMinutes)}");
+    }
+
+    private void ClearSelection()
+    {
+        selected = null;
+        Marker.Visibility = Inspector.Visibility = Visibility.Collapsed;
+        grid.SelectedIndex = -1;
+    }
+
+    private void Inspect(StarSystem star, bool focus)
+    {
+        selected = star;
+        StarTitle.Text = star.Name.Resolve();
+        StarInfo.Text = $"{star.Name.En}  ·  {star.Id}\n安等   {star.Security:F3}\n星座   {map!.ConstellationName(star.Id)}\n星域   {map.RegionName(star.RegionId)}";
+        Inspector.Visibility = Visibility.Visible;
+        if (Inspector.Parent == Controls) Inspector.BringIntoView();
+        Neighbours.Children.Clear();
+        foreach (var next in map.GetNeighboursBySecurity(star.Id))
         {
-            if(!long.TryParse(type.Text,out var ship) || ship<=0) throw new InvalidDataException("请输入有效的舰船类型 ID。");
-            var stars = await GetMap(ct);
-            var path = await api.Starmap.GetJumpRouteAsync(new JumpRouteQuery {From=Resolve(stars,start),To=Resolve(stars,end),Ship=ship},ct);
-            var ids = StarmapAnalyzer.GetJumpRouteSystemIds(path);
-            Draw(ids);
-            Rows(path.Hops.Select(h => new { 出发 = stars.SystemsById[h.From].Name.Resolve(), 抵达 = stars.SystemsById[h.To].Name.Resolve(),
-                光年 = h.DistanceLy, 燃料 = h.Fuel, 冷却分钟 = h.CooldownMinutes, 疲劳分钟 = h.FatigueMinutes }),
-                $"跳跃路线 · {path.TotalLy:N1} 光年 · {path.FuelName} {path.TotalFuel:N0} · 等待 {StarmapAnalyzer.FormatWait(path.WaitMinutes)}");
-        });
-        SizeChanged += (_, e) => plot.Height = Math.Clamp(e.NewSize.Height - bar.ActualHeight - 210, 64, 220);
-        Top(plot);
+            var b = new Button { Content=$"{next.Security:F1}  {next.Name.Resolve()}", Padding=new Thickness(4), Margin=new Thickness(1) };
+            b.Click += (_,_) => Inspect(next,true);
+            Neighbours.Children.Add(b);
+        }
+        Marker.Visibility = Visibility.Collapsed;
+        if(layer == null || !layer.Points.TryGetValue(star.Id,out var p)) return;
+        Canvas.SetLeft(Marker,p.X-8);
+        Canvas.SetTop(Marker,p.Y-8);
+        Marker.Visibility = Visibility.Visible;
+        if(!focus) return;
+        Camera.RenderTransform = Transform.Identity;
+        if (Viewport.ActualWidth <= 0 || Viewport.ActualHeight <= 0) return;
+        var pt = plot.TranslatePoint(p,Viewport);
+        var m = Matrix.Identity;
+        m.Translate(Viewport.ActualWidth/2-pt.X,Viewport.ActualHeight/2-pt.Y);
+        Camera.RenderTransform = new MatrixTransform(m);
+    }
+
+    private void BindCamera()
+    {
+        Viewport.MouseWheel += (_,e) =>
+        {
+            var m = Camera.RenderTransform.Value;
+            var at = e.GetPosition(Viewport);
+            var factor = Math.Clamp(m.M11*(e.Delta>0?1.25:0.8),0.5,18)/m.M11;
+            m.ScaleAt(factor,factor,at.X,at.Y);
+            Camera.RenderTransform = new MatrixTransform(m);
+            e.Handled = true;
+        };
+        Point down = default, last = default;
+        Viewport.MouseLeftButtonDown += (_,e) => { down = last = e.GetPosition(Viewport); Viewport.CaptureMouse(); };
+        Viewport.MouseMove += (_,e) =>
+        {
+            if (!Viewport.IsMouseCaptured) return;
+            var now = e.GetPosition(Viewport);
+            var m = Camera.RenderTransform.Value;
+            m.Translate(now.X-last.X,now.Y-last.Y);
+            Camera.RenderTransform = new MatrixTransform(m);
+            last = now;
+        };
+        Viewport.MouseLeftButtonUp += (_,e) =>
+        {
+            Viewport.ReleaseMouseCapture();
+            if(layer == null || (e.GetPosition(Viewport)-down).Length>4) return;
+            var pt = e.GetPosition(plot);
+            var hit = layer.Points.MinBy(pair=>(pt-pair.Value).LengthSquared);
+            if((plot.TranslatePoint(hit.Value,Viewport)-down).Length<12) Inspect(map!.SystemsById[hit.Key],false);
+            else ClearSelection();
+        };
+        Viewport.MouseRightButtonUp += (_,_) =>
+        {
+            if (Spatial.IsChecked == true) { tilt = (tilt + Math.PI/6) % (2*Math.PI); Rebuild(); }
+        };
     }
 
     private void SetMap(StarmapResponse data, Action<string>? step = null)
@@ -198,16 +388,22 @@ internal sealed class PortalView : UserControl
         step?.Invoke("星图 · 构建索引");
         var next = new StarmapIndex(data);
         step?.Invoke("星图 · 绘制底图");
+        ClearSelection();
+        Camera.RenderTransform = Transform.Identity;
         layer = BuildLayer(next);
         map = next;
+        UpdateRange();
         step?.Invoke("星图 · 绑定表格");
-        ShowStars(data.Systems,"星图 · 按 Ctrl+C 可复制选中行");
+        Draw([]);
+        grid.ItemsSource = null;
+        Results.Visibility = Visibility.Collapsed;
+        status.Text = $"{next.SystemsById.Count:N0} 个星系  ·  {next.RegionsById.Count} 个星域";
     }
 
     private void ShowStars(IEnumerable<StarSystem> stars, string caption, IReadOnlyList<long>? path = null)
     {
         Draw(path ?? []);
-        Rows(stars.Select((s,i) => new { 序号 = i+1, 星系=s.Name.Resolve(), 英文=s.Name.En, ID=s.Id, 安全等级=Math.Round(s.Security,2),
+        Rows(stars.Select((s,i) => new { 星系=s.Name.Resolve(), 安等=Math.Round(s.Security,2), 英文=s.Name.En, ID=s.Id, 序号 = i+1,
             星域=map!.RegionName(s.RegionId), 相邻星系=map.GetNeighbourIds(s.Id).Count }),caption);
     }
 
@@ -215,31 +411,78 @@ internal sealed class PortalView : UserControl
     {
         if (ids.Count == 0 || ids.Any(id=>!map!.SystemsById.ContainsKey(id)))
             throw new InvalidDataException("没有可显示的路线，请刷新星图或核对起终点。");
+        Camera.RenderTransform = Transform.Identity;
         ShowStars(ids.Select(id=>map!.SystemsById[id]),caption,ids);
     }
 
     private sealed record StarLayer(DrawingImage Image, Dictionary<long, Point> Points);
 
-    private static StarLayer? BuildLayer(StarmapIndex stars)
+    private void Rebuild()
     {
-        var visible = stars.SystemsById.Values.Where(s => s.Position2d is { Length: >= 2 } p &&
-            double.IsFinite(p[0]) && double.IsFinite(p[1])).ToArray();
-        if (visible.Length == 0) return null;
-        var minX = visible.Min(s => s.Position2d[0]);
-        var minY = visible.Min(s => s.Position2d[1]);
-        var scale = Math.Min(940 / Math.Max(1, visible.Max(s => s.Position2d[0]) - minX),
-            210 / Math.Max(1, visible.Max(s => s.Position2d[1]) - minY));
-        var points = new Dictionary<long, Point>(visible.Length);
+        if(map == null) return;
+        layer = BuildLayer(map);
+        Draw(currentPath);
+        UpdateRange();
+        if(selected != null) Inspect(selected,false);
+    }
+
+    private StarLayer? BuildLayer(StarmapIndex stars)
+    {
+        bool flat = Flat.IsChecked == true;
+        var points = new Dictionary<long,Point>();
+        foreach(var s in stars.SystemsById.Values)
+        {
+            if(flat ? s.Position2d is not { Length: >= 2 } : s.Position is not { Length: >= 3 }) continue;
+            var v = StarmapIndex.ToScenePosition(s,flat);
+            var p = new Point(v.X,flat ? v.Z : v.Z*Math.Cos(tilt)-v.Y*Math.Sin(tilt));
+            if(double.IsFinite(p.X) && double.IsFinite(p.Y)) points.Add(s.Id,p);
+        }
+        if(points.Count == 0) return null;
+        var bounds = Rect.Empty;
+        foreach(var p in points.Values) bounds.Union(p);
+        var scale = 742/Math.Max(1,Math.Max(bounds.Width,bounds.Height));
+        var center = new Point(bounds.Left+bounds.Width/2,bounds.Top+bounds.Height/2);
+        foreach(var (id,p) in points) points[id] = new Point(400,400)+(p-center)*scale;
+        var gates = new StreamGeometry();
+        using(var edges = gates.Open())
+            foreach(var pair in stars.Data.Jumps)
+                if(pair.Count>=2 && points.TryGetValue(pair[0],out var a) && points.TryGetValue(pair[1],out var b))
+                {
+                    edges.BeginFigure(a,false,false);
+                    edges.LineTo(b,true,false);
+                }
+        var fw = War.IsChecked == true && warData != null ? StarmapAnalyzer.BuildFwOverlay(stars,warData) : null;
+        var raid = Raid.IsChecked == true && raidData != null ? StarmapAnalyzer.BuildIncursionOverlay(stars,raidData) : null;
+        var mode = Region.IsChecked == true ? MapColorMode.Region : MapColorMode.Security;
         var scene = new DrawingGroup();
         using (var dc = scene.Open())
         {
-            dc.DrawRectangle(new SolidColorBrush(Color.FromRgb(14,23,36)), null, new Rect(0,0,960,220));
-            foreach (var s in visible)
+            dc.DrawRectangle(Brushes.Transparent,null,new Rect(0,0,800,800));
+            dc.DrawGeometry(null,new Pen(new SolidColorBrush(Color.FromRgb(52,69,89)),0.65),gates);
+            var palette = new Dictionary<string,Brush>();
+            foreach(var (id,p) in points)
             {
-                var point = new Point((s.Position2d[0] - minX) * scale + 10, (s.Position2d[1] - minY) * scale + 5);
-                points.Add(s.Id, point);
-                var brush = s.Security >= 0.45 ? Brushes.Turquoise : s.Security > 0 ? Brushes.Orange : Brushes.SlateGray;
-                dc.DrawEllipse(brush, null, point, 0.78, 0.78);
+                var star = stars.SystemsById[id];
+                var hex = StarmapAnalyzer.GetPointColor(star,mode,fw,incursionOverlay:raid);
+                if(!palette.TryGetValue(hex,out var brush))
+                    palette[hex] = brush = new SolidColorBrush((Color)ColorConverter.ConvertFromString(hex));
+                dc.DrawEllipse(brush,null,p,1.32,1.32);
+                if(fw?.Systems.ContainsKey(id)==true) dc.DrawEllipse(null,new Pen(Brushes.DeepSkyBlue,0.7),p,2.6,2.6);
+            }
+            var labels = new List<Rect>();
+            var backdrop = new SolidColorBrush(Color.FromArgb(170,9,14,22));
+            var type = new Typeface("Microsoft YaHei UI");
+            foreach(var group in points.GroupBy(x=>stars.SystemsById[x.Key].RegionId).OrderByDescending(g=>g.Count()))
+            {
+                var name = stars.RegionName(group.Key);
+                if(name.Length==0) continue;
+                var label = new FormattedText(name,System.Globalization.CultureInfo.CurrentCulture,FlowDirection.LeftToRight,
+                    type,14,Brushes.LightSteelBlue,1);
+                var area = new Rect(group.Average(x=>x.Value.X)-label.Width/2,group.Average(x=>x.Value.Y)-10,label.Width+4,19);
+                if(labels.Any(area.IntersectsWith) || area.Left<0 || area.Right>800) continue;
+                labels.Add(area);
+                dc.DrawRectangle(backdrop,null,area);
+                dc.DrawText(label,area.TopLeft);
             }
         }
         var image = new DrawingImage(scene);
@@ -249,6 +492,7 @@ internal sealed class PortalView : UserControl
 
     private void Draw(IReadOnlyList<long> routeIds)
     {
+        currentPath = routeIds;
         if (layer == null)
         {
             plot.Source = null;
@@ -279,7 +523,7 @@ internal sealed class PortalView : UserControl
             image.Freeze();
             plot.Source = image;
         }
-        plot.ToolTip = "青色高安 · 橙色低安 · 灰色零安 · 金色路线";
+        plot.ToolTip = "金色路线 · 3D 模式右键旋转视角";
         plot.Visibility = Visibility.Visible;
     }
 
@@ -290,10 +534,13 @@ internal sealed class PortalView : UserControl
             ?? throw new InvalidDataException(name);
         switch(route)
         {
-            case "方向扫描":
+            case "定向扫描":
                 Analyze("34\tname\t三钛\t90 km\n34\tname\t三钛\t-");
                 if(grid.Items.Count!=1 || !status.Text.Contains("2 个目标"))throw new InvalidDataException("D-Scan 本地分析");
-                DisplayScan(Sample<DscanCreateResponse>("dscan_create").Scan);
+                var editor = body.Children.OfType<TextBox>().Single();
+                editor.Text = "Pilot\npilot\nScout";
+                ((Button)bar.Children[0]).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                if (grid.Items.Count != 2 || bar.Children.Count != 3) throw new InvalidDataException("本地名单去重或工具栏错误");
                 break;
             case "星图与跳跃":
                 step("星图 · 检查缺失坐标");
@@ -302,7 +549,7 @@ internal sealed class PortalView : UserControl
                 SetMap(new StarmapResponse { Systems = [new StarSystem { Id = 2, Position2d = [double.NaN,0] }] });
                 if (plot.Source != null || layer != null) throw new InvalidDataException("刷新后残留旧星图");
                 step("星图 · 解析样本");
-                var data = Sample<StarmapResponse>("starmap");
+                var data = Snapshot<StarmapResponse>("starmap");
                 SetMap(data, step);
                 var original = layer ?? throw new InvalidDataException("星图未绘制");
                 if (plot.Source != original.Image || !original.Image.IsFrozen)
@@ -318,6 +565,25 @@ internal sealed class PortalView : UserControl
                 Draw([]);
                 if (plot.Source != original.Image) throw new InvalidDataException("路线未清除");
                 Draw(gates.Systems);
+                Origin.Text = "测试快照";
+                warData = Sample<FwSystemsResponse>("fw_systems");
+                raidData = Sample<IncursionSystemsResponse>("incursion_systems");
+                War.IsChecked = Raid.IsChecked = true;
+                Spatial.IsChecked = Region.IsChecked = true;
+                if(layer == null || currentPath.Count!=gates.Systems.Count) throw new InvalidDataException("图层切换失败");
+                War.IsChecked = Raid.IsChecked = false;
+                Flat.IsChecked = Security.IsChecked = true;
+                Query.Text = "Jita";
+                Search();
+                if(Resolve("吉他") != 30000142 || grid.Items.Count == 0) throw new InvalidDataException("星系搜索失败");
+                ShowPath(gates.Systems,"样本路线");
+                Inspect(map!.SystemsById[gates.Systems[0]],false);
+                ShowRange.IsChecked = true;
+                Modes.SelectedIndex = 2;
+                if(Reach.Source == null || !RangeText.Text.Contains("范围内")) throw new InvalidDataException("跳跃射程未绘制");
+                Modes.SelectedIndex = 1;
+                if(Reach.Source != null || Planner.Visibility != Visibility.Visible || currentPath.Count != gates.Systems.Count || Marker.Visibility != Visibility.Visible)
+                    throw new InvalidDataException("路线面板或标记异常");
                 break;
         }
         if(grid.Items.Count==0)throw new InvalidDataException(route+" 样本为空");

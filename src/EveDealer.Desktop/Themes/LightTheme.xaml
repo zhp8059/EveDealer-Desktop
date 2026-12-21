@@ -1,21 +1,21 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-    <!-- 1:1 复刻 Python 2.5.0 浅色主题配色 (desktop/navigation.py) -->
+    <SolidColorBrush x:Key="SignalBrush" Color="#00708B"/>
     <SolidColorBrush x:Key="AppBgBrush" Color="#eef3f8"/>
     <SolidColorBrush x:Key="PanelBgBrush" Color="#ffffff"/>
-    <SolidColorBrush x:Key="CardBgBrush" Color="#ffffff"/>
+    <SolidColorBrush x:Key="CardBgBrush" Color="#E9F3FA"/>
     <SolidColorBrush x:Key="BorderBrushMain" Color="#c7d6e2"/>
     <SolidColorBrush x:Key="TextPrimaryBrush" Color="#19344b"/>
     <SolidColorBrush x:Key="TextMutedBrush" Color="#5b738a"/>
-    <SolidColorBrush x:Key="AccentBrush" Color="#096b85"/>
+    <SolidColorBrush x:Key="AccentBrush" Color="#B8E9F4"/>
     <SolidColorBrush x:Key="AccentHoverBrush" Color="#0b7f9e"/>
-    <SolidColorBrush x:Key="ProgressBrush" Color="#08ac98"/>
+    <SolidColorBrush x:Key="ProgressBrush" Color="#36C7CD"/>
     <SolidColorBrush x:Key="PositiveBrush" Color="#1B8A4B"/>
     <SolidColorBrush x:Key="DangerBrush" Color="#C93B3B"/>
 
-    <SolidColorBrush x:Key="{x:Static SystemColors.HighlightBrushKey}" Color="#096b85"/>
+    <SolidColorBrush x:Key="{x:Static SystemColors.HighlightBrushKey}" Color="#126780"/>
     <SolidColorBrush x:Key="{x:Static SystemColors.HighlightTextBrushKey}" Color="#ffffff"/>
-    <SolidColorBrush x:Key="{x:Static SystemColors.InactiveSelectionHighlightBrushKey}" Color="#096b85"/>
+    <SolidColorBrush x:Key="{x:Static SystemColors.InactiveSelectionHighlightBrushKey}" Color="#126780"/>
     <SolidColorBrush x:Key="{x:Static SystemColors.InactiveSelectionHighlightTextBrushKey}" Color="#ffffff"/>
 
     <Style TargetType="TextBlock">
@@ -41,7 +41,7 @@
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="Button">
-                    <Border x:Name="Bd" Background="{TemplateBinding Background}"
+                    <Border x:Name="Bd" CornerRadius="4" Background="{TemplateBinding Background}"
                             BorderBrush="{TemplateBinding BorderBrush}"
                             BorderThickness="{TemplateBinding BorderThickness}"
                             Padding="{TemplateBinding Padding}">
@@ -50,7 +50,7 @@
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsMouseOver" Value="True">
                             <Setter TargetName="Bd" Property="Background" Value="{DynamicResource AccentBrush}"/>
-                            <Setter Property="Foreground" Value="#ffffff"/>
+                            <Setter Property="Foreground" Value="#10344B"/>
                         </Trigger>
                         <Trigger Property="IsEnabled" Value="False">
                             <Setter Property="Opacity" Value="0.45"/>
@@ -63,8 +63,8 @@
 
     <Style x:Key="PrimaryButtonStyle" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
         <Setter Property="Background" Value="{DynamicResource AccentBrush}"/>
-        <Setter Property="Foreground" Value="#ffffff"/>
-        <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+        <Setter Property="Foreground" Value="#10344B"/>
+        <Setter Property="BorderBrush" Value="{DynamicResource SignalBrush}"/>
         <Setter Property="FontWeight" Value="SemiBold"/>
     </Style>
 
@@ -89,12 +89,12 @@
                     </Border>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsHighlighted" Value="True">
-                            <Setter TargetName="Bd" Property="Background" Value="#096b85"/>
-                            <Setter Property="Foreground" Value="#ffffff"/>
+                            <Setter TargetName="Bd" Property="Background" Value="#B8E9F4"/>
+                            <Setter Property="Foreground" Value="#10344B"/>
                         </Trigger>
                         <Trigger Property="IsSelected" Value="True">
-                            <Setter TargetName="Bd" Property="Background" Value="#096b85"/>
-                            <Setter Property="Foreground" Value="#ffffff"/>
+                            <Setter TargetName="Bd" Property="Background" Value="#B8E9F4"/>
+                            <Setter Property="Foreground" Value="#10344B"/>
                         </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
@@ -169,19 +169,19 @@
         <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
         <Setter Property="Background" Value="{DynamicResource AppBgBrush}"/>
         <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushMain}"/>
-        <Setter Property="Padding" Value="12,6"/>
+        <Setter Property="Padding" Value="10,7"/>
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="TabItem">
                     <Border x:Name="Bd" Background="{TemplateBinding Background}"
-                            BorderBrush="{DynamicResource BorderBrushMain}" BorderThickness="1,1,1,0"
+                            BorderBrush="{DynamicResource BorderBrushMain}" BorderThickness="0,0,0,2"
                             Padding="{TemplateBinding Padding}" Margin="0,0,2,0">
                         <ContentPresenter ContentSource="Header" VerticalAlignment="Center" HorizontalAlignment="Center"/>
                     </Border>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsSelected" Value="True">
-                            <Setter TargetName="Bd" Property="Background" Value="#096b85"/>
-                            <Setter Property="Foreground" Value="#ffffff"/>
+                            <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource SignalBrush}"/>
+                            <Setter Property="Foreground" Value="{DynamicResource SignalBrush}"/>
                         </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
@@ -273,9 +273,9 @@
                     </Border>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsSelected" Value="True">
-                            <Setter TargetName="RowBorder" Property="Background" Value="#096b85"/>
-                            <Setter TargetName="RowBorder" Property="BorderBrush" Value="#08ac98"/>
-                            <Setter Property="Foreground" Value="#ffffff"/>
+                            <Setter TargetName="RowBorder" Property="Background" Value="#B8E9F4"/>
+                            <Setter TargetName="RowBorder" Property="BorderBrush" Value="#36C7CD"/>
+                            <Setter Property="Foreground" Value="#10344B"/>
                         </Trigger>
                         <MultiTrigger>
                             <MultiTrigger.Conditions>
@@ -302,7 +302,7 @@
                 <ControlTemplate TargetType="TreeViewItem">
                     <StackPanel>
                         <Border x:Name="RowBorder" Background="{TemplateBinding Background}"
-                                MinHeight="30" Padding="10,0,8,0" Margin="0,3,0,0"
+                                MinHeight="36" Padding="10,0,8,0" Margin="0,3,0,0"
                                 BorderThickness="3,0,0,0" BorderBrush="Transparent">
                             <Grid>
                                 <Grid.ColumnDefinitions>
@@ -330,7 +330,8 @@
                                         </ControlTemplate>
                                     </ToggleButton.Template>
                                 </ToggleButton>
-                                <ContentPresenter x:Name="PART_Header" Grid.Column="1" ContentSource="Header"
+                                <TextBlock x:Name="NavIcon" Grid.Column="1" Text="{Binding Uid, RelativeSource={RelativeSource TemplatedParent}}" FontFamily="Segoe MDL2 Assets" Foreground="{DynamicResource SignalBrush}" VerticalAlignment="Center"/>
+                                <ContentPresenter x:Name="PART_Header" Margin="23,0,0,0" Grid.Column="1" ContentSource="Header"
                                                   VerticalAlignment="Center"/>
                             </Grid>
                         </Border>
@@ -342,9 +343,10 @@
                             <Setter Property="Foreground" Value="{DynamicResource TextMutedBrush}"/>
                         </Trigger>
                         <Trigger Property="HasItems" Value="False">
+                            <Setter TargetName="PART_Header" Property="Margin" Value="0"/>
                             <Setter TargetName="Expander" Property="Visibility" Value="Collapsed"/>
-                            <Setter TargetName="RowBorder" Property="MinHeight" Value="28"/>
-                            <Setter TargetName="RowBorder" Property="Padding" Value="26,0,10,0"/>
+                            <Setter TargetName="RowBorder" Property="MinHeight" Value="31"/>
+                            <Setter TargetName="RowBorder" Property="Padding" Value="42,0,6,0"/>
                             <Setter TargetName="RowBorder" Property="Margin" Value="0"/>
                         </Trigger>
                         <Trigger Property="IsExpanded" Value="False">
@@ -355,9 +357,9 @@
                                 <Condition Property="IsSelected" Value="True"/>
                                 <Condition Property="HasItems" Value="False"/>
                             </MultiTrigger.Conditions>
-                            <Setter TargetName="RowBorder" Property="Background" Value="#096b85"/>
-                            <Setter TargetName="RowBorder" Property="BorderBrush" Value="#08ac98"/>
-                            <Setter Property="Foreground" Value="#ffffff"/>
+                            <Setter TargetName="RowBorder" Property="Background" Value="#B8E9F4"/>
+                            <Setter TargetName="RowBorder" Property="BorderBrush" Value="#36C7CD"/>
+                            <Setter Property="Foreground" Value="#10344B"/>
                         </MultiTrigger>
                         <MultiTrigger>
                             <MultiTrigger.Conditions>

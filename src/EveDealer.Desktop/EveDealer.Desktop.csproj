@@ -9,12 +9,14 @@
     <RootNamespace>EveDealer.Desktop</RootNamespace>
     <AssemblyName>EveDealer.Desktop</AssemblyName>
     <ApplicationIcon>app.ico</ApplicationIcon>
-    <Version>3.6.0-preview.45</Version>
+    <Version>3.6.0-preview.46</Version>
     <StartupObject>EveDealer.Desktop.Program</StartupObject>
     <TieredCompilation>false</TieredCompilation>
   </PropertyGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="../../tests/MaoshaPort.Tests/Fixtures/starmap.json" LogicalName="starmap.json" />
+    <EmbeddedResource Include="../../tests/MaoshaPort.Tests/Fixtures/jump_ships.json" LogicalName="jump_ships.json" />
     <Resource Include="app.ico" />
   </ItemGroup>
 

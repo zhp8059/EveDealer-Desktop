@@ -430,10 +430,10 @@ public partial class MainWindow : Window, IHostNavigator
                 PageHost.Content = GetOrCreateView(routeKey, () => new CombatView(_services.Portal, this, routeKey));
                 StatusText.Text = $"战况情报 · {routeKey}   /   ESI + maosha.dpdns.org";
                 break;
-            case "方向扫描":
+            case "定向扫描":
             case "星图与跳跃":
                 PageHost.Content = GetOrCreateView(routeKey, () => new PortalView(_services.Portal, this, routeKey));
-                StatusText.Text = $"战况情报 · {routeKey} · { _services.Portal.Http.BaseUri.Host }";
+                StatusText.Text = routeKey == "定向扫描" ? "战况情报 · 定向扫描" : $"战况情报 · {routeKey} · { _services.Portal.Http.BaseUri.Host }";
                 break;
             case "home":
                 var dash = GetOrCreateView("home", () => new DashboardView(_services, this));

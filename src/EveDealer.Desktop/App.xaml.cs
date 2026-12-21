@@ -66,7 +66,7 @@ public partial class App : Application
     {
         string[] routes =
         [
-            "home", "方向扫描", "萨沙入侵", "势力战争", "叛乱", "星图与跳跃", "物品", "蓝图计算", "blueprint-library", "instances", "研究模拟", "生产规划",
+            "home", "定向扫描", "萨沙入侵", "势力战争", "叛乱", "星图与跳跃", "物品", "蓝图计算", "blueprint-library", "instances", "研究模拟", "生产规划",
             "batch", "工业项目", "refining", "planets", "routes", "product-analysis", "利润排行",
             "价格对比", "appraisal", "contracts", "lp-store", "macro-economy", "custom-prices",
             "库存", "locations", "asset-wealth", "overview", "character-profile", "corp-director",

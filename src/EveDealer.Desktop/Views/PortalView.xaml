@@ -1,0 +1,111 @@
+<UserControl x:Class="EveDealer.Desktop.Views.PortalView" x:ClassModifier="internal"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Grid Background="#090E16">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="294"/>
+            <ColumnDefinition/>
+        </Grid.ColumnDefinitions>
+        <Grid x:Name="MapArea" Grid.Column="1" ClipToBounds="True">
+            <Grid x:Name="Viewport" Background="Transparent" Cursor="Hand">
+                <Viewbox x:Name="Camera">
+                    <Canvas Width="800" Height="800">
+                        <Image x:Name="plot" Width="800" Height="800"/>
+                        <Image x:Name="Reach" Width="800" Height="800" IsHitTestVisible="False"/>
+                        <Ellipse x:Name="Marker" Width="16" Height="16" Stroke="White" StrokeThickness="2" Visibility="Collapsed"/>
+                    </Canvas>
+                </Viewbox>
+            </Grid>
+            <TextBlock Text="滚轮缩放   ·   拖动平移   ·   单击选择星系" Foreground="#ADBCCD"
+                       Margin="12" VerticalAlignment="Bottom" IsHitTestVisible="False"/>
+            <Border x:Name="Inspector" HorizontalAlignment="Right" VerticalAlignment="Top" Width="212"
+                    Margin="10" Background="{DynamicResource AppBgBrush}" Padding="12" Visibility="Collapsed"
+                    BorderBrush="{DynamicResource BorderBrushMain}" BorderThickness="1">
+                <StackPanel>
+                    <DockPanel>
+                        <Button x:Name="CloseInfo" DockPanel.Dock="Right" Content="×" ToolTip="关闭详情"/>
+                        <TextBlock x:Name="StarTitle" FontSize="17" TextTrimming="CharacterEllipsis"/>
+                    </DockPanel>
+                    <TextBlock x:Name="StarInfo" Margin="0,8" LineHeight="22" TextWrapping="Wrap"/>
+                    <UniformGrid Columns="2">
+                        <Button x:Name="SetStart" Content="设为起点"/>
+                        <Button x:Name="SetEnd" Content="设为终点"/>
+                    </UniformGrid>
+                    <Button x:Name="Killboard" Content="在 zKillboard 查看 ↗" Margin="0,6,0,0" ToolTip="在浏览器中打开所选星系的公开页面"/>
+                    <TextBlock Text="相邻星系" Margin="0,12,0,6" Foreground="{DynamicResource TextMutedBrush}"/>
+                    <ScrollViewer MaxHeight="130" VerticalScrollBarVisibility="Auto">
+                        <WrapPanel x:Name="Neighbours"/>
+                    </ScrollViewer>
+                </StackPanel>
+            </Border>
+        </Grid>
+        <Border Margin="8" BorderThickness="0,2,0,0" BorderBrush="{DynamicResource SignalBrush}" Background="{DynamicResource AppBgBrush}" Padding="10">
+            <ScrollViewer VerticalScrollBarVisibility="Auto">
+                <StackPanel x:Name="Controls">
+                    <TabControl x:Name="Modes" BorderThickness="0" Padding="0">
+                        <TabItem Header="浏览"/>
+                        <TabItem Header="星门路线"/>
+                        <TabItem Header="旗舰跳跃"/>
+                    </TabControl>
+                    <DockPanel x:Name="Browse" Margin="0,10">
+                        <Button x:Name="FindStar" Content="搜索星系" DockPanel.Dock="Right"/>
+                        <TextBox x:Name="Query" AutomationProperties.Name="搜索星系" ToolTip="中文、英文或星系 ID，按回车搜索"/>
+                    </DockPanel>
+                    <StackPanel x:Name="Planner" Visibility="Collapsed">
+                        <StackPanel x:Name="JumpOptions" Margin="0,8">
+                            <ComboBox x:Name="Ships" AutomationProperties.Name="旗舰" DisplayMemberPath="Label" SelectedValuePath="Ship"/>
+                            <DockPanel Margin="0,6">
+                                <TextBlock Text="引擎校准" VerticalAlignment="Center"/>
+                                <ComboBox x:Name="Jdc" Width="52" AutomationProperties.Name="跳跃引擎校准"/>
+                                <TextBlock Text="燃料节约" Margin="12,0,0,0" VerticalAlignment="Center"/>
+                                <ComboBox x:Name="Jfc" Width="52" AutomationProperties.Name="跳跃燃料节约"/>
+                            </DockPanel>
+                            <TextBlock x:Name="RangeText" TextWrapping="Wrap"/>
+                            <DockPanel Margin="0,6,0,0">
+                                <Button x:Name="RefreshShips" Content="刷新舰船" DockPanel.Dock="Right"/>
+                                <CheckBox x:Name="ShowRange" Content="显示射程" ToolTip="按起点的三维距离标记范围内星系，不代表允许跳入"/>
+                            </DockPanel>
+                        </StackPanel>
+                        <DockPanel Margin="0,8,0,0">
+                            <Button x:Name="Swap" Content="⇅" ToolTip="交换起点和终点" DockPanel.Dock="Right"/>
+                            <Grid>
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="42"/><ColumnDefinition/></Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions><RowDefinition/><RowDefinition/></Grid.RowDefinitions>
+                                <TextBlock VerticalAlignment="Center" Text="起点"/>
+                                <TextBox Grid.Column="1" x:Name="Start" Text="吉他" AutomationProperties.Name="起点"/>
+                                <TextBlock VerticalAlignment="Center" Grid.Row="1" Text="终点"/>
+                                <TextBox Grid.Row="1" Grid.Column="1" x:Name="End" Text="艾玛" AutomationProperties.Name="终点"/>
+                            </Grid>
+                        </DockPanel>
+                        <DockPanel Margin="0,4"><TextBlock Width="42" VerticalAlignment="Center" Text="途经"/><TextBox x:Name="Waypoints" ToolTip="多个星系用逗号分隔"/></DockPanel>
+                        <DockPanel><TextBlock Width="42" VerticalAlignment="Center" Text="避开"/><TextBox x:Name="Avoid" ToolTip="多个星系用逗号分隔"/></DockPanel>
+                        <ComboBox x:Name="Prefer" SelectedIndex="0" Margin="0,6">
+                            <ComboBoxItem Content="最短" Tag="shortest"/>
+                            <ComboBoxItem Content="偏好高安" Tag="secure"/>
+                            <ComboBoxItem Content="偏好低安" Tag="insecure"/>
+                        </ComboBox>
+                        <Button x:Name="Plan" Content="计算路线" Style="{DynamicResource PrimaryButtonStyle}" Margin="0,6"/>
+                    </StackPanel>
+                    <DockPanel Margin="0,8">
+                        <Button x:Name="ResetMap" DockPanel.Dock="Right" Content="复位"/>
+                        <RadioButton x:Name="Spatial" Content="3D" ToolTip="三维正交投影，右键切换视角" GroupName="projection"/>
+                        <RadioButton x:Name="Flat" Content="2D" GroupName="projection" IsChecked="True" Margin="6,0,12,0"/>
+                        <RadioButton x:Name="Security" Content="安等" GroupName="colour" IsChecked="True"/>
+                        <RadioButton x:Name="Region" Content="星域" GroupName="colour" Margin="6,0"/>
+                    </DockPanel>
+                    <TextBlock Text="图层" Background="{DynamicResource CardBgBrush}" Padding="8,5" FontWeight="SemiBold"/>
+                    <WrapPanel Margin="0,10">
+                        <CheckBox x:Name="War" Content="势力战争"/>
+                        <CheckBox x:Name="Raid" Content="萨沙入侵" Margin="12,0"/>
+                    </WrapPanel>
+                    <DockPanel>
+                        <Button x:Name="RefreshMap" Content="刷新星图" DockPanel.Dock="Right"/>
+                        <TextBlock x:Name="Origin" Text="正在加载底图" VerticalAlignment="Center" Foreground="{DynamicResource TextMutedBrush}"/>
+                    </DockPanel>
+                    <ContentControl x:Name="Caption"/>
+                    <ContentControl x:Name="Results" Height="175"/>
+                </StackPanel>
+            </ScrollViewer>
+        </Border>
+    </Grid>
+</UserControl>

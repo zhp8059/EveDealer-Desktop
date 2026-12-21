@@ -9,51 +9,62 @@
         WindowStartupLocation="CenterScreen"
         Background="{DynamicResource AppBgBrush}"
         PreviewKeyDown="OnWindowKeyDown">
-    <Grid>
+    <Grid Background="{DynamicResource AppBgBrush}">
         <Grid.RowDefinitions>
-            <RowDefinition Height="44"/>
+            <RowDefinition Height="56"/>
             <RowDefinition Height="*"/>
-            <RowDefinition Height="32"/>
+            <RowDefinition Height="28"/>
             <RowDefinition Height="28"/>
         </Grid.RowDefinitions>
 
-        <!-- 顶部工具栏：1:1 复刻 desktop/main.py _build_toolbar -->
-        <Border Grid.Row="0" Background="{DynamicResource AppBgBrush}" Padding="10,6">
-            <DockPanel LastChildFill="True">
-                <TextBlock Text="EVE工具集" FontSize="15" FontWeight="Bold" VerticalAlignment="Center" DockPanel.Dock="Left"/>
-                <Border Width="1" Background="{DynamicResource BorderBrushMain}" Margin="12,2" DockPanel.Dock="Left"/>
-
-                <!-- 右侧：深色复选框 + 版本号 -->
-                <CheckBox x:Name="CompactRowsCheck" Content="紧凑" DockPanel.Dock="Right" Margin="10,0,0,0"
-                          VerticalAlignment="Center" ToolTip="主窗与浮窗的只读表格采用更紧凑行高；关闭恢复各表原始行高。" Checked="OnCompactRowsChanged" Unchecked="OnCompactRowsChanged"/>
-                <CheckBox x:Name="DarkThemeCheck" Content="深色" DockPanel.Dock="Right" Margin="10,0,0,0"
-                          VerticalAlignment="Center" Checked="OnThemeCheckChanged" Unchecked="OnThemeCheckChanged"/>
-                <TextBlock Text="{x:Static desktop:App.VersionLabel}" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center"
-                           DockPanel.Dock="Right" Margin="10,0,0,0"/>
-
-                <!-- 中右：刷新数据 + 登录 EVE + 角色下拉 + 搜索按钮 -->
-                <Button Content="刷新数据" DockPanel.Dock="Right" Margin="6,0,0,0" Click="OnRefreshData"/>
+        <Border Background="{DynamicResource AppBgBrush}" BorderBrush="{DynamicResource BorderBrushMain}" BorderThickness="0,0,0,1" Padding="14,10">
+            <DockPanel>
+                <StackPanel Orientation="Horizontal" Width="204" VerticalAlignment="Center">
+                    <Path Fill="{DynamicResource SignalBrush}" Data="M0,3 H30 L25,9 H5 Z M7,12 H23 L18,18 H12 Z M13,21 H17 L15,25 Z"/>
+                    <TextBlock Text="EVE  DEALER" FontFamily="Segoe UI" FontWeight="Bold" FontSize="19" Margin="10,0"/>
+                </StackPanel>
+                <Button Content="刷新数据" Style="{DynamicResource PrimaryButtonStyle}" DockPanel.Dock="Right" Margin="6,0,0,0" Click="OnRefreshData"/>
                 <Button x:Name="LoginButton" Content="登录 EVE" DockPanel.Dock="Right" Margin="6,0,0,0" Click="OnLoginEve"/>
                 <ComboBox x:Name="CharacterCombo" ToolTip="切换当前角色，联动库存、蓝图、任务、财富、人物档案与所属军团" Width="170" DockPanel.Dock="Right" Margin="8,0,0,0" VerticalAlignment="Center"/>
                 <Button Content="搜索" DockPanel.Dock="Right" Margin="6,0,0,0" Click="OnGlobalSearchClick"/>
 
-                <!-- 中左：全局搜索框 -->
-                <TextBox x:Name="GlobalSearchBox" VerticalAlignment="Center" Margin="2,0,0,0"
+                <Grid>
+                    <TextBlock Text="&#xE721;" FontFamily="Segoe MDL2 Assets" Panel.ZIndex="1" Margin="10,0" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" IsHitTestVisible="False"/>
+                    <TextBlock Text="搜索物品    Ctrl + L" Panel.ZIndex="1" Margin="34,0" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" IsHitTestVisible="False">
+                        <TextBlock.Style>
+                            <Style TargetType="TextBlock">
+                                <Setter Property="Visibility" Value="Collapsed"/>
+                                <Style.Triggers><DataTrigger Binding="{Binding Text, ElementName=GlobalSearchBox}" Value=""><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers>
+                            </Style>
+                        </TextBlock.Style>
+                    </TextBlock>
+                <TextBox x:Name="GlobalSearchBox" Padding="32,5,6,5" Margin="2,0,0,0"
                          ToolTip="Ctrl+L 搜索物品 · Alt+← 返回 · Alt+Home 驾驶舱" KeyDown="OnGlobalSearchKeyDown"/>
+                </Grid>
             </DockPanel>
         </Border>
 
-        <!-- 主体区：左导航栏（带返回上一页 + 7大分组29项）+ 右内容区 -->
-        <Grid Grid.Row="1" Margin="6,0,6,2">
+        <!-- 导航与工作区 -->
+        <Grid Grid.Row="1" Margin="6,0,6,6">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="210"/>
                 <ColumnDefinition Width="*"/>
             </Grid.ColumnDefinitions>
 
-            <!-- 左侧导航容器（完全遵循 desktop/navigation.py） -->
-            <DockPanel Grid.Column="0" Margin="0,0,8,0">
-                <Button Content="↗  独立窗口" ToolTip="Ctrl+Shift+D 拆出或合回" DockPanel.Dock="Top" Height="30" Margin="0,0,0,4" Click="Detach"/><Button Content="‹  返回上一页" DockPanel.Dock="Top" Height="30" Margin="0,0,0,6" Click="OnNavigateBack"/>
-                <Border Background="{DynamicResource PanelBgBrush}" BorderBrush="{DynamicResource BorderBrushMain}" BorderThickness="1">
+            <DockPanel Margin="4,8,10,4">
+                <StackPanel DockPanel.Dock="Bottom" Margin="0,10,0,0">
+                    <UniformGrid Columns="2" Margin="0,0,0,10">
+                        <Button Content="‹  返回" Click="OnNavigateBack"/>
+                        <Button Content="↗  独立窗口" ToolTip="Ctrl+Shift+D 拆出或合回" Click="Detach"/>
+                    </UniformGrid>
+                    <WrapPanel><CheckBox x:Name="CompactRowsCheck" Content="紧凑" DockPanel.Dock="Right" Margin="10,0,0,0"
+                          VerticalAlignment="Center" ToolTip="主窗与浮窗的只读表格采用更紧凑行高；关闭恢复各表原始行高。" Checked="OnCompactRowsChanged" Unchecked="OnCompactRowsChanged"/>
+                <CheckBox x:Name="DarkThemeCheck" Content="深色" DockPanel.Dock="Right" Margin="10,0,0,0"
+                          VerticalAlignment="Center" Checked="OnThemeCheckChanged" Unchecked="OnThemeCheckChanged"/>
+                <TextBlock Text="{x:Static desktop:App.VersionLabel}" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center"
+                           DockPanel.Dock="Right" Margin="10,0,0,0"/></WrapPanel>
+                </StackPanel>
+                <Border>
                     <TreeView x:Name="NavTree" Background="Transparent" BorderThickness="0" Padding="0,4"
                               ItemContainerStyle="{DynamicResource NavTreeItemStyle}"
                               SelectedItemChanged="OnNavSelected"
@@ -62,17 +73,17 @@
                               ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                         <TreeViewItem Header="综合驾驶舱" Tag="home" Style="{DynamicResource NavTopLeafItemStyle}"/>
 
-                        <TreeViewItem Header="战况情报" IsExpanded="True">
-                            <TreeViewItem Header="方向扫描" Tag="方向扫描"/>
+                        <TreeViewItem Header="战况情报" ItemContainerStyle="{DynamicResource NavTreeItemStyle}" Uid="&#xE7B3;" IsExpanded="True">
+                            <TreeViewItem Header="定向扫描" Tag="定向扫描"/>
                             <TreeViewItem Header="萨沙入侵" Tag="萨沙入侵"/>
-                            <TreeViewItem Header="势力战争" Tag="势力战争"/><TreeViewItem Header="　叛乱战役" Tag="叛乱"/>
+                            <TreeViewItem Header="势力战争" Tag="势力战争"/><TreeViewItem Header="叛乱战役" Tag="叛乱"/>
                             <TreeViewItem Header="星图与跳跃" Tag="星图与跳跃"/>
                         </TreeViewItem>
-                        <TreeViewItem Header="物品数据库" IsExpanded="True">
+                        <TreeViewItem Header="物品数据库" ItemContainerStyle="{DynamicResource NavTreeItemStyle}" Uid="&#xE8F1;" IsExpanded="False">
                             <TreeViewItem Header="物品" Tag="物品"/>
                         </TreeViewItem>
 
-                        <TreeViewItem Header="工业生产" IsExpanded="True">
+                        <TreeViewItem Header="工业生产" ItemContainerStyle="{DynamicResource NavTreeItemStyle}" Uid="&#xE90F;" IsExpanded="False">
                             <TreeViewItem Header="蓝图计算与管理" Tag="蓝图计算"/>
                             <TreeViewItem Header="我的蓝图库" Tag="blueprint-library"/>
                             <TreeViewItem Header="蓝图实物明细" Tag="instances"/>
@@ -84,8 +95,8 @@
                             <TreeViewItem Header="行星开发" Tag="planets"/>
                         </TreeViewItem>
 
-                        <TreeViewItem Header="市场交易" IsExpanded="True">
-                            <TreeViewItem Header="跨星域即时成交 / 挂单估算" Tag="routes"/>
+                        <TreeViewItem Header="市场交易" ItemContainerStyle="{DynamicResource NavTreeItemStyle}" Uid="&#xE9D2;" IsExpanded="False">
+                            <TreeViewItem Header="跨星域交易与挂单" Tag="routes"/>
                             <TreeViewItem Header="商品分析" Tag="product-analysis"/>
                             <TreeViewItem Header="利润排行" Tag="利润排行"/>
                             <TreeViewItem Header="价格对比" Tag="价格对比"/>
@@ -96,22 +107,22 @@
                             <TreeViewItem Header="自定义价格" Tag="custom-prices"/>
                         </TreeViewItem>
 
-                        <TreeViewItem Header="资产管理" IsExpanded="False">
+                        <TreeViewItem Header="资产管理" ItemContainerStyle="{DynamicResource NavTreeItemStyle}" Uid="&#xE7B8;" IsExpanded="False">
                             <TreeViewItem Header="库存" Tag="库存"/>
                             <TreeViewItem Header="资产定位" Tag="locations"/>
                             <TreeViewItem Header="资产财富" Tag="asset-wealth"/>
                         </TreeViewItem>
 
-                        <TreeViewItem Header="角色管理" IsExpanded="False">
+                        <TreeViewItem Header="角色管理" ItemContainerStyle="{DynamicResource NavTreeItemStyle}" Uid="&#xE77B;" IsExpanded="False">
                             <TreeViewItem Header="角色与军团总览" Tag="overview"/>
                             <TreeViewItem Header="人物档案" Tag="character-profile"/>
                         </TreeViewItem>
 
-                        <TreeViewItem Header="军团管理" IsExpanded="False">
+                        <TreeViewItem Header="军团管理" ItemContainerStyle="{DynamicResource NavTreeItemStyle}" Uid="&#xE716;" IsExpanded="False">
                             <TreeViewItem Header="军团总监" Tag="corp-director"/>
                         </TreeViewItem>
 
-                        <TreeViewItem Header="设置与维护" IsExpanded="False">
+                        <TreeViewItem Header="设置与维护" ItemContainerStyle="{DynamicResource NavTreeItemStyle}" Uid="&#xE713;" IsExpanded="False">
                             <TreeViewItem Header="备份与维护" Tag="maintenance"/>
                             <TreeViewItem Header="设置" Tag="设置"/>
                             <TreeViewItem Header="秘书商小助" Tag="secretary"/>
@@ -121,21 +132,19 @@
             </DockPanel>
 
             <!-- 右侧主工作区 -->
-            <Border Grid.Column="1" Background="{DynamicResource PanelBgBrush}" BorderBrush="{DynamicResource BorderBrushMain}" BorderThickness="1" Padding="10">
+            <Border Grid.Column="1" Background="{DynamicResource PanelBgBrush}" BorderBrush="{DynamicResource BorderBrushMain}" BorderThickness="0" Padding="8">
                 <ContentControl x:Name="PageHost"/>
             </Border>
         </Grid>
 
-        <!-- 底部共享任务进度栏（1:1 复刻 desktop/main.py strip） -->
         <Border Grid.Row="2" Background="{DynamicResource AppBgBrush}" Padding="10,4">
             <DockPanel VerticalAlignment="Center">
                 <TextBlock x:Name="TaskLabel" Text="就绪" FontWeight="Bold" VerticalAlignment="Center" DockPanel.Dock="Left" Margin="0,0,10,0"/>
                 <Button x:Name="CancelTaskButton" Content="取消同步" DockPanel.Dock="Right" Padding="10,2" IsEnabled="False" Click="OnCancelTask" Margin="10,0,0,0"/>
-                <ProgressBar x:Name="GlobalProgress" Minimum="0" Maximum="100" Value="0"/>
+                <ProgressBar x:Name="GlobalProgress" Height="4" VerticalAlignment="Center" Minimum="0" Maximum="100" Value="0"/>
             </DockPanel>
         </Border>
 
-        <!-- 最底层状态栏（1:1 复刻 desktop/main.py _build_status，修复文字粘连） -->
         <Border Grid.Row="3" Background="{DynamicResource AppBgBrush}" BorderBrush="{DynamicResource BorderBrushMain}" BorderThickness="0,1,0,0" Padding="10,2">
             <DockPanel LastChildFill="True" VerticalAlignment="Center">
                 <Button Content="同步详情" DockPanel.Dock="Right" Padding="8,1" Click="OnOpenSyncDetails" Margin="10,0,0,0"/>

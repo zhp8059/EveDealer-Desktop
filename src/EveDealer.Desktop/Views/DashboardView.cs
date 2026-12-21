@@ -63,7 +63,7 @@ public sealed class DashboardView : UserControl
     private readonly Canvas _trendCanvas = new()
     {
         Height = 120,
-        Background = new SolidColorBrush(Color.FromRgb(0x12, 0x23, 0x34)),
+
         ClipToBounds = true,
         Margin = new Thickness(0, 4, 0, 0)
     };
@@ -142,13 +142,13 @@ public sealed class DashboardView : UserControl
         // 1. 顶部工具条（对照 desktop/dealer_ui/dashboard.py L21-28, L41）
         var topBar = new DockPanel
         {
-            LastChildFill = false,
+            LastChildFill = true,
             Margin = new Thickness(4, 2, 4, 6)
         };
         var titleText = new TextBlock
         {
             Text = "综合驾驶舱",
-            FontSize = 16,
+            FontSize = 21,
             FontWeight = FontWeights.Bold,
             VerticalAlignment = VerticalAlignment.Center
         };
@@ -157,7 +157,7 @@ public sealed class DashboardView : UserControl
 
         _infoText.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
         DockPanel.SetDock(_infoText, Dock.Left);
-        topBar.Children.Add(_infoText);
+        _infoText.TextTrimming = TextTrimming.CharacterEllipsis;
 
         var refreshBtn = new Button { Content = "重读缓存", Margin = new Thickness(6, 0, 0, 0) };
         refreshBtn.Click += (_, _) => RefreshStats();
@@ -178,6 +178,7 @@ public sealed class DashboardView : UserControl
         layoutBtn.Click += (_, _) => OpenLayoutDialog();
         DockPanel.SetDock(layoutBtn, Dock.Right);
         topBar.Children.Add(layoutBtn);
+        topBar.Children.Add(_infoText);
 
         Grid.SetRow(topBar, 0);
         root.Children.Add(topBar);
@@ -231,6 +232,8 @@ public sealed class DashboardView : UserControl
         trendHeader.Children.Add(_days7Radio);
 
         trendStack.Children.Add(trendHeader);
+        _trendCanvas.SetResourceReference(Panel.BackgroundProperty,"CardBgBrush");
+        SizeChanged += (_,e) => _trendCanvas.Height = e.NewSize.Height < 560 ? 90 : 120;
         _trendCanvas.SizeChanged += (_, _) => RedrawTrendChart();
         trendStack.Children.Add(_trendCanvas);
         _trendSection.Child = trendStack;
@@ -255,12 +258,19 @@ public sealed class DashboardView : UserControl
             b.Click += (_, _) => _host.NavigateTo(routeKey);
             linksBar.Children.Add(b);
         }
+        var feeds = new WrapPanel { Margin = new Thickness(2,0,2,0) };
+        foreach(var (text,key) in new[] { ("星图与跳跃","星图与跳跃"), ("定向扫描","定向扫描") })
+        {
+            var shortcut = new Button { Content = text, Margin = new Thickness(2) };
+            shortcut.Click += (_,_) => host.NavigateTo(key);
+            feeds.Children.Add(shortcut);
+        }
         var api=services.Portal;
         void Feed<T>(string key,string label,string target,Func<Task<T>> load,Func<T,string> describe) where T:class
         {
             var button=new Button{Content=label+"  —",Margin=new(2)};
             button.Click+=(_,_)=>host.NavigateTo(target);
-            linksBar.Children.Add(button);
+            feeds.Children.Add(button);
             async Task Update()
             {
                 if(!IsVisible || Window.GetWindow(this)?.WindowState==WindowState.Minimized || PublicIntel.Testing)return;
@@ -289,9 +299,13 @@ public sealed class DashboardView : UserControl
         };
         pulse.Tick+=(_,_)=>{foreach(var update in _feedUpdates.ToArray())_=update();ExpireSlots();};
         Unloaded+=(_,_)=>{pulse.Stop();CancelRefresh(markInterrupted:true);DetachObservedWindow();};
-        linksBar.Children.Add(summary);
-        Grid.SetRow(linksBar, 3);
-        root.Children.Add(linksBar);
+        var shortcuts = new StackPanel();
+        shortcuts.Children.Add(linksBar);
+        shortcuts.Children.Add(feeds);
+        summary.SetResourceReference(ForegroundProperty,"TextMutedBrush");
+        shortcuts.Children.Add(summary);
+        Grid.SetRow(shortcuts, 3);
+        root.Children.Add(shortcuts);
 
         // 5. 底部 8 标签页 TabControl（对照 desktop/dealer_ui/dashboard.py L55-75）
         var tabs = new TabControl { Margin = new Thickness(2, 0, 2, 2) };
@@ -637,33 +651,15 @@ public sealed class DashboardView : UserControl
     private (Button Button, TextBlock ValueText) CreateMetricCardButton(string label, string routeKey, Color accentColor)
     {
         var fgBrush = new SolidColorBrush(accentColor);
-        var titleBlock = new TextBlock
-        {
-            Text = label,
-            FontSize = 13,
-            FontWeight = FontWeights.Bold,
-            Foreground = fgBrush,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            TextAlignment = TextAlignment.Center
-        };
-        var valueBlock = new TextBlock
-        {
-            Text = "—",
-            FontSize = 15,
-            FontWeight = FontWeights.Bold,
-            Foreground = fgBrush,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            TextAlignment = TextAlignment.Center,
-            Margin = new Thickness(0, 4, 0, 0)
-        };
-        var contentPanel = new StackPanel
-        {
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center
-        };
+        var titleBlock = new TextBlock { Text = label, FontSize = 13, TextTrimming = TextTrimming.CharacterEllipsis };
+        titleBlock.SetResourceReference(ForegroundProperty,"TextMutedBrush");
+        var valueBlock = new TextBlock { Text = "—", FontSize = 21, FontWeight = FontWeights.SemiBold };
+        var contentPanel = new StackPanel();
+        contentPanel.Children.Add(new Border { Background = fgBrush, Height = 3, Width = 30,
+            HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0,0,0,8) });
         contentPanel.Children.Add(titleBlock);
-        contentPanel.Children.Add(valueBlock);
-
+        contentPanel.Children.Add(new Viewbox { Child = valueBlock, StretchDirection = StretchDirection.DownOnly,
+            HorizontalAlignment = HorizontalAlignment.Left, Height = 32 });
         var btn = new Button
         {
             Content = contentPanel,
@@ -671,7 +667,6 @@ public sealed class DashboardView : UserControl
             Padding = new Thickness(8, 10, 8, 10),
             Cursor = Cursors.Hand,
             BorderThickness = new Thickness(0),
-            Background = new SolidColorBrush(Color.FromRgb(0x17, 0x2f, 0x46)),
             Template = BuildMetricCardTemplate()
         };
         btn.Click += (_, _) => _host.NavigateTo(routeKey);
@@ -682,19 +677,19 @@ public sealed class DashboardView : UserControl
     {
         var template = new ControlTemplate(typeof(Button));
         var borderFactory = new FrameworkElementFactory(typeof(Border), "CardBd");
-        borderFactory.SetValue(Border.BackgroundProperty, new SolidColorBrush(Color.FromRgb(0x17, 0x2f, 0x46)));
+        borderFactory.SetResourceReference(Border.BackgroundProperty, "CardBgBrush");
         borderFactory.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Button.PaddingProperty));
-        borderFactory.SetValue(Border.CornerRadiusProperty, new CornerRadius(2));
+        borderFactory.SetValue(Border.CornerRadiusProperty, new CornerRadius(5));
 
         var presenterFactory = new FrameworkElementFactory(typeof(ContentPresenter));
-        presenterFactory.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+        presenterFactory.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Stretch);
         presenterFactory.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
         borderFactory.AppendChild(presenterFactory);
 
         template.VisualTree = borderFactory;
 
         var hoverTrigger = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
-        hoverTrigger.Setters.Add(new Setter(Border.BackgroundProperty, new SolidColorBrush(Color.FromRgb(0x25, 0x44, 0x62)), "CardBd"));
+        hoverTrigger.Setters.Add(new Setter(Border.BackgroundProperty, new DynamicResourceExtension("BorderBrushMain"), "CardBd"));
         template.Triggers.Add(hoverTrigger);
 
         return template;
@@ -891,7 +886,6 @@ public sealed class DashboardView : UserControl
             var emptyText = new TextBlock
             {
                 Text = "当前周期暂无数据",
-                Foreground = new SolidColorBrush(Color.FromRgb(0xae, 0xc6, 0xde)),
                 FontSize = 12
             };
             Canvas.SetLeft(emptyText, 18);
@@ -934,20 +928,18 @@ public sealed class DashboardView : UserControl
         var summary = new TextBlock
         {
             Text = $"ISK    最新 {values[^1]:N2}     最低 {lo:N2}     最高 {hi:N2}     {points.Count} 个记录日",
-            Foreground = Brushes.White,
             FontSize = 12
         };
         Canvas.SetLeft(summary, 18);
         Canvas.SetTop(summary, 6);
         _trendCanvas.Children.Add(summary);
 
-        var dateBrush = new SolidColorBrush(Color.FromRgb(0xab, 0xc5, 0xdf));
-        var startDate = new TextBlock { Text = points[0].Date, Foreground = dateBrush, FontSize = 11 };
+        var startDate = new TextBlock { Text = points[0].Date, FontSize = 11 };
         Canvas.SetLeft(startDate, 18);
         Canvas.SetTop(startDate, h - 20);
         _trendCanvas.Children.Add(startDate);
 
-        var endDate = new TextBlock { Text = points[^1].Date, Foreground = dateBrush, FontSize = 11 };
+        var endDate = new TextBlock { Text = points[^1].Date, FontSize = 11 };
         Canvas.SetRight(endDate, 18);
         Canvas.SetTop(endDate, h - 20);
         _trendCanvas.Children.Add(endDate);
