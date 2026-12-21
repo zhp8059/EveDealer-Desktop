@@ -149,8 +149,119 @@ public sealed class CorporationTests
         finally{dir.Delete(true);}
     }
 
+    [Fact]
+    public async Task RefreshAllIsolatesFailuresAndCancellationStopsBeforeNextPilot()
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var db=new DealerDb(Path.Combine(dir.FullName,"dealer.db"));
+            var store=new CharacterStore(db);
+            db.ReplaceGlobalPrices([new(34,4,4)]);
+            for(int id=1;id<=24;id++)
+            {
+                db.SaveToken(new(id,"Test"+id,"esi-assets.read_assets.v1 esi-wallet.read_character_wallet.v1",
+                    TokenProtector.Protect("refresh"),TokenProtector.Protect($"pilot-{id}"),
+                    DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds(),id==2));
+                store.ReplaceAssets(id,"character",[new(id,"character",id,34,55,"station","Hangar",99,false,false)]);
+            }
+            using var esi=new Pages{Many=true,Wallet="10"};
+            var service=new CharacterSyncService(esi,new SsoAuthService(new AppConfig(),db),db,store);
+            var notes=new List<string>();
+            var progress=new Progress<(string,double)>();
+            Assert.Equal((23,24),await service.SyncPilotsAsync(notes,progress,default));
+            Assert.Equal(4,notes.Count);
+            foreach(var id in new long[]{2,3,4,5})
+            {
+                Assert.Equal(99,store.GetAssets(id).Single().Quantity);
+                Assert.True(store.SnapshotTimes().ContainsKey((id,"assets.failed")));
+            }
+            Assert.Single(store.GetWealthSnapshots(24));
+            Assert.Equal(20,store.GetWealthSnapshots().Count);
+            esi.Paths.Clear();
+            using var cts=new CancellationTokenSource();
+            esi.Stop=cts;
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(()=>service.SyncPilotsAsync([],progress,cts.Token));
+            Assert.DoesNotContain("/characters/9/",esi.Paths);
+            esi.Stop=null;
+            esi.Recover=true;
+            notes.Clear();
+            await service.SyncPilotsAsync(notes,progress,default);
+            Assert.Single(notes);
+            Assert.Equal(23,store.GetWealthSnapshots().Count);
+            Assert.Equal("ok",db.QuickCheck());
+        }
+        finally{dir.Delete(true);}
+    }
+
+    [Fact]
+    public void StartupFreshnessHandlesBoundaryAndClockSkew()
+    {
+        Assert.True(StartupMarketSync.FreshAt(701,1000));
+        Assert.False(StartupMarketSync.FreshAt(700,1000));
+        Assert.False(StartupMarketSync.FreshAt(1001,1000));
+        Assert.False(StartupMarketSync.FreshAt(null,1000));
+    }
+
+    private sealed class StaticData : HttpMessageHandler
+    {
+        public int Build=123,Downloads;
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage req,CancellationToken ct)
+        {
+            if(req.RequestUri!.AbsoluteUri==AppConfig.SdeLatestUrl)
+                return Task.FromResult(new HttpResponseMessage{Content=new StringContent($"{{\"buildNumber\":{Build}}}")});
+            Downloads++;
+            using var bytes=new MemoryStream();
+            using(var zip=new System.IO.Compression.ZipArchive(bytes,System.IO.Compression.ZipArchiveMode.Create,true))
+            {
+                void Add(string name,string data){using var writer=new StreamWriter(zip.CreateEntry(name+".jsonl").Open());writer.WriteLine(data);}
+                Add("_sde",$"{{\"buildNumber\":{Build}}}");
+                Add("groups","""{"_key":18,"categoryID":4,"name":{"en":"Mineral"}}""");
+                Add("types",string.Join("\n",Enumerable.Range(1,1001).Select(i=>$"{{\"_key\":{i},\"groupID\":18,\"name\":{{\"en\":\"T{i}\"}}}}")));
+                Add("mapSolarSystems","""{"_key":30000142,"regionID":10000002,"name":{"en":"Jita"}}""");
+                Add("mapStargates","""{"solarSystemID":30000142,"destination":{"solarSystemID":30000144}}""");
+            }
+            return Task.FromResult(new HttpResponseMessage{Content=new ByteArrayContent(bytes.ToArray())});
+        }
+    }
+
+    [Fact]
+    public async Task StartupDownloadsOnlyChangedBuildAndRetriesBadCache()
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var db=new DealerDb(Path.Combine(dir.FullName,"dealer.db"));
+            using var data=new StaticData();
+            using var client=new HttpClient(data);
+            using var esi=new Pages{Http=client};
+            var sde=new SdeImportService(db,esi);
+            for(int i=0;i<3;i++)
+            {
+                Assert.True(StartupMarketSync.ReadAutoSyncPreference(dir.FullName));
+                await sde.DownloadAndImportLatestAsync(dir.FullName);
+                Assert.Equal(1,data.Downloads);
+            }
+            data.Build++;
+            File.WriteAllText(Path.Combine(dir.FullName,"sde-124.zip"),"bad archive");
+            await Assert.ThrowsAsync<InvalidDataException>(()=>sde.DownloadAndImportLatestAsync(dir.FullName));
+            Assert.Equal("123",db.GetSdeMeta("build_number"));
+            await sde.DownloadAndImportLatestAsync(dir.FullName);
+            Assert.Equal("124",db.GetSdeMeta("build_number"));
+            Assert.Equal(2,data.Downloads);
+            foreach(string pref in new[]{"{","""{"AutoSyncOnStartup":false}"""})
+            {
+                File.WriteAllText(Path.Combine(dir.FullName,"settings-prefs.json"),pref);
+                Assert.False(StartupMarketSync.ReadAutoSyncPreference(dir.FullName));
+            }
+        }
+        finally{dir.Delete(true);}
+    }
+
     private sealed class Pages : IEsiClient
     {
+        public bool Many,Recover;
+        public CancellationTokenSource? Stop;
         public bool FailSecond {get;set;}
         public CancellationTokenSource? CancelSecond {get;set;}
         public bool SmallStacks {get;set;}
@@ -159,13 +270,28 @@ public sealed class CorporationTests
         public bool Duplicate {get;set;}
         public string? Wallet { get; set; }
         public bool FailOrders { get; set; }
-        public HttpClient RawHttpClient=>throw new NotSupportedException();
+        public HttpClient? Http;
+        public HttpClient RawHttpClient=>Http??throw new NotSupportedException();
         public void Dispose(){}
         public Task<EsiResponse> PostAsync(string path,object payload,Dictionary<string,string>? query=null,string? bearerToken=null,int maxRetries=2,CancellationToken ct=default)
             =>throw new NotSupportedException();
         public Task<EsiResponse> GetAsync(string path,Dictionary<string,string>? query=null,string? bearerToken=null,int maxRetries=2,CancellationToken ct=default)
         {
             Paths.Add(path);
+            if(Many && path.StartsWith("/characters/"))
+            {
+                var id=int.Parse(path.Split('/')[2]);
+                if(path!=$"/characters/{id}/" && bearerToken!=$"pilot-{id}")throw new Exception("wrong pilot");
+                if(path.EndsWith("/assets/"))
+                {
+                    if(id==8){Stop?.Cancel();ct.ThrowIfCancellationRequested();}
+                    if(!Recover && id is 3 or 4)throw new HttpRequestException("test",null,id==3?
+                        System.Net.HttpStatusCode.TooManyRequests:System.Net.HttpStatusCode.ServiceUnavailable);
+                    if(!Recover && id==5)return Task.FromResult(new EsiResponse(System.Net.HttpStatusCode.OK,"[]",null,null,null,null,null));
+                }
+                path=path.Replace($"/characters/{id}/","/characters/102/");
+                if(bearerToken!=null)bearerToken="pilot-102";
+            }
             if(path=="/markets/19000001/orders/")
             {
                 Assert.Equal("44992",query!["type_id"]);

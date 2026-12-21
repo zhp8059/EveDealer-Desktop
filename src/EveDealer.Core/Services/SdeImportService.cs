@@ -86,7 +86,13 @@ public sealed partial class SdeImportService
             File.Move(tmp, zipPath, overwrite: true);
         }
 
-        return await ImportFromZipAsync(zipPath, latestBuild, progress, ct);
+        try { return await ImportFromZipAsync(zipPath, latestBuild, progress, ct); }
+        catch(Exception ex) when (ex is InvalidDataException or JsonException)
+        {
+            // Keep an invalid download for diagnosis without blocking the next version check.
+            if(File.Exists(zipPath)) File.Move(zipPath,zipPath+"."+Guid.NewGuid().ToString("N")+".invalid");
+            throw;
+        }
     }
 
     public Task<SdeImportResult> ImportFromZipAsync(
@@ -101,7 +107,10 @@ public sealed partial class SdeImportService
                 throw new FileNotFoundException("未找到 SDE ZIP 文件", zipPath);
 
             using var zip = ZipFile.OpenRead(zipPath);
-            var build = explicitBuild ?? ReadBuildFromZip(zip) ?? Path.GetFileNameWithoutExtension(zipPath);
+            var declared=ReadBuildFromZip(zip);
+            if (declared!=null && explicitBuild!=null && declared!=explicitBuild)
+                throw new InvalidDataException("SDE 包版本与请求版本不一致。");
+            var build = explicitBuild ?? declared ?? Path.GetFileNameWithoutExtension(zipPath);
 
             progress?.Report(("正在解析物品分类与分组...", 52));
             var categories = ParseCategories(zip, ct);
@@ -126,21 +135,33 @@ public sealed partial class SdeImportService
             progress?.Report(("正在写入 SQLite（单事务原子提交）...", 88));
             ct.ThrowIfCancellationRequested();
             var atlas = BuildAtlas(zip, types, groups, gates, ct);
-            _db.ReplaceSdeData(build, groups, types, systems, gates, categories,
-                atlas == null ? "" : JsonSerializer.Serialize(atlas));
+            if (groups.Count==0 || types.Count==0 || (explicitBuild!=null && (systems.Count==0 || gates.Count==0))) throw new InvalidDataException("SDE 物品或分组为空，保留原版本。");
+            var atlasJson=atlas==null?"":JsonSerializer.Serialize(atlas);
+            ct.ThrowIfCancellationRequested();
+            using var conn=_db.OpenConnection();
+            using var tx=conn.BeginTransaction();
+            DealerDb.WriteSdeData(tx,build, groups, types, systems, gates, categories,
+                atlasJson);
+            ct.ThrowIfCancellationRequested();
             if (_industry is not null && (bpActs.Count > 0 || typeMats.Count > 0))
             {
-                _industry.ReplaceSdeIndustryData(bpActs, bpMats, bpProds, bpSkills, typeMats);
+                IndustryStore.WriteSdeIndustryData(tx,bpActs, bpMats, bpProds, bpSkills, typeMats);
             }
             if (_extended is not null && (schematics.Count > 0 || factions.Count > 0 || npcCorps.Count > 0))
             {
-                _extended.ReplaceSdeExtendedData(schematics, factions, npcCorps);
+                ExtendedStore.WriteSdeExtendedData(tx,schematics, factions, npcCorps);
             }
 
-            var check = _db.QuickCheck();
+            ct.ThrowIfCancellationRequested();
+            using var verify=conn.CreateCommand();
+            verify.Transaction=tx;
+            verify.CommandText="PRAGMA quick_check";
+            var check=verify.ExecuteScalar() as string ?? "unknown";
             if (!check.Equals("ok", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException($"SDE 写入后数据库校验失败：{check}");
 
+            ct.ThrowIfCancellationRequested();
+            tx.Commit();
             progress?.Report(($"SDE 导入完成：{types.Count:N0} 物品，{groups.Count:N0} 分组 (Build {build})", 100));
             return new SdeImportResult(build, groups.Count, types.Count, systems.Count, gates.Count);
         }, ct);

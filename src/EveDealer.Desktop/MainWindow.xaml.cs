@@ -43,7 +43,7 @@ public partial class MainWindow : Window, IHostNavigator
         DarkThemeCheck.IsChecked = _services.Config.DarkTheme;
         CompactRowsCheck.IsChecked = _services.Config.CompactRows;
         RefreshCharactersDropdown();
-        RefreshDbStatus();
+        Loaded += (_,_) => RefreshDbStatus();
         UpdateRouteBadge(_services.Config.DefaultOriginRegion, _services.Config.DefaultDestinationRegion);
 
         CharacterCombo.SelectionChanged+=(_,_)=>{
@@ -201,9 +201,25 @@ public partial class MainWindow : Window, IHostNavigator
                 _pendingPilot[route] = select;
         }
     }
-    private void RefreshDbStatus()
+    private bool checking, checkAgain;
+    private async void RefreshDbStatus()
     {
-        var check = _services.Db.QuickCheck();
+        if (_closing) return;
+        if (checking) { checkAgain=true; return; }
+        checking=true;
+        string check;
+        do
+        {
+            checkAgain=false;
+            try { check=await Task.Run(_services.Db.QuickCheck); }
+            catch(Exception ex) { check=PublicIntel.DisplayError(ex); }
+        } while (checkAgain && !_closing);
+        checking=false;
+        if (_closing) return;
+        _services.LastDbCheck=$"{check} · {DateTime.Now:HH:mm:ss}";
+        if (_viewCache.TryGetValue("设置",out var page) && page is SettingsView {IsVisible:true} settings)
+            settings.DisplayIntegrity(_services.LastDbCheck);
+        DbStatusLabel.ToolTip=_services.LastDbCheck;
         DbStatusLabel.Text = check.Equals("ok", StringComparison.OrdinalIgnoreCase) ? "数据库正常" : $"数据库异常：{check}";
     }
 
@@ -390,40 +406,24 @@ public partial class MainWindow : Window, IHostNavigator
 
     private async void OnRefreshData(object sender, RoutedEventArgs e)
     {
-        var pilots = _services.Db.ListPilots();
         await RunTaskAsync("刷新数据", async (p, ct) =>
         {
-            var notes = new List<string>();
-            p.Report(("正在刷新全服均价…", 1));
-            try { await _services.MarketSync.SyncGlobalPricesAsync(ct); }
-            catch (Exception) when (!ct.IsCancellationRequested) { notes.Add("全服均价未更新"); }
-            try { await _services.MarketSync.SyncPlexAsync(ct); }
-            catch (Exception) when (!ct.IsCancellationRequested) { notes.Add("伊甸币报价未更新"); }
-            int done = 0;
-            for (int i = 0; i < pilots.Count; i++)
+            var report=await Task.Run(async () =>
             {
+                var notes=new List<string>();
+                p.Report(("正在刷新全服均价…",1));
+                try { await _services.MarketSync.SyncGlobalPricesAsync(ct); }
+                catch(Exception) when(!ct.IsCancellationRequested){notes.Add("全服均价未更新");}
                 ct.ThrowIfCancellationRequested();
-                var pilot = pilots[i];
-                int index = i;
-                var progress = new Progress<(string Message,double Percent)>(x =>
-                    p.Report(($"{index+1}/{pilots.Count} {pilot.CharacterName} · {x.Message}", 10+90*(index+x.Percent/100)/pilots.Count)));
-                try
-                {
-                    var sum = await _services.CharacterSync.SyncCharacterAsync(pilot.CharacterId,progress,ct);
-                    done++;
-                    if (sum.Warnings.Count>0 || sum.SnapshotNotice!=null)
-                        notes.Add($"{pilot.CharacterName} · {sum.SnapshotNotice ?? sum.Warnings[0]}");
-                }
-                catch (Exception ex) when (!ct.IsCancellationRequested)
-                {
-                    notes.Add($"{pilot.CharacterName} · {PublicIntel.DisplayError(ex)}");
-                }
-            }
-            ct.ThrowIfCancellationRequested();
-            var message = $"刷新结束 · 已处理 {done}/{pilots.Count} 个角色";
-            if (notes.Count>0) message += $" · {notes.Count} 项提示 · {notes[0]}";
-            p.Report((message,100));
-            TaskLabel.ToolTip = string.Join(Environment.NewLine,notes);
+                try { await _services.MarketSync.SyncPlexAsync(ct); }
+                catch(Exception) when(!ct.IsCancellationRequested){notes.Add("伊甸币报价未更新");}
+                var (done,total)=await _services.CharacterSync.SyncPilotsAsync(notes,p,ct);
+                var message=$"刷新结束 · 已处理 {done}/{total} 个角色";
+                if(notes.Count>0) message+=$" · {notes.Count} 项提示 · {notes[0]}";
+                return (message,notes);
+            },ct);
+            TaskLabel.ToolTip=string.Join(Environment.NewLine,report.notes);
+            p.Report((report.message,100));
         }, refreshSnapshots: true);
     }
 
@@ -779,15 +779,19 @@ public partial class MainWindow : Window, IHostNavigator
         TaskLabel.Text = title;
         GlobalProgress.Value = 0;
 
+        var active = _activeCts;
         var progress = new Progress<(string Message, double Percent)>(p =>
         {
+            if (_activeCts != active || active.IsCancellationRequested) return;
             TaskLabel.Text = p.Message;
             GlobalProgress.Value = Math.Clamp(p.Percent, 0, 100);
         });
 
         try
         {
-            await work(progress, _activeCts.Token);
+            await work(progress, active.Token);
+            await Dispatcher.Yield(DispatcherPriority.DataBind);
+            active.Token.ThrowIfCancellationRequested();
             if (GlobalProgress.Value < 100) GlobalProgress.Value = 100;
         }
         catch (OperationCanceledException)
@@ -806,7 +810,7 @@ public partial class MainWindow : Window, IHostNavigator
             _activeCts.Dispose();
             _activeCts = null;
             CancelTaskButton.IsEnabled = false;
-            RefreshDbStatus();
+            if (refreshSnapshots) RefreshDbStatus();
             RefreshCharactersDropdown();
             _loadedRoutes.Clear();
             if (refreshSnapshots)
@@ -832,8 +836,8 @@ public partial class MainWindow : Window, IHostNavigator
             }
             if (_currentRoute is not null) _loadedRoutes.Add(_currentRoute);
             if (_currentRoute == "home" && PageHost.Content is DashboardView d) d.RefreshStats();
-            if (_viewCache.TryGetValue("设置", out var sv) && sv is SettingsView s) s.RefreshStats();
-            if (_viewCache.TryGetValue("maintenance", out var mv) && mv is MaintenanceView m) m.RefreshList();
+            if (_viewCache.TryGetValue("设置", out var sv) && sv is SettingsView { IsVisible:true } s) s.RefreshStats();
+            if (_viewCache.TryGetValue("maintenance", out var mv) && mv is MaintenanceView { IsVisible:true } m) m.RefreshList();
         }
     }
 

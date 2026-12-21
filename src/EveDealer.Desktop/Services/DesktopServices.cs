@@ -14,6 +14,7 @@ public sealed class DesktopServices : IDisposable
     public AppConfig Config { get; }
     public string? RestoreStatus { get; }
     public DealerDb Db { get; }
+    public string LastDbCheck { get; set; } = "等待检查";
     public CharacterStore Characters { get; }
     public IndustryStore IndustryStore { get; }
     public ExtendedStore ExtendedStore { get; }

@@ -23,8 +23,8 @@ public static class StartupMarketSync
         }
     }
 
-    internal static bool Fresh(long? stamp) =>
-        DateTimeOffset.UtcNow.ToUnixTimeSeconds() - stamp is >= 0 and < 300;
+    internal static bool Fresh(long? stamp) => FreshAt(stamp,DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+    public static bool FreshAt(long? stamp,long now) => stamp>0 && stamp<=now && stamp>now-300;
 
     public static async Task RunStartupAsync(MarketSyncService market, SdeImportService sde,
         EveDealer.Core.Storage.DealerDb db, string directory, IProgress<(string Message,double Percent)> progress, CancellationToken ct)

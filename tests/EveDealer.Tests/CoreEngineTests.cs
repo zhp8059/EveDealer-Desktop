@@ -140,6 +140,44 @@ public sealed class CoreEngineTests
     }
 
     [Fact]
+    public async Task SdeWriteFailureKeepsPreviousBuildAndCatalog()
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            var path=Path.Combine(dir.FullName,"dealer.db");
+            using var db=new DealerDb(path);
+            using var esi=new EsiClient("test-agent/1.0");
+            var service=new SdeImportService(db,esi,new IndustryStore(db));
+            db.ReplaceSdeData("previous",[],[],[],[]);
+            var zipPath=Path.Combine(dir.FullName,"new.zip");
+            using(var zip=ZipFile.Open(zipPath,ZipArchiveMode.Create))
+            {
+                WriteEntry(zip,"_sde.jsonl","""{"buildNumber":123}""");
+                WriteEntry(zip,"groups.jsonl","""{"_key":18,"categoryID":4,"name":{"en":"Mineral"}}""");
+                WriteEntry(zip,"types.jsonl","""{"_key":34,"groupID":18,"name":{"en":"Tritanium"},"published":true}""");
+                WriteEntry(zip,"typeMaterials.jsonl","""{"_key":1230,"materials":[{"materialTypeID":34,"quantity":400}]}""");
+            }
+            using var cn=new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={path};Pooling=False");
+            cn.Open();
+            using var cmd=cn.CreateCommand();
+            cmd.CommandText="CREATE TRIGGER fail_write BEFORE INSERT ON sde_type_materials BEGIN SELECT RAISE(ABORT,'fixture'); END;";
+            cmd.ExecuteNonQuery();
+            await Assert.ThrowsAsync<InvalidDataException>(()=>service.ImportFromZipAsync(zipPath,"456"));
+            await Assert.ThrowsAsync<Microsoft.Data.Sqlite.SqliteException>(()=>service.ImportFromZipAsync(zipPath));
+            Assert.Equal("previous",db.GetSdeMeta("build_number"));
+            Assert.Empty(db.SearchItems("34"));
+            cmd.CommandText="DROP TRIGGER fail_write";
+            cmd.ExecuteNonQuery();
+            await service.ImportFromZipAsync(zipPath);
+            Assert.Equal("123",db.GetSdeMeta("build_number"));
+            Assert.Single(db.SearchItems("34"));
+            Assert.Equal("ok",db.QuickCheck());
+        }
+        finally{dir.Delete(true);}
+    }
+
+    [Fact]
     public async Task SdeImportAndEndToEndScan_WorksOnCleanDatabase()
     {
         var dir = Path.Combine(Path.GetTempPath(), $"eve-core-test-{Guid.NewGuid():N}");

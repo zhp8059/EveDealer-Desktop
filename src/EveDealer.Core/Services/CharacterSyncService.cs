@@ -25,6 +25,33 @@ public sealed class CharacterSyncService
         _chars = chars;
     }
 
+    public async Task<(int Done,int Total)> SyncPilotsAsync(List<string> notes,
+        IProgress<(string Message,double Percent)> progress,CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var pilots=_db.ListPilots();
+        int done=0;
+        for(int i=0;i<pilots.Count;i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var pilot=pilots[i];
+            progress.Report(($"{i+1}/{pilots.Count} · {pilot.CharacterName}",10+90d*i/pilots.Count));
+            try
+            {
+                var summary=await SyncCharacterAsync(pilot.CharacterId,ct:ct);
+                done++;
+                var notice=summary.SnapshotNotice??summary.Warnings.FirstOrDefault();
+                if(notice!=null)notes.Add($"{pilot.CharacterName} · {notice}");
+            }
+            catch(Exception ex) when(!ct.IsCancellationRequested)
+            {
+                notes.Add($"{pilot.CharacterName} · 刷新失败（{ex.GetType().Name}）");
+            }
+        }
+        ct.ThrowIfCancellationRequested();
+        return (done,pilots.Count);
+    }
+
     public async Task<CharacterSyncSummary> SyncCharacterAsync(
         long characterId,
         IProgress<(string Message, double Percent)>? progress = null,

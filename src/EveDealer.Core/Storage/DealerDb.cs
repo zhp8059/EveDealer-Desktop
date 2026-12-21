@@ -301,6 +301,19 @@ public sealed class DealerDb : IDisposable
         using var conn = OpenConnection();
         using var tx = conn.BeginTransaction();
 
+        WriteSdeData(tx,buildNumber,groups,types,systems,gates,categories,atlas);
+        tx.Commit();
+    }
+
+    internal static void WriteSdeData(SqliteTransaction tx,
+        string buildNumber,
+        IReadOnlyList<SdeGroupRecord> groups,
+        IReadOnlyList<SdeTypeRecord> types,
+        IReadOnlyList<SdeSystemRecord> systems,
+        IReadOnlyList<SdeStargateRecord> gates,
+        IReadOnlyList<SdeCategoryRecord>? categories, string atlas)
+    {
+        var conn=tx.Connection!;
         void Exec(string sql)
         {
             using var c = conn.CreateCommand();
@@ -430,8 +443,6 @@ public sealed class DealerDb : IDisposable
             meta.Parameters.AddWithValue("$atlas", atlas);
             meta.ExecuteNonQuery();
         }
-
-        tx.Commit();
     }
 
     public IReadOnlyList<ItemCatalogRow> SearchItems(string query, int limit = 300)
@@ -1173,7 +1184,7 @@ public sealed class DealerDb : IDisposable
         return (r.GetInt32(0),r.GetInt32(1));
     }
 
-    public DatabaseStats GetStats()
+    public DatabaseStats GetStats(string? previousCheck=null)
     {
         using var conn = OpenConnection();
 
@@ -1203,7 +1214,7 @@ public sealed class DealerDb : IDisposable
 
         return new DatabaseStats(
             DbPath,
-            QuickCheck(),
+            previousCheck ?? QuickCheck(),
             GetSdeMeta("build_number", "未导入"),
             Count("sde_types"),
             Count("sde_groups"),

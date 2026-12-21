@@ -222,7 +222,6 @@ public sealed class SettingsView : UserControl
 
         Content = tabs;
         ApplyPrefsToControls();
-        RefreshStats();
     }
 
     private UIElement BuildDataAndCacheTab()
@@ -483,12 +482,21 @@ public sealed class SettingsView : UserControl
         return panel;
     }
 
+    private string _dbSize="", _dbCounts="";
+    internal void DisplayIntegrity(string result)
+    {
+        var path=_services.Db.DbPath;
+        _dbInfo.Text=$"路径：{path}（{_dbSize} MB）   |   完整性：{result}\n{_dbCounts}";
+        var logDir=Path.Combine(_services.Config.DataDirectory,"logs");
+        _logInfo.Text=$"数据库路径：{path}\n日志目录：{logDir}\n完整性检查：{result}";
+    }
+
     public void RefreshStats()
     {
-        var s = _services.Db.GetStats();
+        var s = _services.Db.GetStats(_services.LastDbCheck);
         var dbSizeMb = File.Exists(s.DbPath) ? new FileInfo(s.DbPath).Length / 1048576.0 : 0.0;
-        _dbInfo.Text =
-            $"路径：{s.DbPath}（{dbSizeMb:F2} MB）   |   完整性：{s.QuickCheck}\n" +
+        _dbSize=dbSizeMb.ToString("F2");
+        _dbCounts=
             $"物品 {s.SdeTypesCount:N0} · 分组 {s.SdeGroupsCount:N0} · 均价 {s.GlobalPricesCount:N0} · 订单 {s.HubOrdersCount:N0} · 历史 {s.MarketHistoryCount:N0}";
 
         _sdeInfo.Text = $"当前构建号：{s.SdeBuild}   |   物品数：{s.SdeTypesCount:N0}   |   分组数：{s.SdeGroupsCount:N0}";
@@ -509,8 +517,7 @@ public sealed class SettingsView : UserControl
             $"Client ID：{_services.Config.ResolveClientId()}（{clientSource}）   |   回调地址：{_services.Config.ResolveCallbackUrl()}\n" +
             $"加密方式：Windows DPAPI   |   当前档位：{tierScopes.Count} 项只读 scope（{auditClean}）";
 
-        var logDir = Path.Combine(_services.Config.DataDirectory, "logs");
-        _logInfo.Text = $"数据库路径：{s.DbPath}\n日志目录：{logDir}\n完整性检查：{s.QuickCheck}";
+        DisplayIntegrity(s.QuickCheck);
 
         var requiredScopes = GetScopesForTier(_prefs.ScopeTier);
         _charGrid.ItemsSource = s.Tokens.Select(t =>
@@ -688,7 +695,7 @@ public sealed class SettingsView : UserControl
 
     private void ShowSyncDetails()
     {
-        var s = _services.Db.GetStats();
+        var s = _services.Db.GetStats(_services.LastDbCheck);
         var sb = new StringBuilder();
         sb.AppendLine($"数据库状态：{s.QuickCheck}");
         sb.AppendLine($"启动检查 SDE 并同步吉他与伊甸币：{(_prefs.AutoSyncOnStartup ? "已开启" : "已关闭")}");
@@ -971,9 +978,16 @@ public sealed class SettingsView : UserControl
         });
     }
 
-    private void ShowSelfTest()
+    private async void ShowSelfTest()
     {
-        var s = _services.Db.GetStats();
+        EveDealer.Core.Models.DatabaseStats s;
+        try
+        {
+            s=await Task.Run(()=>_services.Db.GetStats());
+            _services.LastDbCheck=$"{s.QuickCheck} · {DateTime.Now:HH:mm:ss}";
+            RefreshStats();
+        }
+        catch(Exception ex){MessageBox.Show(PublicIntel.DisplayError(ex),"数据库自检失败");return;}
         var scopes = GetScopesForTier(_prefs.ScopeTier);
         var risky = AppConfig.AuditScopes(scopes);
         var sb = new StringBuilder();

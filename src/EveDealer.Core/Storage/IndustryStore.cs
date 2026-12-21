@@ -158,6 +158,18 @@ public sealed class IndustryStore
         using var conn = _db.OpenConnection();
         using var tx = conn.BeginTransaction();
 
+        WriteSdeIndustryData(tx,activities,materials,products,skills,typeMaterials);
+        tx.Commit();
+    }
+
+    internal static void WriteSdeIndustryData(SqliteTransaction tx,
+        IReadOnlyList<SdeBlueprintActivityRow> activities,
+        IReadOnlyList<SdeActivityMaterialRow> materials,
+        IReadOnlyList<SdeActivityProductRow> products,
+        IReadOnlyList<SdeActivitySkillRow> skills,
+        IReadOnlyList<SdeTypeMaterialRow> typeMaterials)
+    {
+        var conn=tx.Connection!;
         void Exec(string sql)
         {
             using var c = conn.CreateCommand();
@@ -261,8 +273,6 @@ public sealed class IndustryStore
                 ins.ExecuteNonQuery();
             }
         }
-
-        tx.Commit();
     }
 
     public long CountBlueprints()

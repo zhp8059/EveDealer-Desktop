@@ -129,6 +129,16 @@ public sealed class ExtendedStore
         using var conn = _db.OpenConnection();
         using var tx = conn.BeginTransaction();
 
+        WriteSdeExtendedData(tx,schematics,factions,npcCorps);
+        tx.Commit();
+    }
+
+    internal static void WriteSdeExtendedData(SqliteTransaction tx,
+        IReadOnlyList<SdePlanetSchematicRow> schematics,
+        IReadOnlyList<SdeNpcFactionRow> factions,
+        IReadOnlyList<SdeNpcCorpRow> npcCorps)
+    {
+        var conn=tx.Connection!;
         void Exec(string sql)
         {
             using var c = conn.CreateCommand();
@@ -226,8 +236,6 @@ public sealed class ExtendedStore
                 ins.ExecuteNonQuery();
             }
         }
-
-        tx.Commit();
     }
 
     public IReadOnlyList<SdePlanetSchematicRow> ListPlanetSchematics()
