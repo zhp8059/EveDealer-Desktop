@@ -4,8 +4,12 @@ namespace EveDealer.Core.Services;
 
 public sealed record LogisticsHop(int Step,int SystemId,string Name,double? Security)
 {
-    public bool High=>Security is >=0.45 and <=1;
-    public string Zone=>High?"高安":Security switch { >0 and <0.45=>"低安",>=-1 and <=0=>"零安",_=>"未知" };
+    public bool High=>Zone=="高安";
+    public string Zone=>SecurityZone(Security);
+    public static string SecurityZone(double? security)=>security switch
+    {
+        >=0.45 and <=1=>"高安", >0 and <0.45=>"低安", >=-1 and <=0=>"零安", _=>"未知"
+    };
 }
 
 public sealed record LogisticsRouteSystem(int SystemId,string Name,string English,double? Security);

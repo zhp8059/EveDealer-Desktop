@@ -1,4 +1,5 @@
 using System.IO;
+using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Windows;
@@ -16,6 +17,31 @@ public partial class App : Application
         ?? typeof(App).Assembly.GetName().Version?.ToString() ?? "未知");
 
     public DesktopServices Services { get; private set; } = null!;
+
+    private bool loweredPriority;
+    private void SetBackgroundPriority(bool background)
+    {
+        if (background==loweredPriority) return;
+        try
+        {
+            using var process=Process.GetCurrentProcess();
+            var current=process.PriorityClass;
+            if (background && current==ProcessPriorityClass.Normal)
+            {
+                process.PriorityClass=ProcessPriorityClass.BelowNormal;
+                loweredPriority=true;
+            }
+            else if (!background)
+            {
+                if (current==ProcessPriorityClass.BelowNormal) process.PriorityClass=ProcessPriorityClass.Normal;
+                loweredPriority=false;
+            }
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            Trace.WriteLine(ex.Message);
+        }
+    }
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -35,6 +61,8 @@ public partial class App : Application
         try
         {
             var start = System.Diagnostics.Stopwatch.StartNew(); base.OnStartup(e);
+            Activated+=(_,_)=>SetBackgroundPriority(false);
+            Deactivated+=(_,_)=>SetBackgroundPriority(true);
             Services = new DesktopServices();
             ApplyTheme(Services.Config.DarkTheme);
 
@@ -66,7 +94,7 @@ public partial class App : Application
         string[] routes =
         [
             "home", "定向扫描", "萨沙入侵", "势力战争", "叛乱", "星图与跳跃", "工业系数", "主权", "物品", "蓝图计算", "blueprint-library", "instances", "研究模拟", "生产规划",
-            "batch", "工业项目", "refining", "planets", "routes", "product-analysis", "利润排行",
+            "batch", "工业项目", "refining", "smelting", "planets", "routes", "product-analysis", "利润排行",
             "价格对比", "appraisal", "contracts", "lp-store", "macro-economy", "custom-prices",
             "库存", "locations", "asset-wealth", "overview", "character-profile", "corp-director",
             "maintenance", "设置", "secretary"
@@ -116,7 +144,7 @@ public partial class App : Application
                     throw new InvalidDataException($"情报页状态栏不符 {r}");
                 if (r == "星图与跳跃") Step(r + " · 首次布局");
                 main.UpdateLayout();
-                if (main.PageHost.Content is null || (!visited.Add(main.PageHost.Content) && r != "appraisal"))
+                if (main.PageHost.Content is null || (!visited.Add(main.PageHost.Content) && r is not ("appraisal" or "smelting")))
                     throw new InvalidDataException($"页面未切换到 {r}");
                 if (main.PageHost.Content is UniverseView universe)
                 {
@@ -198,6 +226,8 @@ public partial class App : Application
             main.NavigateTo("refining");
             if (first.WindowState == WindowState.Minimized || shared.SelectedRoute != "refining" || Window.GetWindow(shared) != first ||
                 main.PageHost.Content == shared) throw new InvalidDataException("精炼页未在原浮窗切换");
+            main.NavigateTo("smelting");
+            if (shared.SelectedRoute!="smelting" || Window.GetWindow(shared)!=first) throw new InvalidDataException("化矿切换失败");
             main.NavigateTo("appraisal");
             first.Close();
             if (main.PageHost.Content != shared || shared.SelectedRoute != "appraisal")
@@ -293,26 +323,28 @@ public partial class App : Application
     {
         if(sender is not DataGrid grid)return;
         ApplyDensityToGrid(grid);
-        if (grid.IsReadOnly)
         {
             static void Align(DataGridColumn col)
             {
-                if (col is not DataGridTextColumn text || col.Header?.ToString() is "星域" or "星座" or "星系" or "占领者" or "拥有者") return;
-                if (text.ElementStyle?.Setters.OfType<Setter>().Any(s=>s.Property==TextBlock.TextAlignmentProperty && Equals(s.Value,TextAlignment.Center))==true) return;
+                if (col is not DataGridTextColumn text) return;
+                if (text.ElementStyle?.Setters.OfType<Setter>().Any(s=>s.Property==FrameworkElement.VerticalAlignmentProperty && Equals(s.Value,VerticalAlignment.Center))==true &&
+                    text.ElementStyle.Setters.OfType<Setter>().Any(s=>s.Property==TextBlock.TextAlignmentProperty && Equals(s.Value,TextAlignment.Center))==true) return;
                 var style=new Style(typeof(TextBlock),text.ElementStyle);
                 style.Setters.Add(new Setter(TextBlock.TextAlignmentProperty,TextAlignment.Center));
                 style.Setters.Add(new Setter(FrameworkElement.HorizontalAlignmentProperty,HorizontalAlignment.Stretch));
+                style.Setters.Add(new Setter(FrameworkElement.VerticalAlignmentProperty,VerticalAlignment.Center));
+                style.Setters.Add(new Setter(FrameworkElement.MarginProperty,new Thickness(0)));
                 style.Setters.Add(new Setter(TextBlock.PaddingProperty,new Thickness(4,1,4,1)));
                 style.Setters.Add(new Setter(TextBlock.TextTrimmingProperty,TextTrimming.CharacterEllipsis));
                 style.Setters.Add(new Setter(FrameworkElement.ToolTipProperty,new System.Windows.Data.Binding("Text"){RelativeSource=System.Windows.Data.RelativeSource.Self}));
                 text.ElementStyle=style;
             }
             foreach(var col in grid.Columns) Align(col);
-            grid.AutoGeneratedColumns -= AlignGenerated;
-            grid.AutoGeneratedColumns += AlignGenerated;
-            static void AlignGenerated(object? sender,EventArgs args)
+            grid.Columns.CollectionChanged -= AlignAdded;
+            grid.Columns.CollectionChanged += AlignAdded;
+            static void AlignAdded(object? sender,System.Collections.Specialized.NotifyCollectionChangedEventArgs args)
             {
-                if (sender is DataGrid generated) foreach(var col in generated.Columns) Align(col);
+                if (args.NewItems!=null) foreach(DataGridColumn col in args.NewItems) Align(col);
             }
         }
         for(DependencyObject? parent=grid;parent!=null;parent=System.Windows.Media.VisualTreeHelper.GetParent(parent))

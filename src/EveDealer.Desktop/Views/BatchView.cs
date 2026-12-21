@@ -246,6 +246,7 @@ public sealed class BatchView : UserControl
         var panelFactory = new FrameworkElementFactory(typeof(StackPanel));
         panelFactory.SetValue(StackPanel.OrientationProperty, Orientation.Horizontal);
         panelFactory.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        panelFactory.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
 
         var imgFactory = new FrameworkElementFactory(typeof(Image));
         imgFactory.SetValue(FrameworkElement.WidthProperty, 20.0);

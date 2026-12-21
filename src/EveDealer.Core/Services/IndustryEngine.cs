@@ -66,10 +66,20 @@ public sealed class IndustryEngine
         double brokerFeePercent = 1.0,
         int priceRegionId = 10000002)
     {
+        using var conn = _db.OpenConnection();
+        return CalculateBlueprint(conn, LoadPriceMap(conn, priceRegionId), LoadAdjustedPriceMap(conn), LoadCraftableProducts(conn),
+            blueprintTypeId, activity, runs, me, te, facilityMaterialBonusPercent, facilityTimeBonusPercent,
+            systemCostIndexPercent, facilityTaxPercent, sccTaxPercent, salesTaxPercent, brokerFeePercent);
+    }
+
+    private static BlueprintCalcResult? CalculateBlueprint(Microsoft.Data.Sqlite.SqliteConnection conn,
+        Dictionary<int,double> priceMap, Dictionary<int,double> adjMap, HashSet<int> craftable,
+        int blueprintTypeId, string activity, int runs, int me, int te, double facilityMaterialBonusPercent,
+        double facilityTimeBonusPercent, double systemCostIndexPercent, double facilityTaxPercent,
+        double sccTaxPercent, double salesTaxPercent, double brokerFeePercent)
+    {
         runs = Math.Max(1, runs);
         var isReaction = activity.Equals("reaction", StringComparison.OrdinalIgnoreCase);
-
-        using var conn = _db.OpenConnection();
         int baseTime = 0;
         using (var cmd = conn.CreateCommand())
         {
@@ -95,10 +105,6 @@ public sealed class IndustryEngine
         }
         var prodName = prodTypeId > 0 ? GetTypeName(conn, prodTypeId) : "-";
         var totalProdQty = prodQtyPerRun * runs;
-
-        var priceMap = LoadPriceMap(conn, priceRegionId);
-        var adjMap = LoadAdjustedPriceMap(conn);
-        var craftable = LoadCraftableProducts(conn);
 
         var materials = new List<BlueprintMaterialLine>();
         double eiv = 0;
@@ -271,18 +277,22 @@ public sealed class IndustryEngine
         double salesTaxPercent = 1.5,
         double brokerFeePercent = 1.0,
         int priceRegionId = 10000002,
-        int limit = 200)
+        int limit = 200, CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
         using var conn = _db.OpenConnection();
         var priceMap = LoadPriceMap(conn, priceRegionId);
         if (priceMap.Count == 0) return [];
+        var adjMap = LoadAdjustedPriceMap(conn);
+        var craftable = LoadCraftableProducts(conn);
 
         var bps = _industry.SearchBlueprints(query, Math.Max(limit * 3, 500));
         var rows = new List<ProfitRankRow>();
         foreach (var (bpId, _, act) in bps)
         {
             if (!act.Equals("manufacturing", StringComparison.OrdinalIgnoreCase)) continue;
-            var res = CalculateBlueprint(bpId, act, 1, me, te, 0, 0, 5.0, 0.25, 4.0, salesTaxPercent, brokerFeePercent, priceRegionId);
+            ct.ThrowIfCancellationRequested();
+            var res = CalculateBlueprint(conn, priceMap, adjMap, craftable, bpId, act, 1, me, te, 0, 0, 5.0, 0.25, 4.0, salesTaxPercent, brokerFeePercent);
             if (res is null || !res.CanEstimateProfit || res.TotalCost <= 0) continue;
             rows.Add(new ProfitRankRow(
                 bpId, res.ProductTypeId, res.ProductName, "",

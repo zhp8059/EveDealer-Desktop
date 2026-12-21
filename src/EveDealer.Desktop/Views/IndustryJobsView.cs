@@ -258,6 +258,7 @@ public sealed class IndustryJobsView : UserControl
         var rowPanel = new FrameworkElementFactory(typeof(StackPanel));
         rowPanel.SetValue(StackPanel.OrientationProperty, Orientation.Horizontal);
         rowPanel.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        rowPanel.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
 
         var imgFactory = new FrameworkElementFactory(typeof(Image));
         imgFactory.SetBinding(Image.SourceProperty, new Binding(nameof(IndustryJobRowVm.Icon)));

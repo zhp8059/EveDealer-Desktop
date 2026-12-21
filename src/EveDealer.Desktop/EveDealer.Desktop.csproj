@@ -9,7 +9,7 @@
     <RootNamespace>EveDealer.Desktop</RootNamespace>
     <AssemblyName>EveDealer.Desktop</AssemblyName>
     <ApplicationIcon>app.ico</ApplicationIcon>
-    <Version>3.6.0-preview.60</Version>
+    <Version>3.6.0-preview.61</Version>
     <StartupObject>EveDealer.Desktop.Program</StartupObject>
     <TieredCompilation>false</TieredCompilation>
   </PropertyGroup>
@@ -17,8 +17,8 @@
   <ItemGroup>
     <EmbeddedResource Include="ccp-atlas.json.gz" LogicalName="ccp-atlas.json.gz" />
     <Resource Include="app.ico" />
-    <Resource Include="brand-light.jpeg" />
-    <Resource Include="brand-dark.jpeg" />
+    <Resource Include="brand-light.png" />
+    <Resource Include="brand-dark.png" />
   </ItemGroup>
 
   <ItemGroup>

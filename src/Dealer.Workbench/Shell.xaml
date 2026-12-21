@@ -21,11 +21,12 @@
    <Setter Property="Padding" Value="9,6"/><Setter Property="Margin" Value="0,4,12,4"/>
   </Style>
   <Style TargetType="p:DataGridColumnHeader">
+   <Setter Property="HorizontalContentAlignment" Value="Center"/><Setter Property="VerticalContentAlignment" Value="Center"/>
    <Setter Property="Background" Value="#1E3652"/><Setter Property="Foreground" Value="#B9D8F3"/>
    <Setter Property="Padding" Value="10,9"/><Setter Property="BorderThickness" Value="0"/>
   </Style>
   <Style TargetType="DataGridCell"><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="DataGridCell">
-   <Border Background="{TemplateBinding Background}" Padding="10,2"><ContentPresenter VerticalAlignment="Center"/></Border>
+   <Border Background="{TemplateBinding Background}" Padding="10,2"><ContentPresenter VerticalAlignment="Center" HorizontalAlignment="Center"/></Border>
   </ControlTemplate></Setter.Value></Setter></Style>
  </Window.Resources>
  <DockPanel x:Name="Workspace" Margin="22,16">

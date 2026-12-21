@@ -82,7 +82,7 @@ public partial class MainWindow : Window, IHostNavigator
 
     private readonly Dictionary<string,Window> _floating = new();
     private readonly Dictionary<string, Size> _floatingSizes = new();
-    private static string WindowKey(string route) => route == "refining" ? "appraisal" : route;
+    private static string WindowKey(string route) => route is "refining" or "smelting" ? "appraisal" : route;
     private bool _closing;
     protected override void OnClosed(EventArgs e)
     {
@@ -99,7 +99,7 @@ public partial class MainWindow : Window, IHostNavigator
         if (!_loadedRoutes.Contains(route) && page is not AppraisalView) NavigateToImmediate(route);
         var key = WindowKey(route);
         var size = _floatingSizes.GetValueOrDefault(key, new Size(960, 760));
-        var title = page is AppraisalView ? "精炼配矿与物资估价" : (NavTree.SelectedItem as TreeViewItem)?.Header as string ?? route;
+        var title = page is AppraisalView ? "精炼配矿、化矿计算与物资估价" : (NavTree.SelectedItem as TreeViewItem)?.Header as string ?? route;
         var window = new Window { Title = $"EVE  ·  {title}", Width=size.Width, Height=size.Height, MinWidth=460, MinHeight=420,
             Tag=this, ShowInTaskbar=ShowInTaskbar, Opacity=Opacity };
         var panel = new DockPanel();
@@ -245,14 +245,16 @@ public partial class MainWindow : Window, IHostNavigator
             narrow = compact;
             NavColumn.Width = new GridLength(narrow ? 0 : 210);
             NavTools.Visibility = narrow ? Visibility.Visible : Visibility.Collapsed;
-            Brand.Visibility = narrow ? Visibility.Collapsed : Visibility.Visible;
+            BrandVersion.FontSize = narrow ? 15 : 18;
             ShowNavigation(false);
         }
         bool shortLayout = size.Height < 720;
+        Brand.Width = compact ? 148 : shortLayout ? 164 : 204;
+        Brand.Height = compact ? 40 : shortLayout ? 44 : 55;
         if (shortLayout == shortWindow) return;
         shortWindow = shortLayout;
-        HeaderRow.Height = new GridLength(shortWindow ? 42 : 56);
-        TopBar.Padding = shortWindow ? new Thickness(10, 5, 10, 5) : new Thickness(14, 10, 14, 10);
+        HeaderRow.Height = new GridLength(shortWindow ? 50 : 64);
+        TopBar.Padding = shortWindow ? new Thickness(10, 2, 10, 2) : new Thickness(14, 4, 14, 4);
         TaskRow.Height = new GridLength(shortWindow ? 0 : 28);
         Grid.SetRow(TaskBar, shortWindow ? 3 : 2);
         TaskBar.HorizontalAlignment = shortWindow ? HorizontalAlignment.Left : HorizontalAlignment.Stretch;
@@ -487,8 +489,8 @@ public partial class MainWindow : Window, IHostNavigator
     {
         if (_floating.TryGetValue(WindowKey(routeKey), out var floating))
         {
-            if (routeKey is "refining" or "appraisal" && _viewCache["appraisal"] is AppraisalView tabs)
-                tabs.SelectTab(routeKey == "refining" ? 0 : 1);
+            if (routeKey is "refining" or "smelting" or "appraisal" && _viewCache["appraisal"] is AppraisalView tabs)
+                tabs.SelectTab(AppraisalView.RouteTab(routeKey));
             if (floating.WindowState == WindowState.Minimized) floating.WindowState = WindowState.Normal;
             floating.Activate();
             SelectNavByTag(_currentRoute ?? "home");
@@ -596,11 +598,12 @@ public partial class MainWindow : Window, IHostNavigator
                 Schedule(jobs.RefreshData);
                 break;
             case "refining":
+            case "smelting":
             case "appraisal":
                 var appraisal = GetOrCreateView("appraisal", () => new AppraisalView(_services, this));
-                appraisal.SelectTab(routeKey == "refining" ? 0 : 1);
+                appraisal.SelectTab(AppraisalView.RouteTab(routeKey));
                 PageHost.Content = appraisal;
-                StatusText.Text = routeKey == "refining" ? "功能模块：精炼配矿" : "功能模块：物资估价";
+                StatusText.Text = routeKey switch { "refining"=>"功能模块：精炼配矿", "smelting"=>"功能模块：化矿计算", _=>"功能模块：物资估价" };
                 break;
             case "planets":
                 var planets = GetOrCreateView("planets", () => new PlanetsView(_services, this));

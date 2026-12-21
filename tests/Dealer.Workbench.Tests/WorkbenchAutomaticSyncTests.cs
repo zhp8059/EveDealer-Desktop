@@ -11,6 +11,25 @@ namespace Dealer.Workbench.Tests;
 
 public sealed class WorkbenchAutomaticSyncTests
 {
+    [Theory]
+    [InlineData("null")]
+    [InlineData("{\"_key\":1,\"name\":null,\"categoryID\":9}")]
+    [InlineData("{\"_key\":1}")]
+    [InlineData("{\"_key\":2147483648}")]
+    public void MalformedGroupReportsArchiveEntryAndLine(string invalid)
+    {
+        var file=Path.GetTempFileName();
+        try
+        {
+            using (var zip=System.IO.Compression.ZipFile.Open(file,System.IO.Compression.ZipArchiveMode.Update))
+            using (var writer=new StreamWriter(zip.CreateEntry("groups.jsonl").Open()))
+                writer.WriteLine(invalid);
+            var error=Assert.Throws<InvalidDataException>(()=>new Sync(_=>{},default).Parse(file));
+            Assert.Contains("groups.jsonl 第 1 行",error.Message);
+        }
+        finally { File.Delete(file); }
+    }
+
     sealed class OfflineSyncSource
     {
         readonly string pricesJson;

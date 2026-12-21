@@ -240,7 +240,9 @@ public sealed class AppraisalView : UserControl
         RefreshMix();
     }
 
-    internal string SelectedRoute => _tabs.SelectedIndex == 1 ? "appraisal" : "refining";
+    private static readonly string[] TabRoutes = ["refining","appraisal","smelting"];
+    internal static int RouteTab(string route) => Array.IndexOf(TabRoutes,route);
+    internal string SelectedRoute => TabRoutes[_tabs.SelectedIndex];
 
     public void SelectTab(int index)
     {
@@ -869,65 +871,156 @@ public sealed class AppraisalView : UserControl
     // ------------------------------------------------------------------
     // Tab 1：物资估价（对照 _build_appraisal_tab）
     // ------------------------------------------------------------------
+    private sealed record SmeltRow(string 类别,string 物品,long 数量,decimal? 买单价,decimal? 卖单价,decimal? 报价单价)
+    {
+        public decimal? 报价金额 => 报价单价*数量;
+    }
+
     private TabItem BuildSmeltingTab()
     {
-        var panel = new DockPanel { Margin=new Thickness(6) };
-        var input = new TextBox { AcceptsReturn=true,Height=85,VerticalScrollBarVisibility=ScrollBarVisibility.Auto };
-        var run = new Button { Content="计算化矿", Margin=new Thickness(0,0,6,0) };
-        var use = new Button { Content="带入估价清单" };
-        use.Click += (_,_)=>input.Text=_appraisalInputBox.Text;
-        var note = new TextBlock { Text="粘贴矿石或装备清单，按上方精炼设置计算整批产出。",TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,6,0,6) };
-        var actions = new WrapPanel { Children={run,use} };
-        var result = new DataGrid { AutoGenerateColumns=true,IsReadOnly=true };
+        var panel=new DockPanel { Margin=new Thickness(6) };
+        var actions=new WrapPanel { Margin=new Thickness(0,0,0,6) };
+        ComboBox Choice(string title,object[] choices,int selected,int width)
+        {
+            var box=new ComboBox { ItemsSource=choices,SelectedIndex=selected,Width=width,Margin=new Thickness(0,0,6,0),ToolTip=title };
+            System.Windows.Automation.AutomationProperties.SetName(box,title);
+            actions.Children.Add(box);
+            return box;
+        }
+        var mode=Choice("估价、求购原料或出售产出",["Appraisal · 估价","WTB · 求购","WTS · 出售"],0,138);
+        var hubs=AppConfig.Hubs.Values.ToArray();
+        var market=Choice("本地市场盘口",hubs,Math.Max(0,Array.FindIndex(hubs,h=>h.RegionId==_services.Config.DefaultOriginRegion)),167);
+        var side=Choice("Buy 买单、Split 买卖中间价、Sell 卖单",["Buy","Split","Sell"],1,85);
+        var basis=Choice("即时最优价，或各侧最优 5% 挂单量加权均价（向上取整）",["Immediate · 即时","5% average · 均价"],0,157);
+        var run=new Button { Content="计算化矿",Margin=new Thickness(0,0,6,0) };
+        run.SetResourceReference(StyleProperty,"PrimaryButtonStyle");
+        var input=new TextBox { AcceptsReturn=true,Height=76,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
+            ToolTip="每行输入名称或类型 ID 和数量，按 Ctrl+Enter 计算" };
+        var use=new Button { Content="带入估价清单",Margin=new Thickness(0,0,6,0) };
+        use.Click+=(_,_)=>input.Text=_appraisalInputBox.Text;
+        var copy=new Button { Content="复制报价",IsEnabled=false };
+        actions.Children.Add(run);actions.Children.Add(use);actions.Children.Add(copy);
+        const string hint="每行输入矿石、装备或矿物和数量。按完整份数化矿，余料保留原物品。Ctrl+Enter 计算。";
+        var note=new TextBlock { Text=hint,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,5,0,5) };
+        var result=new DataGrid { AutoGenerateColumns=true,IsReadOnly=true,CanUserAddRows=false };
         foreach (FrameworkElement part in new FrameworkElement[]{actions,input,note})
         {
             DockPanel.SetDock(part,Dock.Top);
             panel.Children.Add(part);
         }
         panel.Children.Add(result);
-        run.Click += (_,_) =>
+        string quote="";
+        int version=0;
+        void Clear()
         {
+            version++;
             result.ItemsSource=null;
+            note.Text=hint;
+            copy.IsEnabled=false;
+        }
+        input.TextChanged+=(_,_)=>Clear();
+        foreach (var choice in new[]{mode,market,side,basis}) choice.SelectionChanged+=(_,_)=>Clear();
+        copy.Click+=(_,_)=>{
+            try { Clipboard.SetText(quote); SetStatus("已复制本地报价"); }
+            catch(Exception ex) { ShowError("复制报价",ex.Message); }
+        };
+        input.PreviewKeyDown+=(_,e)=>{
+            if (e.Key!=Key.Enter || Keyboard.Modifiers!=ModifierKeys.Control || !run.IsEnabled) return;
+            e.Handled=true;
+            run.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        };
+        run.Click+=async (_,_)=>{
+            Clear();
             if (!TryReadSettingsFromUi(out var settings,out var error)) { note.Text=error; return; }
+            var text=input.Text;
+            if (string.IsNullOrWhiteSpace(text)) return;
+            var rates=Rates(settings);
+            var hub=(HubInfo)market.SelectedItem;
+            var pricing=(string)side.SelectedItem;
+            bool average=basis.SelectedIndex==1;
+            int current=version;
+            run.IsEnabled=false;
+            note.Text="正在读取本地配方和盘口…";
             try
             {
-                var rates=Rates(settings);
-                var amounts=new Dictionary<int,long>();
-                var skipped=new List<string>();
-                foreach(var (raw,qty) in AppraisalService.ParseInput(input.Text))
+                var (rows,skipped,stamp)=await Task.Run(()=>Smelt(text,rates,hub.RegionId,pricing,average));
+                if (current!=version) return;
+                var before=rows.Where(r=>r.类别=="投入").ToList();
+                var after=rows.Where(r=>r.类别!="投入").ToList();
+                decimal? Total(List<SmeltRow> list)=>list.Count==0 || skipped.Count>0 || list.Any(r=>r.报价金额==null)
+                    ?null:list.Sum(r=>r.报价金额);
+                string Money(decimal? value)=>value is decimal n?$"{n:N2} ISK":"不完整";
+                var raw=Total(before);
+                var processed=Total(after);
+                bool buying=mode.SelectedIndex==1;
+                var selected=buying?before:after;
+                var amount=buying?raw:processed;
+                result.ItemsSource=mode.SelectedIndex==0?rows:selected;
+                var time=stamp>0?DateTimeOffset.FromUnixTimeSeconds(stamp).LocalDateTime.ToString("yyyy-MM-dd HH:mm"):"无同步时间";
+                var title=$"{mode.SelectedItem} · {hub.ShortName} · {pricing} · {basis.SelectedItem} · {time}";
+                note.Text=$"{title} · 矿石 {rates.Ore:N2}% / 装备 {rates.Scrap:N2}%\n"+
+                    $"投入 {Money(raw)}　产出含余料 {Money(processed)}　差额 {Money(processed-raw)}"+
+                    (skipped.Count==0?"":$" · 未识别或数量无效 {skipped.Count} 项 {string.Join("、",skipped.Take(3))}")+
+                    (rows.Any(r=>r.报价金额==null)?" · 缺少所选盘口报价":"");
+                if (amount.HasValue)
                 {
-                    var item=_services.Db.FindItemByExactNameOrId(NormalizeItemName(raw));
-                    if(item==null) { skipped.Add(raw); continue; }
-                    amounts[item.TypeId]=checked(amounts.GetValueOrDefault(item.TypeId)+qty);
+                    quote=title+Environment.NewLine+string.Join(Environment.NewLine,selected.Select(r=>$"{r.物品}\t{r.数量:N0}\t{r.报价单价:N2}\t{r.报价金额:N2}"))+
+                        Environment.NewLine+"合计 "+Money(amount);
+                    copy.IsEnabled=true;
                 }
-                var recipes=_services.IndustryStore.RefiningRecipes(amounts.Keys);
-                var output=new Dictionary<int,long>();
-                long left=0;
-                foreach(var (id,qty) in amounts)
-                {
-                    if (!recipes.TryGetValue(id,out var recipe) || recipe.Portion<=0) { skipped.Add(ResolveDisplayName(id)); continue; }
-                    left=checked(left+qty%recipe.Portion);
-                    foreach(var (mat,units) in recipe.Materials)
-                    {
-                        var n=RefiningRates.Output(units,qty/recipe.Portion,recipe.IsOre?rates.Ore:rates.Scrap);
-                        if(n>0) output[mat]=checked(output.GetValueOrDefault(mat)+n);
-                    }
-                }
-                var rows=output.Select(pair=>{
-                    var (sell,buy)=GetUnitPrices(_services.Config.DefaultOriginRegion,pair.Key);
-                    return new { 产物=ResolveDisplayName(pair.Key),数量=pair.Value,卖价估值=pair.Value*sell,买价估值=pair.Value*buy };
-                }).OrderByDescending(x=>x.卖价估值).ToList();
-                result.ItemsSource=rows;
-                note.Text=$"矿石 {rates.Ore:N2}% · 装备 {rates.Scrap:N2}% · 余料 {left:N0} 件 · 卖 {rows.Sum(x=>x.卖价估值):N2} / 买 {rows.Sum(x=>x.买价估值):N2} ISK（缺价按零）"
-                    +(skipped.Count>0?$" · 未识别或无配方 {skipped.Count} 项 {string.Join("、",skipped.Take(3))}":"");
             }
-            catch(Exception ex){ note.Text=ex.Message; }
+            catch(Exception ex){ if(current==version) note.Text=ex.Message; }
+            finally { run.IsEnabled=true; }
         };
         result.AutoGeneratingColumn+=(_,e)=>{
-            if (e.Column is DataGridTextColumn col && col.Binding is Binding binding && e.PropertyType!=typeof(string))
-                binding.StringFormat=e.PropertyName=="数量"?"N0":"N2";
+            if (e.Column is not DataGridTextColumn col || col.Binding is not Binding binding) return;
+            col.Width=e.PropertyName switch { "类别"=>82,"物品"=>new DataGridLength(1,DataGridLengthUnitType.Star),"数量"=>98,"报价金额"=>146,_=>108 };
+            col.MinWidth=e.PropertyName=="物品"?144:64;
+            if (e.PropertyType==typeof(string)) return;
+            binding.TargetNullValue="缺价";
+            binding.StringFormat=e.PropertyName=="数量"?"N0":"N2";
         };
         return new TabItem { Header="化矿计算",Content=panel };
+    }
+
+    private (List<SmeltRow>,List<string>,long) Smelt(string text,RefiningRates rates,int region,string side,bool average)
+    {
+        var amounts=new Dictionary<int,long>();
+        var skipped=new List<string>();
+        foreach (var (raw,qty) in AppraisalService.ParseInput(text))
+        {
+            var item=_services.Db.FindItemByExactNameOrId(NormalizeItemName(raw));
+            if(item==null || qty<=0) { skipped.Add(raw); continue; }
+            amounts[item.TypeId]=checked(amounts.GetValueOrDefault(item.TypeId)+qty);
+        }
+        var recipes=_services.IndustryStore.RefiningRecipes(amounts.Keys);
+        var rows=new List<SmeltRow>();
+        var products=new Dictionary<int,long>();
+        var prices=new Dictionary<int,(decimal? Buy,decimal? Sell)>();
+        void Add(string kind,int id,long qty)
+        {
+            if(qty<=0) return;
+            if(!prices.TryGetValue(id,out var pair))
+            {
+                decimal? Price(bool buy)=>AppraisalService.QuotePrice(_services.Db.GetTypeOrders(region,id,buy),average);
+                prices[id]=pair=(Price(true),Price(false));
+            }
+            rows.Add(new(kind,ResolveDisplayName(id),qty,pair.Buy,pair.Sell,AppraisalService.QuoteUnit(pair.Buy,pair.Sell,side)));
+        }
+        foreach(var (id,qty) in amounts) Add("投入",id,qty);
+        foreach(var (id,qty) in amounts)
+        {
+            if (!recipes.TryGetValue(id,out var recipe)) { Add("原物品",id,qty); continue; }
+            var portions=qty/recipe.Portion;
+            Add(portions==0?"不足一份":"余料",id,qty%recipe.Portion);
+            foreach(var (mat,units) in recipe.Materials)
+            {
+                var n=RefiningRates.Output(units,portions,recipe.IsOre?rates.Ore:rates.Scrap);
+                products[mat]=checked(products.GetValueOrDefault(mat)+n);
+            }
+        }
+        foreach(var (id,qty) in products) Add("产出",id,qty);
+        return (rows,skipped,_services.Db.GetHubStamps().GetValueOrDefault(region));
     }
 
     private TabItem BuildAppraisalTab()
@@ -1224,7 +1317,7 @@ public sealed class AppraisalView : UserControl
         foreach (var (rawToken, qty) in parsed)
         {
             var token = NormalizeItemName(rawToken);
-            if (string.IsNullOrEmpty(token) || qty <= 0) continue;
+            if (string.IsNullOrEmpty(token) || qty <= 0) { unresolved.Add((rawToken,qty)); continue; }
 
             var item = _services.Db.FindItemByExactNameOrId(token);
             if (item is null)
@@ -1458,6 +1551,7 @@ public sealed class AppraisalView : UserControl
             var ignored = 0;
             foreach (var (rawName, qty) in AppraisalService.ParseInput(text))
             {
+                if(qty<=0){ ignored++; continue; }
                 var token = NormalizeItemName(rawName);
                 var item = _services.Db.FindItemByExactNameOrId(token);
                 var tid = item?.TypeId ?? MatchCommonMineralByFallbackName(token);

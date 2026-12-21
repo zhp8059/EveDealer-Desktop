@@ -226,7 +226,7 @@ public sealed class ProfitRankView : UserControl
                     await _services.MarketSync.SyncHubOrdersAsync(hub.RegionId, 6, null, p1, ct);
                     progress.Report(("正在计算制造利润排行…", 80));
                     rows = await Task.Run(
-                        () => _services.Industry.ComputeProfitRanking(query, me, te, salesTax, brokerFee, hub.RegionId, limit),
+                        () => _services.Industry.ComputeProfitRanking(query, me, te, salesTax, brokerFee, hub.RegionId, limit, ct),
                         ct);
                     progress.Report(($"利润排行扫描完成：{rows.Count} 个产品", 100));
                 });

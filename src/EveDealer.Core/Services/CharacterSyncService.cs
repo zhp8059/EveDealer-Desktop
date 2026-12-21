@@ -441,7 +441,7 @@ public sealed class CharacterSyncService
                 var place = EsiClient.Deserialize<Structure>(res.Body);
                 if (string.IsNullOrWhiteSpace(place.name)) continue;
                 var system = store.GetSystemName(place.solar_system_id);
-                found.Add((id,$"{system} / {place.name}","structure"));
+                found.Add((id,CharacterStore.StructureName(system,place.name),"structure"));
             }
             catch (EsiHttpException) when (!ct.IsCancellationRequested) { }
             catch (Exception) when (!ct.IsCancellationRequested) { break; }

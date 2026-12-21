@@ -191,6 +191,9 @@ public sealed class FunctionalVerificationTests
             var sw = System.Diagnostics.Stopwatch.StartNew();
             var res = await sde.ImportFromZipAsync(sdeZip!);
             sw.Stop();
+            var station=new CharacterStore(db).GetUniverseNames([60003760])[60003760];
+            Assert.Contains("吉他",station);
+            Assert.Contains("卫星 4",station);
             var atlas = System.Text.Json.JsonSerializer.Deserialize<SdeAtlas>(db.GetSdeMeta("ccp_atlas"))!;
             Assert.Contains(atlas.Map.Systems, system => system.Id == 30000142);
             Assert.NotEmpty(atlas.Map.Jumps);

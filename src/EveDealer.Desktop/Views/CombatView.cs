@@ -259,7 +259,7 @@ internal sealed class CombatView : UserControl
         timer.Tick+=(_,_)=>Tick();
         if(runtime.AutomaticTimers)
         {
-            Loaded+=(_,_)=>{AttachWindow();timer.Start();Tick();};
+            Loaded+=(_,_)=>{AttachWindow();WindowStateChanged(null,EventArgs.Empty);};
             Unloaded+=(_,_)=>{timer.Stop();DetachWindow();};
         }
     }
@@ -316,7 +316,8 @@ internal sealed class CombatView : UserControl
     }
     void WindowStateChanged(object? sender,EventArgs e)
     {
-        if(observedWindow?.WindowState!=WindowState.Minimized) Tick();
+        timer.IsEnabled=observedWindow?.WindowState!=WindowState.Minimized;
+        if(timer.IsEnabled) Tick();
     }
     void ReleaseBusy(bool completedRefresh=true)
     {

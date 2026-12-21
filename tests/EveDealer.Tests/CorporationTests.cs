@@ -10,6 +10,29 @@ namespace EveDealer.Tests;
 public sealed class CorporationTests
 {
     [Fact]
+    public void LocationsUseOwnerAndPreserveCustomNamesWithoutRepeatingSystem()
+    {
+        var dir=Directory.CreateTempSubdirectory("eve-locations-");
+        try
+        {
+            using var db=new DealerDb(Path.Combine(dir.FullName,"dealer.db"));
+            var store=new CharacterStore(db);
+            store.UpsertUniverseNames([(110L,"4-HWWF / 4-HWWF - Central Station","structure"),
+                (111L,"9OO-LH / My 9OO-LH - Refinery","structure"),(100L,"蓝图箱","container")]);
+            EveDealer.Core.Models.AssetRow[] items=[new(1,"character",100,42,110,"item","Hangar",1,true,false),
+                new(2,"corporation",100,42,111,"item","CorpSAG2",1,true,false),
+                new(1,"character",200,42,100,"item","Unlocked",1,true,false),
+                new(1,"character",300,42,300,"item","Hangar",1,true,false)];
+            var path=store.AssetPaths(items,[200],new Dictionary<int,string>{{42,"集装箱"}});
+            Assert.Equal("4-HWWF / Central Station / 物品机库 / 蓝图箱 #100 / 未锁定 / 集装箱 #200 / 自动装配",path("character",1,200,"AutoFit"));
+            Assert.Equal("9OO-LH / My 9OO-LH - Refinery / 军团机库 2 / 蓝图箱 #100 / 已锁定",path("corporation",2,100,"Locked"));
+            Assert.Equal("容器链循环 #300",path("character",1,300,"Cargo"));
+            Assert.Contains("#404",path("character",1,404,"Cargo"));
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Fact]
     public async Task IndustrialScansKeepHistoryAndContractsOnTheSameBatch()
     {
         var dir=Directory.CreateTempSubdirectory("eve-cost-");
@@ -363,6 +386,27 @@ public sealed class CorporationTests
         finally{dir.Delete(true);}
     }
 
+    [Fact]
+    public async Task HubBatchesKeepPreviousOrdersWhenPageTwoFails()
+    {
+        var dir=Directory.CreateTempSubdirectory("eve-hub-");
+        try
+        {
+            using var db=new DealerDb(Path.Combine(dir.FullName,"dealer.db"));
+            using var esi=new Pages{Hub=true};
+            var sync=new MarketSyncService(esi,db);
+            var result=await sync.SyncHubOrdersAsync(10000002,3);
+            Assert.Equal(8,result.FetchedPages);
+            Assert.Equal(8,db.GetTypeOrders(10000002,34,false).Count);
+            esi.FailSecond=true;
+            esi.Paths.Clear();
+            await Assert.ThrowsAsync<IOException>(()=>sync.SyncHubOrdersAsync(10000002,3));
+            Assert.Equal(4,esi.Paths.Count);
+            Assert.Equal(8,db.GetTypeOrders(10000002,34,false).Count);
+        }
+        finally { dir.Delete(true); }
+    }
+
     private sealed class Pages : IEsiClient
     {
         public bool Many,Recover,Mixed,History;
@@ -373,6 +417,7 @@ public sealed class CorporationTests
         public bool SmallStacks {get;set;}
         public List<string> Paths { get; } = [];
         public bool Plex {get;set;}
+        public bool Hub {get;set;}
         public bool Duplicate {get;set;}
         public string? Wallet { get; set; }
         public bool FailOrders { get; set; }
@@ -399,6 +444,13 @@ public sealed class CorporationTests
                 }
                 path=path.Replace($"/characters/{id}/","/characters/102/");
                 if(bearerToken!=null)bearerToken="pilot-102";
+            }
+            if(Hub && path=="/markets/10000002/orders/")
+            {
+                int n=int.Parse(query!["page"]);
+                if(FailSecond && n==2)return Task.FromException<EsiResponse>(new IOException("test"));
+                var hubBody=System.Text.Json.JsonSerializer.Serialize(new[]{new {order_id=n,type_id=34,price=9,location_id=60003760,volume_remain=20}});
+                return Task.FromResult(new EsiResponse(System.Net.HttpStatusCode.OK,hubBody,8,null,null,null,null));
             }
             if(path=="/markets/19000001/orders/")
             {

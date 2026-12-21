@@ -46,18 +46,35 @@ public sealed partial class SdeImportService
         Directory.CreateDirectory(cacheDir);
         progress?.Report(("正在检查 CCP 官方 SDE 最新版本...", 2));
         var latestBuild = await FetchLatestBuildNumberAsync(ct);
+        var zipPath = Path.Combine(cacheDir, $"sde-{latestBuild}.zip");
         var currentBuild = _db.GetSdeMeta("build_number", "");
         if (!string.IsNullOrEmpty(currentBuild) && currentBuild == latestBuild)
         {
             var stats = _db.SdeCounts();
             if (stats.Types > 1000)
             {
+                // Older installations have the matching archive but no localized station index.
+                if (File.Exists(zipPath))
+                {
+                    using var conn = _db.OpenConnection();
+                    using var check = conn.CreateCommand();
+                    check.CommandText = "SELECT 1 FROM sde_station_names LIMIT 1";
+                    if (check.ExecuteScalar() is null)
+                        await Task.Run(() =>
+                        {
+                            using var zip = ZipFile.OpenRead(zipPath);
+                            if (ReadBuildFromZip(zip) is string build && build != latestBuild) return;
+                            var names = StationNames(zip, ParseSystems(zip, ct), ParseNpcCorporations(zip, ct), ct);
+                            using var tx = conn.BeginTransaction();
+                            WriteStations(tx, names, ct);
+                            tx.Commit();
+                        }, ct);
+                }
                 progress?.Report(($"本地 SDE 已是最新版本 ({latestBuild})，跳过下载。", 100));
                 return new SdeImportResult(latestBuild, stats.Groups, stats.Types, 0, 0);
             }
         }
 
-        var zipPath = Path.Combine(cacheDir, $"sde-{latestBuild}.zip");
         if (!File.Exists(zipPath))
         {
             var tmp = zipPath + ".part";
@@ -131,6 +148,7 @@ public sealed partial class SdeImportService
             var schematics = ParsePlanetSchematics(zip, ct);
             var factions = ParseFactions(zip, ct);
             var npcCorps = ParseNpcCorporations(zip, ct);
+            var stations = StationNames(zip, systems, npcCorps, ct);
 
             progress?.Report(("正在写入 SQLite（单事务原子提交）...", 88));
             ct.ThrowIfCancellationRequested();
@@ -142,6 +160,7 @@ public sealed partial class SdeImportService
             using var tx=conn.BeginTransaction();
             DealerDb.WriteSdeData(tx,build, groups, types, systems, gates, categories,
                 atlasJson);
+            WriteStations(tx, stations, ct);
             ct.ThrowIfCancellationRequested();
             if (_industry is not null && (bpActs.Count > 0 || typeMats.Count > 0))
             {
@@ -465,6 +484,60 @@ public sealed partial class SdeImportService
             list.Add(new SdeNpcFactionRow(id, zh, en, corpId, milId));
         }
         return list;
+    }
+
+    private static Dictionary<int,string> StationNames(ZipArchive zip, List<SdeSystemRecord> systems,
+        List<SdeNpcCorpRow> corporations, CancellationToken ct)
+    {
+        var stations = new Dictionary<int,string>();
+        if (FindEntry(zip,"npcStations.jsonl") is not { } entry ||
+            FindEntry(zip,"stationOperations.jsonl") is not { } operations) return stations;
+        var stars = systems.ToDictionary(s=>s.SystemId,s=>s.NameZh);
+        var owners = corporations.ToDictionary(c=>c.CorporationId,c=>c.NameZh);
+        var jobs = new Dictionary<int,string>();
+        using (var reader = new StreamReader(operations.Open()))
+            while (reader.ReadLine() is string line)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                using var doc = JsonDocument.Parse(line);
+                var row = doc.RootElement;
+                if (TryGetInt(row,"_key",out var id)) jobs[id] = ReadLocalized(row,"operationName").Zh;
+            }
+        using var input = new StreamReader(entry.Open());
+        while (input.ReadLine() is string line)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            using var doc = JsonDocument.Parse(line);
+            var row = doc.RootElement;
+            if (!TryGetInt(row,"_key",out var id) || !TryGetInt(row,"solarSystemID",out var system) ||
+                !stars.TryGetValue(system,out var star) || !TryGetInt(row,"ownerID",out var owner) ||
+                !owners.TryGetValue(owner,out var corp) || !TryGetInt(row,"celestialIndex",out var planet) ||
+                string.IsNullOrWhiteSpace(star) || string.IsNullOrWhiteSpace(corp) || planet<=0) continue;
+            var moon = TryGetInt(row,"orbitIndex",out var orbit) && orbit>0 ? $" - 卫星 {orbit}" : "";
+            var operation = "";
+            if (row.TryGetProperty("useOperationName",out var use) && use.ValueKind==JsonValueKind.True &&
+                (!TryGetInt(row,"operationID",out var job) || !jobs.TryGetValue(job,out operation))) continue;
+            stations.Add(id,$"{star} {planet} 号行星{moon} - {corp}{operation}");
+        }
+        return stations;
+    }
+
+    private static void WriteStations(Microsoft.Data.Sqlite.SqliteTransaction tx, Dictionary<int,string> names, CancellationToken ct)
+    {
+        using var cmd=tx.Connection!.CreateCommand();
+        cmd.Transaction=tx;
+        cmd.CommandText="INSERT INTO sde_station_names(station_id,name) VALUES($id,$name)";
+        var id=cmd.Parameters.Add("$id",Microsoft.Data.Sqlite.SqliteType.Integer);
+        var name=cmd.Parameters.Add("$name",Microsoft.Data.Sqlite.SqliteType.Text);
+        foreach (var station in names)
+        {
+            ct.ThrowIfCancellationRequested();
+            id.Value=station.Key;
+            name.Value=station.Value;
+            cmd.ExecuteNonQuery();
+        }
     }
 
     private static List<SdeNpcCorpRow> ParseNpcCorporations(ZipArchive zip, CancellationToken ct)

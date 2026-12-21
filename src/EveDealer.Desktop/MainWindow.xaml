@@ -3,42 +3,44 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:desktop="clr-namespace:EveDealer.Desktop"
         Title="EVE 工具集 · 3.6 整合预览"
-        Icon="pack://application:,,,/app.ico"
         Width="1320" Height="840"
         MinWidth="980" MinHeight="640"
         WindowStartupLocation="CenterScreen"
         Background="{DynamicResource AppBgBrush}"
         PreviewKeyDown="OnWindowKeyDown">
+    <Window.Icon><CroppedBitmap Source="brand-light.png" SourceRect="171,244,268,268"/></Window.Icon>
     <Grid Background="{DynamicResource AppBgBrush}">
         <Grid.RowDefinitions>
-            <RowDefinition x:Name="HeaderRow" Height="56"/>
+            <RowDefinition x:Name="HeaderRow" Height="64"/>
             <RowDefinition Height="*"/>
             <RowDefinition x:Name="TaskRow" Height="28"/>
             <RowDefinition Height="28"/>
         </Grid.RowDefinitions>
 
-        <Border x:Name="TopBar" Background="{DynamicResource AppBgBrush}" BorderBrush="{DynamicResource BorderBrushMain}" BorderThickness="0,0,0,1" Padding="14,10">
+        <Border x:Name="TopBar" Background="{DynamicResource AppBgBrush}" BorderBrush="{DynamicResource BorderBrushMain}" BorderThickness="0,0,0,1" Padding="14,4">
             <DockPanel>
-                <StackPanel x:Name="NavTools" Visibility="Collapsed" Orientation="Horizontal" Margin="0,0,10,0">
+                <StackPanel x:Name="NavTools" VerticalAlignment="Center" Visibility="Collapsed" Orientation="Horizontal" Margin="0,0,10,0">
                     <Button x:Name="MenuButton" Content="☰  导航" Click="ToggleNavigation" ToolTip="展开或收起导航    Ctrl+B"/>
                     <Button Content="‹  返回" Margin="4,0,0,0" Click="OnNavigateBack" ToolTip="Alt+←"/>
                 </StackPanel>
-                <Image x:Name="Brand" Width="204" Height="34" Stretch="Uniform" AutomationProperties.Name="EVE Dealer">
+                <Image x:Name="Brand" Width="204" Height="55" Stretch="Uniform" AutomationProperties.Name="EVE Dealer">
                     <Image.Style>
                         <Style TargetType="Image">
-                            <Setter Property="Source"><Setter.Value><CroppedBitmap Source="brand-light.jpeg" SourceRect="123,181,740,194"/></Setter.Value></Setter>
+                            <Setter Property="Source"><Setter.Value><CroppedBitmap Source="brand-light.png" SourceRect="177,244,988,268"/></Setter.Value></Setter>
                             <Style.Triggers>
                                 <DataTrigger Binding="{Binding IsChecked, ElementName=DarkThemeCheck}" Value="True">
-                                    <Setter Property="Source"><Setter.Value><CroppedBitmap Source="brand-dark.jpeg" SourceRect="123,181,740,194"/></Setter.Value></Setter>
+                                    <Setter Property="Source"><Setter.Value><CroppedBitmap Source="brand-dark.png" SourceRect="177,244,988,268"/></Setter.Value></Setter>
                                 </DataTrigger>
                             </Style.Triggers>
                         </Style>
                     </Image.Style>
                 </Image>
-                <Button Content="刷新数据" ToolTip="同步行情及全部已登录角色" Style="{DynamicResource PrimaryButtonStyle}" DockPanel.Dock="Right" Margin="6,0,0,0" Click="OnRefreshData"/>
-                <Button x:Name="LoginButton" Content="登录 EVE" DockPanel.Dock="Right" Margin="6,0,0,0" Click="OnLoginEve"/>
+                <TextBlock x:Name="BrandVersion" Text="3.6" VerticalAlignment="Center" Margin="5,0,16,0"
+                           FontSize="18" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}"/>
+                <Button Content="刷新数据" ToolTip="同步行情及全部已登录角色" Style="{DynamicResource PrimaryButtonStyle}" DockPanel.Dock="Right" Margin="6,0,0,0" VerticalAlignment="Center" Click="OnRefreshData"/>
+                <Button x:Name="LoginButton" Content="登录 EVE" DockPanel.Dock="Right" Margin="6,0,0,0" VerticalAlignment="Center" Click="OnLoginEve"/>
                 <ComboBox x:Name="CharacterCombo" ToolTip="切换当前角色，联动库存、蓝图、任务、财富、人物档案与所属军团" Width="170" DockPanel.Dock="Right" Margin="8,0,0,0" VerticalAlignment="Center"/>
-                <Button Content="搜索" DockPanel.Dock="Right" Margin="6,0,0,0" Click="OnGlobalSearchClick"/>
+                <Button Content="搜索" DockPanel.Dock="Right" Margin="6,0,0,0" VerticalAlignment="Center" Click="OnGlobalSearchClick"/>
 
                 <Grid>
                     <TextBlock Text="&#xE721;" FontFamily="Segoe MDL2 Assets" Panel.ZIndex="1" Margin="10,0" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" IsHitTestVisible="False"/>
@@ -50,7 +52,7 @@
                             </Style>
                         </TextBlock.Style>
                     </TextBlock>
-                <TextBox x:Name="GlobalSearchBox" Padding="32,5,6,5" Margin="2,0,0,0"
+                <TextBox x:Name="GlobalSearchBox" VerticalAlignment="Center" Padding="32,5,6,5" Margin="2,0,0,0"
                          ToolTip="Ctrl+L 搜索物品 · Alt+← 返回 · Alt+Home 驾驶舱" KeyDown="OnGlobalSearchKeyDown"/>
                 </Grid>
             </DockPanel>
@@ -110,6 +112,7 @@
                             <TreeViewItem Header="批量采购" Tag="batch"/>
                             <TreeViewItem Header="工业任务" Tag="工业项目"/>
                             <TreeViewItem Header="精炼配矿" Tag="refining"/>
+                            <TreeViewItem Header="化矿计算" Tag="smelting"/>
                             <TreeViewItem Header="行星开发" Tag="planets"/>
                         </TreeViewItem>
 

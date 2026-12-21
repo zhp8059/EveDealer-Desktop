@@ -6,6 +6,7 @@ using System.Windows.Media;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 using EveDealer.Core.Networking;
+using EveDealer.Core.Services;
 using EveDealer.Core.Storage;
 using EveDealer.Desktop.Services;
 using MaoshaPort.Starmap;
@@ -31,7 +32,8 @@ internal sealed class UniverseView : UserControl
     List<(int SystemId,long Stamp,double?[] Values)> samples=[];
     StarmapIndex? map;
     bool busy;
-    record SystemRow(long Id,string Region,string Constellation,string System);
+    record SystemRow(long Id,string Region,string Constellation,string System,string Zone);
+    string costReport="";
     record Cost(SystemRow Place,double?[] Values);
     record Campaign(long solar_system_id,long defender_id,DateTimeOffset start_time,string event_type);
     record Owner(long id,string name);
@@ -52,18 +54,21 @@ internal sealed class UniverseView : UserControl
         bar.Children.Add(new TextBlock{Text=sovereignty?"主权":"工业系数",FontSize=20,FontWeight=FontWeights.Bold,Margin=new Thickness(0,0,16,0)});
         bar.Children.Add(new TextBlock{Text=sovereignty?"星系 / 联盟":"搜索星系",VerticalAlignment=VerticalAlignment.Center});
         bar.Children.Add(search);
-        if(sovereignty)
-        {
-            filter.ItemsSource=new[]{"全部","增强","变更"};
-            filter.SelectedIndex=0;
-            bar.Children.Add(filter);
-        }
+        filter.ItemsSource=sovereignty?new[]{"全部","增强","变更"}:new[]{"全部","00","低安","高安"};
+        filter.SelectedIndex=0;
+        filter.ToolTip=sovereignty?"主权状态":"安全等级 · 00 为零安，低安大于 0 且小于 0.45，高安从 0.45 起";
+        System.Windows.Automation.AutomationProperties.SetName(filter,sovereignty?"主权状态":"安全等级");
+        bar.Children.Add(filter);
         scan.Content=sovereignty?"刷新主权":"扫描全宇宙";
         bar.Children.Add(scan);
         Top(status);
         void Col(string title,string path,int width,string? format=null)
         {
-            table.Columns.Add(new DataGridTextColumn{Header=title,Width=width,SortMemberPath=path,
+            table.Columns.Add(new DataGridTextColumn{Header=title,
+                Width=new DataGridLength(width,DataGridLengthUnitType.Star),
+                MinWidth=title switch { "出增强 / 观测变更（北京时间）"=>191, "材料效率研究" or "时间效率研究"=>99,
+                    "剩余时间"=>94,"主权所有者" or "失去者"=>96,"星系" or "星座" or "星域"=>77,_=>60 },
+                SortMemberPath=path,
                 Binding=new Binding(path){StringFormat=format,TargetNullValue="—"}});
         }
         Col("星域","Place.Region",115);
@@ -73,21 +78,36 @@ internal sealed class UniverseView : UserControl
         {
             void Icon(string path)
             {
+                var plate=new FrameworkElementFactory(typeof(Border));
+                plate.SetValue(Border.BackgroundProperty,Brushes.LightGray);
+                plate.SetValue(Border.CornerRadiusProperty,new CornerRadius(3));
+                plate.SetValue(VerticalAlignmentProperty,VerticalAlignment.Center);
+                plate.SetValue(HorizontalAlignmentProperty,HorizontalAlignment.Center);
                 var image=new FrameworkElementFactory(typeof(Image));
-                image.SetValue(HeightProperty,25d);
-                image.SetValue(WidthProperty,25d);
+                image.SetValue(VerticalAlignmentProperty,VerticalAlignment.Center);
+                image.SetValue(HorizontalAlignmentProperty,HorizontalAlignment.Center);
+                image.SetValue(HeightProperty,22d);
+                image.SetValue(WidthProperty,22d);
                 image.SetBinding(Image.SourceProperty,new Binding(path));
-                table.Columns.Add(new DataGridTemplateColumn{Width=34,CellTemplate=new DataTemplate{VisualTree=image}});
+                plate.AppendChild(image);
+                var template=new DataTemplate{VisualTree=plate};
+                var empty=new DataTrigger{Binding=new Binding(path),Value=null};
+                empty.Setters.Add(new Setter(VisibilityProperty,Visibility.Collapsed));
+                template.Triggers.Add(empty);
+                table.Columns.Add(new DataGridTemplateColumn{Width=34,CellTemplate=template});
             }
             Col("状态","Kind",65);
             Icon("OldLogo");Col("失去者","From",175);
             Icon("NewLogo");Col("主权所有者","To",175);
             Col("剩余时间","Remaining",112);
             Col("出增强 / 观测变更（北京时间）","Beijing",205);
+            var remaining=table.Columns.Single(c=>c.SortMemberPath=="Remaining");
+            var visible=new HashSet<DataGridRow>();
+            table.LoadingRow+=(_,e)=>visible.Add(e.Row);
+            table.UnloadingRow+=(_,e)=>visible.Remove(e.Row);
             timer.Tick+=(_,_)=>{
-                foreach(var row in table.Items.OfType<ClaimRow>())
-                    if(row.Kind=="增强" && table.ItemContainerGenerator.ContainerFromItem(row) is DataGridRow cell &&
-                       table.Columns[8].GetCellContent(cell) is TextBlock text)
+                foreach(var row in visible)
+                    if(row.Item is ClaimRow { Kind:"增强" } && remaining.GetCellContent(row) is TextBlock text)
                         text.GetBindingExpression(TextBlock.TextProperty)?.UpdateTarget();
             };
         }
@@ -115,30 +135,49 @@ internal sealed class UniverseView : UserControl
         scan.Click+=async (_,_)=>await Load(true);
         search.TextChanged+=(_,_)=>Filter();
         filter.SelectionChanged+=(_,_)=>Filter();
+        Window? owner=null;
+        void UpdateTimer(object? sender,EventArgs e)=>timer.IsEnabled=owner is { WindowState:not WindowState.Minimized } && IsVisible;
+        IsVisibleChanged+=(_,_)=>UpdateTimer(null,EventArgs.Empty);
         Loaded+=async (_,_)=>{
-            if(sovereignty)timer.Start();
+            if(sovereignty && Window.GetWindow(this) is Window host)
+            {
+                owner=host;
+                host.StateChanged+=UpdateTimer;
+                UpdateTimer(null,EventArgs.Empty);
+            }
             if(!PublicIntel.Testing)await Load(sovereignty);
         };
-        Unloaded+=(_,_)=>timer.Stop();
+        Unloaded+=(_,_)=>{
+            if(owner!=null)owner.StateChanged-=UpdateTimer;
+            owner=null;
+            timer.Stop();
+        };
     }
 
     SystemRow Place(long id)
     {
         var name=map!.SystemsById.TryGetValue(id,out var star)?star.Name.Resolve():$"#{id}";
-        return new(id,star==null?"—":map.RegionName(star.RegionId),map.ConstellationName(id),name);
+        return new(id,star==null?"—":map.RegionName(star.RegionId),map.ConstellationName(id),name,LogisticsHop.SecurityZone(star?.Security));
     }
 
     void Filter()
     {
         if(table.ItemsSource==null)return;
         string query=search.Text.Trim();
+        string? selected=filter.SelectedIndex<=0?null:(string)filter.SelectedItem;
+        if(selected=="00")selected="零安";
         table.Items.Filter=item=>{
             var claim=item as ClaimRow;
             var p=claim?.Place??((Cost)item).Place;
-            return (!sovereignty || filter.SelectedIndex<=0 || claim?.Kind==(string)filter.SelectedItem) &&
+            return (selected==null || (sovereignty?claim?.Kind:p.Zone)==selected) &&
                 (query.Length==0 || $"{p.System} {p.Constellation} {p.Region} {p.Id} {claim?.From} {claim?.To}".Contains(query,StringComparison.OrdinalIgnoreCase)
                  || map!.SystemsById.GetValueOrDefault(p.Id)?.Name.En?.Contains(query,StringComparison.OrdinalIgnoreCase)==true);
         };
+        if(!sovereignty)
+        {
+            status.Text=(query.Length>0 || selected!=null?$"匹配 {table.Items.Count:N0} / ":"")+costReport;
+            if(table.SelectedItem==null && table.Items.Count>0)table.SelectedIndex=0;
+        }
     }
 
     internal string Report => status.Text;
@@ -184,11 +223,10 @@ internal sealed class UniverseView : UserControl
                 }
                 var rows=data.Select(r=>new Cost(Place(r.SystemId),r.Values)).ToList();
                 table.ItemsSource=rows;
-                status.Text=data.Count==0?"请点击扫描全宇宙。每个 UTC 日期保留最后一次扫描，最长 365 天。":
+                costReport=data.Count==0?"请点击扫描全宇宙。每个 UTC 日期保留最后一次扫描，最长 365 天。":
                     warning+$"{data.Count:N0} 个星系 · 本机时间 {DateTimeOffset.FromUnixTimeSeconds(data[0].Stamp).LocalDateTime:g} · 点击星系查看每日趋势";
             }
             Filter();
-            if(!sovereignty && table.Items.Count>0)table.SelectedIndex=0;
         }
         catch(Exception ex){status.Text="刷新失败 · "+PublicIntel.DisplayError(ex);}
         finally{scan.IsEnabled=true;busy=false;}

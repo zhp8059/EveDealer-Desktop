@@ -392,7 +392,9 @@ internal sealed partial class PortalView : UserControl
     private void PreviewRotation()
     {
         if (map == null || layer == null || Spatial.IsChecked != true) return;
-        const int size = 800;
+        // Only the live drag bitmap is smaller. Marker positions and the final vector layer use the 800-unit canvas.
+        const int size = 600;
+        const double scale = size / 800d;
         preview ??= new(size,size,96,96,PixelFormats.Pbgra32,null);
         pixels ??= new int[size*size];
         Array.Clear(pixels);
@@ -401,6 +403,8 @@ internal sealed partial class PortalView : UserControl
         // Projection keeps a 29-unit margin, including for the 3x3 point sprites.
         void Line(Point a, Point b, int color)
         {
+            a = new Point(a.X*scale,a.Y*scale);
+            b = new Point(b.X*scale,b.Y*scale);
             var delta = b-a;
             int steps = (int)Math.Ceiling(Math.Max(Math.Abs(delta.X),Math.Abs(delta.Y)));
             if (steps == 0) return;
@@ -412,7 +416,7 @@ internal sealed partial class PortalView : UserControl
                 Line(a,b,unchecked((int)0xff344559));
         foreach (var (id,p) in points)
         {
-            int offset = (int)p.Y*size+(int)p.X;
+            int offset = (int)(p.Y*scale)*size+(int)(p.X*scale);
             int color = layer.Colors[id];
             pixels[offset] = pixels[offset-1] = pixels[offset+1] = pixels[offset-size] = pixels[offset+size] = color;
         }

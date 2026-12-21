@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using System.Globalization;
 using EveDealer.Core.Models;
 using EveDealer.Core.Storage;
 
@@ -42,8 +43,8 @@ public sealed partial class AppraisalService
                 var cols = line.Split('\t', StringSplitOptions.TrimEntries);
                 var name = cols[0].TrimEnd('*','＊',' ');
                 long qty = 1;
-                if (cols.Length >= 2 && TryParseQty(cols[1], out var q))
-                    qty = q;
+                if (cols.Length >= 2 && !string.IsNullOrWhiteSpace(cols[1]) &&
+                    !TryParseQty(cols[1], out qty)) qty = 0;
                 result.Add((name, qty));
                 continue;
             }
@@ -134,6 +135,35 @@ public sealed partial class AppraisalService
         return new AppraisalSummary(lines, totalBuy, totalSell, totalVol, merged.Count, unmatched.Count);
     }
 
+    // Orders are already sorted best first. Use a partial last order at the five-percent boundary.
+    public static decimal? QuotePrice(IReadOnlyList<OrderLevel> orders, bool average)
+    {
+        decimal volume=0;
+        foreach (var level in orders)
+        {
+            if (level.Remaining<=0 || !double.IsFinite(level.Price) || level.Price<=0) continue;
+            if (!average) return (decimal)level.Price;
+            volume+=level.Remaining;
+        }
+        if (volume==0) return null;
+        var target=decimal.Ceiling(volume/20);
+        decimal need=target, value=0;
+        foreach (var level in orders)
+        {
+            if (level.Remaining<=0 || !double.IsFinite(level.Price) || level.Price<=0) continue;
+            var take=Math.Min(need,level.Remaining);
+            value+=take*(decimal)level.Price;
+            need-=take;
+            if (need==0) return value/target;
+        }
+        return null;
+    }
+
+    public static decimal? QuoteUnit(decimal? buy,decimal? sell,string side) => side switch
+    {
+        "Buy"=>buy, "Sell"=>sell, "Split"=>(buy+sell)/2, _=>throw new ArgumentException(nameof(side))
+    };
+
     public static double? WalkDepth(IReadOnlyList<OrderLevel> levels, long qty)
     {
         if (levels.Count == 0 || qty <= 0) return null;
@@ -152,7 +182,14 @@ public sealed partial class AppraisalService
 
     private static bool TryParseQty(string text, out long qty)
     {
-        var clean = text.Replace(",", "").Replace(" ", "").Trim();
-        return long.TryParse(clean, out qty) && qty > 0;
+        var clean = text.Replace(" ", "").Trim();
+        qty=0;
+        if (clean.Contains(','))
+        {
+            var parts=clean.Split(',');
+            if (parts[0].Length is <1 or >3 || parts.Skip(1).Any(p=>p.Length!=3)) return false;
+            clean=string.Concat(parts);
+        }
+        return long.TryParse(clean,System.Globalization.NumberStyles.None,CultureInfo.InvariantCulture,out qty) && qty > 0;
     }
 }

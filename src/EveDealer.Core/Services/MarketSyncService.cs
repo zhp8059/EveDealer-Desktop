@@ -105,11 +105,9 @@ public sealed class MarketSyncService
                 throw new InvalidOperationException($"市场分页变化过大 ({serverPages} -> {reportedPages})，请稍后重试");
             serverPages = reportedPages;
 
-            var pageIds = new HashSet<long>(orders.Count);
-            foreach (var o in orders) pageIds.Add(o.OrderId);
-            if (!pageIds.Except(seenPageOrders).Any())
-                throw new InvalidDataException($"第 {page} 页完全重复");
-            seenPageOrders.UnionWith(pageIds);
+            bool anyNew = false;
+            foreach (var o in orders) anyNew |= seenPageOrders.Add(o.OrderId);
+            if (!anyNew) throw new InvalidDataException($"第 {page} 页完全重复");
             rawOrderCount += orders.Count;
 
             foreach (var o in orders)
@@ -142,29 +140,17 @@ public sealed class MarketSyncService
         var fetched = 1;
         progress?.Report(($"同步 {hub.ShortName}：{fetched}/{targetPages} 页", 100.0 * fetched / targetPages));
 
-        using var gate = new SemaphoreSlim(Math.Max(1, maxConcurrency));
+        var batchSize = Math.Clamp(maxConcurrency, 1, 24);
         var start = 2;
         while (start <= targetPages)
         {
             ct.ThrowIfCancellationRequested();
-            var batchEnd = Math.Min(start + 23, targetPages);
-            var tasks = new List<(int Page, Task<(int, List<EsiOrderDto>)> Task)>();
-            for (var p = start; p <= batchEnd; p++)
-            {
-                var pageNum = p;
-                tasks.Add((pageNum, Task.Run(async () =>
-                {
-                    await gate.WaitAsync(ct);
-                    try { return await FetchPageAsync(pageNum); }
-                    finally { gate.Release(); }
-                }, ct)));
-            }
-
-            foreach (var (pageNum, task) in tasks)
+            var batchEnd = Math.Min(start + batchSize - 1, targetPages);
+            var pages = await Task.WhenAll(Enumerable.Range(start, batchEnd-start+1).Select(FetchPageAsync)).ConfigureAwait(false);
+            for (int pageNum = start; pageNum <= batchEnd && pageNum <= targetPages; pageNum++)
             {
                 ct.ThrowIfCancellationRequested();
-                if (pageNum > targetPages) break;
-                var (rp, orders) = await task;
+                var (rp, orders) = pages[pageNum-start];
                 MergePage(pageNum, rp, orders);
                 fetched++;
                 targetPages = pageLimit.HasValue ? Math.Min(serverPages, Math.Max(1, pageLimit.Value)) : serverPages;
@@ -176,6 +162,7 @@ public sealed class MarketSyncService
         if (stationRows.Count == 0 && !pageLimit.HasValue)
             throw new InvalidDataException($"目标站 {hub.Name} 未获取到有效订单");
 
+        ct.ThrowIfCancellationRequested();
         _db.ReplaceHubOrders(regionId, fetched, stationRows.Values);
         sw.Stop();
         return new HubSyncResult(regionId, hub.Name, serverPages, fetched, stationRows.Count, rawOrderCount, sw.ElapsedMilliseconds);

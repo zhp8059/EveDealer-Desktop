@@ -7,6 +7,16 @@ namespace EveDealer.Tests;
 
 public sealed class LogisticsRoutePlannerTests
 {
+    [Theory]
+    [InlineData(-1d,"零安")]
+    [InlineData(0d,"零安")]
+    [InlineData(0.001,"低安")]
+    [InlineData(0.4499,"低安")]
+    [InlineData(0.45,"高安")]
+    [InlineData(1d,"高安")]
+    [InlineData(null,"未知")]
+    public void IndustrialSecurityZones(double? value,string zone)=>Assert.Equal(zone,LogisticsHop.SecurityZone(value));
+
     static DealerDb Database()
     {
         var db=new DealerDb(Path.Combine(Directory.CreateTempSubdirectory("eve-logistics-route-").FullName,"dealer.db"));

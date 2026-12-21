@@ -92,7 +92,7 @@ public sealed class OverviewView : UserControl
 
     public sealed record TodoRow(string Owner, string Event, string Target, string TimeUtc);
 
-    private sealed record AssetDetail(string 物品, long 数量, string 估价状态, double? 单价, double? 估值, long 位置, string 分区, int 类型ID, long 物品ID);
+    private sealed record AssetDetail(string 物品, long 数量, string 估价状态, double? 单价, double? 估值, string 位置, string 分区, long 位置ID, int 类型ID, long 物品ID);
     private sealed record JobDetail(string 蓝图, string 活动, string 状态, int 流程, long 安装人, string 结束UTC, long 任务ID, int 蓝图类型ID);
     private sealed record SkillDetail(string 技能, int 生效等级, int 训练等级, long 技能点, int 技能ID);
 
@@ -126,7 +126,7 @@ public sealed class OverviewView : UserControl
 
         private static string SearchText(object row) => row switch
         {
-            AssetDetail a => $"{a.物品} {a.类型ID} {a.物品ID} {a.估价状态} {a.位置} {a.分区}",
+            AssetDetail a => $"{a.物品} {a.类型ID} {a.物品ID} {a.估价状态} {a.位置} {a.分区} {a.位置ID}",
             JobDetail j => $"{j.蓝图} {j.蓝图类型ID} {j.任务ID} {j.活动} {j.状态} {j.安装人} {j.结束UTC}",
             SkillDetail s => $"{s.技能} {s.技能ID} {s.生效等级} {s.训练等级} {s.技能点}",
             TodoRow t => $"{t.Owner} {t.Event} {t.Target} {t.TimeUtc}",
@@ -186,7 +186,7 @@ public sealed class OverviewView : UserControl
     {
         var grid = new DataGrid { IsReadOnly = true };
         var panel = new DetailPanel(grid, "资产");
-        var a = new AssetDetail("Tritanium", 2, "缺价", null, null, 600, "Hangar", 34, 101);
+        var a = new AssetDetail("Tritanium", 2, "缺价", null, null, "吉他", "物品机库", 600, 34, 101);
         var b = a with { 物品ID = 102, 数量 = 4 };
         panel.Bind(new[] { a, b, a with { 物品ID = 103, 估价状态 = "有价" } });
         panel.Query.Text = "TRIT  缺价 34";
@@ -443,8 +443,9 @@ public sealed class OverviewView : UserControl
                 }
                 string Name(int type)=>names.GetValueOrDefault(type) is {Length:>0} name?name:$"#{type}";
                 double? UnitPrice(int type) => prices.TryGetValue(type, out var price) ? price : null;
+                var places=store.PlaceNames(assets,[]);
                 System.Collections.IList rows=tab switch{
-                    1=>assets.Select(x=>new AssetDetail(Name(x.TypeId)+x.BlueprintLabel,x.Quantity,x.IsBlueprintCopy?"不估值":prices.ContainsKey(x.TypeId)?"有价":"缺价",x.IsBlueprintCopy?null:UnitPrice(x.TypeId),x.IsBlueprintCopy?0:UnitPrice(x.TypeId)*x.Quantity,x.LocationId,x.LocationFlag,x.TypeId,x.ItemId)).ToList(),
+                    1=>assets.Select(x=>new AssetDetail(Name(x.TypeId)+x.BlueprintLabel,x.Quantity,x.IsBlueprintCopy?"不估值":prices.ContainsKey(x.TypeId)?"有价":"缺价",x.IsBlueprintCopy?null:UnitPrice(x.TypeId),x.IsBlueprintCopy?0:UnitPrice(x.TypeId)*x.Quantity,places.GetValueOrDefault(x.LocationId,$"地点 #{x.LocationId}"),EveDealer.Core.Storage.CharacterStore.Hangar(x.LocationFlag),x.LocationId,x.TypeId,x.ItemId)).ToList(),
                     2=>jobs.Select(x=>new JobDetail(Name(x.BlueprintTypeId),GetActivityName(x.ActivityId),x.Status,x.Runs,x.InstallerId,x.EndDate,x.JobId,x.BlueprintTypeId)).ToList(),
                     _=>skills.Select(x=>new SkillDetail(Name(x.SkillId),x.ActiveLevel,x.TrainedLevel,x.SkillPoints,x.SkillId)).ToList()
                 };

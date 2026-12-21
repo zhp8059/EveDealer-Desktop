@@ -15,6 +15,22 @@ namespace EveDealer.Tests;
 public sealed class CoreEngineTests
 {
     [Fact]
+    public void SmeltingUsesTopFivePercentByVolumeAndRequiresBothSidesForSplit()
+    {
+        OrderLevel[] orders=[new(0,300,1),new(10,1,1),new(12,50,1),new(20,49,1)];
+        Assert.Equal(10m,AppraisalService.QuotePrice(orders,false));
+        Assert.Equal(11.6m,AppraisalService.QuotePrice(orders,true));
+        Assert.Equal(10m,AppraisalService.QuotePrice([new(10,1,1)],true));
+        Assert.Null(AppraisalService.QuotePrice([],true));
+        Assert.Equal(9m,AppraisalService.QuoteUnit(9,null,"Buy"));
+        Assert.Equal(11m,AppraisalService.QuoteUnit(null,11,"Sell"));
+        Assert.Equal(10m,AppraisalService.QuoteUnit(9,11,"Split"));
+        Assert.Null(AppraisalService.QuoteUnit(9,null,"Split"));
+        Assert.Equal(0,AppraisalService.ParseInput("Tritanium\t1,00").Single().Quantity);
+        Assert.Equal(0,AppraisalService.ParseInput("Tritanium\t0").Single().Quantity);
+    }
+
+    [Fact]
     public void RefineryModifiersAndWholePortionsMatchSde()
     {
         RefiningRates Tatara(decimal security) =>
@@ -417,6 +433,7 @@ public sealed class CoreEngineTests
             Assert.Equal(9, inv.Count);
             Assert.All(inv, o => Assert.True(o.AttemptsFor95Confidence > 0));
 
+            Assert.Throws<OperationCanceledException>(()=>engine.ComputeProfitRanking(ct:new CancellationToken(true)));
             var rank = engine.ComputeProfitRanking();
             Assert.Single(rank);
             Assert.Equal(587, rank[0].ProductTypeId);

@@ -742,10 +742,47 @@ public sealed partial class CharacterStore
         return paths;
     }
 
+    public Func<string,long,long,string,string> AssetPaths(IReadOnlyList<AssetRow> assets, IEnumerable<long> extra,
+        IReadOnlyDictionary<int,string> types)
+    {
+        var ids = assets.Select(a=>a.LocationId).Concat(extra).ToHashSet();
+        var names = GetUniverseNames(ids);
+        var containers = assets.Where(a=>ids.Contains(a.ItemId)).ToDictionary(a=>(a.OwnerType,a.OwnerId,a.ItemId));
+        var cache = new Dictionary<(string,long,long,string),string>();
+        return (kind,owner,id,flag) =>
+        {
+            var key=(kind,owner,id,flag);
+            if (cache.TryGetValue(key,out var path)) return path;
+            var parts = new Stack<string>();
+            if (!string.IsNullOrWhiteSpace(flag)) parts.Push(Hangar(flag));
+            var seen = new HashSet<long>();
+            while (containers.TryGetValue((kind,owner,id),out var parent))
+            {
+                if (!seen.Add(id)) return cache[key]=$"容器链循环 #{id}";
+                var name=names.GetValueOrDefault(id) ?? types.GetValueOrDefault(parent.TypeId) ?? "容器";
+                parts.Push($"{name} #{id}");
+                if (!string.IsNullOrWhiteSpace(parent.LocationFlag)) parts.Push(Hangar(parent.LocationFlag));
+                id=parent.LocationId;
+            }
+            parts.Push(id<=0?"ESI 未提供地点":names.GetValueOrDefault(id) ?? $"未缓存地点或容器 #{id}");
+            return cache[key]=string.Join(" / ",parts);
+        };
+    }
+
+    internal static string StructureName(string system,string name)
+    {
+        var prefix=system+" - ";
+        if (name.StartsWith(prefix,StringComparison.OrdinalIgnoreCase)) name=name[prefix.Length..];
+        return name.Equals(system,StringComparison.OrdinalIgnoreCase)?system:$"{system} / {name}";
+    }
+
     public static string Hangar(string flag) => flag switch
     {
         "Hangar" => "物品机库", "Cargo" => "货柜舱", "FleetHangar" => "舰队机库",
         "ShipHangar" => "舰船机库", "Deliveries" => "交付机库", "AssetSafety" => "资产安全",
+        "Unlocked" => "未锁定", "Locked" => "已锁定", "AutoFit" => "自动装配",
+        "DroneBay" => "无人机挂舱", "ShipMaintenanceBay" => "舰船维护舱", "OfficeFolder" => "军团办公室",
+        "SpecializedOreHold" => "矿石舱", "SpecializedFuelBay" => "燃料舱", "FighterBay" => "铁骑舰载机挂舱",
         _ when flag.StartsWith("CorpSAG") => "军团机库 " + flag[7..],
         _ => flag
     };
@@ -760,11 +797,21 @@ public sealed partial class CharacterStore
         {
             using var cmd = conn.CreateCommand();
             var marks = string.Join(",", chunk.Select((_, i) => $"$p{i}"));
-            cmd.CommandText = $"SELECT id, name FROM universe_names WHERE id IN ({marks});";
+            cmd.CommandText = $"""
+                SELECT id, name, category FROM universe_names WHERE id IN ({marks})
+                UNION ALL SELECT system_id, COALESCE(NULLIF(name_zh,''),name_en), 'system' FROM sde_solar_systems WHERE system_id IN ({marks})
+                UNION ALL SELECT station_id, name, 'station' FROM sde_station_names WHERE station_id IN ({marks});
+                """;
             for (var i = 0; i < chunk.Length; i++)
                 cmd.Parameters.AddWithValue($"$p{i}", chunk[i]);
             using var r = cmd.ExecuteReader();
-            while (r.Read()) map[r.GetInt64(0)] = r.GetString(1);
+            while (r.Read())
+            {
+                var name = r.GetString(1);
+                if (r.GetString(2)=="structure" && name.IndexOf(" / ",StringComparison.Ordinal) is int split && split>0)
+                    name = StructureName(name[..split],name[(split+3)..]);
+                if (!string.IsNullOrWhiteSpace(name)) map[r.GetInt64(0)] = name;
+            }
         }
         return map;
     }

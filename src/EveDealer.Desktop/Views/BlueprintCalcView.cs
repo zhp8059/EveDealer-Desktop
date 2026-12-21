@@ -427,6 +427,8 @@ public sealed class BlueprintCalcView : UserControl
         imgFactory.SetBinding(Image.SourceProperty, new Binding(nameof(MaterialRowVm.Icon)));
         imgFactory.SetValue(FrameworkElement.WidthProperty, 22.0);
         imgFactory.SetValue(FrameworkElement.HeightProperty, 22.0);
+        imgFactory.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        imgFactory.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
         imgFactory.SetValue(RenderOptions.BitmapScalingModeProperty, BitmapScalingMode.HighQuality);
         iconCol.CellTemplate = new DataTemplate { VisualTree = imgFactory };
         _materialsGrid.Columns.Add(iconCol);

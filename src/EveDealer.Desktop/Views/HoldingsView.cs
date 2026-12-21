@@ -452,10 +452,6 @@ public sealed class HoldingsView : UserControl
         var owners = BuildOwnerMap(characters);
 
         var assets = _services.Characters.GetAssets();
-        var assetMap = new Dictionary<(string OwnerType, long OwnerId, long ItemId), AssetRow>(assets.Count);
-        foreach (var a in assets)
-            assetMap[(NormalizeOwnerType(a.OwnerType), a.OwnerId, a.ItemId)] = a;
-
         var jobs = _services.Characters.GetIndustryJobs();
         var busyJobs = new Dictionary<(string OwnerType, long OwnerId, long BlueprintId), string>();
         foreach (var j in jobs)
@@ -473,45 +469,18 @@ public sealed class HoldingsView : UserControl
             if (a.TypeId > 0) typeIds.Add(a.TypeId);
 
         var typeNames = QueryTypeNames(typeIds);
-        var containerNames = _services.Characters.GetUniverseNames(assets.Select(a=>a.LocationId));
-
-        var temp = new List<(BlueprintInstanceRow Bp, string NormOwnerType, long RootId, List<string> Chain)>(blueprints.Count);
-        var rootIds = new HashSet<long>();
-
+        var path = _services.Characters.AssetPaths(assets,blueprints.Select(b=>b.LocationId),typeNames);
+        var result = new List<BlueprintHoldingRow>(blueprints.Count);
         foreach (var bp in blueprints)
         {
             var normOwner = NormalizeOwnerType(bp.OwnerType);
-            var lid = bp.LocationId;
-            var chain = new List<string>();
-            var seen = new HashSet<long>();
-
-            while (assetMap.TryGetValue((normOwner, bp.OwnerId, lid), out var parent) && seen.Add(lid))
-            {
-                var pName = typeNames.TryGetValue(parent.TypeId, out var tn) ? tn : "容器";
-                var pFlag = string.IsNullOrWhiteSpace(parent.LocationFlag) ? "—" : parent.LocationFlag;
-                chain.Add($"{containerNames.GetValueOrDefault(lid,pName)} #{lid} · {EveDealer.Core.Storage.CharacterStore.Hangar(pFlag)}");
-                lid = parent.LocationId;
-            }
-
-            if (lid > 0)
-                rootIds.Add(lid);
-
-            temp.Add((bp, normOwner, lid, chain));
-        }
-
-        var locationNames = ResolveLocationNames(rootIds);
-        var systemNames = QuerySolarSystemNames(rootIds);
-
-        var result = new List<BlueprintHoldingRow>(temp.Count);
-        foreach (var (bp, normOwner, rootId, chain) in temp)
-        {
             var kind = ResolveBlueprintKind(bp);
             var name = typeNames.TryGetValue(bp.TypeId, out var n) ? n : bp.TypeId.ToString();
             var owner = owners.TryGetValue((normOwner, bp.OwnerId), out var o)
                 ? o
                 : (normOwner == "corporation" ? $"军团 · #{bp.OwnerId}" : $"角色 #{bp.OwnerId}");
             var hasJob = busyJobs.TryGetValue((normOwner, bp.OwnerId, bp.ItemId), out var jobText);
-            var place = BuildPlacePath(rootId, chain, bp.LocationFlag, locationNames, systemNames);
+            var place = path(bp.OwnerType,bp.OwnerId,bp.LocationId,bp.LocationFlag);
 
             result.Add(new BlueprintHoldingRow
             {
@@ -583,76 +552,6 @@ public sealed class HoldingsView : UserControl
         }
 
         return map;
-    }
-
-    private Dictionary<long, string> ResolveLocationNames(HashSet<long> rootIds)
-    {
-        var map = new Dictionary<long, string>();
-        if (rootIds.Count == 0) return map;
-
-        foreach (var kv in _services.Characters.GetUniverseNames(rootIds))
-            map[kv.Key] = kv.Value;
-
-        return map;
-    }
-
-    private Dictionary<long, string> QuerySolarSystemNames(HashSet<long> rootIds)
-    {
-        var map = new Dictionary<long, string>();
-        if (rootIds.Count == 0) return map;
-
-        var candidates = rootIds.Where(id => id > 0 && id <= int.MaxValue).ToList();
-        if (candidates.Count == 0) return map;
-
-        using var conn = OpenReadOnly();
-        foreach (var chunk in candidates.Chunk(500))
-        {
-            using var cmd = conn.CreateCommand();
-            var marks = string.Join(",", chunk.Select((_, i) => $"$p{i}"));
-            cmd.CommandText = $"SELECT system_id, CASE WHEN name_zh != '' THEN name_zh ELSE name_en END FROM sde_solar_systems WHERE system_id IN ({marks});";
-            for (var i = 0; i < chunk.Length; i++)
-                cmd.Parameters.AddWithValue($"$p{i}", chunk[i]);
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
-                map[reader.GetInt64(0)] = reader.GetString(1);
-        }
-
-        return map;
-    }
-
-    private static string BuildPlacePath(
-        long rootId,
-        List<string> chain,
-        string locationFlag,
-        Dictionary<long, string> locationNames,
-        Dictionary<long, string> systemNames)
-    {
-        var parts = new List<string>(chain.Count + 3);
-
-        var hasPlace = locationNames.TryGetValue(rootId, out var placeName) && !string.IsNullOrWhiteSpace(placeName);
-        var hasSys = systemNames.TryGetValue(rootId, out var sysName) && !string.IsNullOrWhiteSpace(sysName);
-
-        if (hasSys && (!hasPlace || !string.Equals(sysName, placeName, StringComparison.OrdinalIgnoreCase)))
-            parts.Add(sysName!);
-
-        if (hasPlace)
-            parts.Add(placeName!);
-        else if (hasSys)
-        {
-            // 已添加星系名作为根地点
-        }
-        else if (rootId > 0)
-            parts.Add($"未缓存地点或容器 #{rootId}");
-        else
-            parts.Add("ESI 未提供地点");
-
-        for (var i = chain.Count - 1; i >= 0; i--)
-            parts.Add(chain[i]);
-
-        if (!string.IsNullOrWhiteSpace(locationFlag))
-            parts.Add(EveDealer.Core.Storage.CharacterStore.Hangar(locationFlag));
-
-        return string.Join(" / ", parts);
     }
 
     private SqliteConnection OpenReadOnly()

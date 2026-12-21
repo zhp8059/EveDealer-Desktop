@@ -293,7 +293,7 @@ public sealed class DashboardView : UserControl
         Feed("fw_overview","本机 24h 易手","势力战争",api.FetchOverviewAsync,x=>$"{x.Summary.Sum(f=>f.Captured24h)}  ·  {x.UpdatedAt.LocalDateTime:HH:mm}");
         Feed("incursions","入侵","萨沙入侵",api.FetchIncursionsAsync,x=>$"{x.Items.Count}  ·  {x.UpdatedAt.LocalDateTime:HH:mm}");
         Loaded+=(_,_)=>{
-            AttachObservedWindow();pulse.Start();ExpireSlots();
+            AttachObservedWindow();pulse.IsEnabled=_observedWindow?.WindowState!=WindowState.Minimized;ExpireSlots();
             if(_refreshInterrupted){_refreshInterrupted=false;_=RefreshStatsAsync();}
         };
         pulse.Tick+=(_,_)=>{foreach(var update in _feedUpdates.ToArray())_=update();ExpireSlots();};
@@ -396,7 +396,8 @@ public sealed class DashboardView : UserControl
     }
     void ObservedWindowStateChanged(object? sender,EventArgs e)
     {
-        if(PublicIntel.Testing || _observedWindow?.WindowState==WindowState.Minimized || !IsVisible)return;
+        pulse.IsEnabled=_observedWindow?.WindowState!=WindowState.Minimized;
+        if(PublicIntel.Testing || !pulse.IsEnabled || !IsVisible)return;
         ExpireSlots();
         foreach(var update in _feedUpdates.ToArray())_=update();
     }

@@ -87,6 +87,11 @@ public sealed class DealerDb : IDisposable
                 security  REAL    NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS sde_station_names (
+                station_id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS sde_stargates (
                 from_system_id INTEGER NOT NULL,
                 to_system_id   INTEGER NOT NULL,
@@ -325,6 +330,7 @@ public sealed class DealerDb : IDisposable
         Exec("DELETE FROM sde_categories;");
         Exec("DELETE FROM sde_groups;");
         Exec("DELETE FROM sde_types;");
+        Exec("DELETE FROM sde_station_names;");
         Exec("DELETE FROM sde_solar_systems;");
         Exec("DELETE FROM sde_stargates;");
 
