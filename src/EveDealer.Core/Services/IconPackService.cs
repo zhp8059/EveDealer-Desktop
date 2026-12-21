@@ -40,12 +40,10 @@ public sealed class IconPackService : IDisposable
 
     public byte[]? GetIconPngBytes(int typeId)
     {
-        if (_zip is null || !_index.TryGetValue(typeId.ToString(), out var entryName))
-            return null;
-
+        if (!_index.TryGetValue(typeId.ToString(), out var entryName)) return null;
         lock (_lock)
         {
-            var entry = _zip.GetEntry(entryName);
+            var entry = _zip?.GetEntry(entryName);
             if (entry is null) return null;
             using var src = entry.Open();
             using var ms = new MemoryStream((int)Math.Max(1024, entry.Length));

@@ -80,6 +80,20 @@ public sealed class IconLazyLoadingTests
     }
 
     [Fact]
+    public Task Background_warmup_shares_frozen_image_and_closed_pack_returns_no_bytes()
+    {
+        return RunOnSta(() => WithServices(async services =>
+        {
+            var icon = await Task.Run(() => services.GetIconImage(34));
+            Assert.True(icon?.IsFrozen);
+            Assert.Same(icon,services.GetIconImage(34));
+            Assert.Equal(1,services.IconBitmapDecodeCount);
+            services.Icons.Dispose();
+            Assert.Null(services.Icons.GetIconPngBytes(34));
+        }));
+    }
+
+    [Fact]
     public Task Recently_used_icon_survives_eviction_pressure()
     {
         return RunOnSta(async () =>

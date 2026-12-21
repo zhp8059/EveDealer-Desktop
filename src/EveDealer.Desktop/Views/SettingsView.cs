@@ -735,7 +735,7 @@ public sealed class SettingsView : UserControl
                 foreach (var id in commonIds)
                 {
                     ct.ThrowIfCancellationRequested();
-                    if (_services.Icons.GetIconPngBytes(id) is not null) loaded++;
+                    if (_services.GetIconImage(id) is not null) loaded++;
                 }
             }, ct);
             p.Report(($"图标索引已就绪（共 {_services.Icons.IndexedCount:N0} 项，预热命中 {loaded} 项）。", 100));

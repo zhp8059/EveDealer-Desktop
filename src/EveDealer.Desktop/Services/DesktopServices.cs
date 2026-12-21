@@ -135,9 +135,13 @@ public sealed class DesktopServices : IDisposable
 
     public void Dispose()
     {
-        lock(_iconGate){_iconCache.Clear();_iconLru.Clear();}
+        lock(_iconGate)
+        {
+            Icons.Dispose();
+            _iconCache.Clear();
+            _iconLru.Clear();
+        }
         Config.Save(ConfigPath);
-        Icons.Dispose();
         Esi.Dispose();
         Db.Dispose();
     }
