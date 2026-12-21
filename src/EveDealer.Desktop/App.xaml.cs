@@ -151,6 +151,19 @@ public partial class App : Application
                         workspace.ActualWidth <= 0 || workspace.ActualHeight <= 0)
                         throw new InvalidDataException($"业务页面布局异常 {r}");
                     if (r == "routes") workspace.VerifyTable();
+                    if (r is "蓝图计算" or "blueprint-library" or "研究模拟" or "生产规划" or "价格对比")
+                    {
+                        ResultPair? FindPair(DependencyObject node)
+                        {
+                            if (node is ResultPair pair) return pair;
+                            for (int i = 0; i < System.Windows.Media.VisualTreeHelper.GetChildrenCount(node); i++)
+                                if (FindPair(System.Windows.Media.VisualTreeHelper.GetChild(node, i)) is { } child) return child;
+                            return null;
+                        }
+                        var results = FindPair(workspace) ?? throw new InvalidDataException($"缺少结果切换 {r}");
+                        results.VerifyModes();
+                        main.UpdateLayout();
+                    }
                 }
                 lines.Add($"OK route={r} ms={start.Elapsed.TotalMilliseconds:F2} content={main.PageHost.Content.GetType().Name}");
             }

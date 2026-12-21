@@ -48,7 +48,7 @@ public sealed class PlannerView : UserControl
     private readonly Button _clearInstanceButton = new() { Content = "解除指定", Margin = new Thickness(4, 0, 0, 0) };
     private readonly TextBlock _instanceLabel = new()
     {
-        Text = "未指定实物",
+        Text = "未指定实物", MaxWidth = 250, TextTrimming = TextTrimming.CharacterEllipsis,
         VerticalAlignment = VerticalAlignment.Center,
         Margin = new Thickness(8, 0, 12, 0)
     };
@@ -67,7 +67,7 @@ public sealed class PlannerView : UserControl
     };
 
     // 已保存的批次清单表
-    private readonly DataGrid _planListGrid = new() { MaxHeight = 160, MinHeight = 96 };
+    private readonly DataGrid _planListGrid = new();
 
     // 购物清单表（对照 desktop/main.py plan_tree）
     private readonly DataGrid _shoppingGrid = new() { RowHeight = 28 };
@@ -138,7 +138,6 @@ public sealed class PlannerView : UserControl
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 顶栏
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 实物蓝图 & 批次操作栏
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 摘要
-        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 批次清单
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // 购物清单
 
         var topBar = BuildTopBar();
@@ -161,19 +160,17 @@ public sealed class PlannerView : UserControl
         Grid.SetRow(summaryBorder, 2);
         root.Children.Add(summaryBorder);
 
-        var batchGroup = BuildBatchListSection();
-        Grid.SetRow(batchGroup, 3);
-        root.Children.Add(batchGroup);
-
+        BuildBatchListSection();
         BuildShoppingGridColumns();
-        var shoppingGroup = new GroupBox
-        {
-            Header = "购物清单（合并基础材料）",
-            Margin = new Thickness(0, 6, 0, 0),
-            Content = _shoppingGrid
-        };
-        Grid.SetRow(shoppingGroup, 4);
-        root.Children.Add(shoppingGroup);
+        _planListGrid.ToolTip = "双击批次重新计算，或选择汇总全部批次";
+        var results = new ResultPair("生产批次", _planListGrid, "购物清单", _shoppingGrid, preferSecond: true);
+        Grid.SetRow(results, 3);
+        root.Children.Add(results);
+        _removePlanButton.IsEnabled = false;
+        void UpdateRemove(object? sender, EventArgs args) =>
+            _removePlanButton.IsEnabled = _planListGrid.IsVisible && _planListGrid.SelectedItem is PlanBatchRowVm;
+        _planListGrid.SelectionChanged += UpdateRemove;
+        _planListGrid.IsVisibleChanged += (sender, _) => UpdateRemove(sender, EventArgs.Empty);
 
         BusinessWorkspace.Band(root, topBar, secondBar);
         Content = root;
@@ -182,13 +179,6 @@ public sealed class PlannerView : UserControl
     private UIElement BuildTopBar()
     {
         var bar = new WrapPanel { Margin = new Thickness(0, 0, 0, 4) };
-
-        bar.Children.Add(MakeLabel("流程数"));
-        _runsBox.Margin = new Thickness(4, 0, 8, 2);
-        bar.Children.Add(_runsBox);
-
-        _buildPlanButton.Click += (_, _) => BuildCurrentPlan();
-        bar.Children.Add(_buildPlanButton);
 
         bar.Children.Add(MakeLabel("目标产品"));
         _targetQueryBox.Margin = new Thickness(4, 0, 0, 2);
@@ -204,6 +194,13 @@ public sealed class PlannerView : UserControl
         _targetCombo.Margin = new Thickness(0, 0, 8, 2);
         _targetCombo.SelectionChanged += (_, _) => ClearSelectedInstance(silent: true);
         bar.Children.Add(_targetCombo);
+
+        bar.Children.Add(MakeLabel("流程数"));
+        _runsBox.Margin = new Thickness(4, 0, 8, 2);
+        bar.Children.Add(_runsBox);
+
+        _buildPlanButton.Click += (_, _) => BuildCurrentPlan();
+        bar.Children.Add(_buildPlanButton);
 
         bar.Children.Add(MakeLabel("最大层数"));
         _depthBox.Margin = new Thickness(4, 0, 8, 2);
@@ -233,12 +230,13 @@ public sealed class PlannerView : UserControl
         bar.Children.Add(recalc);
         _missing.Click+=(_,_)=>FilterQuotes();
         bar.Children.Add(_missing);
+        BusinessWorkspace.PairFields(bar);
         return bar;
     }
 
     private UIElement BuildActionBar()
     {
-        var dock = new DockPanel { LastChildFill = false, Margin = new Thickness(0, 2, 0, 2) };
+        var dock = new WrapPanel { Margin = new Thickness(0, 2, 0, 2) };
 
         var left = new WrapPanel();
         _pickInstanceButton.Click += (_, _) => _host.NavigateTo("instances");
@@ -247,11 +245,11 @@ public sealed class PlannerView : UserControl
 
         left.Children.Add(_pickInstanceButton);
         left.Children.Add(_clearInstanceButton);
+        _instanceLabel.SetBinding(ToolTipProperty, new System.Windows.Data.Binding("Text") { Source = _instanceLabel });
         left.Children.Add(_instanceLabel);
-        DockPanel.SetDock(left, Dock.Left);
         dock.Children.Add(left);
 
-        var right = new WrapPanel();
+        var right = new WrapPanel { Margin = new(0, 3, 0, 0) };
         _addBatchButton.Click += (_, _) => AddCurrentToBatch();
         _sumAllBatchButton.Click += (_, _) => SummarizeAllBatches();
         _removePlanButton.Click += (_, _) => RemoveSelectedBatch();
@@ -263,13 +261,12 @@ public sealed class PlannerView : UserControl
         right.Children.Add(_removePlanButton);
         right.Children.Add(_clearPlansButton);
         right.Children.Add(_addBatchButton);
-        DockPanel.SetDock(right, Dock.Right);
         dock.Children.Add(right);
 
         return dock;
     }
 
-    private UIElement BuildBatchListSection()
+    private void BuildBatchListSection()
     {
         var rightAlign = CreateRightAlignStyle();
 
@@ -282,7 +279,7 @@ public sealed class PlannerView : UserControl
         });
         _planListGrid.Columns.Add(new DataGridTextColumn
         {
-            Header = "蓝图 / 目标",
+            Header = "蓝图 / 目标", MinWidth = 150,
             Binding = new Binding(nameof(PlanBatchRowVm.BlueprintName)),
             Width = new DataGridLength(1, DataGridLengthUnitType.Star)
         });
@@ -329,11 +326,7 @@ public sealed class PlannerView : UserControl
             BuildPlanByBlueprintId(row.BlueprintTypeId, row.BlueprintName, row.Runs, row.Me, row.Te, row.Plan.Activity,row.Plan.MaterialBonusPercent,row.Plan.TimeBonusPercent);
         };
 
-        return new GroupBox
-        {
-            Header = "生产规划批次清单（双击单条重算，或点击「汇总全部批次」）",
-            Content = _planListGrid
-        };
+
     }
 
     private void BuildShoppingGridColumns()
@@ -343,7 +336,7 @@ public sealed class PlannerView : UserControl
         // 第 1 列：购物清单（图标 + 名称，1:1 对照原版 #0 购物清单）
         var nameCol = new DataGridTemplateColumn
         {
-            Header = "购物清单",
+            Header = "物品名称", MinWidth = 155,
             SortMemberPath = nameof(ShoppingRowVm.Name),
             Width = new DataGridLength(1, DataGridLengthUnitType.Star)
         };
@@ -364,6 +357,7 @@ public sealed class PlannerView : UserControl
         panelFactory.AppendChild(txtFactory);
 
         nameCol.CellTemplate = new DataTemplate { VisualTree = panelFactory };
+        _shoppingGrid.MinColumnWidth = 84;
         _shoppingGrid.Columns.Add(nameCol);
 
         // 第 2 列：需要（对照原版 need）

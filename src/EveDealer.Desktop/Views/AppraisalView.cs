@@ -112,7 +112,7 @@ public sealed class AppraisalView : UserControl
     {
         TextWrapping = TextWrapping.Wrap,
         Margin = new Thickness(0, 0, 0, 4),
-        Text = "精炼配方已接入 SDE（sde_type_materials），按 floor(基础产出 × 实际产率) × 完整份数核算。如无产出请先到「设置」重新导入 SDE。"
+        Text = "按完整份数计算，每份产出向下取整。缺少配方时，请在设置中重新导入 SDE。"
     };
     private readonly DataGrid _oreGrid = new();
     private readonly DataGrid _mixGrid = new();
@@ -127,6 +127,7 @@ public sealed class AppraisalView : UserControl
     private readonly CheckBox _refineOresCheck = new() { Content = "原矿都精炼", IsChecked = true, Margin = new Thickness(8, 0, 0, 0) };
     private readonly CheckBox _refineOtherCheck = new() { Content = "其它可精炼物品也精炼", IsChecked = false, Margin = new Thickness(8, 0, 0, 0) };
     private readonly Button _refreshPricesBtn = new() { Content = "刷新盘口并估价(慢)", Margin = new Thickness(4, 0, 0, 0) };
+    private readonly Expander _inputPanel = new() { Header = "清单输入    Ctrl + Enter 估价", IsExpanded = true };
     private readonly TextBox _appraisalInputBox = new()
     {
         AcceptsReturn = true,
@@ -134,7 +135,7 @@ public sealed class AppraisalView : UserControl
         VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
         HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
         VerticalContentAlignment = VerticalAlignment.Top,
-        Height = 115,
+        Height = 80,
         FontFamily = new FontFamily("Consolas, Microsoft YaHei UI")
     };
     private readonly TextBlock _appraisalSummaryText = new() { Text = "尚未估价。", TextWrapping = TextWrapping.Wrap };
@@ -211,6 +212,8 @@ public sealed class AppraisalView : UserControl
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
         var settingsBox = BuildSettingsPanel();
+        settingsBox.IsExpanded = false;
+        settingsBox.SizeChanged += (_, _) => root.MinHeight = 370 + settingsBox.ActualHeight;
         Grid.SetRow(settingsBox, 0);
         root.Children.Add(settingsBox);
 
@@ -223,6 +226,10 @@ public sealed class AppraisalView : UserControl
         Grid.SetRow(_statusText, 2);
         root.Children.Add(_statusText);
 
+        System.Windows.Automation.AutomationProperties.SetName(_oreGrid, "矿种");
+        System.Windows.Automation.AutomationProperties.SetName(_mixGrid, "配矿清单");
+        System.Windows.Automation.AutomationProperties.SetName(_mixOutputGrid, "精炼产出");
+        System.Windows.Automation.AutomationProperties.SetName(_appraisalGrid, "估价结果");
         Content = root;
 
         ApplySettingsToUi(_settings);
@@ -271,6 +278,7 @@ public sealed class AppraisalView : UserControl
         row1.Children.Add(_oreSkillBox);
         row1.Children.Add(MakeLabel("   碎铁处理 "));
         row1.Children.Add(_scrapmetalBox);
+        BusinessWorkspace.PairFields(row1);
         stack.Children.Add(row1);
 
         var row2 = new WrapPanel { Margin = new Thickness(0, 2, 0, 0) };
@@ -457,9 +465,9 @@ public sealed class AppraisalView : UserControl
         outer.Children.Add(_refiningNoticeText);
 
         var split = new Grid();
-        split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star), MinWidth = 280 });
+        split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star), MinWidth = 215 });
         split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
-        split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2, GridUnitType.Star), MinWidth = 420 });
+        split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2, GridUnitType.Star), MinWidth = 385 });
 
         // 左侧：矿种搜索 + 矿种表 + 加入配矿
         var left = new Grid();
@@ -852,7 +860,6 @@ public sealed class AppraisalView : UserControl
         var grid = new Grid { Margin = new Thickness(6) };
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 参数与按钮
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 粘贴提示
-        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 多行输入框
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 估价汇总 GroupBox
         grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // 结果表
 
@@ -893,12 +900,18 @@ public sealed class AppraisalView : UserControl
             Margin = new Thickness(2, 0, 0, 3)
         };
         pasteTip.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
-        Grid.SetRow(pasteTip, 1);
-        grid.Children.Add(pasteTip);
-
-        _appraisalInputBox.Margin = new Thickness(0, 0, 0, 6);
-        Grid.SetRow(_appraisalInputBox, 2);
-        grid.Children.Add(_appraisalInputBox);
+        var input = new StackPanel();
+        input.Children.Add(pasteTip);
+        input.Children.Add(_appraisalInputBox);
+        _inputPanel.Content = input;
+        Grid.SetRow(_inputPanel, 1);
+        grid.Children.Add(_inputPanel);
+        _appraisalInputBox.PreviewKeyDown += (_, args) =>
+        {
+            if (args.Key != Key.Enter || Keyboard.Modifiers != ModifierKeys.Control) return;
+            args.Handled = true;
+            RunAppraisal();
+        };
 
         var summaryPanel = new StackPanel();
         summaryPanel.Children.Add(_appraisalSummaryText);
@@ -909,7 +922,7 @@ public sealed class AppraisalView : UserControl
             Margin = new Thickness(0, 0, 0, 6),
             Content = summaryPanel
         };
-        Grid.SetRow(summaryBox, 3);
+        Grid.SetRow(summaryBox, 2);
         grid.Children.Add(summaryBox);
 
         // 严格对齐原版 refining_appraisal.py L406-416 的 9 列
@@ -924,7 +937,7 @@ public sealed class AppraisalView : UserControl
         _appraisalGrid.Columns.Add(MakeTextColumn("ISK/m³", nameof(AppraisalGridRow.PerM3Display), 100, rightAlign: true));
         _appraisalGrid.MouseDoubleClick += (_, _) => CopySelectedAppraisalName();
 
-        Grid.SetRow(_appraisalGrid, 4);
+        Grid.SetRow(_appraisalGrid, 3);
         grid.Children.Add(_appraisalGrid);
 
         tab.Content = grid;
@@ -944,6 +957,7 @@ public sealed class AppraisalView : UserControl
             return;
         }
 
+        _inputPanel.IsExpanded = true;
         _appraisalInputBox.Text = text ?? "";
         RunAppraisal();
     }
@@ -1030,6 +1044,7 @@ public sealed class AppraisalView : UserControl
 
     private void ClearAppraisal()
     {
+        _inputPanel.IsExpanded = true;
         _appraisalInputBox.Clear();
         _appraisalGrid.ItemsSource = null;
         _appraisalSummaryText.Text = "尚未估价。";
@@ -1203,6 +1218,7 @@ public sealed class AppraisalView : UserControl
 
         rows.Sort((a, b) => b.SortKey.CompareTo(a.SortKey));
         _appraisalGrid.ItemsSource = rows;
+        if (rows.Count > 0 && ActualHeight < 620) _inputPanel.IsExpanded = false;
 
         var discSell = totalChosenSell * discount;
         var discBuy = totalChosenBuy * discount;

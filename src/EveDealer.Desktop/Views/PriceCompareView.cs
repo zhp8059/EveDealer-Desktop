@@ -73,7 +73,7 @@ public sealed class PriceCompareView : UserControl
         IsReadOnly = true,
         AutoGenerateColumns = false,
         CanUserAddRows = false,
-        Height = 165
+        ToolTip = "吉他、艾玛、多迪谢、伦斯、赫克盘口明细"
     };
     private readonly TextBlock _footerText = new()
     {
@@ -168,7 +168,6 @@ public sealed class PriceCompareView : UserControl
         layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 顶栏
         layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 摘要条
         layout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // 总表
-        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 五站明细表
         layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 底栏
 
         // Row 0: 工具栏（对齐 main.py L739-753）
@@ -217,15 +216,10 @@ public sealed class PriceCompareView : UserControl
         AddColumn(_compareGrid, "价差%", nameof(ItemCompareRow.SpreadPctText), 72, nameof(ItemCompareRow.CrossSpreadPercent), rightStyle);
         _compareGrid.SelectionChanged += (_, _) => UpdateSelectedHubDetails();
 
-        Grid.SetRow(_compareGrid, 2);
-        layout.Children.Add(_compareGrid);
+
 
         // Row 3: 五大贸易中心明细表（吉他 / 艾玛 / 多迪谢 / 伦斯 / 赫克）
-        var hubGroup = new GroupBox
-        {
-            Header = "五大贸易中心盘口明细（吉他 / 艾玛 / 多迪谢 / 伦斯 / 赫克）",
-            Margin = new Thickness(0, 6, 0, 0)
-        };
+
         AddColumn(_hubGrid, "贸易中心", nameof(HubDetailRow.HubName), 185, nameof(HubDetailRow.RegionId), null);
         AddColumn(_hubGrid, "最低卖单", nameof(HubDetailRow.BestSellText), 120, nameof(HubDetailRow.BestSell), rightStyle);
         AddColumn(_hubGrid, "卖单总量", nameof(HubDetailRow.SellVolText), 100, nameof(HubDetailRow.SellVolume), rightStyle);
@@ -235,12 +229,11 @@ public sealed class PriceCompareView : UserControl
         AddColumn(_hubGrid, "价差%", nameof(HubDetailRow.SpreadPctText), 82, nameof(HubDetailRow.SpreadPercent), rightStyle);
         AddColumn(_hubGrid, "相对均价", nameof(HubDetailRow.VsAvgText), 90, nameof(HubDetailRow.VsAveragePercent), rightStyle);
         AddColumn(_hubGrid, "结论", nameof(HubDetailRow.Tag), 115, nameof(HubDetailRow.Tag), null);
-        hubGroup.Content = _hubGrid;
+        var results = new ResultPair("价格总表", _compareGrid, "五大贸易中心盘口", _hubGrid);
+        Grid.SetRow(results, 2);
+        layout.Children.Add(results);
 
-        Grid.SetRow(hubGroup, 3);
-        layout.Children.Add(hubGroup);
-
-        Grid.SetRow(_footerText, 4);
+        Grid.SetRow(_footerText, 3);
         layout.Children.Add(_footerText);
 
         BusinessWorkspace.Band(layout, bar);

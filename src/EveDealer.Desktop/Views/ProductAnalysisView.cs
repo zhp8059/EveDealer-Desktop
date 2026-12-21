@@ -101,6 +101,7 @@ public sealed class ProductAnalysisView : UserControl
         r1.Children.Add(Lbl("  ME ")); r1.Children.Add(_meBox);
         r1.Children.Add(Lbl("  TE ")); r1.Children.Add(_teBox);
         r1.Children.Add(Lbl("  化矿产率 ")); r1.Children.Add(_yieldCombo);
+        BusinessWorkspace.PairFields(r1);
         topStack.Children.Add(r1);
 
         var r2 = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
@@ -113,6 +114,7 @@ public sealed class ProductAnalysisView : UserControl
         r2.Children.Add(_onlyDataCheck);
         r2.Children.Add(_excludeBpCheck);
         _searchBox.KeyDown += (_, e) => { if (e.Key == System.Windows.Input.Key.Enter) _ = CalculateAsync(); };
+        BusinessWorkspace.PairFields(r2);
         topStack.Children.Add(r2);
 
         var r3 = new WrapPanel { Margin = new Thickness(0, 0, 0, 2) };
@@ -142,6 +144,7 @@ public sealed class ProductAnalysisView : UserControl
         r3.Children.Add(btnClear);
         _hintText.Text = "本地价格与盘口：即点即算";
         r3.Children.Add(_hintText);
+        BusinessWorkspace.PairFields(r3);
         topStack.Children.Add(r3);
 
         topBox.Content = topStack;
@@ -154,7 +157,7 @@ public sealed class ProductAnalysisView : UserControl
         layout.Children.Add(_grid);
 
         // 底部内嵌「商品详情」+「查询 30 天历史」（严格对齐 product_analysis.py L205-214）
-        var detailBox = new GroupBox { Header = "商品详情", Margin = new Thickness(0, 6, 0, 0) };
+        var detailBox = new Expander { IsExpanded = false, Header = "商品详情", Margin = new Thickness(0, 6, 0, 0) };
         var detailDock = new DockPanel { LastChildFill = true };
         var btnHistory = new Button { Content = "查询 30 天历史", VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(8, 0, 0, 0) };
         btnHistory.Click += async (_, _) => await Query30DayHistoryAsync();
@@ -162,6 +165,8 @@ public sealed class ProductAnalysisView : UserControl
         detailDock.Children.Add(btnHistory);
         detailDock.Children.Add(_detailText);
         detailBox.Content = detailDock;
+        _grid.MouseDoubleClick += (_, _) => { if (_grid.SelectedItem != null) detailBox.IsExpanded = true; };
+        detailBox.SizeChanged += (_, _) => layout.MinHeight = 340 + detailBox.ActualHeight;
         Grid.SetRow(detailBox, 2);
         layout.Children.Add(detailBox);
 

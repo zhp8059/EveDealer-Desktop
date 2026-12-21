@@ -198,12 +198,9 @@ public sealed class BlueprintLibraryView : UserControl
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 0: 说明
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 1: 优先使用开关
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 2: 顶部操作栏
-        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 3: 搜索结果标题
-        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(3, GridUnitType.Star) }); // 4: 搜索结果表
-        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 5: 我的蓝图库标题与筛选
-        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(5, GridUnitType.Star) }); // 6: 我的蓝图库表
-        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 7: 蓝图记录编辑表单
-        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 8: 底部状态栏
+        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(5, GridUnitType.Star) }); // 3: 搜索与蓝图库
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 4: 蓝图记录编辑表单
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 5: 底部状态栏
 
         // Row 0: 说明文字（严格对齐 blueprint_library.py）
         var intro = new TextBlock
@@ -286,24 +283,9 @@ public sealed class BlueprintLibraryView : UserControl
         Grid.SetRow(topBar, 2);
         root.Children.Add(topBar);
 
-        // Row 3: 搜索结果标题
-        var searchHeader = new TextBlock
-        {
-            Text = "搜索结果（蓝图）",
-            FontWeight = FontWeights.SemiBold,
-            Margin = new Thickness(0, 2, 0, 4)
-        };
-        Grid.SetRow(searchHeader, 3);
-        root.Children.Add(searchHeader);
-
-        // Row 4: 搜索结果表格（3 列：类型 ID、蓝图名称、英文名）
         BuildSearchGridColumns();
-        _searchGrid.MinHeight = 110;
-        _searchGrid.Margin = new Thickness(0, 0, 0, 6);
-        Grid.SetRow(_searchGrid, 4);
-        root.Children.Add(_searchGrid);
 
-        // Row 5: 我的蓝图库标题 + 内联筛选栏
+        // 我的蓝图库标题 + 内联筛选栏
         var libraryHeaderBar = new WrapPanel { Margin = new Thickness(0, 2, 0, 4) };
         libraryHeaderBar.Children.Add(new TextBlock
         {
@@ -340,20 +322,24 @@ public sealed class BlueprintLibraryView : UserControl
         _libraryCountText.Margin = new Thickness(4, 0, 0, 2);
         libraryHeaderBar.Children.Add(_libraryCountText);
 
-        Grid.SetRow(libraryHeaderBar, 5);
-        root.Children.Add(libraryHeaderBar);
 
-        // Row 6: 我的蓝图库表格（8 列：类型 ID、蓝图名称、ME、TE、流程、来源、备注、更新时间）
+
+        // 我的蓝图库表格（8 列：类型 ID、蓝图名称、ME、TE、流程、来源、备注、更新时间）
         BuildLibraryGridColumns();
-        _libraryGrid.MinHeight = 150;
-        _libraryGrid.Margin = new Thickness(0, 0, 0, 6);
-        Grid.SetRow(_libraryGrid, 6);
-        root.Children.Add(_libraryGrid);
+        var library = new DockPanel();
+        DockPanel.SetDock(libraryHeaderBar, Dock.Top);
+        library.Children.Add(libraryHeaderBar);
+        _libraryGrid.MinColumnWidth = 54;
+        System.Windows.Automation.AutomationProperties.SetName(_libraryGrid, "我的蓝图库");
+        library.Children.Add(_libraryGrid);
+        _results = new ResultPair("蓝图搜索结果", _searchGrid, "我的蓝图库", library, preferSecond: true);
+        Grid.SetRow(_results, 3);
+        root.Children.Add(_results);
 
-        // Row 7: 底部「蓝图记录」编辑表单（GroupBox）
-        var formGroup = new GroupBox
+        // 底部「蓝图记录」编辑表单
+        var formGroup = new Expander
         {
-            Header = "蓝图记录",
+            Header = "编辑蓝图记录", IsExpanded = false,
             Margin = new Thickness(0, 0, 0, 6)
         };
         var formPanel = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
@@ -438,11 +424,15 @@ public sealed class BlueprintLibraryView : UserControl
         btnApplyMain.Click += (_, _) => ApplyToMain();
         formPanel.Children.Add(btnApplyMain);
 
+        BusinessWorkspace.PairFields(formPanel);
         formGroup.Content = formPanel;
-        Grid.SetRow(formGroup, 7);
+        _searchGrid.MouseDoubleClick += (_, _) => formGroup.IsExpanded = true;
+        _libraryGrid.MouseDoubleClick += (_, _) => formGroup.IsExpanded = true;
+        formGroup.SizeChanged += (_, _) => root.MinHeight = 375 + formGroup.ActualHeight;
+        Grid.SetRow(formGroup, 4);
         root.Children.Add(formGroup);
 
-        // Row 8: 底部状态栏
+        // 底部状态栏
         var statusBorder = new Border
         {
             BorderThickness = new Thickness(1),
@@ -452,7 +442,7 @@ public sealed class BlueprintLibraryView : UserControl
         statusBorder.SetResourceReference(Border.BorderBrushProperty, "BorderBrushMain");
         _statusText.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
         statusBorder.Child = _statusText;
-        Grid.SetRow(statusBorder, 8);
+        Grid.SetRow(statusBorder, 5);
         root.Children.Add(statusBorder);
 
         BusinessWorkspace.Band(root, intro, _useMyBlueprintsCheck, topBar);
@@ -613,8 +603,11 @@ public sealed class BlueprintLibraryView : UserControl
         }
     }
 
+    private ResultPair _results = null!;
+
     private void SearchBlueprints()
     {
+        _results.RevealFirst();
         var query = _queryBox.Text.Trim();
         _searchGrid.ItemsSource = null;
         if (string.IsNullOrEmpty(query))

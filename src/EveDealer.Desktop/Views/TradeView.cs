@@ -214,28 +214,23 @@ public sealed class TradeView : UserControl
         };
         r6.Children.Add(btnCopy);
 
-        var btnHist = new Button { Content = "更新所选历史", Margin = new Thickness(0, 0, 6, 0) };
-        btnHist.Click += async (_, _) => await FetchSelectedHistoryAsync();
-        r6.Children.Add(btnHist);
-
-        var btnAlert = new Button { Content = "目标买单提醒", Margin = new Thickness(0, 0, 6, 0) };
-        btnAlert.Click += (_, _) => SetTargetBuyAlert();
-        r6.Children.Add(btnAlert);
-
-        var btnDepth = new Button { Content = "深度与回测", Margin = new Thickness(0, 0, 6, 0) };
-        btnDepth.Click += (_, _) => ShowDepthAndBacktestDialog();
-        r6.Children.Add(btnDepth);
-
-        var btnRegionalHistory = new Button { Content = "五枢纽历史", Margin = new Thickness(0, 0, 6, 0) };
-        btnRegionalHistory.Click += (_, _) => ShowRegionalHistoryDialog();
-        r6.Children.Add(btnRegionalHistory);
-
-        var btnRoute = new Button { Content = "星门路线" };
-        btnRoute.Click += (_, _) => ShowStargateRouteDialog();
-        r6.Children.Add(btnRoute);
-        var btnLogistics = new Button { Content = "任意星系路线", Margin = new Thickness(6, 0, 0, 0), ToolTip = "用主库SDE规划任意星系路线；支持避让、高安优先、每跳费用估算。" };
-        btnLogistics.Click += (_, _) => ShowLogisticsRouteDialog();
-        r6.Children.Add(btnLogistics);
+        var more = new Button { Content = "分析与路线  ▾", ToolTip = "查看历史、提醒、回测和星门路线" };
+        var menu = new ContextMenu { PlacementTarget = more, Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom };
+        void ActionItem(string label, RoutedEventHandler handler)
+        {
+            var item = new MenuItem { Header = label };
+            item.Click += handler;
+            menu.Items.Add(item);
+        }
+        ActionItem("更新所选历史", async (_, _) => await FetchSelectedHistoryAsync());
+        ActionItem("目标买单提醒", (_, _) => SetTargetBuyAlert());
+        ActionItem("深度与回测", (_, _) => ShowDepthAndBacktestDialog());
+        ActionItem("五枢纽历史", (_, _) => ShowRegionalHistoryDialog());
+        menu.Items.Add(new Separator());
+        ActionItem("星门路线", (_, _) => ShowStargateRouteDialog());
+        ActionItem("任意星系路线", (_, _) => ShowLogisticsRouteDialog());
+        more.Click += (_, _) => menu.IsOpen = true;
+        r6.Children.Add(more);
 
         Grid.SetRow(r6, 6);
         layout.Children.Add(r6);
@@ -270,6 +265,9 @@ public sealed class TradeView : UserControl
         layout.Children.Add(chartBorder);
 
         DrawHistoryChart();
+        BusinessWorkspace.PairFields(r1);
+        BusinessWorkspace.PairFields(r2);
+        BusinessWorkspace.PairFields(r3);
         BusinessWorkspace.Band(layout, r0, r1);
         Expander GroupRows(string title, FrameworkElement first, FrameworkElement second)
         {

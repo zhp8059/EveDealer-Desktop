@@ -12,30 +12,30 @@ internal sealed class BusinessWorkspace : DockPanel
     // Related tasks are normal navigation, so detached pages and pending edits keep their original instance.
     static readonly Dictionary<string, (int Width, int Height, string Next, string Also)> Routes = new()
     {
-        ["物品"] = (740, 510, "价格对比", "蓝图计算"),
-        ["蓝图计算"] = (800, 560, "blueprint-library", "生产规划"),
-        ["blueprint-library"] = (800, 570, "instances", "研究模拟"),
+        ["物品"] = (700, 450, "价格对比", "蓝图计算"),
+        ["蓝图计算"] = (700, 420, "blueprint-library", "生产规划"),
+        ["blueprint-library"] = (700, 420, "instances", "研究模拟"),
         ["instances"] = (640, 360, "blueprint-library", "生产规划"),
-        ["研究模拟"] = (750, 540, "blueprint-library", "蓝图计算"),
-        ["生产规划"] = (810, 530, "batch", "工业项目"),
-        ["batch"] = (750, 460, "生产规划", "库存"),
+        ["研究模拟"] = (700, 420, "blueprint-library", "蓝图计算"),
+        ["生产规划"] = (700, 420, "batch", "工业项目"),
+        ["batch"] = (700, 420, "生产规划", "库存"),
         ["工业项目"] = (660, 360, "overview", "生产规划"),
-        ["appraisal"] = (760, 540, "库存", "价格对比"),
+        ["appraisal"] = (700, 420, "库存", "价格对比"),
         ["planets"] = (760, 490, "库存", "batch"),
         ["routes"] = (700, 420, "价格对比", "利润排行"),
-        ["product-analysis"] = (800, 500, "蓝图计算", "价格对比"),
-        ["利润排行"] = (680, 370, "routes", "product-analysis"),
-        ["价格对比"] = (730, 490, "routes", "custom-prices"),
-        ["contracts"] = (740, 500, "价格对比", "appraisal"),
-        ["lp-store"] = (780, 530, "价格对比", "custom-prices"),
+        ["product-analysis"] = (700, 420, "蓝图计算", "价格对比"),
+        ["利润排行"] = (700, 420, "routes", "product-analysis"),
+        ["价格对比"] = (700, 420, "routes", "custom-prices"),
+        ["contracts"] = (700, 420, "价格对比", "appraisal"),
+        ["lp-store"] = (700, 450, "价格对比", "custom-prices"),
         ["macro-economy"] = (760, 510, "product-analysis", "价格对比"),
         ["custom-prices"] = (690, 440, "物品", "价格对比"),
         ["库存"] = (660, 380, "locations", "asset-wealth"),
         ["locations"] = (670, 380, "库存", "asset-wealth"),
-        ["asset-wealth"] = (780, 510, "库存", "overview"),
-        ["overview"] = (760, 510, "character-profile", "工业项目"),
-        ["character-profile"] = (720, 460, "overview", "设置"),
-        ["corp-director"] = (770, 490, "overview", "库存"),
+        ["asset-wealth"] = (700, 460, "库存", "overview"),
+        ["overview"] = (700, 460, "character-profile", "工业项目"),
+        ["character-profile"] = (700, 420, "overview", "设置"),
+        ["corp-director"] = (700, 440, "overview", "库存"),
         ["maintenance"] = (680, 430, "设置", "home"),
         ["设置"] = (670, 360, "maintenance", "character-profile"),
         ["secretary"] = (520, 380, "生产规划", "routes")
@@ -180,7 +180,17 @@ internal sealed class BusinessWorkspace : DockPanel
         columns.Visibility = table == null ? Visibility.Collapsed : Visibility.Visible;
         count.Visibility = columns.Visibility;
         if (table == null) BindingOperations.ClearBinding(count, TextBlock.TextProperty);
-        else count.SetBinding(TextBlock.TextProperty, new Binding("Items.Count") { Source = table, StringFormat = "{0:'当前表  '#,0' 行';-#;'" + emptyHint + "'}" });
+        else
+        {
+            string name = System.Windows.Automation.AutomationProperties.GetName(table);
+            var caption = string.IsNullOrEmpty(name) ? "当前表" : name;
+            var hint = string.IsNullOrEmpty(name) ? emptyHint :
+                emptyHint == "当前表  0 行" ? caption + "  0 行" : caption + "  ·  " + emptyHint;
+            count.SetBinding(TextBlock.TextProperty, new Binding("Items.Count")
+            {
+                Source = table, StringFormat = "{0:'" + caption + "  '#,0' 行';-#;'" + hint + "'}"
+            });
+        }
     }
 
     internal void VerifyTable()
@@ -228,6 +238,21 @@ internal sealed class BusinessWorkspace : DockPanel
             menu.Items.Add(item);
         }
         return menu;
+    }
+
+    // A label and its input must wrap as one unit.
+    internal static void PairFields(WrapPanel bar)
+    {
+        for (int i = bar.Children.Count - 2; i >= 0; i--)
+        {
+            if (bar.Children[i] is not TextBlock label || bar.Children[i + 1] is not (TextBox or ComboBox)) continue;
+            var input = bar.Children[i + 1];
+            bar.Children.RemoveRange(i, 2);
+            var pair = new StackPanel { Orientation = Orientation.Horizontal, Margin = new(0, 1, 0, 2) };
+            pair.Children.Add(label);
+            pair.Children.Add(input);
+            bar.Children.Insert(i, pair);
+        }
     }
 
     internal static void Band(Grid layout, params UIElement[] rows)

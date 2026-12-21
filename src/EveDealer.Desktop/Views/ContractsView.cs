@@ -798,12 +798,17 @@ public sealed class ContractsView : UserControl
         root.Children.Add(_grid);
 
         // Row 4: 底部「合同详情」GroupBox（对照 desktop/dealer_ui/contracts.py L151-154，支持按钮按需拉取物品）
-        var detailBox = new GroupBox { Header = "合同详情", Margin = new Thickness(0, 6, 0, 0) };
+        var detailBox = new Expander { IsExpanded = false, Header = "合同详情", Margin = new Thickness(0, 6, 0, 0) };
         var detailDock = new DockPanel { LastChildFill = true };
         DockPanel.SetDock(_fetchItemsBtn, Dock.Right);
         detailDock.Children.Add(_fetchItemsBtn);
         detailDock.Children.Add(_detailText);
         detailBox.Content = detailDock;
+        _grid.MouseDoubleClick += (_, _) =>
+        {
+            if (_grid.SelectedItem is ContractAnalysisRow) detailBox.IsExpanded = true;
+        };
+        detailBox.SizeChanged += (_, _) => root.MinHeight = 300 + detailBox.ActualHeight;
         Grid.SetRow(detailBox, 4);
         root.Children.Add(detailBox);
 
@@ -811,6 +816,8 @@ public sealed class ContractsView : UserControl
         Grid.SetRow(_statusText, 5);
         root.Children.Add(_statusText);
 
+        BusinessWorkspace.PairFields(topBar);
+        BusinessWorkspace.PairFields(filterBar);
         BusinessWorkspace.Band(root, topBar, filterBar);
         Content = root;
     }

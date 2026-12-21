@@ -202,6 +202,7 @@ public sealed class ResearchView : UserControl
 
     private readonly DataGrid _inventionGrid = new();
 
+    private readonly TextBlock _inventionStatus = new() { Margin = new(2, 6, 2, 0), Opacity = 0.85 };
     private readonly TextBlock _footerText = new()
     {
         Text = "研究模拟：就绪",
@@ -224,7 +225,7 @@ public sealed class ResearchView : UserControl
         tabs.Items.Add(new TabItem
         {
             Header = "ME / TE 研究模拟",
-            Content = BuildResearchTab()
+            Content = BuildResearchTab(root)
         });
         tabs.Items.Add(new TabItem
         {
@@ -236,6 +237,15 @@ public sealed class ResearchView : UserControl
         Grid.SetRow(_footerText, 1);
         root.Children.Add(tabs);
         root.Children.Add(_footerText);
+        Grid.SetRow(_inventionStatus, 1);
+        root.Children.Add(_inventionStatus);
+        void UpdateStatus()
+        {
+            _footerText.Visibility = tabs.SelectedIndex == 0 ? Visibility.Visible : Visibility.Collapsed;
+            _inventionStatus.Visibility = tabs.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
+        }
+        tabs.SelectionChanged += (_, e) => { if (e.Source == tabs) UpdateStatus(); };
+        UpdateStatus();
 
         Content = root;
 
@@ -280,15 +290,13 @@ public sealed class ResearchView : UserControl
         UpdateRigComboState();
     }
 
-    private UIElement BuildResearchTab()
+    private UIElement BuildResearchTab(Grid root)
     {
         var grid = new Grid { Margin = new Thickness(8) };
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 标题
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 参数区
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 摘要
         grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // 设施对比表
-        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 逐级表标题
-        grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1.4, GridUnitType.Star) }); // 逐级明细表
 
         Grid.SetRow(_resTitle, 0);
         grid.Children.Add(_resTitle);
@@ -329,13 +337,16 @@ public sealed class ResearchView : UserControl
         rFacility.Children.Add(Lbl("安等倍率 ")); rFacility.Children.Add(_securityCombo);
         rFacility.Children.Add(Lbl("  工业建筑 ")); rFacility.Children.Add(_structureCombo);
         rFacility.Children.Add(Lbl("  建筑改装件 ")); rFacility.Children.Add(_rigCombo);
-        paramStack.Children.Add(rFacility);
+        var advanced = new StackPanel();
+        BusinessWorkspace.PairFields(rFacility);
+        advanced.Children.Add(rFacility);
 
         // 第 3 行（对齐原版 rimplant）：ME/TE 大脑改装件
         var rImplant = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
         rImplant.Children.Add(Lbl("ME 大脑改装件 ")); rImplant.Children.Add(_meImplantCombo);
         rImplant.Children.Add(Lbl("  TE 大脑改装件 ")); rImplant.Children.Add(_teImplantCombo);
-        paramStack.Children.Add(rImplant);
+        BusinessWorkspace.PairFields(rImplant);
+        advanced.Children.Add(rImplant);
 
         // 第 4 行：研究技能与费用参数
         var rSkill = new WrapPanel { Margin = new Thickness(0, 0, 0, 2) };
@@ -345,7 +356,12 @@ public sealed class ResearchView : UserControl
         rSkill.Children.Add(Lbl("  系统指数 % ")); rSkill.Children.Add(_sysIndexBox);
         rSkill.Children.Add(Lbl("  设施税 % ")); rSkill.Children.Add(_facTaxBox);
         rSkill.Children.Add(Lbl("  SCC 税 % ")); rSkill.Children.Add(_sccTaxBox);
-        paramStack.Children.Add(rSkill);
+        BusinessWorkspace.PairFields(rSkill);
+        advanced.Children.Add(rSkill);
+        var settings = new Expander { Header = "设施、改装件、技能与税费", Content = advanced, IsExpanded = false };
+        paramStack.Children.Add(settings);
+        paramBox.SizeChanged += (_, _) => root.MinHeight = 265 + paramBox.ActualHeight;
+        paramBox.IsVisibleChanged += (_, _) => root.MinHeight = paramBox.IsVisible ? 265 + paramBox.ActualHeight : 0;
 
         paramBox.Content = paramStack;
         Grid.SetRow(paramBox, 1);
@@ -363,11 +379,7 @@ public sealed class ResearchView : UserControl
         _facilityGrid.Columns.Add(MakeCol("TE 总费用 (ISK)", nameof(FacilityCompareRow.TeCostText), 140, nameof(FacilityCompareRow.TeCost)));
         _facilityGrid.SelectionChanged += (_, _) => RenderSelectedFacilitySteps();
 
-        Grid.SetRow(_facilityGrid, 3);
-        grid.Children.Add(_facilityGrid);
 
-        Grid.SetRow(_stepHeader, 4);
-        grid.Children.Add(_stepHeader);
 
         // 逐级研究工时与费用表
         _stepGrid.Columns.Add(MakeCol("研究类型", nameof(StepDetailRow.Kind), 90));
@@ -379,8 +391,14 @@ public sealed class ResearchView : UserControl
         _stepGrid.Columns.Add(MakeCol("本级安装费 (ISK)", nameof(StepDetailRow.StepCostText), 135));
         _stepGrid.Columns.Add(MakeCol("累计费用 (ISK)", nameof(StepDetailRow.CumulativeCostText), 135));
 
-        Grid.SetRow(_stepGrid, 5);
-        grid.Children.Add(_stepGrid);
+        var steps = new DockPanel();
+        DockPanel.SetDock(_stepHeader, Dock.Top);
+        steps.Children.Add(_stepHeader);
+        System.Windows.Automation.AutomationProperties.SetName(_stepGrid, "逐级明细");
+        steps.Children.Add(_stepGrid);
+        var results = new ResultPair("设施对比", _facilityGrid, "逐级明细", steps);
+        Grid.SetRow(results, 3);
+        grid.Children.Add(results);
 
         return grid;
     }
@@ -704,7 +722,7 @@ public sealed class ResearchView : UserControl
                 ? $"　｜　最低 95% 预算：{bestBudget95.DecryptorName}（{bestBudget95.AttemptsFor95Confidence} 次 / {FormatIsk(bestBudget95.BudgetFor95Confidence)} ISK）"
                 : "");
 
-        _footerText.Text = $"发明对比完成：共 {display.Count} 种解码器方案（按期望单张成本升序）";
+        _inventionStatus.Text = $"发明对比完成：共 {display.Count} 种解码器方案（按期望单张成本升序）";
     }
 
     private Dictionary<int, double> LoadDecryptorMarketPrices(int regionId)

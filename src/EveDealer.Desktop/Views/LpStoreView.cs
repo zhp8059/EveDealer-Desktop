@@ -73,7 +73,7 @@ public sealed class LpStoreView : UserControl
         AcceptsReturn = true,
         TextWrapping = TextWrapping.Wrap,
         VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-        Height = 148,
+        Height = 100,
         Margin = new Thickness(0, 4, 0, 4),
         FontFamily = new FontFamily("Consolas, Microsoft YaHei UI")
     };
@@ -179,15 +179,16 @@ public sealed class LpStoreView : UserControl
         settingsRow.Children.Add(_helpBtn);
         settingsRow.Children.Add(_priceRegionText);
 
+        BusinessWorkspace.PairFields(settingsRow);
         settingsBox.Content = settingsRow;
         Grid.SetRow(settingsBox, 0);
         root.Children.Add(settingsBox);
 
         // 2. 左右分栏（GridSplitter，1 : 3）
         var splitGrid = new Grid();
-        splitGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star), MinWidth = 260 });
+        splitGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star), MinWidth = 216 });
         splitGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
-        splitGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(3, GridUnitType.Star), MinWidth = 520 });
+        splitGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(3, GridUnitType.Star), MinWidth = 430 });
 
         var leftGroup = BuildLeftPanel();
         Grid.SetColumn(leftGroup, 0);
@@ -216,6 +217,8 @@ public sealed class LpStoreView : UserControl
         Grid.SetRow(_footerText, 2);
         root.Children.Add(_footerText);
 
+        System.Windows.Automation.AutomationProperties.SetName(_corpGrid, "军团");
+        System.Windows.Automation.AutomationProperties.SetName(_offerGrid, "兑换方案");
         Content = root;
     }
 
@@ -281,6 +284,7 @@ public sealed class LpStoreView : UserControl
         topBar.Children.Add(_offerSearchBox);
         topBar.Children.Add(_offerFilterBtn);
         Grid.SetRow(topBar, 0);
+        BusinessWorkspace.PairFields(topBar);
         right.Children.Add(topBar);
 
         // 商店状态行
@@ -307,7 +311,7 @@ public sealed class LpStoreView : UserControl
         right.Children.Add(_offerGrid);
 
         // 兑换详情 GroupBox
-        var detailBox = new GroupBox { Header = "兑换详情" };
+        var detailBox = new Expander { Header = "兑换详情与材料复制", IsExpanded = false };
         var detailStack = new StackPanel { Margin = new Thickness(2) };
 
         var detailHead = new DockPanel { LastChildFill = false };

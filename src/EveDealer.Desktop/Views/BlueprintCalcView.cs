@@ -173,6 +173,7 @@ public sealed class BlueprintCalcView : UserControl
         var feeBox = BuildFacilityFeeBox();
         Grid.SetRow(feeBox, 2);
         root.Children.Add(feeBox);
+        feeBox.SizeChanged += (_, _) => root.MinHeight = 375 + feeBox.ActualHeight;
 
         var summaryPanel = BuildSummaryPanel();
         Grid.SetRow(summaryPanel, 3);
@@ -253,9 +254,9 @@ public sealed class BlueprintCalcView : UserControl
         };
     }
 
-    private GroupBox BuildBlueprintParamsBox()
+    private Expander BuildBlueprintParamsBox()
     {
-        var box = new GroupBox
+        var box = new Expander
         {
             Header = "蓝图与基础参数",
             Margin = new Thickness(0, 0, 0, 6),
@@ -289,6 +290,7 @@ public sealed class BlueprintCalcView : UserControl
 
         row1.Children.Add(Lbl("  价格星域 "));
         row1.Children.Add(_regionCombo);
+        BusinessWorkspace.PairFields(row1);
         stack.Children.Add(row1);
 
         // 第二行：流程数、ME、TE、操作按钮
@@ -372,6 +374,7 @@ public sealed class BlueprintCalcView : UserControl
         btnReset.Click += (_, _) => ResetFeeParams();
         row.Children.Add(btnReset);
 
+        BusinessWorkspace.PairFields(row);
         stack.Children.Add(row);
         stack.Children.Add(_feeInfoText);
 
@@ -414,33 +417,8 @@ public sealed class BlueprintCalcView : UserControl
         return border;
     }
 
-    private Grid BuildTablesPanel()
-    {
-        var grid = new Grid();
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(250) });
-
-        var matBox = new GroupBox
-        {
-            Header = "材料清单",
-            Padding = new Thickness(4)
-        };
-        matBox.Content = _materialsGrid;
-        Grid.SetColumn(matBox, 0);
-        grid.Children.Add(matBox);
-
-        var skillBox = new GroupBox
-        {
-            Header = "所需技能",
-            Padding = new Thickness(4)
-        };
-        skillBox.Content = _skillsGrid;
-        Grid.SetColumn(skillBox, 2);
-        grid.Children.Add(skillBox);
-
-        return grid;
-    }
+    private ResultPair BuildTablesPanel() =>
+        new("材料清单", _materialsGrid, "所需技能", _skillsGrid, sideBySide: true);
 
     private void BuildMaterialsGridColumns()
     {
@@ -477,7 +455,7 @@ public sealed class BlueprintCalcView : UserControl
     {
         _skillsGrid.Columns.Add(new DataGridTextColumn
         {
-            Header = "技能",
+            Header = "技能", MinWidth = 105,
             Binding = new Binding(nameof(SkillRowVm.SkillName)),
             Width = new DataGridLength(1, DataGridLengthUnitType.Star)
         });
