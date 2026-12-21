@@ -40,9 +40,120 @@ public sealed class CorporationTests
         finally { dir.Delete(true); }
     }
 
+    [Fact]
+    public async Task CancelledPlexPagesPreserveOnlyLastCompleteSnapshot()
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var db=new DealerDb(Path.Combine(dir.FullName,"dealer.db"));
+            var store=new CharacterStore(db);
+            db.SaveToken(new(102,"P102","esi-assets.read_assets.v1 esi-wallet.read_character_wallet.v1",TokenProtector.Protect("refresh"),
+                TokenProtector.Protect("pilot-102"),DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds(),false));
+            using var esi=new Pages{Wallet="0",SmallStacks=true,Plex=true};
+            var service=new CharacterSyncService(esi,new SsoAuthService(new AppConfig(),db),db,store);
+            store.AssignPlexAccount(102,"Test");
+            store.SaveVault("Test",0);
+            PlexAccount Account()=>Assert.Single(store.ReadPlexAccounts().Accounts);
+            async Task Cancel()
+            {
+                using var source=new CancellationTokenSource();
+                esi.CancelSecond=source;
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(()=>service.SyncCharacterAsync(102,ct:source.Token));
+                esi.CancelSecond=null;
+                Assert.Equal("已取消",store.ReadPlexAccounts().Pilots.Single().Status);
+                Assert.Null(Account().Total);
+            }
+            await Cancel();
+            Assert.Null(store.ReadPlexAccounts().Pilots.Single().Quantity);
+            esi.Plex=false;
+            db.ReplaceGlobalPrices([new(34,4,4)]);
+            await service.SyncCharacterAsync(102);
+            Assert.Equal(0,Account().Total);
+            var prior=store.GetWealthSnapshots(102).Single();
+            var stamp=store.SnapshotTimes()[(102,"assets")];
+            esi.Plex=true;
+            await Cancel();
+            Assert.Equal(0,store.ReadPlexAccounts().Pilots.Single().Quantity);
+            Assert.Equal(stamp,store.SnapshotTimes()[(102,"assets")]);
+            Assert.Equal(prior,store.GetWealthSnapshots(102).Single());
+            await service.SyncCharacterAsync(102);
+            Assert.Equal(10,Account().Total);
+            Assert.Null(Account().Value);
+            await new MarketSyncService(esi,db).SyncPlexAsync(default);
+            Assert.Equal(100,Account().Value);
+            esi.Duplicate=true;
+            await service.SyncCharacterAsync(102);
+            Assert.Null(Account().Total);
+            Assert.Equal(10,store.ReadPlexAccounts().Pilots.Single().Quantity);
+            esi.Duplicate=false;
+            await service.SyncCharacterAsync(102);
+            Assert.Equal(10,Account().Total);
+        }
+        finally{dir.Delete(true);}
+    }
+
+    [Fact]
+    public void PlexMembershipAndManualConfirmationPersistWithoutDoubleCounting()
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var db=new DealerDb(Path.Combine(dir.FullName,"dealer.db"));
+            var s=new CharacterStore(db);
+            using(var c=new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={Path.Combine(dir.FullName,"dealer.db")};Pooling=False"))
+            using(var cmd=c.CreateCommand()){
+                c.Open();
+                cmd.CommandText="INSERT INTO plex_quote VALUES(44992,5000000,unixepoch())";
+                cmd.ExecuteNonQuery();
+            }
+            void Stack(long pilot,long item,long qty) => s.ReplaceAssets(pilot,"character",
+                [new(pilot,"character",item,44992,60003760,"station","Cargo",qty,true,false),
+                 new(pilot,"character",item+100,29668,60003760,"station","Hangar",250,false,false)]);
+            foreach(var id in new[]{1,2})
+            {
+                db.SaveToken(new(id,"P"+id,"esi-assets.read_assets.v1","fake","fake",0,false));
+                Stack(id,id,100*id);
+                s.AssignPlexAccount(id,"Group");
+            }
+            PlexAccount Group()=>s.ReadPlexAccounts().Accounts.Single(a=>a.Label=="Group");
+            Assert.Null(Group().Total);
+            s.SaveVault("Group",5630);
+            Assert.Equal(5930,Group().Total);
+            Assert.Equal(29650000000d,Group().Value);
+            Stack(1,1,200);
+            Assert.Equal("金库待核对",Group().Status);
+            Assert.Equal(6030,Group().Total);
+            s=new CharacterStore(db);
+            Assert.Equal("金库待核对",Group().Status);
+            s.SaveVault("Group",5530);
+            Assert.Equal("已核对",Group().Status);
+            Assert.Equal(5930,Group().Total);
+            Stack(2,1,200);
+            Assert.Null(Group().Total);
+            Stack(2,2,200);
+            s.AssignPlexAccount(2,"Other");
+            Assert.Equal(5730,Group().Total);
+            s.SaveVault("Other",0);
+            Assert.Equal(200,s.ReadPlexAccounts().Accounts.Single(a=>a.Label=="Other").Total);
+            s.SaveVault("Group",null);
+            Assert.Null(Group().Total);
+            Assert.Equal(200,Group().Physical);
+            s.SaveVault("Group",0);
+            db.DeleteToken(1);
+            Assert.Null(Group().Total);
+            Assert.Equal(200,s.ReadPlexAccounts().Accounts.Single(a=>a.Label=="Other").Total);
+            s.AssignPlexAccount(1,null);
+            Assert.Null(Group().Physical);
+        }
+        finally{dir.Delete(true);}
+    }
+
     private sealed class Pages : IEsiClient
     {
         public bool FailSecond {get;set;}
+        public CancellationTokenSource? CancelSecond {get;set;}
+        public bool SmallStacks {get;set;}
         public List<string> Paths { get; } = [];
         public bool Plex {get;set;}
         public bool Duplicate {get;set;}
@@ -63,6 +174,11 @@ public sealed class CorporationTests
             }
             if(bearerToken!="pilot-102" && path is not ("/characters/102/" or "/corporations/9001/"))throw new InvalidDataException("wrong viewer");
             int page=int.Parse(query?.GetValueOrDefault("page")??"1");
+            if (page==2 && path=="/characters/102/assets/" && CancelSecond!=null)
+            {
+                CancelSecond.Cancel();
+                ct.ThrowIfCancellationRequested();
+            }
             if(FailSecond && page==2)throw new IOException("page two");
             if(Plex && path=="/characters/102/assets/")
             {
@@ -71,6 +187,7 @@ public sealed class CorporationTests
                     2 => "[]",
                     _ => $$$"""[{"item_id":{{{(Duplicate?1:3)}}},"type_id":44992,"location_id":55,"quantity":10}]"""
                 };
+                if(SmallStacks)bodyPage=bodyPage.Replace("3000000000","3").Replace("\"quantity\":10}","\"quantity\":7}");
                 return Task.FromResult(new EsiResponse(System.Net.HttpStatusCode.OK,bodyPage,3,null,null,null,null));
             }
             var body=path switch

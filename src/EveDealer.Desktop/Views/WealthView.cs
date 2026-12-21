@@ -236,7 +236,7 @@ public sealed class WealthView : UserControl
 
         _revalueBtn.Click += (_, _) => Revalue();
         row2.Children.Add(_revalueBtn);
-        var vault = new Button { Content = "核对伊甸币金库", Margin = new Thickness(5,0,5,0) };
+        var vault = new Button { Content = "伊甸币分组与金库", Margin = new Thickness(5,0,5,0) };
         vault.Click += (_,_) => EditVault();
         row2.Children.Add(vault);
 
@@ -888,7 +888,9 @@ public sealed class WealthView : UserControl
         var plexQty = assets.Where(a => a.TypeId == 44992 && a.Quantity > 0).Sum(a => a.Quantity);
         var times = _services.Characters.SnapshotTimes();
         var plexKnown = times.TryGetValue((charId,"assets"),out var stamp);
-        var source = times.ContainsKey((charId,"assets.failed")) ? "同步失败，旧缓存" : "ESI 资产缓存";
+        var source = times.ContainsKey((charId,"assets.cancelled")) ? "同步已取消" :
+            times.ContainsKey((charId,"assets.failed")) ? "同步失败" : "ESI 资产缓存";
+        if (plexKnown && times.ContainsKey((charId,"assets.failed"))) source+=" · 旧缓存";
         _assetSummaryTexts["plex"].Text = !plexKnown ? "未知" :
             $"{plexQty:N0} 枚 / {(plexQty > 0 && unitPrices.GetValueOrDefault(44992) <= 0 ? "缺价" : CompactIsk(plexVal)+" ISK")}";
         _assetSummaryTexts["blueprint"].Text = CompactIsk(bpVal);
@@ -929,12 +931,14 @@ public sealed class WealthView : UserControl
         foreach (var s in snaps)
         {
             var key = $"{charId}:{s.DateUtc}";
-            if (_prefs.SnapshotBreakdowns.TryGetValue(key, out var bd))
+            if (_prefs.SnapshotBreakdowns.TryGetValue(key, out var bd) &&
+                Math.Abs(bd.Total-s.TotalWealth)<0.005 && Math.Abs(bd.Cash-s.Wallet)<0.005 &&
+                Math.Abs(bd.Orders-s.OrdersSell)<0.005)
             {
                 viewRows.Add(new SnapshotViewRow(
                     s.DateUtc,
-                    bd.Total,
-                    CompactIsk(bd.Total),
+                    s.TotalWealth,
+                    CompactIsk(s.TotalWealth),
                     CompactIsk(bd.Inventory),
                     CompactIsk(bd.Production),
                     CompactIsk(bd.Orders),
@@ -1803,28 +1807,8 @@ public sealed class WealthView : UserControl
 
     private void EditVault()
     {
-        try
-        {
-            var store = _services.Characters;
-            var rows = store.Vaults();
-            var price = LoadUnitPrices([44992],"average").GetValueOrDefault(44992);
-            var summary = rows.Count == 0 ? "未填写" : string.Join("\n",rows.Select(r =>
-                $"{r.Label} · {r.Qty:N0} 枚 · {(price > 0 ? FormatIsk(price*r.Qty)+" ISK" : "缺价")} · {LocalTime(r.Stamp)}"));
-            var label = ShowInputDialog("手动金库 · 不计入角色或合计",
-                summary+"\n输入账号标签，同账号共用一个标签。请勿输入登录凭据。","")?.Trim();
-            if (string.IsNullOrEmpty(label)) return;
-            var old = rows.FirstOrDefault(r=>string.Equals(r.Label,label,StringComparison.OrdinalIgnoreCase));
-            label = old.Label ?? label;
-            var input = ShowInputDialog(label,"金库枚数（留空清除，0 表示确认无余额）",
-                old.Label == null ? "" : old.Qty.ToString())?.Trim();
-            if (input == null) return;
-            if (input == "") store.SaveVault(label,null);
-            else if (long.TryParse(input,NumberStyles.None,CultureInfo.InvariantCulture,out var qty))
-                store.SaveVault(label,qty);
-            else throw new ArgumentException("请输入非负整数。");
-            _statusText.Text = input == "" ? "已清除金库记录" : "已保存手动金库记录，点击核对查看估值。";
-        }
-        catch (Exception ex) { _statusText.Text = ex.Message; }
+        new PlexWindow(_services.Characters){Owner=Window.GetWindow(this)}.ShowDialog();
+        LoadLocal();
     }
 
     private static string BucketLabel(string bucket) => bucket switch

@@ -6,7 +6,7 @@ namespace EveDealer.Core.Storage;
 /// <summary>
 /// 阶段 2 角色、资产、蓝图、工业任务、个人订单与财富快照数据访问层（共用 dealer.db，纯 .NET 9 零 WPF 依赖）。
 /// </summary>
-public sealed class CharacterStore
+public sealed partial class CharacterStore
 {
     private readonly DealerDb _db;
 
@@ -21,6 +21,9 @@ public sealed class CharacterStore
         using var conn = _db.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
+            CREATE TABLE IF NOT EXISTS plex_members (
+                pilot INTEGER PRIMARY KEY, label TEXT NOT NULL COLLATE NOCASE,
+                confirmed_qty INTEGER);
             CREATE TABLE IF NOT EXISTS snapshot_times (
                 pilot INTEGER NOT NULL, module TEXT NOT NULL, stamp INTEGER NOT NULL,
                 PRIMARY KEY(pilot,module));
@@ -60,6 +63,7 @@ public sealed class CharacterStore
                 PRIMARY KEY (owner_id, owner_type, item_id)
             );
             CREATE INDEX IF NOT EXISTS idx_assets_owner_type ON assets (owner_id, owner_type, type_id);
+            CREATE INDEX IF NOT EXISTS idx_plex_assets ON assets(owner_id,item_id) WHERE type_id=44992 AND owner_type='character';
             CREATE INDEX IF NOT EXISTS idx_assets_loc ON assets (owner_id, owner_type, location_id);
 
             CREATE TABLE IF NOT EXISTS blueprints (
@@ -211,11 +215,20 @@ public sealed class CharacterStore
         return times;
     }
 
-    public void MarkAssetFailure(long pilot)
+    public void MarkAssetFailure(long pilot, bool cancelled=false)
     {
         using var conn = _db.OpenConnection();
         using var tx = conn.BeginTransaction();
         Stamp(tx, pilot, "assets.failed");
+        if(cancelled) Stamp(tx,pilot,"assets.cancelled");
+        else
+        {
+            using var reset=conn.CreateCommand();
+            reset.Transaction=tx;
+            reset.CommandText="DELETE FROM snapshot_times WHERE pilot=$p AND module='assets.cancelled'";
+            reset.Parameters.AddWithValue("$p",pilot);
+            reset.ExecuteNonQuery();
+        }
         tx.Commit();
     }
 
@@ -231,7 +244,19 @@ public sealed class CharacterStore
             : "DELETE FROM manual_vault WHERE label=$label";
         cmd.Parameters.AddWithValue("$label",label);
         if (quantity.HasValue) cmd.Parameters.AddWithValue("$qty",quantity.Value);
+        using var tx=conn.BeginTransaction();
+        cmd.Transaction=tx;
         cmd.ExecuteNonQuery();
+        cmd.CommandText="""
+            UPDATE plex_members SET confirmed_qty=CASE WHEN EXISTS
+                (SELECT 1 FROM snapshot_times WHERE pilot=plex_members.pilot AND module='assets')
+                AND NOT EXISTS (SELECT 1 FROM snapshot_times WHERE pilot=plex_members.pilot AND module='assets.failed')
+                THEN (SELECT coalesce(sum(quantity),0) FROM assets WHERE owner_id=plex_members.pilot
+                    AND owner_type='character' AND type_id=44992 AND quantity>0) END
+            WHERE label=$label;
+            """;
+        cmd.ExecuteNonQuery();
+        tx.Commit();
     }
 
     public List<(string Label,long Qty,long Stamp)> Vaults()
@@ -345,7 +370,12 @@ public sealed class CharacterStore
             Stamp(tx,ownerId,"assets");
             using var clear = conn.CreateCommand();
             clear.Transaction = tx;
-            clear.CommandText = "DELETE FROM snapshot_times WHERE pilot=$id AND module='assets.failed'";
+            clear.CommandText = """
+                DELETE FROM snapshot_times WHERE pilot=$id AND module IN ('assets.failed','assets.cancelled');
+                UPDATE plex_members SET confirmed_qty=NULL WHERE pilot=$id
+                    AND confirmed_qty<>(SELECT coalesce(sum(quantity),0) FROM assets WHERE owner_id=$id
+                        AND owner_type='character' AND type_id=44992 AND quantity>0);
+                """;
             clear.Parameters.AddWithValue("$id",ownerId);
             clear.ExecuteNonQuery();
         }

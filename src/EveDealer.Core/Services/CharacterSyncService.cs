@@ -30,12 +30,36 @@ public sealed class CharacterSyncService
         IProgress<(string Message, double Percent)>? progress = null,
         CancellationToken ct = default)
     {
-        var tokenRec = _db.GetToken(characterId)
-            ?? throw new InvalidOperationException($"角色 {characterId} 尚未登录。");
+        AuthTokenRecord tokenRec;
+        string accessToken;
+        try
+        {
+            tokenRec = _db.GetToken(characterId)
+                ?? throw new InvalidOperationException($"角色 {characterId} 尚未登录。");
+            accessToken = await _sso.GetValidAccessTokenAsync(characterId, ct);
+        }
+        catch
+        {
+            _chars.MarkAssetFailure(characterId, ct.IsCancellationRequested);
+            throw;
+        }
+        // Cancellation before or during pagination must not promote an old balance.
+        bool assetsFinished=false;
+        try
+        {
+            return await SyncWithTokenAsync(characterId, tokenRec, accessToken, progress, ct, ()=>assetsFinished=true);
+        }
+        catch (Exception) when(ct.IsCancellationRequested && !assetsFinished)
+        {
+            _chars.MarkAssetFailure(characterId,true);
+            throw;
+        }
+    }
 
-        var accessToken = await _sso.GetValidAccessTokenAsync(characterId, ct);
+    private async Task<CharacterSyncSummary> SyncWithTokenAsync(long characterId, AuthTokenRecord tokenRec,
+        string accessToken, IProgress<(string Message,double Percent)>? progress, CancellationToken ct, Action assetsDone)
+    {
         var warnings = new List<string>();
-
         // 1. 角色公开信息与军团名
         progress?.Report(($"正在同步角色资料 ({tokenRec.CharacterName})...", 10));
         var prior=_chars.ListCharacters().FirstOrDefault(x=>x.CharacterId==characterId);
@@ -105,6 +129,8 @@ public sealed class CharacterSyncService
             assetsSynced = true;
         }
         catch (Exception ex) when(!ct.IsCancellationRequested) { _chars.MarkAssetFailure(characterId); warnings.Add($"资产：{ex.Message}"); }
+
+        assetsDone();
 
         // 5. 个人蓝图（支持多页）
         progress?.Report(("正在同步个人蓝图...", 65));
