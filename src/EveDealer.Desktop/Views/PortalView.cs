@@ -111,7 +111,7 @@ internal sealed partial class PortalView : UserControl
     private StarSystem? selected;
     private FwSystemsResponse? warData;
     private IncursionSystemsResponse? raidData;
-    private double tilt = 0.55;
+    private double tilt = 0.55, yaw;
     private void ApplyAtlas(SdeAtlas atlas)
     {
         LoadShips(atlas.Ships);
@@ -313,6 +313,11 @@ internal sealed partial class PortalView : UserControl
             b.Click += (_,_) => Inspect(next,true);
             Neighbours.Children.Add(b);
         }
+        PositionMarker(star,focus);
+    }
+
+    private void PositionMarker(StarSystem star,bool focus)
+    {
         Marker.Visibility = Visibility.Collapsed;
         if(layer == null || !layer.Points.TryGetValue(star.Id,out var p)) return;
         Canvas.SetLeft(Marker,p.X-8);
@@ -327,6 +332,97 @@ internal sealed partial class PortalView : UserControl
         Camera.RenderTransform = new MatrixTransform(m);
     }
 
+    private bool framePending;
+    private int rotationVersion;
+    private int[]? pixels;
+    private System.Windows.Media.Imaging.WriteableBitmap? preview;
+
+    private void QueueRotation()
+    {
+        if (framePending) return;
+        rotationVersion++;
+        framePending = true;
+        CompositionTarget.Rendering += RotationFrame;
+    }
+
+    private void StopRotation()
+    {
+        rotationVersion++;
+        if (framePending) CompositionTarget.Rendering -= RotationFrame;
+        framePending = false;
+        Reach.Visibility = Visibility.Visible;
+    }
+
+    private void RotationFrame(object? sender, EventArgs e)
+    {
+        CompositionTarget.Rendering -= RotationFrame;
+        framePending = false;
+        PreviewRotation();
+    }
+
+    private async void FinishRotation()
+    {
+        StopRotation();
+        if (map == null || layer == null || Spatial.IsChecked != true) return;
+        PreviewRotation();
+        var version = rotationVersion;
+        // Collapse repeated clicks before rebuilding labels and the high-resolution vector layer.
+        await Task.Delay(90);
+        if (version != rotationVersion) return;
+        try
+        {
+            var detail = await Task.Run(LayerSnapshot(map));
+            if (version != rotationVersion) return;
+            layer = detail;
+            Draw(currentPath);
+            Reach.Visibility = Visibility.Visible;
+            UpdateRange();
+        }
+        catch (Exception ex)
+        {
+            if (version != rotationVersion) return;
+            status.Text = $"星图细节加载失败：{ex.Message}";
+            Reach.Visibility = Visibility.Visible;
+            UpdateRange();
+        }
+    }
+
+    private void PreviewRotation()
+    {
+        if (map == null || layer == null || Spatial.IsChecked != true) return;
+        const int size = 800;
+        preview ??= new(size,size,96,96,PixelFormats.Pbgra32,null);
+        pixels ??= new int[size*size];
+        Array.Clear(pixels);
+        var points = layer.Points;
+        Project(map,false,points,tilt,yaw);
+        // Projection keeps a 29-unit margin, including for the 3x3 point sprites.
+        void Line(Point a, Point b, int color)
+        {
+            var delta = b-a;
+            int steps = (int)Math.Ceiling(Math.Max(Math.Abs(delta.X),Math.Abs(delta.Y)));
+            if (steps == 0) return;
+            var step = delta/steps;
+            for (int i=0;i<=steps;i++,a+=step) pixels[(int)a.Y*size+(int)a.X] = color;
+        }
+        foreach (var pair in map.Data.Jumps)
+            if (pair.Count>=2 && points.TryGetValue(pair[0],out var a) && points.TryGetValue(pair[1],out var b))
+                Line(a,b,unchecked((int)0xff344559));
+        foreach (var (id,p) in points)
+        {
+            int offset = (int)p.Y*size+(int)p.X;
+            int color = layer.Colors[id];
+            pixels[offset] = pixels[offset-1] = pixels[offset+1] = pixels[offset-size] = pixels[offset+size] = color;
+        }
+        for (int i=1;i<currentPath.Count;i++)
+            if (points.TryGetValue(currentPath[i-1],out var from) && points.TryGetValue(currentPath[i],out var to))
+                Line(from,to,unchecked((int)0xffffd700));
+        preview.WritePixels(new Int32Rect(0,0,size,size),pixels,size*4,0);
+        plot.Source = preview;
+        Reach.Visibility = Visibility.Hidden;
+        if (selected != null) PositionMarker(selected,false);
+    }
+
     private void BindCamera()
     {
         Viewport.MouseWheel += (_,e) =>
@@ -339,11 +435,40 @@ internal sealed partial class PortalView : UserControl
             e.Handled = true;
         };
         Point down = default, last = default;
-        Viewport.MouseLeftButtonDown += (_,e) => { down = last = e.GetPosition(Viewport); Viewport.CaptureMouse(); };
+        bool rotating = false, dragged = false;
+        double startTilt = 0, startYaw = 0;
+        void Rotate(Point now)
+        {
+            var delta = now-down;
+            if (!dragged && delta.LengthSquared <= 16) return;
+            dragged = true;
+            yaw = startYaw + delta.X * Math.PI / Math.Max(200, Viewport.ActualWidth);
+            tilt = startTilt - delta.Y * Math.PI / Math.Max(200, Viewport.ActualHeight);
+            QueueRotation();
+        }
+        Viewport.MouseRightButtonDown += (_,e) =>
+        {
+            if (Spatial.IsChecked != true || layer == null || Viewport.IsMouseCaptured || !Viewport.CaptureMouse()) return;
+            rotating = true;
+            dragged = false;
+            down = e.GetPosition(Viewport);
+            startTilt = tilt;
+            startYaw = yaw;
+            e.Handled = true;
+        };
+        Viewport.LostMouseCapture += (_,_) =>
+        {
+            if (!rotating) return;
+            rotating = false;
+            if (dragged) FinishRotation();
+        };
+        Unloaded += (_,_) => { if (Viewport.IsMouseCaptured) Viewport.ReleaseMouseCapture(); };
+        Viewport.MouseLeftButtonDown += (_,e) => { if (rotating) return; down = last = e.GetPosition(Viewport); Viewport.CaptureMouse(); };
         Viewport.MouseMove += (_,e) =>
         {
             if (!Viewport.IsMouseCaptured) return;
             var now = e.GetPosition(Viewport);
+            if (rotating) { Rotate(now); return; }
             var m = Camera.RenderTransform.Value;
             m.Translate(now.X-last.X,now.Y-last.Y);
             Camera.RenderTransform = new MatrixTransform(m);
@@ -351,6 +476,7 @@ internal sealed partial class PortalView : UserControl
         };
         Viewport.MouseLeftButtonUp += (_,e) =>
         {
+            if (rotating || !Viewport.IsMouseCaptured) return;
             Viewport.ReleaseMouseCapture();
             if(layer == null || (e.GetPosition(Viewport)-down).Length>4) return;
             var pt = e.GetPosition(plot);
@@ -358,9 +484,15 @@ internal sealed partial class PortalView : UserControl
             if((plot.TranslatePoint(hit.Value,Viewport)-down).Length<12) Inspect(map!.SystemsById[hit.Key],false);
             else ClearSelection();
         };
-        Viewport.MouseRightButtonUp += (_,_) =>
+        Viewport.MouseRightButtonUp += (_,e) =>
         {
-            if (Spatial.IsChecked == true) { tilt = (tilt + Math.PI/6) % (2*Math.PI); Rebuild(); }
+            if (!rotating) return;
+            Rotate(e.GetPosition(Viewport));
+            if (!dragged) tilt = (tilt + Math.PI/6) % (2*Math.PI);
+            rotating = false;
+            Viewport.ReleaseMouseCapture();
+            FinishRotation();
+            e.Handled = true;
         };
     }
 
@@ -371,7 +503,8 @@ internal sealed partial class PortalView : UserControl
         step?.Invoke("星图 · 绘制底图");
         ClearSelection();
         Camera.RenderTransform = Transform.Identity;
-        layer = BuildLayer(next);
+        StopRotation();
+        layer = LayerSnapshot(next)();
         map = next;
         UpdateRange();
         step?.Invoke("星图 · 绑定表格");
@@ -396,34 +529,56 @@ internal sealed partial class PortalView : UserControl
         ShowStars(ids.Select(id=>map!.SystemsById[id]),caption,ids);
     }
 
-    private sealed record StarLayer(DrawingImage Image, Dictionary<long, Point> Points);
+    private sealed record StarLayer(DrawingImage Image, Dictionary<long, Point> Points, Dictionary<long,int> Colors);
 
     private void Rebuild()
     {
         if(map == null) return;
-        layer = BuildLayer(map);
+        StopRotation();
+        layer = LayerSnapshot(map)();
         Draw(currentPath);
         UpdateRange();
-        if(selected != null) Inspect(selected,false);
+        if(selected != null) PositionMarker(selected,false);
     }
 
-    private StarLayer? BuildLayer(StarmapIndex stars)
+    private static void Project(StarmapIndex stars, bool flat, Dictionary<long,Point> points, double tilt, double yaw)
     {
-        bool flat = Flat.IsChecked == true;
-        var points = new Dictionary<long,Point>();
+        points.Clear();
+        var (sin,cos) = Math.SinCos(tilt);
+        var (sy,cy) = Math.SinCos(yaw);
+        var bounds = Rect.Empty;
         foreach(var s in stars.SystemsById.Values)
         {
             if(flat ? s.Position2d is not { Length: >= 2 } : s.Position is not { Length: >= 3 }) continue;
             var v = StarmapIndex.ToScenePosition(s,flat);
-            var p = new Point(v.X,flat ? v.Z : v.Z*Math.Cos(tilt)-v.Y*Math.Sin(tilt));
-            if(double.IsFinite(p.X) && double.IsFinite(p.Y)) points.Add(s.Id,p);
+            var p = flat ? new Point(v.X,v.Z) : new Point(v.X*cy + v.Z*sy, (v.Z*cy-v.X*sy)*cos-v.Y*sin);
+            if (!double.IsFinite(p.X) || !double.IsFinite(p.Y)) continue;
+            points.Add(s.Id,p);
+            bounds.Union(p);
         }
-        if(points.Count == 0) return null;
-        var bounds = Rect.Empty;
-        foreach(var p in points.Values) bounds.Union(p);
+        if(points.Count == 0) return;
         var scale = 742/Math.Max(1,Math.Max(bounds.Width,bounds.Height));
         var center = new Point(bounds.Left+bounds.Width/2,bounds.Top+bounds.Height/2);
         foreach(var (id,p) in points) points[id] = new Point(400,400)+(p-center)*scale;
+    }
+
+    private Func<StarLayer?> LayerSnapshot(StarmapIndex stars)
+    {
+        bool flat = Flat.IsChecked == true;
+        var war = War.IsChecked == true ? warData : null;
+        var raid = Raid.IsChecked == true ? raidData : null;
+        var mode = Region.IsChecked == true ? MapColorMode.Region : MapColorMode.Security;
+        double pitch = tilt, heading = yaw;
+        return () => BuildLayer(stars,flat,pitch,heading,mode,war,raid);
+    }
+
+    private static StarLayer? BuildLayer(StarmapIndex stars, bool flat, double tilt, double yaw,
+        MapColorMode mode, FwSystemsResponse? warData, IncursionSystemsResponse? raidData)
+    {
+        var points = new Dictionary<long,Point>(stars.SystemsById.Count);
+        Project(stars,flat,points,tilt,yaw);
+        if (points.Count == 0) return null;
+        var colors = new Dictionary<long,int>(points.Count);
         var gates = new StreamGeometry();
         using(var edges = gates.Open())
             foreach(var pair in stars.Data.Jumps)
@@ -432,21 +587,22 @@ internal sealed partial class PortalView : UserControl
                     edges.BeginFigure(a,false,false);
                     edges.LineTo(b,true,false);
                 }
-        var fw = War.IsChecked == true && warData != null ? StarmapAnalyzer.BuildFwOverlay(stars,warData) : null;
-        var raid = Raid.IsChecked == true && raidData != null ? StarmapAnalyzer.BuildIncursionOverlay(stars,raidData) : null;
-        var mode = Region.IsChecked == true ? MapColorMode.Region : MapColorMode.Security;
+        var fw = warData != null ? StarmapAnalyzer.BuildFwOverlay(stars,warData) : null;
+        var raid = raidData != null ? StarmapAnalyzer.BuildIncursionOverlay(stars,raidData) : null;
         var scene = new DrawingGroup();
         using (var dc = scene.Open())
         {
             dc.DrawRectangle(Brushes.Transparent,null,new Rect(0,0,800,800));
             dc.DrawGeometry(null,new Pen(new SolidColorBrush(Color.FromRgb(52,69,89)),0.65),gates);
-            var palette = new Dictionary<string,Brush>();
+            var palette = new Dictionary<string,SolidColorBrush>();
             foreach(var (id,p) in points)
             {
                 var star = stars.SystemsById[id];
                 var hex = StarmapAnalyzer.GetPointColor(star,mode,fw,incursionOverlay:raid);
                 if(!palette.TryGetValue(hex,out var brush))
                     palette[hex] = brush = new SolidColorBrush((Color)ColorConverter.ConvertFromString(hex));
+                var c = brush.Color;
+                colors[id] = unchecked((int)0xff000000) | c.R << 16 | c.G << 8 | c.B;
                 dc.DrawEllipse(brush,null,p,1.32,1.32);
                 if(fw?.Systems.ContainsKey(id)==true) dc.DrawEllipse(null,new Pen(Brushes.DeepSkyBlue,0.7),p,2.6,2.6);
             }
@@ -468,7 +624,7 @@ internal sealed partial class PortalView : UserControl
         }
         var image = new DrawingImage(scene);
         image.Freeze();
-        return new StarLayer(image, points);
+        return new StarLayer(image, points, colors);
     }
 
     private void Draw(IReadOnlyList<long> routeIds)
@@ -504,7 +660,7 @@ internal sealed partial class PortalView : UserControl
             image.Freeze();
             plot.Source = image;
         }
-        plot.ToolTip = "金色路线 · 3D 模式右键旋转视角";
+        plot.ToolTip = "金色路线 · 3D 模式右键拖动旋转，单击右键转动 30°";
         plot.Visibility = Visibility.Visible;
     }
 
@@ -554,6 +710,17 @@ internal sealed partial class PortalView : UserControl
                 War.IsChecked = Raid.IsChecked = true;
                 Spatial.IsChecked = Region.IsChecked = true;
                 if(layer == null || currentPath.Count!=gates.Systems.Count) throw new InvalidDataException("图层切换失败");
+                Inspect(map!.SystemsById[30000142],false);
+                var oldPoint = layer.Points[30000142];
+                yaw += 0.4;
+                PreviewRotation();
+                var rotated = layer.Points[30000142];
+                if (oldPoint == rotated || plot.Source != preview || Math.Abs(Canvas.GetLeft(Marker)+8-rotated.X)>0.01)
+                    throw new InvalidDataException("旋转预览或标记异常");
+                var detail = Task.Run(LayerSnapshot(map)).GetAwaiter().GetResult();
+                if (detail?.Points[30000142] != rotated || !detail.Image.IsFrozen)
+                    throw new InvalidDataException("旋转后底图投影不一致");
+                yaw = 0;
                 War.IsChecked = Raid.IsChecked = false;
                 Flat.IsChecked = Security.IsChecked = true;
                 Query.Text = "Jita";

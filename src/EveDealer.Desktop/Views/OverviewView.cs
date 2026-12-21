@@ -544,7 +544,7 @@ public sealed class OverviewView : UserControl
         var charProfiles = new Dictionary<long, CharacterProfileRecord>();
         var skillsByScope = new Dictionary<string, IReadOnlyDictionary<int, int>>(StringComparer.Ordinal);
         var times = _services.Characters.SnapshotTimes();
-        foreach (var token in _services.Db.GetStats().Tokens)
+        foreach (var token in _services.Db.ListPilots())
             owners[$"char:{token.CharacterId}"] = (token.CharacterId, false, token.CharacterName);
 
         foreach (var ch in _services.Characters.ListCharacters())

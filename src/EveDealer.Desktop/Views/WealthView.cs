@@ -623,7 +623,7 @@ public sealed class WealthView : UserControl
     {
         var previousId = preferred??SelectedCharacterId();
         var profiles = _services.Characters.ListCharacters();
-        var tokens = _services.Db.GetStats().Tokens;
+        var tokens = _services.Db.ListPilots();
 
         var merged = new Dictionary<long, string>();
         foreach (var p in profiles)

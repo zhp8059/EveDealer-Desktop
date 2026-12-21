@@ -12,7 +12,7 @@ internal sealed record ScopeOption(string Key, string Label, long? OwnerId, stri
     internal static void Bind(System.Windows.Controls.ComboBox box,DesktopServices services,long? pilot, bool keepSelection = false)
     {
         var options=List(services.Characters).Where(x=>x.OwnerId.HasValue).ToList();
-        foreach(var t in services.Db.GetStats().Tokens)
+        foreach(var t in services.Db.ListPilots())
             if(!options.Any(x=>x.Key==$"char:{t.CharacterId}"))
                 options.Add(new($"char:{t.CharacterId}",$"角色：{t.CharacterName}",t.CharacterId,"character"));
         options.InsertRange(0,[new("all","全部归属",null,null),new("character","全部个人",null,"character"),

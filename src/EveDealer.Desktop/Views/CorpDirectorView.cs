@@ -580,7 +580,7 @@ public sealed class CorpDirectorView : UserControl
     private void BuildCorpOptions()
     {
         var chars = _services.Characters.ListCharacters();
-        var tokensById = _services.Db.GetStats().Tokens
+        var tokensById = _services.Db.ListPilots()
             .ToDictionary(t => t.CharacterId, t => t);
 
         var grouped = new Dictionary<long, (string CorpName, List<ViewerOption> Viewers)>();

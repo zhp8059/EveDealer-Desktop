@@ -49,11 +49,11 @@ public sealed partial class SdeImportService
         var currentBuild = _db.GetSdeMeta("build_number", "");
         if (!string.IsNullOrEmpty(currentBuild) && currentBuild == latestBuild)
         {
-            var stats = _db.GetStats();
-            if (stats.SdeTypesCount > 1000)
+            var stats = _db.SdeCounts();
+            if (stats.Types > 1000)
             {
                 progress?.Report(($"本地 SDE 已是最新版本 ({latestBuild})，跳过下载。", 100));
-                return new SdeImportResult(latestBuild, (int)stats.SdeGroupsCount, (int)stats.SdeTypesCount, 0, 0);
+                return new SdeImportResult(latestBuild, stats.Groups, stats.Types, 0, 0);
             }
         }
 
@@ -69,14 +69,15 @@ public sealed partial class SdeImportService
             await using (var dst = File.Create(tmp))
             {
                 var buf = new byte[81920];
-                long readTotal = 0;
+                long readTotal = 0, reported = 0;
                 int n;
                 while ((n = await src.ReadAsync(buf, ct)) > 0)
                 {
                     await dst.WriteAsync(buf.AsMemory(0, n), ct);
                     readTotal += n;
-                    if (total > 0)
+                    if (total > 0 && (readTotal - reported >= 524288 || readTotal == total))
                     {
+                        reported = readTotal;
                         var pct = 5 + 45.0 * readTotal / total;
                         progress?.Report(($"下载 SDE：{readTotal / (1024.0 * 1024.0):F1} / {total / (1024.0 * 1024.0):F1} MB", pct));
                     }

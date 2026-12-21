@@ -635,7 +635,7 @@ public sealed class IndustryJobsView : UserControl
         FilterOption statusFilter,
         ActivityOption activityFilter)
     {
-        var hasLogin = _services.Db.GetStats().Tokens.Count > 0;
+        var hasLogin = _services.Db.ListPilots().Count > 0;
         var totalCount = rows.Count;
         var activeCount = 0;
         var readyCount = 0;
@@ -988,7 +988,7 @@ public sealed class IndustryJobsView : UserControl
                     map[ch.CharacterId] = ch.Name;
             }
 
-            foreach (var tok in _services.Db.GetStats().Tokens)
+            foreach (var tok in _services.Db.ListPilots())
             {
                 if (installerIds.Contains(tok.CharacterId) && !map.ContainsKey(tok.CharacterId) && !string.IsNullOrWhiteSpace(tok.CharacterName))
                     map[tok.CharacterId] = tok.CharacterName;

@@ -165,7 +165,7 @@ public partial class MainWindow : Window, IHostNavigator
     internal void RefreshCharactersDropdown(long? preferred=null)
     {
         var old=ActiveCharacterId;
-        var pilots=_services.Db.GetStats().Tokens.Select(t=>new Pilot(t.CharacterId,$"{t.CharacterName} ({t.CharacterId})")).ToList();
+        var pilots=_services.Db.ListPilots().Select(t=>new Pilot(t.CharacterId,$"{t.CharacterName} ({t.CharacterId})")).ToList();
         if(pilots.Count==0)pilots.Add(new(null,"（未登录）"));
         _bindingCharacters=true;
         try

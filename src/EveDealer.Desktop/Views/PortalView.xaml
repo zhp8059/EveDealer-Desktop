@@ -16,7 +16,7 @@
                     </Canvas>
                 </Viewbox>
             </Grid>
-            <TextBlock Text="滚轮缩放   ·   拖动平移   ·   单击选择星系" Foreground="#ADBCCD"
+            <TextBlock Text="滚轮缩放 · 左键平移 · 3D 右键拖动旋转" Foreground="#ADBCCD"
                        Margin="12" VerticalAlignment="Bottom" IsHitTestVisible="False"/>
             <Border x:Name="Inspector" HorizontalAlignment="Right" VerticalAlignment="Top" Width="212"
                     Margin="10" Background="{DynamicResource AppBgBrush}" Padding="12" Visibility="Collapsed"
@@ -86,7 +86,7 @@
                     </StackPanel>
                     <DockPanel Margin="0,8">
                         <Button x:Name="ResetMap" DockPanel.Dock="Right" Content="复位"/>
-                        <RadioButton x:Name="Spatial" Content="3D" ToolTip="三维正交投影，右键切换视角" GroupName="projection"/>
+                        <RadioButton x:Name="Spatial" Content="3D" ToolTip="右键拖动旋转，单击右键转动 30°" GroupName="projection"/>
                         <RadioButton x:Name="Flat" Content="2D" GroupName="projection" IsChecked="True" Margin="6,0,12,0"/>
                         <RadioButton x:Name="Security" Content="安等" GroupName="colour" IsChecked="True"/>
                         <RadioButton x:Name="Region" Content="星域" GroupName="colour" Margin="6,0"/>

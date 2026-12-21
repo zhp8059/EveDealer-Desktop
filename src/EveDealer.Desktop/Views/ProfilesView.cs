@@ -418,7 +418,7 @@ public sealed class ProfilesView : UserControl
         var previousId = _characterId;
         _allCommercialSkills = LoadCommercialSkillsFromSde();
 
-        var tokens = _services.Db.GetStats().Tokens;
+        var tokens = _services.Db.ListPilots();
         var syncedChars = _services.Characters.ListCharacters().ToDictionary(c => c.CharacterId);
 
         _characterOptions.Clear();

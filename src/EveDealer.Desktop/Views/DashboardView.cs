@@ -434,11 +434,10 @@ public sealed class DashboardView : UserControl
         if(!_hasRendered)summary.Text="正在读取本地快照…";
         var hide = _prefs.HideMoney;
 
-        var stats = _services.Db.GetStats();
-        var personalCount = stats.Tokens.Count;
+        var personalCount = _services.Db.ListPilots().Count;
         var pilot=_host.ActiveCharacterId??0;
 
-        var sdeBuild = string.IsNullOrWhiteSpace(stats.SdeBuild) ? "未导入" : stats.SdeBuild;
+        var sdeBuild = _services.Db.GetSdeMeta("build_number","未导入");
         _infoText.Text = $"SDE {sdeBuild}  ·  已登录 {personalCount}";
 
         // 构建待办清单（对齐 app/dealer/dashboard.py summary）
@@ -452,7 +451,7 @@ public sealed class DashboardView : UserControl
         var marketStaleOrMissing = pairStamp <= 0 || nowUnix - pairStamp > 900;
 
         var rawTodos = new List<TodoRow>();
-        if (stats.SdeTypesCount == 0)
+        if (_services.Db.SdeCounts().Types == 0)
             rawTodos.Add(new TodoRow("设置与维护", "请先导入 SDE", "设置", "", "设置"));
         if (personalCount == 0)
             rawTodos.Add(new TodoRow("角色", "登录后刷新角色数据", "可先使用离线工具", "", "overview"));
