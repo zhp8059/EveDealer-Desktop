@@ -104,7 +104,7 @@ public sealed class CharacterSyncService
             _chars.ReplaceAssets(characterId, "character", assets);
             assetsSynced = true;
         }
-        catch (Exception ex) when(!ct.IsCancellationRequested) { warnings.Add($"资产：{ex.Message}"); }
+        catch (Exception ex) when(!ct.IsCancellationRequested) { _chars.MarkAssetFailure(characterId); warnings.Add($"资产：{ex.Message}"); }
 
         // 5. 个人蓝图（支持多页）
         progress?.Report(("正在同步个人蓝图...", 65));
@@ -153,13 +153,16 @@ public sealed class CharacterSyncService
 
         // 8. 钱包余额（可选，若 scope 未含 wallet 则静默忽略）
         double wallet = prior?.WalletBalance??0;
-        try
+        if (tokenRec.Scopes.Split(' ').Contains("esi-wallet.read_character_wallet.v1"))
         {
-            var wResp = await _esi.GetAsync($"/characters/{characterId}/wallet/", bearerToken: accessToken, ct: ct);
-            wallet=EsiClient.Deserialize<double>(wResp.Body);
-            walletSynced = true;
+            try
+            {
+                var wResp = await _esi.GetAsync($"/characters/{characterId}/wallet/", bearerToken: accessToken, ct: ct);
+                wallet = EsiClient.Deserialize<double>(wResp.Body);
+                walletSynced = true;
+            }
+            catch(Exception ex) when(!ct.IsCancellationRequested){warnings.Add($"钱包：{ex.Message}");}
         }
-        catch(Exception ex) when(!ct.IsCancellationRequested){if(tokenRec.Scopes.Contains("esi-wallet."))warnings.Add($"钱包：{ex.Message}");}
         ct.ThrowIfCancellationRequested();
 
         // 9. 保存角色资料与当日财富快照
@@ -224,14 +227,14 @@ public sealed class CharacterSyncService
         var priceMap = new Dictionary<int, double>();
         using (var cmd = conn.CreateCommand())
         {
-            cmd.CommandText = "SELECT type_id, COALESCE(average_price, adjusted_price, 0) FROM market_prices;";
+            cmd.CommandText = "SELECT type_id, COALESCE(average_price, adjusted_price, 0) FROM asset_prices;";
             using var r = cmd.ExecuteReader();
             while (r.Read()) priceMap[r.GetInt32(0)] = r.GetDouble(1);
         }
         double total = 0;
         foreach (var a in assets)
         {
-            if (a.Quantity <= 0) continue;
+            if (a.IsBlueprintCopy || a.Quantity <= 0) continue;
             if (!priceMap.TryGetValue(a.TypeId, out var unit) || !double.IsFinite(unit) || unit <= 0) return null;
             total += unit * a.Quantity;
         }
@@ -248,12 +251,14 @@ public sealed class CharacterSyncService
             var query=new Dictionary<string,string>{{"page",page.ToString()}};
             if(completed)query["include_completed"]="true";
             var response=await esi.GetAsync(path,query,token,ct:ct);
+            if (typeof(T)==typeof(EsiAssetDto) && response.XPages is null)
+                throw new InvalidDataException("资产分页数缺失，保留上次快照");
             var total=response.XPages??1;
             if(total<1 || total>10000 || (page>1 && total!=pages))
                 throw new InvalidDataException("分页总数异常或发生变化，保留上次快照");
             pages=total;
             var rows=EsiClient.Deserialize<List<T>>(response.Body);
-            if(pages>1 && rows.Count==0)throw new InvalidDataException("分页内容为空，保留上次快照");
+            if(pages>1 && rows.Count==0 && typeof(T)!=typeof(EsiAssetDto))throw new InvalidDataException("分页内容为空，保留上次快照");
             result.AddRange(rows);
         }
         ct.ThrowIfCancellationRequested();
@@ -264,7 +269,7 @@ public sealed class CharacterSyncService
     {
         var owner=corp?"corporation":"character";
         var rows=await ReadPagesAsync<EsiAssetDto>(esi,$"/{owner}s/{id}/assets/",token,ct);
-        if(rows.Any(a=>a.ItemId<=0 || a.TypeId<=0 || a.Quantity<=0 || a.LocationId<=0))
+        if(rows.Select(a=>a.ItemId).Distinct().Count()!=rows.Count || rows.Any(a=>a.ItemId<=0 || a.TypeId<=0 || a.Quantity<=0 || a.LocationId<=0))
             throw new InvalidDataException("资产记录不完整");
         return rows.Select(a=>new AssetRow(id,owner,a.ItemId,a.TypeId,a.LocationId,a.LocationType??"",
             a.LocationFlag??"",a.Quantity,a.IsSingleton,a.IsBlueprintCopy??false)).ToList();

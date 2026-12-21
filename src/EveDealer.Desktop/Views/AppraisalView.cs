@@ -1548,9 +1548,6 @@ public sealed class AppraisalView : UserControl
     {
         var sign = value < 0 ? "-" : "";
         var abs = Math.Abs(value);
-        if (abs >= 1e12) return $"{sign}{abs / 1e12:F2} 万亿";
-        if (abs >= 1e8) return $"{sign}{abs / 1e8:F2} 亿";
-        if (abs >= 1e4) return $"{sign}{abs / 1e4:F2} 万";
         return $"{sign}{abs.ToString("N2", CultureInfo.InvariantCulture)}";
     }
 

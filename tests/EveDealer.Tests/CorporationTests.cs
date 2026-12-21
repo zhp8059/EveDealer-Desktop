@@ -12,6 +12,9 @@ public sealed class CorporationTests
     private sealed class Pages : IEsiClient
     {
         public bool FailSecond {get;set;}
+        public List<string> Paths { get; } = [];
+        public bool Plex {get;set;}
+        public bool Duplicate {get;set;}
         public string? Wallet { get; set; }
         public bool FailOrders { get; set; }
         public HttpClient RawHttpClient=>throw new NotSupportedException();
@@ -20,9 +23,25 @@ public sealed class CorporationTests
             =>throw new NotSupportedException();
         public Task<EsiResponse> GetAsync(string path,Dictionary<string,string>? query=null,string? bearerToken=null,int maxRetries=2,CancellationToken ct=default)
         {
+            Paths.Add(path);
+            if(path=="/markets/19000001/orders/")
+            {
+                Assert.Equal("44992",query!["type_id"]);
+                return Task.FromResult(new EsiResponse(System.Net.HttpStatusCode.OK,
+                    """[{"type_id":44992,"price":12,"volume_remain":2},{"type_id":44992,"price":10,"volume_remain":5}]""",1,null,null,null,null));
+            }
             if(bearerToken!="pilot-102" && path is not ("/characters/102/" or "/corporations/9001/"))throw new InvalidDataException("wrong viewer");
             int page=int.Parse(query?.GetValueOrDefault("page")??"1");
             if(FailSecond && page==2)throw new IOException("page two");
+            if(Plex && path=="/characters/102/assets/")
+            {
+                var bodyPage=page switch {
+                    1 => """[{"item_id":1,"type_id":44992,"location_id":55,"quantity":3000000000},{"item_id":4,"type_id":29668,"location_id":55,"quantity":250}]""",
+                    2 => "[]",
+                    _ => $$$"""[{"item_id":{{{(Duplicate?1:3)}}},"type_id":44992,"location_id":55,"quantity":10}]"""
+                };
+                return Task.FromResult(new EsiResponse(System.Net.HttpStatusCode.OK,bodyPage,3,null,null,null,null));
+            }
             var body=path switch
             {
                 "/characters/102/" => """{"corporation_id":9001}""",
@@ -30,7 +49,8 @@ public sealed class CorporationTests
                 "/characters/102/location/" => "{}",
                 "/characters/102/skills/" => """{"skills":[]}""",
                 "/characters/102/wallet/" => Wallet ?? throw new IOException("wallet unavailable"),
-                "/characters/102/assets/" => """[{"item_id":1,"type_id":34,"location_id":55,"quantity":3}]""",
+                "/characters/102/assets/" => """[{"item_id":1,"type_id":34,"location_id":55,"quantity":3},{"item_id":2,"type_id":34,"location_id":55,"quantity":1},{"item_id":3,"type_id":99,"location_id":55,"quantity":1,"is_blueprint_copy":true}]""",
+                "/characters/102/blueprints/" => """[{"item_id":1,"type_id":34,"location_id":55,"quantity":-1,"runs":-1},{"item_id":2,"type_id":34,"location_id":55,"quantity":-2,"runs":3}]""",
                 "/characters/102/orders/" => FailOrders ? throw new IOException("orders unavailable") : """
                     [{"order_id":1,"type_id":34,"price":5,"volume_remain":2,"is_buy_order":true},
                      {"order_id":2,"type_id":34,"price":2,"volume_remain":4},
@@ -43,6 +63,29 @@ public sealed class CorporationTests
             };
             return Task.FromResult(new EsiResponse(System.Net.HttpStatusCode.OK,body,path.StartsWith("/corporations/9001/") && body.StartsWith("[{") ? 2 : 1,null,null,null,null));
         }
+    }
+
+    [Fact]
+    public async Task StartupAttemptsJitaEvenAfterPriceAndSdeFailuresAndHonorsCancellation()
+    {
+        var dir=Directory.CreateTempSubdirectory("startup-");
+        try
+        {
+            using var db=new DealerDb(Path.Combine(dir.FullName,"dealer.db"));
+            using var esi=new Pages();
+            var market=new MarketSyncService(esi,db);
+            var sde=new SdeImportService(db,esi);
+            Task Start(CancellationToken ct)=>StartupMarketSync.RunStartupAsync(market,sde,db,
+                dir.FullName,new Progress<(string,double)>(),ct);
+            await Start(default);
+            Assert.Equal(new[]{"/markets/19000001/orders/","/markets/prices/","/markets/10000002/orders/"},esi.Paths);
+            esi.Paths.Clear();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(()=>Start(new CancellationToken(true)));
+            Assert.Empty(esi.Paths);
+            await Start(default);
+            Assert.DoesNotContain("/markets/19000001/orders/",esi.Paths);
+        }
+        finally { dir.Delete(true); }
     }
 
     [Fact]
@@ -73,9 +116,21 @@ public sealed class CorporationTests
             var prior=Assert.Single(store.GetWealthSnapshots(102));
             Assert.Equal(0,prior.Wallet);
             Assert.Equal(12,prior.AssetsValue);
+            var mixed = store.GetAssets(102,"character");
+            Assert.Equal(5,mixed.Sum(x=>x.Quantity));
+            Assert.Equal(2,mixed.Count(x=>x.IsBlueprintCopy));
+            Assert.Contains("原图",mixed[0].BlueprintLabel);
             Assert.Equal(8,prior.OrdersSell);
             Assert.Equal(10,prior.OrdersEscrow);
             Assert.Equal(20,prior.TotalWealth);
+
+            store.SaveVault("account",0);
+            Assert.Equal(0,Assert.Single(store.Vaults()).Qty);
+            store.SaveVault("Account",99);
+            Assert.Equal(99,Assert.Single(store.Vaults()).Qty);
+            store.SaveVault("account",null);
+            Assert.Empty(store.Vaults());
+            Assert.Throws<ArgumentException>(()=>store.SaveVault("a",-1));
 
             esi.Wallet="80";
             esi.FailOrders=true;
@@ -86,6 +141,24 @@ public sealed class CorporationTests
             Assert.Contains("钱包",(await service.SyncCharacterAsync(102)).SnapshotNotice);
             Assert.Equal(80,Assert.Single(store.ListCharacters()).WalletBalance);
             Assert.Equal(prior,Assert.Single(store.GetWealthSnapshots(102)));
+
+            esi.Plex=true;
+            esi.Wallet="0";
+            await new MarketSyncService(esi,db).SyncPlexAsync(default);
+            Assert.Null((await service.SyncCharacterAsync(102)).SnapshotNotice);
+            var plex=store.GetAssets(102,"character");
+            Assert.All(plex,a=>Assert.Equal(44992,a.TypeId));
+            Assert.Equal(3000000010L,plex.Sum(a=>a.Quantity));
+            Assert.Equal(30000000100d,Assert.Single(store.GetWealthSnapshots(102)).AssetsValue);
+            esi.Duplicate=true;
+            Assert.Contains("资产",(await service.SyncCharacterAsync(102)).SnapshotNotice);
+            Assert.True(store.SnapshotTimes().ContainsKey((102,"assets.failed")));
+            esi.FailSecond=true;
+            Assert.Contains("资产",(await service.SyncCharacterAsync(102)).SnapshotNotice);
+            Assert.Equal(plex,store.GetAssets(102,"character"));
+            esi.Duplicate=esi.FailSecond=false;
+            await service.SyncCharacterAsync(102);
+            Assert.False(store.SnapshotTimes().ContainsKey((102,"assets.failed")));
         }
         finally { dir.Delete(true); }
     }

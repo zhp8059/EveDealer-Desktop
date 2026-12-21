@@ -498,7 +498,7 @@ public sealed class ItemsView : UserControl
         try
         {
             using var conn = OpenReadOnly();
-            typeCount = ExecuteScalarLong(conn, "SELECT COUNT(*) FROM sde_types;");
+            typeCount = ExecuteScalarLong(conn, "SELECT COUNT(*) FROM active_item_types;");
             catCount = ExecuteScalarLong(conn, "SELECT COUNT(*) FROM sde_categories;");
             groupCount = ExecuteScalarLong(conn, "SELECT COUNT(*) FROM sde_groups;");
         }
@@ -536,7 +536,7 @@ public sealed class ItemsView : UserControl
             }
 
             using var conn = OpenReadOnly();
-            var publishedCount = (int)ExecuteScalarLong(conn, "SELECT COUNT(*) FROM sde_types WHERE published = 1;");
+            var publishedCount = (int)ExecuteScalarLong(conn, "SELECT COUNT(*) FROM active_item_types WHERE published = 1;");
             var allTag = new TreeNodeTag(TreeNodeKind.All, 0, "全部物品", publishedCount);
             _categoryTree.Items.Add(new TreeViewItem
             {
@@ -834,7 +834,7 @@ public sealed class ItemsView : UserControl
                            t.volume, t.packaged_volume,
                            CASE WHEN t.packaged_volume > 0 THEN t.packaged_volume ELSE t.volume END,
                            p.average_price, p.adjusted_price
-                    FROM sde_types t
+                    FROM active_item_types t
                     LEFT JOIN sde_groups g ON g.group_id = t.group_id
                     LEFT JOIN sde_categories c ON c.category_id = g.category_id
                     LEFT JOIN market_prices p ON p.type_id = t.type_id
@@ -853,7 +853,7 @@ public sealed class ItemsView : UserControl
                            t.volume, t.packaged_volume,
                            CASE WHEN t.packaged_volume > 0 THEN t.packaged_volume ELSE t.volume END,
                            p.average_price, p.adjusted_price
-                    FROM sde_types t
+                    FROM active_item_types t
                     LEFT JOIN sde_groups g ON g.group_id = t.group_id
                     LEFT JOIN sde_categories c ON c.category_id = g.category_id
                     LEFT JOIN market_prices p ON p.type_id = t.type_id
@@ -874,7 +874,7 @@ public sealed class ItemsView : UserControl
                            t.volume, t.packaged_volume,
                            CASE WHEN t.packaged_volume > 0 THEN t.packaged_volume ELSE t.volume END,
                            p.average_price, p.adjusted_price
-                    FROM sde_types t
+                    FROM active_item_types t
                     LEFT JOIN sde_groups g ON g.group_id = t.group_id
                     LEFT JOIN sde_categories c ON c.category_id = g.category_id
                     LEFT JOIN market_prices p ON p.type_id = t.type_id
@@ -909,7 +909,7 @@ public sealed class ItemsView : UserControl
                        t.volume, t.packaged_volume,
                        CASE WHEN t.packaged_volume > 0 THEN t.packaged_volume ELSE t.volume END,
                        p.average_price, p.adjusted_price
-                FROM sde_types t
+                FROM active_item_types t
                 INNER JOIN sde_groups g ON g.group_id = t.group_id
                 LEFT JOIN sde_categories c ON c.category_id = g.category_id
                 LEFT JOIN market_prices p ON p.type_id = t.type_id
@@ -940,7 +940,7 @@ public sealed class ItemsView : UserControl
                        t.volume, t.packaged_volume,
                        CASE WHEN t.packaged_volume > 0 THEN t.packaged_volume ELSE t.volume END,
                        p.average_price, p.adjusted_price
-                FROM sde_types t
+                FROM active_item_types t
                 LEFT JOIN sde_groups g ON g.group_id = t.group_id
                 LEFT JOIN sde_categories c ON c.category_id = g.category_id
                 LEFT JOIN market_prices p ON p.type_id = t.type_id
@@ -1076,16 +1076,12 @@ public sealed class ItemsView : UserControl
     {
         if (!value.HasValue || value.Value <= 0) return "—";
         var v = value.Value;
-        return v >= 10_000
-            ? $"{v:N2} ISK（{FormatIskShort(v)}）"
-            : $"{v:N2} ISK";
+        return FormatIskShort(v);
     }
 
     private static string FormatIskShort(double value)
     {
         var abs = Math.Abs(value);
-        if (abs >= 1e8) return $"{value / 1e8:N2} 亿 ISK";
-        if (abs >= 1e4) return $"{value / 1e4:N2} 万 ISK";
         return $"{value:N2} ISK";
     }
 }

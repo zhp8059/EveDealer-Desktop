@@ -211,6 +211,40 @@ public sealed class CharacterStore
         return times;
     }
 
+    public void MarkAssetFailure(long pilot)
+    {
+        using var conn = _db.OpenConnection();
+        using var tx = conn.BeginTransaction();
+        Stamp(tx, pilot, "assets.failed");
+        tx.Commit();
+    }
+
+    public void SaveVault(string label, long? quantity)
+    {
+        label = label.Trim();
+        if (label.Length is 0 or > 40 || label.Any(char.IsControl) || quantity < 0)
+            throw new ArgumentException("请输入 1–40 字的账号标签与非负整数。");
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = quantity.HasValue
+            ? "INSERT OR REPLACE INTO manual_vault VALUES($label,$qty,unixepoch())"
+            : "DELETE FROM manual_vault WHERE label=$label";
+        cmd.Parameters.AddWithValue("$label",label);
+        if (quantity.HasValue) cmd.Parameters.AddWithValue("$qty",quantity.Value);
+        cmd.ExecuteNonQuery();
+    }
+
+    public List<(string Label,long Qty,long Stamp)> Vaults()
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT label,qty,stamp FROM manual_vault ORDER BY label";
+        using var reader = cmd.ExecuteReader();
+        var rows = new List<(string,long,long)>();
+        while (reader.Read()) rows.Add((reader.GetString(0),reader.GetInt64(1),reader.GetInt64(2)));
+        return rows;
+    }
+
     public void ReplaceSkills(long characterId, IReadOnlyList<CharacterSkillRow> rows)
     {
         if(characterId<=0 || rows.Any(row=>row.CharacterId!=characterId))
@@ -306,7 +340,15 @@ public sealed class CharacterStore
                 ins.ExecuteNonQuery();
             }
         }
-        if(ownerType=="character") Stamp(tx,ownerId,"assets");
+        if(ownerType=="character")
+        {
+            Stamp(tx,ownerId,"assets");
+            using var clear = conn.CreateCommand();
+            clear.Transaction = tx;
+            clear.CommandText = "DELETE FROM snapshot_times WHERE pilot=$id AND module='assets.failed'";
+            clear.Parameters.AddWithValue("$id",ownerId);
+            clear.ExecuteNonQuery();
+        }
         if(ownerType=="corporation") Stamp(tx,ownerId,"corp.assets");
         tx.Commit();
     }
@@ -315,7 +357,13 @@ public sealed class CharacterStore
     {
         using var conn = _db.OpenConnection();
         using var cmd = conn.CreateCommand();
-        var sql = "SELECT owner_id, owner_type, item_id, type_id, location_id, location_type, location_flag, quantity, is_singleton, is_blueprint_copy FROM assets WHERE 1=1";
+        var sql = """
+            SELECT owner_id,owner_type,item_id,type_id,a.location_id,a.location_type,a.location_flag,
+                   a.quantity,a.is_singleton,a.is_blueprint_copy OR COALESCE(b.quantity=-2 OR b.runs>=0,0),
+                   b.item_id IS NOT NULL
+            FROM assets a LEFT JOIN blueprints b USING(owner_id,owner_type,item_id,type_id)
+            WHERE a.type_id<>29668
+            """;
         if (ownerId.HasValue) { sql += " AND owner_id = $oid"; cmd.Parameters.AddWithValue("$oid", ownerId.Value); }
         if (!string.IsNullOrEmpty(ownerType)) { sql += " AND owner_type = $ot"; cmd.Parameters.AddWithValue("$ot", ownerType); }
         sql += " ORDER BY type_id, item_id;";
@@ -323,7 +371,7 @@ public sealed class CharacterStore
         using var r = cmd.ExecuteReader();
         var list = new List<AssetRow>();
         while (r.Read())
-            list.Add(new AssetRow(r.GetInt64(0), r.GetString(1), r.GetInt64(2), r.GetInt32(3), r.GetInt64(4), r.GetString(5), r.GetString(6), r.GetInt64(7), r.GetInt32(8) != 0, r.GetInt32(9) != 0));
+            list.Add(new AssetRow(r.GetInt64(0), r.GetString(1), r.GetInt64(2), r.GetInt32(3), r.GetInt64(4), r.GetString(5), r.GetString(6), r.GetInt64(7), r.GetInt32(8) != 0, r.GetInt32(9) != 0) { HasBlueprintDetails = r.GetInt32(10) != 0 });
         return list;
     }
 

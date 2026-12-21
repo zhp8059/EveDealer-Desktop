@@ -473,10 +473,10 @@ public sealed class InventoryView : UserControl
             var grouped = new List<GroupedAsset>();
             var needAllLocations = _sortKeys.Any(k => string.Equals(k.Key, "location_name", StringComparison.Ordinal));
 
-            var byType = rawAssets.GroupBy(a => a.TypeId);
+            var byType = rawAssets.GroupBy(a => (a.TypeId, a.BlueprintLabel));
             foreach (var g in byType)
             {
-                var tid = g.Key;
+                var tid = g.Key.TypeId;
                 typeMap.TryGetValue(tid, out var meta);
                 var nameZh = meta?.NameZh ?? "";
                 var nameEn = meta?.NameEn ?? "";
@@ -484,6 +484,7 @@ public sealed class InventoryView : UserControl
                     ? nameZh
                     : (!string.IsNullOrWhiteSpace(nameEn) ? nameEn : $"物品 #{tid}");
 
+                displayName += g.Key.BlueprintLabel;
                 if (!string.IsNullOrEmpty(query))
                 {
                     var match = displayName.Contains(query, StringComparison.OrdinalIgnoreCase)

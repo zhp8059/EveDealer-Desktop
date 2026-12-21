@@ -14,6 +14,19 @@ namespace EveDealer.Desktop.Tests;
 
 public sealed class DashboardRefreshTests
 {
+    [Fact]
+    public void WalletAndPlexKeepNumericValuesAndDistinguishUnknown()
+    {
+        var row = new OverviewView.OverviewRow("character:1",1,false,"A","角色",
+            1234567.89,1234567.89,true,0,0,0,0,0,0,true,0,true,true,true,new System.Collections.Generic.Dictionary<int,int>(),10,50000000);
+        Assert.Equal("1,234,567.89",row.CashText);
+        Assert.Equal("0.00",(row with { Cash = 0 }).CashText);
+        Assert.Equal("—",(row with { KnownCash = false }).CashText);
+        Assert.Contains("50,000,000",row.PlexText);
+        Assert.Equal("—",(row with { KnownAssets = false }).PlexText);
+        Assert.False((row with { AssetFailed = true }).Complete);
+    }
+
     sealed class Host : IHostNavigator
     {
         public long? ActiveCharacterId => null;

@@ -7,12 +7,12 @@ namespace EveDealer.Tests;
 public sealed class StartupMarketSyncTests
 {
     [Fact]
-    public void Auto_sync_preference_requires_explicit_true_and_missing_or_malformed_is_disabled()
+    public void Auto_sync_defaults_on_but_respects_false_and_rejects_malformed()
     {
         var dir=Directory.CreateTempSubdirectory("eve-startup-prefs-");
         try
         {
-            Assert.False(StartupMarketSync.ReadAutoSyncPreference(dir.FullName));
+            Assert.True(StartupMarketSync.ReadAutoSyncPreference(dir.FullName));
             var path=Path.Combine(dir.FullName,"settings-prefs.json");
             File.WriteAllText(path,"""{"AutoSyncOnStartup":true,"RegionId":10000002}""");
             Assert.True(StartupMarketSync.ReadAutoSyncPreference(dir.FullName));

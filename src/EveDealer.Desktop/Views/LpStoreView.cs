@@ -1495,9 +1495,6 @@ public sealed class LpStoreView : UserControl
     {
         var sign = value < 0 ? "-" : "";
         var abs = Math.Abs(value);
-        if (abs >= 1e12) return $"{sign}{abs / 1e12:0.00} 万亿";
-        if (abs >= 1e8) return $"{sign}{abs / 1e8:0.00} 亿";
-        if (abs >= 1e4) return $"{sign}{abs / 1e4:0.00} 万";
         return $"{sign}{abs.ToString("#,0.00", CultureInfo.InvariantCulture)}";
     }
 

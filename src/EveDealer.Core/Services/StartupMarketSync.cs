@@ -10,19 +10,44 @@ public static class StartupMarketSync
     public static bool ReadAutoSyncPreference(string dataDirectory)
     {
         var path=Path.Combine(dataDirectory,"settings-prefs.json");
-        if(!File.Exists(path))return false;
+        if(!File.Exists(path))return true;
         try
         {
             using var doc=JsonDocument.Parse(File.ReadAllText(path));
             return doc.RootElement.ValueKind==JsonValueKind.Object &&
-                   doc.RootElement.TryGetProperty("AutoSyncOnStartup",out var value) &&
-                   value.ValueKind is JsonValueKind.True or JsonValueKind.False &&
-                   value.GetBoolean();
+                   (!doc.RootElement.TryGetProperty("AutoSyncOnStartup",out var value) || value.ValueKind==JsonValueKind.True);
         }
         catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or JsonException)
         {
             return false;
         }
+    }
+
+    internal static bool Fresh(long? stamp) =>
+        DateTimeOffset.UtcNow.ToUnixTimeSeconds() - stamp is >= 0 and < 300;
+
+    public static async Task RunStartupAsync(MarketSyncService market, SdeImportService sde,
+        EveDealer.Core.Storage.DealerDb db, string directory, IProgress<(string Message,double Percent)> progress, CancellationToken ct)
+    {
+        var failures = new List<string>();
+        async Task Run(string name, Func<Task> action)
+        {
+            ct.ThrowIfCancellationRequested();
+            progress.Report(($"启动同步 · {name}", 0));
+            try { await action(); }
+            catch (Exception ex) when (!ct.IsCancellationRequested) { failures.Add(name); System.Diagnostics.Debug.WriteLine(ex.Message); }
+            ct.ThrowIfCancellationRequested();
+        }
+        await Run("伊甸币", () => market.SyncPlexAsync(ct));
+        await Run("全服参考价", async () => {
+            if (!Fresh(db.GetGlobalPricesUpdatedAt())) await market.SyncGlobalPricesAsync(ct);
+        });
+        await Run("SDE", () => sde.DownloadAndImportLatestAsync(Path.Combine(directory,"sde"), progress, ct));
+        await Run("吉他", async () => {
+            if (!Fresh(db.GetHubStamps().GetValueOrDefault(10000002)))
+                await market.SyncHubOrdersAsync(10000002, 3, null, progress, ct);
+        });
+        progress.Report((failures.Count == 0 ? "启动同步完成" : "启动同步未完成 · " + string.Join(" / ", failures),100));
     }
 
     public static Task<StartupMarketSyncOutcome> RunAsync(MarketSyncService service,int originRegion,int destinationRegion,Action<string,double>? progress,CancellationToken ct)

@@ -65,7 +65,7 @@ public sealed class SettingsView : UserControl
         public string MarketScope { get; set; } = "products";
         public double SalesTaxPercent { get; set; } = 1.5;
         public double BrokerFeePercent { get; set; } = 1.0;
-        public bool AutoSyncOnStartup { get; set; }
+        public bool AutoSyncOnStartup { get; set; } = true;
 
         public string SccSurcharge { get; set; } = "0.04";
         public string JobTaxRate { get; set; } = "0.0025";
@@ -149,6 +149,8 @@ public sealed class SettingsView : UserControl
     [
         new("character", "只授权个人数据（最小权限，8 项）"),
         new("corporation", "授权个人 + 军团数据（推荐，13 项）"),
+        new("corp_wallet", "个人 + 军团 + 个人 ISK 钱包"),
+        new("wallet", "个人 + ISK 钱包（需 Client ID 支持）"),
         new("corporation_extended", "个人 + 军团 + 月矿/钱包（扩展 15 项，需要自定义 Client ID 支持）")
     ];
 
@@ -174,7 +176,7 @@ public sealed class SettingsView : UserControl
     private readonly ComboBox _productPriceSourceBox = new() { Width = 145, Margin = new Thickness(0, 0, 12, 0) };
     private readonly TextBox _salesTaxBox = new() { Width = 70, Margin = new Thickness(0, 0, 12, 0) };
     private readonly TextBox _brokerFeeBox = new() { Width = 70, Margin = new Thickness(0, 0, 12, 0) };
-    private readonly CheckBox _autoSyncCheck = new() { Content = "启动时自动同步行情", VerticalAlignment = VerticalAlignment.Center };
+    private readonly CheckBox _autoSyncCheck = new() { Content = "启动检查 SDE 并同步吉他与伊甸币", VerticalAlignment = VerticalAlignment.Center };
     private readonly TextBlock _marketInfo = new() { Margin = new Thickness(0, 6, 0, 12), TextWrapping = TextWrapping.Wrap };
 
     // Tab 3: 工业与发明
@@ -678,7 +680,7 @@ public sealed class SettingsView : UserControl
         var s = _services.Db.GetStats();
         var sb = new StringBuilder();
         sb.AppendLine($"数据库状态：{s.QuickCheck}");
-        sb.AppendLine($"启动时自动同步行情：{(_prefs.AutoSyncOnStartup ? "已开启" : "已关闭")}");
+        sb.AppendLine($"启动检查 SDE 并同步吉他与伊甸币：{(_prefs.AutoSyncOnStartup ? "已开启" : "已关闭")}");
         sb.AppendLine($"全服参考价：{s.GlobalPricesCount:N0} 条   |   历史记录：{s.MarketHistoryCount:N0} 条");
         sb.AppendLine();
         sb.AppendLine("各枢纽订单同步状态：");
@@ -809,7 +811,7 @@ public sealed class SettingsView : UserControl
         if (_scopeTierBox.SelectedItem is not ChoiceItem selected) return;
         if (selected.Code == _prefs.ScopeTier) return;
 
-        if (selected.Code == "corporation_extended" && string.IsNullOrWhiteSpace(_services.Config.ClientId))
+        if (selected.Code is ("corporation_extended" or "wallet" or "corp_wallet") && string.IsNullOrWhiteSpace(_services.Config.ClientId))
         {
             if (MessageBox.Show(
                     "月矿/钱包扩展 scope 需要自定义 Client ID 在 EVE 开发者门户登记。\n" +
@@ -982,6 +984,8 @@ public sealed class SettingsView : UserControl
         (tier ?? "corporation").Trim().ToLowerInvariant() switch
         {
             "character" => AppConfig.CharacterScopes,
+            "corp_wallet" => [.. AppConfig.CharacterScopes, .. AppConfig.CorporationScopes, "esi-wallet.read_character_wallet.v1"],
+            "wallet" => [.. AppConfig.CharacterScopes, "esi-wallet.read_character_wallet.v1"],
             "corporation_extended" => [.. AppConfig.CharacterScopes, .. AppConfig.CorporationScopes, .. ExtendedCorpScopes],
             _ => [.. AppConfig.CharacterScopes, .. AppConfig.CorporationScopes]
         };

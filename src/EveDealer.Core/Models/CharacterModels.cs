@@ -29,7 +29,11 @@ public sealed record AssetRow(
     string LocationFlag,
     long Quantity,
     bool IsSingleton,
-    bool IsBlueprintCopy);
+    bool IsBlueprintCopy)
+{
+    public bool HasBlueprintDetails { get; init; }
+    public string BlueprintLabel => IsBlueprintCopy ? " · 拷贝图" : HasBlueprintDetails ? " · 原图" : "";
+}
 
 public sealed record BlueprintInstanceRow(
     long OwnerId,

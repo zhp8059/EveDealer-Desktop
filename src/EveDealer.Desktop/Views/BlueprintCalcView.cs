@@ -815,8 +815,6 @@ public sealed class BlueprintCalcView : UserControl
     private static string FormatIskShort(double value)
     {
         var abs = Math.Abs(value);
-        if (abs >= 1e8) return $"{value / 1e8:N2} 亿";
-        if (abs >= 1e4) return $"{value / 1e4:N2} 万";
         return $"{value:N2}";
     }
 
@@ -824,8 +822,6 @@ public sealed class BlueprintCalcView : UserControl
     {
         var sign = value > 0 ? "+" : (value < 0 ? "-" : "");
         var abs = Math.Abs(value);
-        if (abs >= 1e8) return $"{sign}{abs / 1e8:N2} 亿";
-        if (abs >= 1e4) return $"{sign}{abs / 1e4:N2} 万";
         return $"{sign}{abs:N2}";
     }
 

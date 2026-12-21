@@ -55,11 +55,12 @@ public sealed class OverviewView : UserControl
         int RunningJobs,
         int FreeBlueprints, int Orders,
         bool KnownAssets, int MissingPrices, bool KnownJobs, bool KnownBlueprints, bool KnownOrders,
-        IReadOnlyDictionary<int, int> Skills)
+        IReadOnlyDictionary<int, int> Skills, long Plex = 0, double? PlexValue = null, bool AssetFailed = false)
     {
+        public string PlexText => AssetFailed ? "同步失败，见财富缓存" : !KnownAssets ? "—" : Plex == 0 ? "0" : $"{Plex:N0} 枚 / {PlexValue?.ToString("N2") ?? "缺价"}";
         public bool HasAssetValue => KnownAssets && (MissingPrices == 0 || AssetsValue > 0);
         public bool HasValue => HasAssetValue || KnownCash || KnownOrders;
-        public bool Complete => KnownAssets && MissingPrices == 0 && (IsCorporation || KnownCash && KnownOrders);
+        public bool Complete => !AssetFailed && KnownAssets && MissingPrices == 0 && (IsCorporation || KnownCash && KnownOrders);
         public string TotalValueText => HasValue ? TotalValue.ToString("N0", CultureInfo.InvariantCulture) : "—";
         public string InventoryText => HasAssetValue ? AssetsValue.ToString("N0", CultureInfo.InvariantCulture) : "—";
         public string CapitalRatioText => !IsCorporation && Complete && TotalValue > 0
@@ -69,6 +70,7 @@ public sealed class OverviewView : UserControl
             get
             {
                 var gaps = new List<string>();
+                if (AssetFailed) gaps.Add("资产旧缓存");
                 if (!KnownAssets) gaps.Add("缺库存");
                 if (MissingPrices > 0) gaps.Add($"{MissingPrices} 条缺价");
                 if (!IsCorporation && !KnownCash) gaps.Add("缺钱包");
@@ -76,7 +78,7 @@ public sealed class OverviewView : UserControl
                 return gaps.Count > 0 ? string.Join(" · ", gaps) : IsCorporation ? "仅军团库存" : "已覆盖";
             }
         }
-        public string CashText => KnownCash ? Cash.ToString("N0", CultureInfo.InvariantCulture) : "—";
+        public string CashText => KnownCash ? Cash.ToString("N2", CultureInfo.InvariantCulture) : "—";
         public string OrdersValueText => KnownOrders ? OrdersValue.ToString("N0", CultureInfo.InvariantCulture) : "—";
         public string RunningText => KnownJobs ? RunningJobs.ToString(CultureInfo.InvariantCulture) : "—";
         public string FreeText => KnownBlueprints && (KnownJobs || FreeBlueprints == 0) ? FreeBlueprints.ToString(CultureInfo.InvariantCulture) : "—";
@@ -219,6 +221,11 @@ public sealed class OverviewView : UserControl
         _services = services;
         _host = host;
 
+        _assets.AutoGeneratingColumn += (_, e) =>
+        {
+            if (e.PropertyName is "单价" or "估值" && e.Column is DataGridTextColumn col)
+                col.Binding = new Binding(e.PropertyName) { StringFormat = "N2" };
+        };
         var layout = new Grid { Margin = new Thickness(4) };
         layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 顶部按钮栏
         layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 说明文字
@@ -253,11 +260,12 @@ public sealed class OverviewView : UserControl
         ConfigureGrid(_peopleGrid);
         var rightAlign = CreateRightAlignStyle();
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "对象", Binding = new Binding(nameof(OverviewRow.Name)), Width = 140 });
-        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "范围", Binding = new Binding(nameof(OverviewRow.ScopeLabel)), Width = 70 });
-        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "估值范围", Binding = new Binding(nameof(OverviewRow.Coverage)), Width = 182 });
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "库存估值", SortMemberPath=nameof(OverviewRow.AssetsValue), Binding = new Binding(nameof(OverviewRow.InventoryText)), Width = 115, ElementStyle = rightAlign });
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "已知估值", SortMemberPath=nameof(OverviewRow.TotalValue), Binding = new Binding(nameof(OverviewRow.TotalValueText)), Width = 125, ElementStyle = rightAlign });
-        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "钱包", SortMemberPath=nameof(OverviewRow.Cash), Binding = new Binding(nameof(OverviewRow.CashText)), Width = 115, ElementStyle = rightAlign });
+        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "钱包 ISK", SortMemberPath=nameof(OverviewRow.Cash), Binding = new Binding(nameof(OverviewRow.CashText)), Width = 165, ElementStyle = rightAlign });
+        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "实物伊甸币 / ISK（含在库存）", SortMemberPath=nameof(OverviewRow.Plex), Binding = new Binding(nameof(OverviewRow.PlexText)), Width = 235, ElementStyle = rightAlign });
+        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "范围", Binding = new Binding(nameof(OverviewRow.ScopeLabel)), Width = 70 });
+        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "估值范围", Binding = new Binding(nameof(OverviewRow.Coverage)), Width = 182 });
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "卖单", SortMemberPath=nameof(OverviewRow.OrdersValue), Binding = new Binding(nameof(OverviewRow.OrdersValueText)), Width = 110, ElementStyle = rightAlign });
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "生产中", SortMemberPath=nameof(OverviewRow.RunningJobs), Binding = new Binding(nameof(OverviewRow.RunningText)), Width = 68, ElementStyle = rightAlign });
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "未见占用蓝图", SortMemberPath=nameof(OverviewRow.FreeBlueprints), Binding = new Binding(nameof(OverviewRow.FreeText)), Width = 106, ElementStyle = rightAlign });
@@ -421,7 +429,7 @@ public sealed class OverviewView : UserControl
                     using (var reader=cmd.ExecuteReader())
                         while(reader.Read())names[reader.GetInt32(0)]=reader.GetString(1);
                     if (tab != 1) continue;
-                    cmd.CommandText=$"SELECT type_id, COALESCE(average_price, adjusted_price, 0) FROM market_prices WHERE type_id IN ({string.Join(',',chunk)})";
+                    cmd.CommandText=$"SELECT type_id, COALESCE(average_price, adjusted_price, 0) FROM asset_prices WHERE type_id IN ({string.Join(',',chunk)})";
                     using var priceReader=cmd.ExecuteReader();
                     while (priceReader.Read())
                     {
@@ -432,7 +440,7 @@ public sealed class OverviewView : UserControl
                 string Name(int type)=>names.GetValueOrDefault(type) is {Length:>0} name?name:$"#{type}";
                 double? UnitPrice(int type) => prices.TryGetValue(type, out var price) ? price : null;
                 System.Collections.IList rows=tab switch{
-                    1=>assets.Select(x=>new AssetDetail(Name(x.TypeId),x.Quantity,prices.ContainsKey(x.TypeId)?"有价":"缺价",UnitPrice(x.TypeId),UnitPrice(x.TypeId)*x.Quantity,x.LocationId,x.LocationFlag,x.TypeId,x.ItemId)).ToList(),
+                    1=>assets.Select(x=>new AssetDetail(Name(x.TypeId)+x.BlueprintLabel,x.Quantity,x.IsBlueprintCopy?"不估值":prices.ContainsKey(x.TypeId)?"有价":"缺价",x.IsBlueprintCopy?null:UnitPrice(x.TypeId),x.IsBlueprintCopy?0:UnitPrice(x.TypeId)*x.Quantity,x.LocationId,x.LocationFlag,x.TypeId,x.ItemId)).ToList(),
                     2=>jobs.Select(x=>new JobDetail(Name(x.BlueprintTypeId),GetActivityName(x.ActivityId),x.Status,x.Runs,x.InstallerId,x.EndDate,x.JobId,x.BlueprintTypeId)).ToList(),
                     _=>skills.Select(x=>new SkillDetail(Name(x.SkillId),x.ActiveLevel,x.TrainedLevel,x.SkillPoints,x.SkillId)).ToList()
                 };
@@ -629,6 +637,7 @@ public sealed class OverviewView : UserControl
 
         // 6. 按 scope 汇总资产估值
         var assetsValueByScope = new Dictionary<string, double>(StringComparer.Ordinal);
+        var plex = new Dictionary<string,long>();
         var missingPrices = new Dictionary<string, int>();
         var jobOwners = allJobs.Select(j => NormalizeScope(j.OwnerType,j.OwnerId)).ToHashSet();
         var blueprintOwners = allBlueprints.Select(b => NormalizeScope(b.OwnerType,b.OwnerId)).ToHashSet();
@@ -638,6 +647,8 @@ public sealed class OverviewView : UserControl
             var scope = NormalizeScope(a.OwnerType, a.OwnerId);
             if (scope is null) continue;
 
+            if (a.IsBlueprintCopy) continue;
+            if (a.TypeId == 44992) plex[scope] = plex.GetValueOrDefault(scope) + a.Quantity;
             if (priceMap.TryGetValue(a.TypeId, out var unitPrice) && double.IsFinite(unitPrice) && unitPrice > 0)
                 assetsValueByScope[scope] = assetsValueByScope.GetValueOrDefault(scope) + unitPrice * a.Quantity;
             else
@@ -704,7 +715,8 @@ public sealed class OverviewView : UserControl
                 KnownJobs: Synced("jobs") || jobOwners.Contains(scope),
                 KnownBlueprints: Synced("blueprints") || blueprintOwners.Contains(scope),
                 KnownOrders: !meta.IsCorp && (Synced("orders") || sellOrdersByChar.ContainsKey(meta.OwnerId) || buyEscrowByChar.ContainsKey(meta.OwnerId)),
-                Skills: skills));
+                Skills: skills, AssetFailed: Synced("assets.failed"), Plex: plex.GetValueOrDefault(scope),
+                PlexValue: priceMap.TryGetValue(44992,out var ask) ? plex.GetValueOrDefault(scope)*ask : null));
         }
 
         return (rows, notices);
@@ -723,7 +735,7 @@ public sealed class OverviewView : UserControl
             using var conn = new SqliteConnection(cs);
             conn.Open();
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT type_id, COALESCE(average_price, adjusted_price, 0) FROM market_prices;";
+            cmd.CommandText = "SELECT type_id, COALESCE(average_price, adjusted_price, 0) FROM asset_prices;";
             using var r = cmd.ExecuteReader();
             while (r.Read())
                 map[r.GetInt32(0)] = r.GetDouble(1);

@@ -425,7 +425,7 @@ public sealed class AssetsLocationView : UserControl
                 OwnerId = a.OwnerId,
                 ItemId = a.ItemId,
                 TypeId = a.TypeId,
-                Name = name,
+                Name = name + a.BlueprintLabel,
                 Owner = owner,
                 Quantity = a.Quantity,
                 Place = place

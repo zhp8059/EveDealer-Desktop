@@ -1618,9 +1618,6 @@ public sealed class ContractsView : UserControl
         if (double.IsNaN(value) || double.IsInfinity(value)) return "-";
         var sign = value < 0 ? "-" : "";
         var abs = Math.Abs(value);
-        if (abs >= 1e12) return $"{sign}{(abs / 1e12).ToString("0.00", CultureInfo.InvariantCulture)} 万亿";
-        if (abs >= 1e8) return $"{sign}{(abs / 1e8).ToString("0.00", CultureInfo.InvariantCulture)} 亿";
-        if (abs >= 1e4) return $"{sign}{(abs / 1e4).ToString("0.00", CultureInfo.InvariantCulture)} 万";
         return $"{sign}{abs.ToString("#,0.00", CultureInfo.InvariantCulture)}";
     }
 

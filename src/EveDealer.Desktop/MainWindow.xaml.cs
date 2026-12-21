@@ -64,9 +64,8 @@ public partial class MainWindow : Window, IHostNavigator
         if (_activeCts is not null) return false;
         await RunTaskAsync("启动自动同步行情", async (p, ct) =>
         {
-            await StartupMarketSync.RunAsync(_services.MarketSync,
-                _services.Config.DefaultOriginRegion, _services.Config.DefaultDestinationRegion,
-                (message, percent) => p.Report((message, percent)), ct);
+            await Task.Run(() => StartupMarketSync.RunStartupAsync(_services.MarketSync, _services.Sde,
+                _services.Db, _services.Config.DataDirectory, p, ct), ct);
         }, refreshSnapshots: true);
         return true;
     }

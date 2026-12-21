@@ -33,9 +33,9 @@ public sealed partial class SdeImportService
         {
             using var doc = JsonDocument.Parse(line);
             if (doc.RootElement.TryGetProperty("buildNumber", out var b))
-                return b.ToString();
+                if (long.TryParse(b.ToString(), out var build) && build > 0) return build.ToString();
         }
-        return "unknown";
+        throw new InvalidDataException("CCP 未返回有效 SDE 版本号。");
     }
 
     public async Task<SdeImportResult> DownloadAndImportLatestAsync(
@@ -159,7 +159,7 @@ public sealed partial class SdeImportService
             if (string.IsNullOrWhiteSpace(line)) continue;
             using var doc = JsonDocument.Parse(line);
             if (doc.RootElement.TryGetProperty("buildNumber", out var b))
-                return b.ToString();
+                if (long.TryParse(b.ToString(), out var build) && build > 0) return build.ToString();
         }
         return null;
     }

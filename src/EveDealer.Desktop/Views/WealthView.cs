@@ -128,7 +128,7 @@ public sealed class WealthView : UserControl
         string ValueText,
         string BucketLabel,
         string GroupName,
-        string CategoryName);
+        string CategoryName, long Quantity, double UnitPrice, double Value);
 
     public sealed record SnapshotViewRow(
         string SnapshotDate,
@@ -236,6 +236,9 @@ public sealed class WealthView : UserControl
 
         _revalueBtn.Click += (_, _) => Revalue();
         row2.Children.Add(_revalueBtn);
+        var vault = new Button { Content = "核对伊甸币金库", Margin = new Thickness(5,0,5,0) };
+        vault.Click += (_,_) => EditVault();
+        row2.Children.Add(vault);
 
         var daysLbl = MakeLabel("历史窗口");
         daysLbl.Margin = new Thickness(14, 0, 0, 0);
@@ -301,13 +304,13 @@ public sealed class WealthView : UserControl
 
         var cards = BuildSummaryCards(_assetSummaryTexts,
         [
-            ("cash", "现金（手动/导入）", false),
+            ("cash", "钱包 ISK", false),
             ("inventory", "库存物资", false),
             ("orders", "订单（卖单价值）", false),
             ("production", "生产物资", false),
-            ("plex", "金库/PLEX", false),
+            ("plex", "实物伊甸币", false),
             ("blueprint", "蓝图", false),
-            ("total", "总资产", true)
+            ("total", "已知估值 ISK", true)
         ]);
         Grid.SetRow(cards, 0);
         grid.Children.Add(cards);
@@ -318,13 +321,13 @@ public sealed class WealthView : UserControl
 
         ConfigureGrid(_assetGrid,
         [
-            ("物品", nameof(AssetDistributionRow.Name), 260, false),
+            ("物品", nameof(AssetDistributionRow.Name), 180, false),
             ("数量", nameof(AssetDistributionRow.QuantityText), 80, true),
-            ("单价", nameof(AssetDistributionRow.UnitPriceText), 100, true),
-            ("估值", nameof(AssetDistributionRow.ValueText), 130, true),
+            ("单价", nameof(AssetDistributionRow.UnitPriceText), 125, true),
+            ("估值", nameof(AssetDistributionRow.ValueText), 150, true),
             ("分类", nameof(AssetDistributionRow.BucketLabel), 110, false),
-            ("市场分组", nameof(AssetDistributionRow.GroupName), 170, false),
-            ("类别", nameof(AssetDistributionRow.CategoryName), 140, false)
+            ("市场分组", nameof(AssetDistributionRow.GroupName), 110, false),
+            ("类别", nameof(AssetDistributionRow.CategoryName), 95, false)
         ]);
         _assetGrid.Margin = new Thickness(8, 2, 8, 8);
         _assetGrid.MouseDoubleClick += (_, _) =>
@@ -576,7 +579,7 @@ public sealed class WealthView : UserControl
                 Margin = new Thickness(0, 2, 0, 0)
             };
             val.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
-            stack.Children.Add(val);
+            stack.Children.Add(new Viewbox { Child = val, StretchDirection = StretchDirection.DownOnly, HorizontalAlignment = HorizontalAlignment.Left });
 
             card.Child = stack;
             grid.Children.Add(card);
@@ -585,9 +588,10 @@ public sealed class WealthView : UserControl
         return grid;
     }
 
-    private static void ConfigureGrid(DataGrid grid, (string Header, string Path, double Width, bool AlignRight)[] columns)
+    private void ConfigureGrid(DataGrid grid, (string Header, string Path, double Width, bool AlignRight)[] columns)
     {
         var rightStyle = new Style(typeof(TextBlock));
+        rightStyle.Setters.Add(new Setter(FrameworkElement.MarginProperty, new Thickness(0,0,8,0)));
         rightStyle.Setters.Add(new Setter(TextBlock.TextAlignmentProperty, TextAlignment.Right));
         rightStyle.Setters.Add(new Setter(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Stretch));
 
@@ -599,6 +603,8 @@ public sealed class WealthView : UserControl
                 Binding = new Binding(path),
                 Width = width
             };
+            if (grid == _assetGrid && alignRight) col.SortMemberPath = path.Replace("Text","");
+            if (grid == _historyGrid && path == nameof(SnapshotViewRow.TotalText)) col.SortMemberPath = nameof(SnapshotViewRow.TotalValue);
             if (alignRight) col.ElementStyle = rightStyle;
             grid.Columns.Add(col);
         }
@@ -736,7 +742,7 @@ public sealed class WealthView : UserControl
                      _services.Characters.SnapshotTimes().ContainsKey((charId, "wallet"))))
             {
                 cash = profile.WalletBalance;
-                cashSource = "ESI 钱包";
+                cashSource = "ESI " + LocalTime(_services.Characters.SnapshotTimes().GetValueOrDefault((charId,"wallet")));
             }
             else
             {
@@ -745,7 +751,7 @@ public sealed class WealthView : UserControl
             }
 
             // 1. 资产分布
-            var breakdown = RefreshAssetsTab(assets, blueprints, jobs, activeOrders, metaMap, unitPrices, cash, cashSource, discount);
+            var breakdown = RefreshAssetsTab(charId, assets, blueprints, jobs, activeOrders, metaMap, unitPrices, cash, cashSource, discount);
 
             // 2. 历史记录
             RefreshHistoryTab(charId, breakdown);
@@ -793,7 +799,7 @@ public sealed class WealthView : UserControl
     // ------------------------------------------------------------------
     // Tab 1: 资产分布
     // ------------------------------------------------------------------
-    private SnapshotBreakdown RefreshAssetsTab(
+    private SnapshotBreakdown RefreshAssetsTab(long charId,
         IReadOnlyList<AssetRow> assets,
         IReadOnlyList<BlueprintInstanceRow> blueprints,
         IReadOnlyList<IndustryJobRow> jobs,
@@ -822,16 +828,18 @@ public sealed class WealthView : UserControl
             metaMap.TryGetValue(a.TypeId, out var meta);
 
             string bucket;
-            if (IsPlex(a.TypeId, meta))
+            if (a.IsBlueprintCopy) bucket = "copy";
+            else if (a.TypeId == 44992)
                 bucket = "plex";
-            else if (a.IsBlueprintCopy || blueprintTypeIds.Contains(a.TypeId) || (meta?.CategoryId == 9))
+            else if (a.HasBlueprintDetails) bucket = "original";
+            else if (blueprintTypeIds.Contains(a.TypeId) || (meta?.CategoryId == 9))
                 bucket = "blueprint";
             else if (productionLocs.Contains(a.LocationId))
                 bucket = "production";
             else
                 bucket = "inventory";
 
-            var unit = unitPrices.TryGetValue(a.TypeId, out var p) ? p : 0.0;
+            var unit = !a.IsBlueprintCopy && unitPrices.TryGetValue(a.TypeId, out var p) ? p : 0.0;
             var val = a.Quantity * unit * discount;
             var key = (a.TypeId, bucket);
             if (grouped.TryGetValue(key, out var prev))
@@ -854,7 +862,7 @@ public sealed class WealthView : UserControl
                 case "inventory": invVal += data.Value; break;
                 case "production": prodVal += data.Value; break;
                 case "plex": plexVal += data.Value; break;
-                case "blueprint": bpVal += data.Value; break;
+                case "original": case "blueprint": bpVal += data.Value; break;
             }
             if (rows.Count < 2000)
             {
@@ -862,27 +870,36 @@ public sealed class WealthView : UserControl
                     typeId,
                     data.Meta?.Name ?? $"物品 {typeId}",
                     FormatQty(data.Qty),
-                    FormatIsk(data.UnitPrice),
-                    FormatIsk(data.Value),
+                    bucket == "copy" ? "—" : data.UnitPrice > 0 ? FormatIsk(data.UnitPrice) : "缺价",
+                    bucket == "copy" ? "不估值" : data.UnitPrice > 0 ? FormatIsk(data.Value) : "—",
                     BucketLabel(bucket),
                     data.Meta?.GroupName ?? "",
-                    data.Meta?.CategoryName ?? ""));
+                    data.Meta?.CategoryName ?? "", data.Qty, data.UnitPrice, data.Value));
             }
         }
 
         var ordersSellVal = activeOrders.Where(o => !o.IsBuyOrder).Sum(o => o.Price * o.VolumeRemain);
         var totalVal = invVal + prodVal + plexVal + bpVal + ordersSellVal + cash;
 
-        _assetSummaryTexts["cash"].Text = cashSource is null ? "—" : CompactIsk(cash);
+        _assetSummaryTexts["cash"].Text = cashSource is null ? "—" : FormatIsk(cash);
         _assetSummaryTexts["inventory"].Text = CompactIsk(invVal);
         _assetSummaryTexts["orders"].Text = CompactIsk(ordersSellVal);
         _assetSummaryTexts["production"].Text = CompactIsk(prodVal);
-        _assetSummaryTexts["plex"].Text = CompactIsk(plexVal);
+        var plexQty = assets.Where(a => a.TypeId == 44992 && a.Quantity > 0).Sum(a => a.Quantity);
+        var times = _services.Characters.SnapshotTimes();
+        var plexKnown = times.TryGetValue((charId,"assets"),out var stamp);
+        var source = times.ContainsKey((charId,"assets.failed")) ? "同步失败，旧缓存" : "ESI 资产缓存";
+        _assetSummaryTexts["plex"].Text = !plexKnown ? "未知" :
+            $"{plexQty:N0} 枚 / {(plexQty > 0 && unitPrices.GetValueOrDefault(44992) <= 0 ? "缺价" : CompactIsk(plexVal)+" ISK")}";
         _assetSummaryTexts["blueprint"].Text = CompactIsk(bpVal);
-        _assetSummaryTexts["total"].Text = CompactIsk(totalVal);
+        if (!plexKnown)
+            foreach (var key in new[] { "inventory", "production", "blueprint" }) _assetSummaryTexts[key].Text = "—";
+        bool ordersKnown = activeOrders.Count > 0 || times.ContainsKey((charId,"orders"));
+        if (!ordersKnown) _assetSummaryTexts["orders"].Text = "—";
+        _assetSummaryTexts["total"].Text = !plexKnown && !ordersKnown && cashSource == null ? "未知" : FormatIsk(totalVal);
 
-        var note = $"按「{SelectedPriceModeLabel()}」估值，折扣 {discount:F2}。估值使用本地市场价缓存。";
-        note += cashSource == null ? "  钱包尚未同步，合计未含现金。" : $"  现金来源：{cashSource}";
+        var note = $"{source} {LocalTime(stamp)} · 折扣 {discount:F2} · 伊甸币全球最低卖价 {LocalTime(_services.Db.PlexQuoteTime())} · 金库 API 不可用。";
+        note += cashSource == null ? "  钱包尚未同步，合计未含现金。" : $"  钱包来源：{cashSource}";
         _assetNoteText.Text = note;
 
         _assetGrid.ItemsSource = rows;
@@ -1151,7 +1168,7 @@ public sealed class WealthView : UserControl
             grouped[o.TypeId] = cur;
         }
 
-        _moneySummaryTexts["cash"].Text = cashSource is null ? "—" : CompactIsk(cash);
+        _moneySummaryTexts["cash"].Text = cashSource is null ? "—" : FormatIsk(cash);
         _moneySummaryTexts["sell"].Text = CompactIsk(sellTotal);
         _moneySummaryTexts["buy"].Text = CompactIsk(buyTotal);
         _moneySummaryTexts["count"].Text = activeOrders.Count.ToString(CultureInfo.InvariantCulture);
@@ -1345,12 +1362,16 @@ public sealed class WealthView : UserControl
                     warnings.Add($"物价更新：{ex.Message}");
                 }
 
+                try { await _services.MarketSync.SyncPlexAsync(ct); }
+                catch (Exception ex) when (!ct.IsCancellationRequested) { warnings.Add($"伊甸币报价：{ex.Message}"); }
+
                 syncSummary = await _services.CharacterSync.SyncCharacterAsync(cid.Value, progress, ct);
                 if (syncSummary.Warnings.Count > 0)
                     warnings.AddRange(syncSummary.Warnings);
             }, refreshSnapshots: true);
 
             if(SelectedCharacterId()!=cid)return;
+            LoadLocal();
 
             // 同步后把当前细分估值写入今日快照元数据，供历史记录 8 列完整展示
             if (syncSummary?.SnapshotNotice is string notice)
@@ -1358,7 +1379,6 @@ public sealed class WealthView : UserControl
             else if (syncSummary is { Warnings.Count: 0 })
             {
                 SaveTodayBreakdown(cid.Value);
-                LoadLocal();
                 _statusText.Text = $"刷新完成。资产 {syncSummary.AssetsCount} 件；当前订单 {syncSummary.ActiveOrdersCount} 条；已记录今日资产快照。";
             }
 
@@ -1516,11 +1536,11 @@ public sealed class WealthView : UserControl
         {
             if (a.TypeId <= 0 || a.Quantity <= 0) continue;
             metaMap.TryGetValue(a.TypeId, out var meta);
-            var unit = prices.TryGetValue(a.TypeId, out var p) ? p : 0.0;
+            var unit = !a.IsBlueprintCopy && prices.TryGetValue(a.TypeId, out var p) ? p : 0.0;
             var val = a.Quantity * unit * discount;
 
-            if (IsPlex(a.TypeId, meta)) plex += val;
-            else if (a.IsBlueprintCopy || bpIds.Contains(a.TypeId) || (meta?.CategoryId == 9)) bp += val;
+            if (a.TypeId == 44992) plex += val;
+            else if (a.HasBlueprintDetails || bpIds.Contains(a.TypeId) || (meta?.CategoryId == 9)) bp += val;
             else if (prodLocs.Contains(a.LocationId)) prod += val;
             else inv += val;
         }
@@ -1609,7 +1629,7 @@ public sealed class WealthView : UserControl
         {
             using var cmd = conn.CreateCommand();
             var marks = string.Join(",", chunk.Select((_, i) => $"$p{i}"));
-            cmd.CommandText = $"SELECT type_id, average_price, adjusted_price FROM market_prices WHERE type_id IN ({marks});";
+            cmd.CommandText = $"SELECT type_id, average_price, adjusted_price FROM asset_prices WHERE type_id IN ({marks});";
             for (var i = 0; i < chunk.Length; i++)
                 cmd.Parameters.AddWithValue($"$p{i}", chunk[i]);
             using var r = cmd.ExecuteReader();
@@ -1653,7 +1673,7 @@ public sealed class WealthView : UserControl
         foreach (var tid in typeIds)
         {
             globalPrices.TryGetValue(tid, out var gp);
-            double? unit = modeKey switch
+            double? unit = tid == 44992 ? gp.Avg : modeKey switch
             {
                 "sell" => hubBookPrice.TryGetValue(tid, out var sp) ? sp : gp.Avg,
                 "buy" => hubBookPrice.TryGetValue(tid, out var bp) ? bp : gp.Avg,
@@ -1778,21 +1798,43 @@ public sealed class WealthView : UserControl
     // ------------------------------------------------------------------
     // 格式化与分类辅助函数
     // ------------------------------------------------------------------
-    private static bool IsPlex(int typeId, TypeMeta? meta)
+    private static string LocalTime(long stamp) => stamp <= 0 ? "未同步" :
+        DateTimeOffset.FromUnixTimeSeconds(stamp).ToLocalTime().ToString("yyyy-MM-dd HH:mm");
+
+    private void EditVault()
     {
-        if (typeId == 44992) return true;
-        if (meta is null) return false;
-        return string.Equals(meta.Name, "伊甸币", StringComparison.OrdinalIgnoreCase)
-               || string.Equals(meta.NameEn, "PLEX", StringComparison.OrdinalIgnoreCase)
-               || meta.NameEn.Contains("Pilot's License Extension", StringComparison.OrdinalIgnoreCase);
+        try
+        {
+            var store = _services.Characters;
+            var rows = store.Vaults();
+            var price = LoadUnitPrices([44992],"average").GetValueOrDefault(44992);
+            var summary = rows.Count == 0 ? "未填写" : string.Join("\n",rows.Select(r =>
+                $"{r.Label} · {r.Qty:N0} 枚 · {(price > 0 ? FormatIsk(price*r.Qty)+" ISK" : "缺价")} · {LocalTime(r.Stamp)}"));
+            var label = ShowInputDialog("手动金库 · 不计入角色或合计",
+                summary+"\n输入账号标签，同账号共用一个标签。请勿输入登录凭据。","")?.Trim();
+            if (string.IsNullOrEmpty(label)) return;
+            var old = rows.FirstOrDefault(r=>string.Equals(r.Label,label,StringComparison.OrdinalIgnoreCase));
+            label = old.Label ?? label;
+            var input = ShowInputDialog(label,"金库枚数（留空清除，0 表示确认无余额）",
+                old.Label == null ? "" : old.Qty.ToString())?.Trim();
+            if (input == null) return;
+            if (input == "") store.SaveVault(label,null);
+            else if (long.TryParse(input,NumberStyles.None,CultureInfo.InvariantCulture,out var qty))
+                store.SaveVault(label,qty);
+            else throw new ArgumentException("请输入非负整数。");
+            _statusText.Text = input == "" ? "已清除金库记录" : "已保存手动金库记录，点击核对查看估值。";
+        }
+        catch (Exception ex) { _statusText.Text = ex.Message; }
     }
 
     private static string BucketLabel(string bucket) => bucket switch
     {
         "inventory" => "库存物资",
         "production" => "生产物资",
-        "plex" => "金库/PLEX",
-        "blueprint" => "蓝图",
+        "plex" => "实物伊甸币",
+        "copy" => "拷贝图（不估值）",
+        "original" => "原图",
+        "blueprint" => "蓝图（未确认）",
         _ => bucket
     };
 
@@ -1814,8 +1856,6 @@ public sealed class WealthView : UserControl
     private static string CompactIsk(double value)
     {
         var abs = Math.Abs(value);
-        if (abs >= 1e8) return $"{value / 1e8:F2} 亿";
-        if (abs >= 1e4) return $"{value / 1e4:F2} 万";
         return value.ToString("N0", CultureInfo.InvariantCulture);
     }
 

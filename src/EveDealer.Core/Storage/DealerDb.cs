@@ -100,6 +100,17 @@ public sealed class DealerDb : IDisposable
                 updated_at     INTEGER NOT NULL
             );
 
+            CREATE VIEW IF NOT EXISTS active_item_types AS SELECT * FROM sde_types WHERE type_id<>29668;
+            CREATE TABLE IF NOT EXISTS manual_vault (
+                label TEXT PRIMARY KEY COLLATE NOCASE, qty INTEGER NOT NULL CHECK(qty>=0), stamp INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS plex_quote (
+                type_id INTEGER PRIMARY KEY CHECK(type_id=44992), price REAL NOT NULL, updated_at INTEGER NOT NULL
+            );
+            CREATE VIEW IF NOT EXISTS asset_prices AS
+                SELECT type_id,average_price,adjusted_price FROM market_prices WHERE type_id NOT IN (44992,29668)
+                UNION ALL SELECT type_id,price,NULL FROM plex_quote;
+
             CREATE TABLE IF NOT EXISTS hub_orders (
                 region_id  INTEGER NOT NULL,
                 order_id   INTEGER NOT NULL,
@@ -435,7 +446,7 @@ public sealed class DealerDb : IDisposable
                 SELECT t.type_id, t.name_zh, t.name_en, COALESCE(g.name_zh, g.name_en, ''),
                        CASE WHEN t.packaged_volume > 0 THEN t.packaged_volume ELSE t.volume END,
                        p.average_price, p.adjusted_price
-                FROM sde_types t
+                FROM active_item_types t
                 LEFT JOIN sde_groups g ON g.group_id = t.group_id
                 LEFT JOIN market_prices p ON p.type_id = t.type_id
                 WHERE t.published = 1
@@ -450,7 +461,7 @@ public sealed class DealerDb : IDisposable
                 SELECT t.type_id, t.name_zh, t.name_en, COALESCE(g.name_zh, g.name_en, ''),
                        CASE WHEN t.packaged_volume > 0 THEN t.packaged_volume ELSE t.volume END,
                        p.average_price, p.adjusted_price
-                FROM sde_types t
+                FROM active_item_types t
                 LEFT JOIN sde_groups g ON g.group_id = t.group_id
                 LEFT JOIN market_prices p ON p.type_id = t.type_id
                 WHERE t.type_id = $id OR t.name_zh LIKE $like OR t.name_en LIKE $like
@@ -467,7 +478,7 @@ public sealed class DealerDb : IDisposable
                 SELECT t.type_id, t.name_zh, t.name_en, COALESCE(g.name_zh, g.name_en, ''),
                        CASE WHEN t.packaged_volume > 0 THEN t.packaged_volume ELSE t.volume END,
                        p.average_price, p.adjusted_price
-                FROM sde_types t
+                FROM active_item_types t
                 LEFT JOIN sde_groups g ON g.group_id = t.group_id
                 LEFT JOIN market_prices p ON p.type_id = t.type_id
                 WHERE t.name_zh LIKE $like OR t.name_en LIKE $like OR g.name_zh LIKE $like OR g.name_en LIKE $like
@@ -504,7 +515,7 @@ public sealed class DealerDb : IDisposable
                 SELECT t.type_id, t.name_zh, t.name_en, COALESCE(g.name_zh, g.name_en, ''),
                        CASE WHEN t.packaged_volume > 0 THEN t.packaged_volume ELSE t.volume END,
                        p.average_price, p.adjusted_price
-                FROM sde_types t
+                FROM active_item_types t
                 LEFT JOIN sde_groups g ON g.group_id = t.group_id
                 LEFT JOIN market_prices p ON p.type_id = t.type_id
                 WHERE t.type_id = $id LIMIT 1;
@@ -517,7 +528,7 @@ public sealed class DealerDb : IDisposable
                 SELECT t.type_id, t.name_zh, t.name_en, COALESCE(g.name_zh, g.name_en, ''),
                        CASE WHEN t.packaged_volume > 0 THEN t.packaged_volume ELSE t.volume END,
                        p.average_price, p.adjusted_price
-                FROM sde_types t
+                FROM active_item_types t
                 LEFT JOIN sde_groups g ON g.group_id = t.group_id
                 LEFT JOIN market_prices p ON p.type_id = t.type_id
                 WHERE LOWER(t.name_zh) = LOWER($n) OR LOWER(t.name_en) = LOWER($n)
@@ -574,6 +585,14 @@ public sealed class DealerDb : IDisposable
         }
 
         tx.Commit();
+    }
+
+    public long PlexQuoteTime()
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT updated_at FROM plex_quote";
+        return cmd.ExecuteScalar() as long? ?? 0;
     }
 
     public long? GetGlobalPricesUpdatedAt()
@@ -948,7 +967,7 @@ public sealed class DealerDb : IDisposable
             SELECT t.type_id, t.name_zh, t.name_en, COALESCE(g.name_zh, g.name_en, ''),
                    CASE WHEN t.packaged_volume > 0 THEN t.packaged_volume ELSE t.volume END,
                    p.average_price, p.adjusted_price
-            FROM sde_types t
+            FROM active_item_types t
             LEFT JOIN sde_groups g ON g.group_id = t.group_id
             LEFT JOIN market_prices p ON p.type_id = t.type_id
             WHERE t.type_id IN (SELECT DISTINCT type_id FROM hub_orders WHERE region_id IN ($a, $b));

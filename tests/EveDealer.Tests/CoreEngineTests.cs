@@ -150,7 +150,9 @@ public sealed class CoreEngineTests
                 WriteEntry(zip, "_sde.jsonl", """{"buildNumber":999999}""");
                 WriteEntry(zip, "categories.jsonl", """{"_key":4,"name":{"zh":"矿物原料","en":"Material"}}""");
                 WriteEntry(zip, "groups.jsonl", """{"_key":18,"categoryID":4,"name":{"zh":"矿物","en":"Mineral"}}""");
-                WriteEntry(zip, "types.jsonl", """{"_key":34,"groupID":18,"marketGroupID":18,"name":{"zh":"三钛合金","en":"Tritanium"},"volume":0.01,"packagedVolume":0.01,"published":true}""");
+                WriteEntry(zip, "types.jsonl", """{"_key":34,"groupID":18,"marketGroupID":18,"name":{"zh":"三钛合金","en":"Tritanium"},"volume":0.01,"packagedVolume":0.01,"published":true}""" + "\n" +
+                    """{"_key":29668,"groupID":18,"name":{"zh":"伊甸币","en":"PLEX"},"published":true}""" + "\n" +
+                    """{"_key":44992,"groupID":18,"name":{"zh":"伊甸币","en":"PLEX"},"published":true}""");
                 WriteEntry(zip, "mapSolarSystems.jsonl", """{"_key":30000142,"regionID":10000002,"name":{"zh":"吉他","en":"Jita"},"securityStatus":0.95}""");
                 WriteEntry(zip, "mapStargates.jsonl", """{"solarSystemID":30000142,"destination":{"solarSystemID":30000144}}""");
             }
@@ -161,7 +163,9 @@ public sealed class CoreEngineTests
 
             var imported = await sde.ImportFromZipAsync(zipPath);
             Assert.Equal("999999", imported.BuildNumber);
-            Assert.Equal(1, imported.TypesCount);
+            Assert.Equal(3, imported.TypesCount);
+            Assert.Equal(44992,Assert.Single(db.SearchItems("伊甸币")).TypeId);
+            Assert.Empty(db.SearchItems("29668"));
             Assert.Equal("ok", db.QuickCheck());
 
             var found = db.SearchItems("三钛");

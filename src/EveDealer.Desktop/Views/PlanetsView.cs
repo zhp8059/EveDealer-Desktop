@@ -1746,9 +1746,6 @@ public sealed class PlanetsView : UserControl
         if (double.IsNaN(value) || double.IsInfinity(value)) return "-";
         var sign = value < 0 ? "-" : "";
         var a = Math.Abs(value);
-        if (a >= 1e12) return $"{sign}{(a / 1e12).ToString("0.00", CultureInfo.InvariantCulture)} 万亿";
-        if (a >= 1e8) return $"{sign}{(a / 1e8).ToString("0.00", CultureInfo.InvariantCulture)} 亿";
-        if (a >= 1e4) return $"{sign}{(a / 1e4).ToString("0.00", CultureInfo.InvariantCulture)} 万";
         return $"{sign}{a.ToString("#,0.00", CultureInfo.InvariantCulture)}";
     }
 

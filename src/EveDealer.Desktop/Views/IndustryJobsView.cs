@@ -866,10 +866,6 @@ public sealed class IndustryJobsView : UserControl
     private static string FormatIsk(double value)
     {
         var abs = Math.Abs(value);
-        if (abs >= 1e8)
-            return $"{value / 1e8:N2} 亿 ISK";
-        if (abs >= 1e4)
-            return $"{value / 1e4:N2} 万 ISK";
         return $"{value:N0} ISK";
     }
 
