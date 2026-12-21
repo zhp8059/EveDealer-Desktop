@@ -323,10 +323,11 @@ public sealed class BlueprintCalcView : UserControl
         return box;
     }
 
-    private GroupBox BuildFacilityFeeBox()
+    private Expander BuildFacilityFeeBox()
     {
-        var box = new GroupBox
+        var box = new Expander
         {
+            IsExpanded = false,
             Header = "设施加成与任务计费参数（只影响本机计算，不改动游戏内数值）",
             Margin = new Thickness(0, 0, 0, 6),
             Padding = new Thickness(8, 6, 8, 6)

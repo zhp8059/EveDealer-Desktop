@@ -252,6 +252,7 @@ public sealed class CustomPricesView : UserControl
         Grid.SetRow(statusBorder, 6);
         root.Children.Add(statusBorder);
 
+        BusinessWorkspace.Band(root, desc, searchRow);
         Content = root;
         RefreshData();
     }

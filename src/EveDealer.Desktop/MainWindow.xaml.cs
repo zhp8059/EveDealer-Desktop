@@ -75,6 +75,7 @@ public partial class MainWindow : Window, IHostNavigator
         if (_viewCache.TryGetValue(key, out var existing) && existing is T typed)
             return typed;
         var created = factory();
+        BusinessWorkspace.Attach(key,created,NavTree,this);
         _viewCache[key] = created;
         return created;
     }

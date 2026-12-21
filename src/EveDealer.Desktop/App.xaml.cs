@@ -35,7 +35,6 @@ public partial class App : Application
         try
         {
             var start = System.Diagnostics.Stopwatch.StartNew(); base.OnStartup(e);
-            EventManager.RegisterClassHandler(typeof(DataGrid),FrameworkElement.LoadedEvent,new RoutedEventHandler(ConfigureTable));
             Services = new DesktopServices();
             ApplyTheme(Services.Config.DarkTheme);
 
@@ -144,6 +143,15 @@ public partial class App : Application
                     lines.Add($"SAMPLE PASS {r}");
                 }
                 if (r == "星图与跳跃") Step(r + " · 已完成");
+                if (routes.Skip(6).Contains(r))
+                {
+                    await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.Loaded);
+                    main.UpdateLayout();
+                    if (main.PageHost.Content is not UserControl { Content: BusinessWorkspace workspace } ||
+                        workspace.ActualWidth <= 0 || workspace.ActualHeight <= 0)
+                        throw new InvalidDataException($"业务页面布局异常 {r}");
+                    if (r == "routes") workspace.VerifyTable();
+                }
                 lines.Add($"OK route={r} ms={start.Elapsed.TotalMilliseconds:F2} content={main.PageHost.Content.GetType().Name}");
             }
 
@@ -261,6 +269,8 @@ public partial class App : Application
     {
         if(sender is not DataGrid grid)return;
         ApplyDensityToGrid(grid);
+        for(DependencyObject? parent=grid;parent!=null;parent=System.Windows.Media.VisualTreeHelper.GetParent(parent))
+            if(parent is BusinessWorkspace workspace){workspace.Observe(grid);break;}
         if(grid.ContextMenu!=null || !grid.IsReadOnly ||
             Window.GetWindow(grid) is not EveDealer.Desktop.MainWindow && Window.GetWindow(grid)?.Tag is not EveDealer.Desktop.MainWindow)return;
         var menu=new ContextMenu();
@@ -289,7 +299,12 @@ public partial class App : Application
         Services.Config.DarkTheme = dark;
         var uri = new Uri(dark ? "Themes/DarkTheme.xaml" : "Themes/LightTheme.xaml", UriKind.Relative);
         Resources.MergedDictionaries.Clear();
-        Resources.MergedDictionaries.Add(new ResourceDictionary { Source = uri });
+        var theme = new ResourceDictionary { Source = uri };
+        // A class handler alone does not request WPF Loaded notifications on every table.
+        var gridStyle = new Style(typeof(DataGrid), (Style)theme[typeof(DataGrid)]);
+        gridStyle.Setters.Add(new EventSetter(FrameworkElement.LoadedEvent, new RoutedEventHandler(ConfigureTable)));
+        theme[typeof(DataGrid)] = gridStyle;
+        Resources.MergedDictionaries.Add(theme);
     }
 
     protected override void OnExit(ExitEventArgs e)

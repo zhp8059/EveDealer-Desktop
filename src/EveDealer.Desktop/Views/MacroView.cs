@@ -178,6 +178,7 @@ public sealed class MacroView : UserControl
         Grid.SetRow(_footerText, 2);
         root.Children.Add(_footerText);
 
+        BusinessWorkspace.Band(root, topBar);
         Content = root;
     }
 

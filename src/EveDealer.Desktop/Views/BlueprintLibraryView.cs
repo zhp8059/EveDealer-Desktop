@@ -455,6 +455,7 @@ public sealed class BlueprintLibraryView : UserControl
         Grid.SetRow(statusBorder, 8);
         root.Children.Add(statusBorder);
 
+        BusinessWorkspace.Band(root, intro, _useMyBlueprintsCheck, topBar);
         Content = root;
     }
 

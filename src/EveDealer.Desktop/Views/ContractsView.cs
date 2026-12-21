@@ -811,6 +811,7 @@ public sealed class ContractsView : UserControl
         Grid.SetRow(_statusText, 5);
         root.Children.Add(_statusText);
 
+        BusinessWorkspace.Band(root, topBar, filterBar);
         Content = root;
     }
 

@@ -243,6 +243,7 @@ public sealed class PriceCompareView : UserControl
         Grid.SetRow(_footerText, 4);
         layout.Children.Add(_footerText);
 
+        BusinessWorkspace.Band(layout, bar);
         Content = layout;
     }
 

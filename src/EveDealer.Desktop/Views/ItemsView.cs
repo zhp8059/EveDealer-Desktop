@@ -154,12 +154,13 @@ public sealed class ItemsView : UserControl
         };
 
         var root = new Grid();
-        root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(270), MinWidth = 200 });
+        root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(230), MinWidth = 200 });
         root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
         root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star), MinWidth = 420 });
 
         // ===== 左侧：市场目录树 =====
-        var leftPanel = BuildLeftTreePane();
+        var leftPanel = new Border { Child = BuildLeftTreePane(), Padding = new(6), CornerRadius = new(5) };
+        leftPanel.SetResourceReference(Border.BackgroundProperty, "CardBgBrush");
         Grid.SetColumn(leftPanel, 0);
         root.Children.Add(leftPanel);
 

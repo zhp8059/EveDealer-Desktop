@@ -132,7 +132,7 @@ public sealed class ProfitRankView : UserControl
         layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
         // 顶部参数栏
-        var paramBox = new GroupBox { Header = "扫描参数", Margin = new Thickness(0, 0, 0, 6) };
+        var paramBox = new Expander { Header = "扫描参数", Margin = new Thickness(0, 0, 0, 6) };
         var paramStack = new StackPanel();
 
         var row1 = new WrapPanel { Margin = new Thickness(0, 2, 0, 6) };

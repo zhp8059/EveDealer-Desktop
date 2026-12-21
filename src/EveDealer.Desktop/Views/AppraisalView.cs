@@ -241,7 +241,7 @@ public sealed class AppraisalView : UserControl
     // ------------------------------------------------------------------
     // 顶部「精炼设置（技能 / 植入体 / 设施）」
     // ------------------------------------------------------------------
-    private GroupBox BuildSettingsPanel()
+    private Expander BuildSettingsPanel()
     {
         foreach (var preset in FacilityPresets)
             _presetCombo.Items.Add(preset);
@@ -251,7 +251,7 @@ public sealed class AppraisalView : UserControl
         foreach (var imp in ImplantOptions)
             _implantCombo.Items.Add(imp);
 
-        var box = new GroupBox
+        var box = new Expander
         {
             Header = "精炼设置（技能 / 植入体 / 设施）",
             Margin = new Thickness(0, 0, 0, 6)

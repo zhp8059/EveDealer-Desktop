@@ -184,6 +184,7 @@ public sealed class BatchView : UserControl
         Grid.SetRow(_statusText, 6);
         root.Children.Add(_statusText);
 
+        BusinessWorkspace.Band(root, intro, topBar);
         Content = root;
         RefreshData();
     }

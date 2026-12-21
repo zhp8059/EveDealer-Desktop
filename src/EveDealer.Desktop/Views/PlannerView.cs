@@ -175,6 +175,7 @@ public sealed class PlannerView : UserControl
         Grid.SetRow(shoppingGroup, 4);
         root.Children.Add(shoppingGroup);
 
+        BusinessWorkspace.Band(root, topBar, secondBar);
         Content = root;
     }
 

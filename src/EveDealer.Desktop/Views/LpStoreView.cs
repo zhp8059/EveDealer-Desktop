@@ -154,7 +154,7 @@ public sealed class LpStoreView : UserControl
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 状态提示
 
         // 1. 顶部「价格设置」GroupBox
-        var settingsBox = new GroupBox { Header = "价格设置", Margin = new Thickness(0, 0, 0, 6) };
+        var settingsBox = new Expander { Header = "价格设置", Margin = new Thickness(0, 0, 0, 6) };
         var settingsRow = new WrapPanel { Margin = new Thickness(2, 2, 2, 2) };
 
         foreach (var opt in PriceModeOptions)

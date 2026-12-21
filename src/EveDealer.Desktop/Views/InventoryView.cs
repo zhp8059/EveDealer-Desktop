@@ -128,6 +128,7 @@ public sealed class InventoryView : UserControl
         _distribution.Expanded += (_, _) => ShowDistribution();
         Grid.SetRow(_distribution, 3);
         root.Children.Add(_distribution);
+        BusinessWorkspace.Band(root, filterBar, pagerBar);
         Content = root;
         SelectActive();
     }

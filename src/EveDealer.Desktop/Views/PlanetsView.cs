@@ -455,7 +455,7 @@ public sealed class PlanetsView : UserControl
         grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-        var settingsBox = new GroupBox
+        var settingsBox = new Expander
         {
             Header = "方案设置",
             Margin = new Thickness(0, 0, 0, 6),

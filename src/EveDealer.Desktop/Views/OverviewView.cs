@@ -230,11 +230,11 @@ public sealed class OverviewView : UserControl
         layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 页内状态提示
 
         // Row 0: 顶部 4 按钮（顺序与文案 1:1 对齐 overview.py）
-        var bar = new ToolBar { Background = Brushes.Transparent, Padding = new Thickness(0) };
-        bar.Items.Add(MakeButton("重读缓存", () => RefreshData(), primary: true));
-        bar.Items.Add(MakeButton("记录所选对象今日快照", () => _ = SaveSelectedSnapshotAsync()));
-        bar.Items.Add(MakeButton("资产定位", () => _host.NavigateTo("locations")));
-        bar.Items.Add(MakeButton("军团明细", () => _host.NavigateTo("corp-director")));
+        var bar = new WrapPanel();
+        bar.Children.Add(MakeButton("重读缓存", () => RefreshData(), primary: true));
+        bar.Children.Add(MakeButton("记录所选对象今日快照", () => _ = SaveSelectedSnapshotAsync()));
+        bar.Children.Add(MakeButton("资产定位", () => _host.NavigateTo("locations")));
+        bar.Children.Add(MakeButton("军团明细", () => _host.NavigateTo("corp-director")));
         Grid.SetRow(bar, 0);
         layout.Children.Add(bar);
 
@@ -328,6 +328,7 @@ public sealed class OverviewView : UserControl
             layout.RowDefinitions[6].MinHeight = compact ? 136 : 150;
             _statusLabel.Margin = compact ? new Thickness(0) : new Thickness(2, 6, 0, 0);
         };
+        BusinessWorkspace.Band(layout, bar, hint);
         Content = layout;
     }
 

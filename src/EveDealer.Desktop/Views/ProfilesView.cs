@@ -194,6 +194,7 @@ public sealed class ProfilesView : UserControl
         Grid.SetRow(_statusText, 3);
         root.Children.Add(_statusText);
 
+        BusinessWorkspace.Band(root, topRow, actionsRow);
         Content = root;
         SelectActive();
     }

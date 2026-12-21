@@ -64,7 +64,6 @@ public sealed class SecretaryView : UserControl
     ];
 
     private readonly IHostNavigator _host;
-    private readonly TextBox _guideBox;
     private readonly TextBlock _statusText = new()
     {
         Text = "就绪",
@@ -139,25 +138,21 @@ public sealed class SecretaryView : UserControl
         root.Children.Add(buttonBar);
 
         // 只读指南文本框（对齐 secretary.py L82-L90，配色使用 DynamicResource 以兼容深浅主题）
-        _guideBox = new TextBox
+        var guide = new StackPanel();
+        foreach (var section in GuideText.Split("## "))
         {
-            Text = GuideText.TrimEnd('\r', '\n'),
-            IsReadOnly = true,
-            AcceptsReturn = true,
-            TextWrapping = TextWrapping.Wrap,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            VerticalContentAlignment = VerticalAlignment.Top,
-            Padding = new Thickness(12, 10, 12, 10),
-            BorderThickness = new Thickness(1),
-            FontSize = 13,
-            Margin = new Thickness(0, 0, 0, 6)
-        };
-        _guideBox.SetResourceReference(Control.BackgroundProperty, "PanelBgBrush");
-        _guideBox.SetResourceReference(Control.ForegroundProperty, "TextPrimaryBrush");
-        _guideBox.SetResourceReference(Control.BorderBrushProperty, "BorderBrushMain");
-        Grid.SetRow(_guideBox, 2);
-        root.Children.Add(_guideBox);
+            var parts = section.Trim().Split('\n', 2);
+            var body = new TextBox
+            {
+                Text = parts[1].Trim(), IsReadOnly = true, TextWrapping = TextWrapping.Wrap,
+                BorderThickness = new(0), Background = System.Windows.Media.Brushes.Transparent
+            };
+            guide.Children.Add(new GroupBox { Header = parts[0].Trim('#', ' ', '\r'), Content = body, Margin = new(0, 0, 0, 8) });
+        }
+        var scroll = new ScrollViewer { Content = guide, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+        Grid.SetRow(scroll, 2);
+        root.Children.Add(scroll);
+        BusinessWorkspace.Band(root, top, buttonBar);
 
         // 底部状态栏（对齐 secretary.py add_status_bar）
         var statusBorder = new Border

@@ -1087,8 +1087,14 @@ public sealed class SettingsView : UserControl
         grid.Children.Add(hintBlock);
     }
 
-    private static TextBlock SectionTitle(string text) =>
-        new() { Text = text, FontSize = 14, FontWeight = FontWeights.Bold, Margin = new Thickness(0, 0, 0, 4) };
+    private static Border SectionTitle(string text)
+    {
+        var label = new TextBlock { Text = text, FontSize = 14, FontWeight = FontWeights.SemiBold };
+        var band = new Border { Child = label, Padding = new(10, 6, 10, 6), Margin = new(0, 0, 0, 8), BorderThickness = new(3, 0, 0, 0) };
+        band.SetResourceReference(Border.BackgroundProperty, "CardBgBrush");
+        band.SetResourceReference(Border.BorderBrushProperty, "SignalBrush");
+        return band;
+    }
 
     private static TextBlock FieldLabel(string text) =>
         new() { Text = text, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) };

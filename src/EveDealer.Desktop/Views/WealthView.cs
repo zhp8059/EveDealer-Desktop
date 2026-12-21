@@ -270,6 +270,7 @@ public sealed class WealthView : UserControl
         Grid.SetRow(tabs, 2);
         root.Children.Add(tabs);
 
+        BusinessWorkspace.Band(root, topPanel, _statusText);
         Content = root;
         SelectActive();
     }

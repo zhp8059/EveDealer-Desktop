@@ -23,11 +23,41 @@
         <Setter Property="FontFamily" Value="Microsoft YaHei UI, Segoe UI"/>
     </Style>
 
+    <Style TargetType="Expander">
+        <Setter Property="IsExpanded" Value="True"/>
+        <Setter Property="Background" Value="{DynamicResource CardBgBrush}"/>
+        <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
+        <Setter Property="Padding" Value="9,6"/>
+        <Setter Property="Margin" Value="0,0,0,6"/>
+    </Style>
+
     <Style TargetType="GroupBox">
         <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
+        <Setter Property="Background" Value="{DynamicResource PanelBgBrush}"/>
         <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushMain}"/>
         <Setter Property="BorderThickness" Value="1"/>
-        <Setter Property="Padding" Value="6,4"/>
+        <Setter Property="Padding" Value="7,5"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="GroupBox">
+                    <Border CornerRadius="5" Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}">
+                        <DockPanel>
+                            <Border x:Name="Head" DockPanel.Dock="Top" Background="{DynamicResource CardBgBrush}" Padding="9,5">
+                                <DockPanel>
+                                    <Border Background="{DynamicResource SignalBrush}" Width="3" Margin="0,2,8,2"/>
+                                    <ContentPresenter ContentSource="Header" RecognizesAccessKey="True" TextElement.FontWeight="SemiBold"/>
+                                </DockPanel>
+                            </Border>
+                            <ContentPresenter Margin="{TemplateBinding Padding}"/>
+                        </DockPanel>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="HasHeader" Value="False"><Setter TargetName="Head" Property="Visibility" Value="Collapsed"/></Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
     </Style>
 
     <Style TargetType="Button">
@@ -75,6 +105,11 @@
         <Setter Property="BorderThickness" Value="1"/>
         <Setter Property="Padding" Value="5,3"/>
         <Setter Property="VerticalContentAlignment" Value="Center"/>
+        <Style.Triggers>
+            <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                <Setter Property="BorderBrush" Value="{DynamicResource SignalBrush}"/>
+            </Trigger>
+        </Style.Triggers>
     </Style>
 
     <Style TargetType="ComboBoxItem">
@@ -396,11 +431,27 @@
         <Setter Property="IsReadOnly" Value="True"/>
         <Setter Property="SelectionMode" Value="Single"/>
         <Setter Property="CanUserSortColumns" Value="True"/>
-        <Setter Property="RowHeight" Value="28"/>
+        <Setter Property="RowHeight" Value="30"/>
+        <Setter Property="EnableRowVirtualization" Value="True"/>
+        <Setter Property="VirtualizingPanel.VirtualizationMode" Value="Recycling"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Style.Triggers>
+            <Trigger Property="HasItems" Value="False">
+                <Setter Property="Background">
+                    <Setter.Value>
+                        <VisualBrush Stretch="None" AlignmentY="Center">
+                            <VisualBrush.Visual>
+                                <TextBlock Text="暂无记录" Margin="0,30,0,0" Foreground="#526B80"/>
+                            </VisualBrush.Visual>
+                        </VisualBrush>
+                    </Setter.Value>
+                </Setter>
+            </Trigger>
+        </Style.Triggers>
     </Style>
 
     <Style TargetType="DataGridColumnHeader">
-        <Setter Property="Background" Value="#eef3f8"/>
+        <Setter Property="Background" Value="#DEEDF7"/>
         <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
         <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushMain}"/>
         <Setter Property="BorderThickness" Value="0,0,1,1"/>
@@ -408,6 +459,16 @@
         <Setter Property="FontWeight" Value="SemiBold"/>
     </Style>
 
+    <Style TargetType="DataGridRow">
+        <Style.Triggers>
+            <Trigger Property="IsMouseOver" Value="True">
+                <Setter Property="Background" Value="#DEF4FA"/>
+            </Trigger>
+            <Trigger Property="IsSelected" Value="True">
+                <Setter Property="Background" Value="#B3E2F2"/>
+            </Trigger>
+        </Style.Triggers>
+    </Style>
     <Style TargetType="DataGridCell">
         <Setter Property="BorderThickness" Value="0"/>
         <Setter Property="Padding" Value="6,2"/>

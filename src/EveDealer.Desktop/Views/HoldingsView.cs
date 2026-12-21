@@ -180,6 +180,7 @@ public sealed class HoldingsView : UserControl
         Grid.SetRow(bottomBar, 3);
         root.Children.Add(bottomBar);
 
+        BusinessWorkspace.Band(root, topDock, pagerBar);
         Content = root;
     }
 

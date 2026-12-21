@@ -89,7 +89,7 @@ public sealed class ProductAnalysisView : UserControl
         layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
         // 顶部「模式与市场」GroupBox（严格 3 行）
-        var topBox = new GroupBox { Header = "模式与市场", Margin = new Thickness(0, 0, 0, 6) };
+        var topBox = new Expander { Header = "模式与市场", Margin = new Thickness(0, 0, 0, 6) };
         var topStack = new StackPanel();
 
         var r1 = new WrapPanel { Margin = new Thickness(0, 2, 0, 6) };

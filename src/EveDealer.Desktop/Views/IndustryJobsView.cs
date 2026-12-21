@@ -136,6 +136,7 @@ public sealed class IndustryJobsView : UserControl
         Grid.SetRow(summaryBar, 2);
         root.Children.Add(summaryBar);
 
+        BusinessWorkspace.Band(root, topBar);
         Content = root;
         RefreshData();
     }

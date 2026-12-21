@@ -134,7 +134,10 @@ public sealed class TradeView : UserControl
         r1.Children.Add(Lbl("  资金 ")); r1.Children.Add(_cashBox);
         r1.Children.Add(Lbl("  货舱 m³ ")); r1.Children.Add(_cargoBox);
         r1.Children.Add(Lbl("  运费/m³ ")); r1.Children.Add(_freightBox);
-        r1.Children.Add(Lbl("  单侧滑点 % ")); r1.Children.Add(_slipBox);
+        var slip = new StackPanel { Orientation = Orientation.Horizontal };
+        slip.Children.Add(Lbl("  单侧滑点 % "));
+        slip.Children.Add(_slipBox);
+        r1.Children.Add(slip);
         _queryBox.KeyDown += (_, e) => { if (e.Key == System.Windows.Input.Key.Enter) RunScan(); };
         Grid.SetRow(r1, 1);
         layout.Children.Add(r1);
@@ -162,7 +165,7 @@ public sealed class TradeView : UserControl
         var btnScan = new Button { Content = "扫描", Margin = new Thickness(10, 0, 0, 0) };
         btnScan.SetResourceReference(FrameworkElement.StyleProperty, "PrimaryButtonStyle");
         btnScan.Click += (_, _) => RunScan();
-        r3.Children.Add(btnScan);
+        r0.Children.Add(btnScan);
         Grid.SetRow(r3, 3);
         layout.Children.Add(r3);
 
@@ -267,6 +270,27 @@ public sealed class TradeView : UserControl
         layout.Children.Add(chartBorder);
 
         DrawHistoryChart();
+        BusinessWorkspace.Band(layout, r0, r1);
+        Expander GroupRows(string title, FrameworkElement first, FrameworkElement second)
+        {
+            var stack = new StackPanel();
+            layout.Children.Remove(first);
+            layout.Children.Remove(second);
+            stack.Children.Add(first);
+            stack.Children.Add(second);
+            var box = new Expander { Header = title, Content = stack, IsExpanded = false };
+            Grid.SetRow(box, Grid.GetRow(first));
+            layout.Children.Add(box);
+            return box;
+        }
+        var filters = GroupRows("税费、成交量与挂单筛选", r2, r3);
+        var history = GroupRows("价格与成交量历史", r7, chartBorder);
+        void FitResults(object sender, RoutedEventArgs args) =>
+            layout.MinHeight = 420 + (filters.IsExpanded ? 120 : 0) + (history.IsExpanded ? 165 : 0);
+        filters.Expanded += FitResults;
+        filters.Collapsed += FitResults;
+        history.Expanded += FitResults;
+        history.Collapsed += FitResults;
         Content = layout;
     }
 

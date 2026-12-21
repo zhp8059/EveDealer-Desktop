@@ -293,7 +293,7 @@ public sealed class ResearchView : UserControl
         Grid.SetRow(_resTitle, 0);
         grid.Children.Add(_resTitle);
 
-        var paramBox = new GroupBox { Header = "研究参数与设施配置", Margin = new Thickness(0, 0, 0, 6) };
+        var paramBox = new Expander { Header = "研究参数与设施配置", Margin = new Thickness(0, 0, 0, 6) };
         var paramStack = new StackPanel();
 
         // 第 0 行：蓝图搜索与选择
@@ -392,7 +392,7 @@ public sealed class ResearchView : UserControl
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 摘要
         grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // 9 方案对比表
 
-        var paramBox = new GroupBox { Header = "T2 发明参数（不使用 + 8 种官方解码器对比）", Margin = new Thickness(0, 0, 0, 6) };
+        var paramBox = new Expander { Header = "T2 发明参数（不使用 + 8 种官方解码器对比）", Margin = new Thickness(0, 0, 0, 6) };
         var stack = new StackPanel();
 
         var r1 = new WrapPanel { Margin = new Thickness(0, 2, 0, 6) };

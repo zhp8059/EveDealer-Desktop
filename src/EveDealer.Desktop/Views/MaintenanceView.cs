@@ -47,15 +47,6 @@ public sealed class MaintenanceView : UserControl
         layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-        var title = new TextBlock
-        {
-            Text = "数据库备份与恢复",
-            FontSize = 16,
-            FontWeight = FontWeights.Bold,
-            Margin = new Thickness(2, 4, 0, 6)
-        };
-        Grid.SetRow(title, 0);
-        layout.Children.Add(title);
 
         var desc = new TextBlock
         {
@@ -70,15 +61,16 @@ public sealed class MaintenanceView : UserControl
         // 顶部原有 5 按钮 + 本地只读对账入口
         var bar1 = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
         bar1.Children.Add(Btn("立即备份", CreateBackupAsync, primary: true));
-        bar1.Children.Add(Btn("只读对账（与工作台个人库）", ShowReconciliationAsync));
-        bar1.Children.Add(Btn("导入旧工作台公开行情", ImportLegacyPublicMarketAsync));
-        bar1.Children.Add(Btn("旧工作台（兼容维护）", () => { _host.OpenLegacyWorkbench(); return Task.CompletedTask; }));
-        bar1.Children.Add(Btn("导入旧路线收藏", ImportLegacyRoutePresetsAsync));
-        bar1.Children.Add(Btn("备份旧工作台个人库", BackupLegacyPrivateDatabaseAsync));
-        bar1.Children.Add(Btn("导入旧工作台参考价", ImportLegacyPricesAsync));
-        bar1.Children.Add(Btn("导入人工技能档（试排）", ImportLegacySkillProfilesAsync));
-        bar1.Children.Add(Btn("清除主程序人工技能档", DisableManualSkillProfiles));
-        bar1.Children.Add(Btn("恢复人工技能档备份", RestoreManualSkillProfilesAsync));
+        var legacy = new WrapPanel();
+        legacy.Children.Add(Btn("只读对账（与工作台个人库）", ShowReconciliationAsync));
+        legacy.Children.Add(Btn("导入旧工作台公开行情", ImportLegacyPublicMarketAsync));
+        legacy.Children.Add(Btn("旧工作台（兼容维护）", () => { _host.OpenLegacyWorkbench(); return Task.CompletedTask; }));
+        legacy.Children.Add(Btn("导入旧路线收藏", ImportLegacyRoutePresetsAsync));
+        legacy.Children.Add(Btn("备份旧工作台个人库", BackupLegacyPrivateDatabaseAsync));
+        legacy.Children.Add(Btn("导入旧工作台参考价", ImportLegacyPricesAsync));
+        legacy.Children.Add(Btn("导入人工技能档（试排）", ImportLegacySkillProfilesAsync));
+        legacy.Children.Add(Btn("清除主程序人工技能档", DisableManualSkillProfiles));
+        legacy.Children.Add(Btn("恢复人工技能档备份", RestoreManualSkillProfilesAsync));
         bar1.Children.Add(Btn("刷新列表", () => { RefreshList(); return Task.CompletedTask; }));
         bar1.Children.Add(Btn("打开目录", () =>
         {
@@ -124,6 +116,10 @@ public sealed class MaintenanceView : UserControl
         Grid.SetRow(bar2, 5);
         layout.Children.Add(bar2);
 
+        BusinessWorkspace.Band(layout, desc, bar1);
+        var migration = new Expander { IsExpanded = false, Header = "旧工作台迁移与人工技能档", Content = legacy };
+        Grid.SetRow(migration, 2);
+        layout.Children.Add(migration);
         Content = layout;
         RefreshList();
     }

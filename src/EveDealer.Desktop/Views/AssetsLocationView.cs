@@ -139,6 +139,7 @@ public sealed class AssetsLocationView : UserControl
         Grid.SetRow(bottomBar, 3);
         root.Children.Add(bottomBar);
 
+        BusinessWorkspace.Band(root, topBar, pagerBar);
         Content = root;
     }
 

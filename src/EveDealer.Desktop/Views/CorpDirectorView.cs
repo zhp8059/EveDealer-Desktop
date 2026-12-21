@@ -123,6 +123,7 @@ public sealed class CorpDirectorView : UserControl
         Grid.SetRow(tabs, 2);
         root.Children.Add(tabs);
 
+        BusinessWorkspace.Band(root, topBar, _overviewText);
         Content = root;
 
         InitWalletDivisions();
