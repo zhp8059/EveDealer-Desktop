@@ -35,19 +35,23 @@ public sealed class IndustryStore
         return ores;
     }
 
-    public Dictionary<int,string> ShipNames(int[] types)
+    public Dictionary<int,string> ShipNames(int[] types,Dictionary<int,int>? groups=null)
     {
         var names=new Dictionary<int,string>();
         using var c=_db.OpenConnection();
         using var cmd=c.CreateCommand();
         cmd.CommandText="""
-            SELECT t.type_id,COALESCE(NULLIF(t.name_zh,''),t.name_en),COALESCE(NULLIF(g.name_zh,''),g.name_en,'')
+            SELECT t.type_id,COALESCE(NULLIF(t.name_zh,''),t.name_en),COALESCE(NULLIF(g.name_zh,''),g.name_en,''),t.group_id
             FROM active_item_types t LEFT JOIN sde_groups g ON g.group_id=t.group_id
             WHERE t.type_id IN (SELECT value FROM json_each($ids))
             """;
         cmd.Parameters.AddWithValue("$ids",System.Text.Json.JsonSerializer.Serialize(types));
         using var r=cmd.ExecuteReader();
-        while(r.Read())names[r.GetInt32(0)]=r.GetString(1)+" · "+r.GetString(2);
+        while(r.Read())
+        {
+            names[r.GetInt32(0)]=r.GetString(1)+" · "+r.GetString(2);
+            if(groups!=null && !r.IsDBNull(3))groups[r.GetInt32(0)]=r.GetInt32(3);
+        }
         return names;
     }
 

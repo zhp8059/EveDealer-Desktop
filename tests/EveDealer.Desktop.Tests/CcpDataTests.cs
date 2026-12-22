@@ -10,6 +10,42 @@ namespace EveDealer.Desktop.Tests;
 public sealed class CcpDataTests
 {
     [Fact]
+    public void ReplayIncludesSecondDayAndSplitsOnlyAfter48Hours()
+    {
+        var start=new DateTimeOffset(2026,12,31,12,0,0,TimeSpan.Zero);
+        var scope=new BattleScope([30000142],start,start.AddHours(48));
+        Assert.Equal(scope,Assert.Single(Views.BattleView.Segments(scope)).Scope);
+        var longer=scope with{To=start.AddDays(31)};
+        var parts=Views.BattleView.Segments(longer).Select(s=>s.Scope).ToArray();
+        Assert.Equal(16,parts.Length);
+        Assert.Equal(start,parts.First().From);
+        Assert.Equal(longer.To,parts.Last().To);
+        Assert.All(parts,p=>Assert.InRange((p.To-p.From).TotalHours,1,48));
+        Assert.All(parts.Zip(parts.Skip(1)),p=>Assert.Equal(p.First.To,p.Second.From));
+        foreach(var at in new[]{start,start.AddHours(24),scope.To.AddTicks(-1),scope.To,longer.To.AddTicks(-1)})
+            Assert.Single(parts,p=>p.From<=at && at<p.To);
+    }
+
+    [Fact]
+    public void AxisGridUsesTenKilometresInMetres()
+    {
+        Assert.Equal(10_000,Views.BattlePlot.CellMetres);
+        Assert.Equal(1,Views.BattlePlot.GridStride(.001,.5));
+        double stride=Views.BattlePlot.GridStride(.000001,.5);
+        Assert.True(stride>1 && stride==Math.Truncate(stride));
+    }
+
+    [Fact]
+    public void TonnageMarkersUseOfficialHullGroupsAndShareFrozenDrawings()
+    {
+        Assert.Same(HullMarkers.For(25).Colors[1],HullMarkers.For(324).Colors[1]);
+        Assert.NotSame(HullMarkers.For(26).Colors[1],HullMarkers.For(27).Colors[1]);
+        Assert.Equal("未分类",HullMarkers.For(0).Name);
+        Assert.NotSame(HullMarkers.For(25).Colors[1],HullMarkers.For(25).Colors[2]);
+        Assert.All(HullMarkers.For(485).Colors,icon=>Assert.True(icon.IsFrozen));
+    }
+
+    [Fact]
     public void SovereigntyCountdownAndSystemSelection()
     {
         Assert.Equal("已到时",Views.UniverseView.RemainingTime(TimeSpan.Zero));

@@ -30,11 +30,13 @@ internal static class BattleAssets
         }
     }
 
-    internal static async Task<(Dictionary<int,string> Names,Dictionary<int,ImageSource> Icons)> Ships(
+    internal static async Task<(Dictionary<int,string> Names,Dictionary<int,ImageSource> Icons,Dictionary<int,int> Groups)> Ships(
         DesktopServices services,BattleSnapshot snapshot,string path,bool online,CancellationToken ct)
     {
-        var types=snapshot.Kills.Select(k=>k.Victim.Ship).Distinct().ToArray();
-        var names=services.IndustryStore.ShipNames(types);
+        var types=snapshot.Kills.Select(k=>k.Victim.Ship).Concat(snapshot.Kills.SelectMany(k=>k.Attackers).Select(a=>a.Ship))
+            .Where(id=>id>0).Distinct().ToArray();
+        var groups=new Dictionary<int,int>();
+        var names=services.IndustryStore.ShipNames(types,groups);
         var images=new Dictionary<int,ImageSource>();
         await Parallel.ForEachAsync(types.Take(256),new ParallelOptions{CancellationToken=ct,MaxDegreeOfParallelism=2},async (id,token)=>{
             string file=Path.Combine(path,id+".img");
@@ -59,6 +61,6 @@ internal static class BattleAssets
             bmp??=services.GetIconImage(id);
             if(bmp!=null)lock(images)images[id]=bmp;
         });
-        return (names,images);
+        return (names,images,groups);
     }
 }

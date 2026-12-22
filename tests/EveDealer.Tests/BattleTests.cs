@@ -144,6 +144,89 @@ public class BattleTests
         Assert.Equal(5000,timeline.Known[^1]);
     }
 
+    const string BrId="0123456789abcdef01234567";
+    const string BrUrl="https://br.evetools.org/br/"+BrId;
+
+    sealed class ReportHandler(string body):HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct)
+        {
+            Assert.Equal(HttpMethod.Get,request.Method);
+            Assert.Equal("https://br.evetools.org/newapi/br/composition/"+BrId,request.RequestUri!.AbsoluteUri);
+            Assert.Null(request.Headers.Authorization);
+            Assert.False(request.Headers.Contains("Cookie"));
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK){Content=new StringContent(body)});
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PublicReportChecksEveryMailAndKeepsGroups(bool compact)
+    {
+        var t=Start.ToUnixTimeSeconds();
+        object record=compact?new{id=1,sys=1,hash=Hash,time=t,sumV=12.5}:new{id=1,system=1,hash=Hash,time=t*1000,totalValue=12.5};
+        var json=JsonSerializer.Serialize(new{status="success",id=BrId,teams=new[]{new[]{"100"},new[]{"101"}},
+            relateds=new[]{new{systemID=1,start=t,end=t+60,kms=new[]{record,record}}}});
+        var report=await EveToolsReport.Fetch(BrUrl+"/",new ReportHandler(json),default);
+        var client=new Official();
+        var result=await new BattleImport(client).Import(report.Scope,null,0,null,null,default,report:report);
+        Assert.Equal(1,client.Requests);
+        var loss=Assert.Single(result.Kills);
+        Assert.Equal(12.5m,loss.Value);
+        Assert.Equal(Start,result.Scope.From);
+        Assert.Equal(Start.AddMinutes(1),result.Scope.To);
+        var withOrgs=result with{Kills=[loss with{Victim=new(1,5,100,587,33),Attackers=[new(2,101,0,621,33)]}]};
+        var sides=report.Group(withOrgs);
+        Assert.Equal(1,sides.Side(withOrgs.Kills[0]));
+        Assert.Equal(2,sides.Side("军团 #101"));
+    }
+
+    [Fact]
+    public async Task ReportRequiresExactPublicLinkAndMatchingId()
+    {
+        foreach(var s in new[]{BrUrl+"?x=1",BrUrl+"#other",BrUrl+"/edit",BrUrl.Replace("https:","http:"),
+            BrUrl.Replace(".org/",".org.example/"),BrUrl.Replace(".org/",".org@elsewhere/"),BrUrl[..^1]})
+            Assert.Throws<ArgumentException>(()=>EveToolsReport.IdFromLink(s));
+        await Assert.ThrowsAsync<InvalidDataException>(()=>EveToolsReport.Fetch(BrUrl,new ReportHandler(
+            """{"status":"success","id":"abc","relateds":[{}]}"""),default));
+    }
+
+    [Fact]
+    public void DamagePilotAndCompositionReconcileWithoutCountingShipsAsCharacters()
+    {
+        Pilot target=new(1,201,0,587,80);
+        Pilot shooter=new(2,202,0,621,45,true);
+        Loss a=new(1,Hash,Start,1,100,target,null,[shooter,shooter with{Damage=5,FinalBlow=false},new(0,0,0,0,30,false)]);
+        Loss b=new(2,Hash,Start.AddMinutes(2),1,null,target with{Character=0,Damage=50},null,[shooter with{Ship=638,Damage=50}]);
+        var sides=new BattleSides(1,Guid.NewGuid(),[],new(){{target.Org,1},{shooter.Org,2}},new(){{2,3}},["?","A","B","C","D","E"]);
+        var report=new BattleReports([a,b],sides);
+        Assert.Equal(2,report.People.Count);
+        Assert.Equal(2,report.People[2].Participations);
+        Assert.Equal(2,report.People[2].Ships.Count);
+        Assert.Equal(100,report.Teams[2].Dealt);
+        Assert.Equal(50,report.Damage[(2,3)].Dealt);
+        Assert.Equal(30,report.Damage[(-1,1)].Dealt);
+        Assert.Equal(130,report.Total.Taken);
+        Assert.Equal(report.Total.Taken,report.Total.Dealt);
+        Assert.Equal(2,report.Total.Finals);
+        Assert.Equal(1,report.Total.Priced);
+        Assert.Equal(2,report.Fleet.Values.Sum(r=>r.Losses));
+        Assert.Empty(report.Fleet[(3,587)].Pilots);
+        Assert.Single(new BattleReports([a],sides).People[2].Ships);
+        Assert.Empty(new BattleReports([],sides).People);
+    }
+
+    [Fact]
+    public void MissingDamageAndFinalBlowStayUnknown()
+    {
+        var loss=new Loss(1,Hash,Start,1,null,new(1,3,4,5,0,DamageKnown:false),null,[new(7,8,9,10,0,DamageKnown:false)]);
+        var report=new BattleReports([loss],new(1,Guid.NewGuid(),[],[],[],["?","A","B","C","D","E"]));
+        Assert.Equal(1,report.Total.MissingIn);
+        Assert.Equal(1,report.Total.MissingOut);
+        Assert.Equal(1,report.Total.UnknownFinals);
+    }
+
     [Fact]
     public async Task EsiRejectsNonLocalPathsBeforeSending()
     {

@@ -388,7 +388,8 @@ public sealed partial class CharacterStore
         using var conn = _db.OpenConnection();
         using var cmd = conn.CreateCommand();
         var sql = """
-            SELECT owner_id,owner_type,item_id,type_id,a.location_id,a.location_type,a.location_flag,
+            SELECT owner_id,NULLIF(owner_type,'character'),item_id,type_id,a.location_id,
+                   NULLIF(a.location_type,'station'),NULLIF(a.location_flag,'Hangar'),
                    a.quantity,a.is_singleton,a.is_blueprint_copy OR COALESCE(b.quantity=-2 OR b.runs>=0,0),
                    b.item_id IS NOT NULL
             FROM assets a LEFT JOIN blueprints b USING(owner_id,owner_type,item_id,type_id)
@@ -402,15 +403,17 @@ public sealed partial class CharacterStore
         var list = new List<AssetRow>();
         // Reuse low-cardinality ESI tags only for the lifetime of this snapshot.
         var tags = new HashSet<string>(StringComparer.Ordinal);
-        string Tag(int ordinal)
+        string Tag(int ordinal,string common)
         {
+            // These columns are NOT NULL. NULLIF avoids decoding the common UTF-8 strings for every row.
+            if (r.IsDBNull(ordinal)) return common;
             var value = r.GetString(ordinal);
             if (tags.TryGetValue(value,out var known)) return known;
             tags.Add(value);
             return value;
         }
         while (r.Read())
-            list.Add(new AssetRow(r.GetInt64(0), Tag(1), r.GetInt64(2), r.GetInt32(3), r.GetInt64(4), Tag(5), Tag(6), r.GetInt64(7), r.GetInt32(8) != 0, r.GetInt32(9) != 0) { HasBlueprintDetails = r.GetInt32(10) != 0 });
+            list.Add(new AssetRow(r.GetInt64(0), Tag(1,"character"), r.GetInt64(2), r.GetInt32(3), r.GetInt64(4), Tag(5,"station"), Tag(6,"Hangar"), r.GetInt64(7), r.GetInt32(8) != 0, r.GetInt32(9) != 0) { HasBlueprintDetails = r.GetInt32(10) != 0 });
         return list;
     }
 

@@ -281,7 +281,8 @@ public sealed class AssetsLocationView : UserControl
         var owner = _ownerFilterCombo.SelectedItem as ScopeOption;
         var ownerMode=owner?.OwnerType;
 
-        _viewRows = _allRows.Where(r =>
+        bool numeric=query.Any(char.IsDigit) && query.All(char.IsDigit);
+        _viewRows = query.Length==0 && ownerMode==null && owner?.OwnerId==null ? _allRows : _allRows.Where(r =>
         {
             if(owner?.OwnerId is long id && r.OwnerId!=id)return false;
             if (ownerMode == "character" && !IsCharacterOwner(r.OwnerType))
@@ -296,9 +297,9 @@ public sealed class AssetsLocationView : UserControl
                    || ContainsIgnoreCase(r.Owner, query)
                    || ContainsIgnoreCase(r.Place, query)
                    || ContainsIgnoreCase(r.PlaceDetails, query)
-                   || r.Quantity.ToString().Contains(query, StringComparison.OrdinalIgnoreCase)
+                   || numeric && (r.Quantity.ToString().Contains(query, StringComparison.OrdinalIgnoreCase)
                    || r.ItemId.ToString().Contains(query, StringComparison.OrdinalIgnoreCase)
-                   || r.TypeId.ToString().Contains(query, StringComparison.OrdinalIgnoreCase);
+                   || r.TypeId.ToString().Contains(query, StringComparison.OrdinalIgnoreCase));
         }).ToList();
 
         if (!string.IsNullOrEmpty(_sortKey))

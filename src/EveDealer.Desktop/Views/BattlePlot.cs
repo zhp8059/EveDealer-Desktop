@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Input;
 using System.Windows.Media;
 using EveDealer.Core.Services;
+using EveDealer.Desktop.Services;
 using MaoshaPort.Starmap;
 
 namespace EveDealer.Desktop.Views;
@@ -10,13 +11,19 @@ namespace EveDealer.Desktop.Views;
 // One visual per viewport. The timeline and labels are independent of the camera.
 internal sealed class BattlePlot : FrameworkElement
 {
-    internal static readonly Brush[] Palette=[Brushes.LightSlateGray,Brushes.DeepSkyBlue,Brushes.Tomato,Brushes.MediumSpringGreen,Brushes.Violet,Brushes.Orange];
+    internal static readonly Brush[] Palette=HullMarkers.Palette;
     static readonly Pen[] outlines=Palette.Select(b=>new Pen(b,2)).ToArray();
     static readonly Pen axis=new(Brushes.SlateGray,1);
     static readonly Brush space=new SolidColorBrush(Color.FromRgb(8,15,24));
     static readonly Pen line=new(Brushes.Turquoise,1.6);
     static readonly Typeface font=new("Microsoft YaHei UI");
     internal readonly Dictionary<int,ImageSource> Images=[];
+    internal readonly Dictionary<int,int> Groups=[];
+    internal bool ShowPlane=true;
+    static readonly Pen gridLine=new(new SolidColorBrush(Color.FromRgb(35,54,72)),.75);
+    static readonly Pen gridX=new(Brushes.IndianRed,1),gridY=new(Brushes.MediumSeaGreen,1),gridZ=new(Brushes.DeepSkyBlue,1);
+    internal HullMarkers.Marker Marker(int type)=>HullMarkers.For(Groups.GetValueOrDefault(type));
+    internal ImageSource? Icon(int type,int side)=>Mode==0?Marker(type).Colors[side]:Images.GetValueOrDefault(type);
     internal readonly Dictionary<int,StarSystem> Stars=[];
     internal readonly Dictionary<int,LossTimeline> Systems=[];
     internal readonly List<(int From,int To)> Gates=[];
@@ -24,7 +31,11 @@ internal sealed class BattlePlot : FrameworkElement
     internal required BattleScope Scope;
     internal required Action<int,Loss?> Pick;
     internal required Func<Loss,string> Description;
-    internal int Mode,FocusId;
+    internal int Mode,FocusId,HeatSide=-1;
+    internal bool HeatValue;
+    internal required Action<double> Seek;
+    readonly Dictionary<int,Dictionary<int,LossTimeline>> teams=[];
+    readonly Dictionary<int,string> nodeHints=[];
     internal DateTimeOffset CursorUtc;
     internal LossTimeline Total=new([]);
     internal long Selected;
@@ -41,9 +52,11 @@ internal sealed class BattlePlot : FrameworkElement
     {
         ClipToBounds=true;
         Focusable=true;
+        System.Windows.Automation.AutomationProperties.SetName(this,"战场复盘 · 损失点、星门热度与累计估值曲线");
         MouseDown+=(_,e)=>{
             if(e.ChangedButton is not (MouseButton.Left or MouseButton.Right))return;
             start=last=e.GetPosition(this);
+            if(start.Y>=ActualHeight-58 && ActualWidth>0){Seek!(start.X/ActualWidth);e.Handled=true;return;}
             rotate=e.ChangedButton==MouseButton.Left;
             CaptureMouse();
         };
@@ -52,14 +65,14 @@ internal sealed class BattlePlot : FrameworkElement
             if(!IsMouseCaptured)
             {
                 var hit=Find(at);
-                ToolTip=hit.Kill!=null?Description!(hit.Kill):hit.Id!=0?Stars[hit.Id].Name.Resolve():null;
+                ToolTip=hit.Kill!=null?Description!(hit.Kill):hit.Id!=0?nodeHints.GetValueOrDefault(hit.Id):null;
                 return;
             }
-            if(Mode!=0)return;
+            if(Mode==1)return;
             var delta=at-last;
-            if(rotate){yaw+=delta.X*.009;pitch=Math.Clamp(pitch+delta.Y*.009,-1.57,1.57);}
+            if(rotate && Mode==0){yaw+=delta.X*.009;pitch=Math.Clamp(pitch+delta.Y*.009,-1.57,1.57);}
             else pan+=delta;
-            last=at;InvalidateVisual();
+            last=at;Redraw();
         };
         MouseUp+=(_,e)=>{
             if(!IsMouseCaptured)return;
@@ -68,53 +81,165 @@ internal sealed class BattlePlot : FrameworkElement
             if((at-start).Length<4 && Find(at) is {Id:>0} hit)Pick!(hit.Id,hit.Kill);
         };
         MouseWheel+=(_,e)=>{
-            if(Mode!=0)return;
-            var next=Math.Clamp(zoom*(e.Delta>0?1.25:.8),.25,100000);
+            if(Mode==1)return;
+            var next=Math.Clamp(zoom*(e.Delta>0?1.25:.8),.25,Mode==0?1e14:1000);
             var offset=e.GetPosition(this)-new Point(ActualWidth/2,(ActualHeight-58)/2);
             pan=offset-(offset-pan)*(next/zoom);
             zoom=next;
-            InvalidateVisual();e.Handled=true;
+            Redraw();e.Handled=true;
         };
         (Point Point,int Id,Loss? Kill) Find(Point at)
         {
-            for(int i=hits.Count-1;i>=0;i--)if((hits[i].Point-at).LengthSquared<225)return hits[i];
-            return default;
+            double best=225;
+            (Point Point,int Id,Loss? Kill) nearest=default;
+            foreach(var hit in hits)
+            {
+                var d=(hit.Point-at).LengthSquared;
+                if(d<best){best=d;nearest=hit;}
+            }
+            return nearest;
         }
     }
 
-    internal void Reset(){yaw=.2;pitch=.4;zoom=1;pan=default;InvalidateVisual();}
+    BattlePoint? pivot;
+    internal const double CellMetres=10_000;
+    internal void Reset(){yaw=.2;pitch=.4;zoom=1;pan=default;pivot=null;Redraw();}
+
+    internal void FocusLoss()
+    {
+        if(Mode!=0 || !bounds.TryGetValue(FocusId,out var extent) ||
+           Systems[FocusId].Items.FirstOrDefault(k=>k.Id==Selected)?.Position is not {} p)return;
+        pivot=p;
+        pan=default;
+        var fit=Math.Max(1,Math.Min(ActualWidth,ActualHeight-58)-70)/2/extent.Radius;
+        zoom=Math.Clamp(36/(fit*CellMetres),.25,1e14);
+        Redraw();
+    }
+
+    // ESI positions are in metres. Only skip whole cells when their projections overlap.
+    internal static double GridStride(double pixelsPerMetre,double normal)
+    {
+        double gap=pixelsPerMetre*CellMetres*Math.Max(.15,Math.Abs(normal));
+        if(gap>=2.5)return 1;
+        var step=2.5/gap;
+        var decade=Math.Pow(10,Math.Floor(Math.Log10(step)));
+        return decade*((step/decade) switch{<=2=>2,<=5=>5,_=>10});
+    }
+
+    void Plane(DrawingContext dc,Point origin,Vector x,Vector y,Vector z,double unit,Rect box)
+    {
+        double determinant=Vector.CrossProduct(x,y);
+        double stride=GridStride(unit,determinant);
+        double spacing=CellMetres*unit*stride;
+        var a=x*spacing;
+        var b=y*spacing;
+        var cross=Vector.CrossProduct(a,b);
+        var centre=new Point(box.Width/2,box.Height/2);
+        if(Math.Abs(determinant)>.025)
+        {
+            var ix=Math.Round(Vector.CrossProduct(centre-origin,b)/cross);
+            var iy=Math.Round(Vector.CrossProduct(a,centre-origin)/cross);
+            var pivotOnPlane=origin+a*ix+b*iy;
+            int range=(int)Math.Clamp(Math.Ceiling((box.Width+box.Height)*Math.Max(a.Length,b.Length)/Math.Abs(cross)),2,200);
+            // Limit distant endpoints at extreme zoom so WPF can clip them reliably.
+            double span=Math.Max(box.Width,box.Height)*2;
+            var dx=x*(span/Math.Max(.001,x.Length));
+            var dy=y*(span/Math.Max(.001,y.Length));
+            for(int i=-range;i<=range;i++)
+            {
+                var p=pivotOnPlane+b*i;
+                var q=pivotOnPlane+a*i;
+                p+=x*(Vector.Multiply(centre-p,x)/x.LengthSquared);
+                q+=y*(Vector.Multiply(centre-q,y)/y.LengthSquared);
+                if((centre-p).Length<span)dc.DrawLine(iy+i==0?gridX:gridLine,p-dx,p+dx);
+                if((centre-q).Length<span)dc.DrawLine(ix+i==0?gridY:gridLine,q-dy,q+dy);
+            }
+        }
+        void Axis(Vector direction,Pen pen,string name)
+        {
+            double length=direction.Length;
+            if(length<.02)return;
+            var along=direction/length;
+            var tick=new Vector(-along.Y,along.X)*2.5;
+            var nearest=Vector.Multiply(centre-origin,along);
+            var p=origin+along*nearest;
+            double reach=box.Width+box.Height;
+            if((centre-p).Length>reach)return;
+            dc.DrawLine(pen,p-along*reach,p+along*reach);
+            var gap=spacing*length;
+            var first=Math.Round(nearest/gap);
+            var n=(int)Math.Clamp(Math.Ceiling(reach/gap),1,220);
+            if(gap>=2)for(int i=-n;i<=n;i++)
+            {
+                var at=origin+along*((first+i)*gap);
+                if(box.Contains(at))dc.DrawLine(pen,at-tick,at+tick);
+            }
+            var label=origin+along*Math.Min(135,Math.Min(box.Width,box.Height)*.38);
+            if(box.Contains(label))Label(dc,name,label.X+3,label.Y-12,pen.Brush);
+        }
+        Axis(x,gridX,"X");Axis(y,gridY,"Y");Axis(z,gridZ,"Z");
+        var caption="XYZ · 10 km/格"+(stride>1?$" · 每 {stride:N0} 格绘线":"");
+        Label(dc,caption,Math.Max(6,box.Width-230),5,Brushes.LightSteelBlue,224);
+    }
 
     internal void Set(Loss[] filtered)
     {
         Total=new(filtered);
-        Systems.Clear();bounds.Clear();
+        Systems.Clear();bounds.Clear();teams.Clear();
         foreach(int id in Scope.Systems)
         {
             var list=filtered.Where(k=>k.SystemId==id).ToArray();
             Systems[id]=new(list);
+            if(Mode==1)teams[id]=list.GroupBy(Sides.Side).ToDictionary(g=>g.Key,g=>new LossTimeline(g.ToArray()));
             var points=list.Select(k=>k.Position).OfType<BattlePoint>().ToArray();
             if(points.Length==0)continue;
             var c=new BattlePoint((points.Min(p=>p.X)+points.Max(p=>p.X))/2,
                 (points.Min(p=>p.Y)+points.Max(p=>p.Y))/2,(points.Min(p=>p.Z)+points.Max(p=>p.Z))/2);
-            bounds[id]=(c,Math.Max(1,Math.Sqrt(points.Max(p=>
+            bounds[id]=(c,Math.Max(4*CellMetres,Math.Sqrt(points.Max(p=>
                 (p.X-c.X)*(p.X-c.X)+(p.Y-c.Y)*(p.Y-c.Y)+(p.Z-c.Z)*(p.Z-c.Z)))));
         }
-        InvalidateVisual();
+        if(pivot!=null && !Systems[FocusId].Items.Any(k=>k.Id==Selected && k.Position==pivot))Reset();
+        else Redraw();
     }
+
+    DrawingGroup? mapDrawing;
+    Size mapSize;
+    int drawnCount=-1;
+    internal void Redraw(){mapDrawing=null;InvalidateVisual();}
 
     protected override void OnRender(DrawingContext dc)
     {
-        hits.Clear();
         double w=ActualWidth,h=ActualHeight-58;
         dc.DrawRectangle(space,null,new Rect(RenderSize));
         if(w<80 || h<40 || Systems.Count==0)return;
-        void Text(string label,double x,double y,Brush? brush=null,double width=320)
+        var timeline=Mode==0?Systems[FocusId]:Total;
+        int count=timeline.CountAt(CursorUtc);
+        if(mapDrawing==null || mapSize!=RenderSize || drawnCount!=count)
         {
-            var formatted=new FormattedText(label,CultureInfo.CurrentCulture,FlowDirection.LeftToRight,font,11,
-                brush??Brushes.Gainsboro,VisualTreeHelper.GetDpi(this).PixelsPerDip)
-                {MaxTextWidth=Math.Max(1,width),MaxLineCount=1,Trimming=TextTrimming.CharacterEllipsis};
-            dc.DrawText(formatted,new Point(x,y));
+            hits.Clear();
+            mapSize=RenderSize;
+            drawnCount=count;
+            mapDrawing=new DrawingGroup();
+            using var pen=mapDrawing.Open();
+            pen.PushClip(new RectangleGeometry(new Rect(0,0,w,h)));
+            DrawMap(pen,w,h);
+            pen.Pop();
         }
+        dc.DrawDrawing(mapDrawing);
+        DrawTimeline(dc,timeline,count,w,h);
+    }
+
+    void Label(DrawingContext dc,string label,double x,double y,Brush? brush=null,double width=320)
+    {
+        var formatted=new FormattedText(label,CultureInfo.CurrentCulture,FlowDirection.LeftToRight,font,11,
+            brush??Brushes.Gainsboro,VisualTreeHelper.GetDpi(this).PixelsPerDip)
+            {MaxTextWidth=Math.Max(1,width),MaxLineCount=1,Trimming=TextTrimming.CharacterEllipsis};
+        dc.DrawText(formatted,new Point(x,y));
+    }
+
+    void DrawMap(DrawingContext dc,double w,double h)
+    {
+        void Text(string label,double x,double y,Brush? brush=null,double width=320)=>Label(dc,label,x,y,brush,width);
         if(Mode==2)
         {
             var positions=Stars.Values.Select(s=>s.Position2d).ToArray();
@@ -122,17 +247,35 @@ internal sealed class BattlePlot : FrameworkElement
             {Text("星图坐标缺失，请重新导入 SDE",10,10);return;}
             double minX=positions.Min(p=>p[0]),minY=positions.Min(p=>p[1]);
             double dx=positions.Max(p=>p[0])-minX,dy=positions.Max(p=>p[1])-minY;
-            double scale=Math.Min((w-56)/Math.Max(.0001,dx),(h-40)/Math.Max(.0001,dy));
+            double scale=Math.Max(0,Math.Min((w-68)/Math.Max(.0001,dx),(h-90)/Math.Max(.0001,dy)))*zoom;
             foreach(var (id,star) in Stars)
-                nodes[id]=new Point(w/2+(star.Position2d[0]-minX-dx/2)*scale,h/2+(star.Position2d[1]-minY-dy/2)*scale);
+                nodes[id]=new Point(w/2+(star.Position2d[0]-minX-dx/2)*scale,h/2+(star.Position2d[1]-minY-dy/2)*scale)+pan;
             foreach(var (a,b) in Gates)dc.DrawLine(axis,nodes[a],nodes[b]);
+            decimal Metric(LossTimeline series)
+            {
+                var n=series.CountAt(CursorUtc);
+                return HeatValue?series.Values[n]:n;
+            }
+            decimal peak=Systems.Values.Max(Metric);
+            var label=HeatValue?"已知损失 ISK":"损失条数";
+            var group=HeatSide<0?"全部":Sides.Labels[HeatSide];
+            var maxLabel=HeatValue && Total.Known[Total.CountAt(CursorUtc)]==0?"未知":peak.ToString("N0");
+            Text($"{group} · {label} · 最大 {maxLabel} · 截至下方 UTC 游标",5,1,Brushes.White,w-8);
+            Text("SDE 星系地图 · 连线为星门 · 不含星系内损失点",5,h-17,Brushes.LightSteelBlue,w-8);
             foreach(var (id,p) in nodes)
             {
-                var n=Systems[id].CountAt(CursorUtc);
-                double r=Math.Min(16,5+Math.Log2(1+n));
-                dc.DrawEllipse(n==0?Brushes.Gray:n<10?Brushes.DeepSkyBlue:Brushes.OrangeRed,axis,p,r,r);
+                var series=Systems[id];
+                var n=series.CountAt(CursorUtc);
+                var weight=peak>0?Math.Sqrt((double)(Metric(series)/peak)):0;
+                var money=series.Known[n]>0?series.Values[n].ToString("N2")+" ISK":"估值未知";
+                nodeHints[id]=$"{Stars[id].Name.Resolve()} #{id} · {n:N0} 条 · {money} · 估值覆盖 {series.Known[n]:N0}/{n:N0} · 区间缺坐标 {series.MissingPosition}";
+                double r=4+weight*12;
+                var color=n==0 || HeatValue && series.Known[n]==0?Brushes.Gray:HeatSide>=0?Palette[HeatSide]:
+                    weight<.4?Brushes.DeepSkyBlue:weight<.8?Brushes.Gold:Brushes.OrangeRed;
+                dc.DrawEllipse(color,axis,p,r,r);
                 hits.Add((p,id,null));
-                Text($"{Stars[id].Name.Resolve()} · {n}",Math.Clamp(p.X-30,0,Math.Max(0,w-114)),p.Y>h-34?p.Y-32:p.Y+12);
+                if(p.X>=0 && p.X<=w && p.Y>=0 && p.Y<=h)
+                    Text($"{Stars[id].Name.Resolve()} · {(HeatValue?money:n.ToString("N0"))}",Math.Clamp(p.X-30,0,Math.Max(0,w-150)),p.Y>h-50?p.Y-33:p.Y+r+1);
             }
         }
         else
@@ -155,9 +298,15 @@ internal sealed class BattlePlot : FrameworkElement
                 if(bounds.TryGetValue(id,out var extent))
                 {
                     unit=Math.Max(1,Math.Min(width,height)-70)/2/extent.Radius*(Mode==0?zoom:1);
-                    var c=extent.Centre;
+                    var c=Mode==0?pivot??extent.Centre:extent.Centre;
                     var mid=new Point(box.X+width/2,box.Y+height/2)+(Mode==0?pan:default);
-                    var size=Mode==0?21:11;
+                    if(Mode==0 && ShowPlane)
+                    {
+                        var ax=new Vector(cy,-sy*cp);
+                        var ay=new Vector(0,-sp);
+                        Plane(dc,mid,ax,ay,new Vector(sy,cy*cp),unit,box);
+                    }
+                    var size=Mode==0?23:13;
                     for(int i=n-1;i>=0;i--)
                     {
                         var k=series.Items[i];
@@ -168,15 +317,27 @@ internal sealed class BattlePlot : FrameworkElement
                         if(!box.Contains(p) || k.Id!=Selected && !cells.Add(((int)p.X/size,(int)p.Y/size)))continue;
                         int side=Sides.Side(k);
                         var rect=new Rect(p.X-size/2d,p.Y-size/2d,size,size);
-                        dc.DrawRectangle(Brushes.Black,outlines[side],rect);
-                        if(Images.TryGetValue(k.Victim.Ship,out var icon))dc.DrawImage(icon,rect);
+                        if(Mode==1)dc.DrawRectangle(Brushes.Black,outlines[side],rect);
+                        if(Icon(k.Victim.Ship,side) is {} icon)dc.DrawImage(icon,rect);
                         else Text("?",p.X-3,p.Y-8);
-                        if(Mode==0 && n<300)Text("●■▲◆✦★"[side].ToString(),rect.Right-4,rect.Top-9,Palette[side]);
-                        if(k.Id==Selected)dc.DrawEllipse(null,new Pen(Brushes.White,2),p,size*.83,size*.83);
+                        if(k.Id==Selected)dc.DrawEllipse(null,new Pen(Brushes.White,1),p,size*.66,size*.66);
                         hits.Add((p,id,k));
                     }
                 }
-                Text($"{Stars[id].Name.Resolve()}  {n:N0} 条 · {(series.Known[n]==0?"估值未知":series.Values[n].ToString("N0")+" ISK")}",box.X+7,box.Y+4,Brushes.White,width-10);
+                Text($"{Stars[id].Name.Resolve()}  {n:N0} 条 · {(series.Known[n]==0?"估值未知":series.Values[n].ToString("N0")+" ISK")}",box.X+7,box.Y+4,Brushes.White,Mode==0 && ShowPlane ? width-245 : width-10);
+                if(Mode==1)
+                {
+                    int offset=5;
+                    foreach(var (slot,group) in teams[id].OrderBy(p=>p.Key))
+                    {
+                        int losses=group.CountAt(CursorUtc);
+                        if(losses==0)continue;
+                        Text($"{"●■▲◆✦★"[slot]} {losses}",box.X+offset,box.Bottom-18,Palette[slot],50);
+                        offset+=44;
+                    }
+                    hits.Insert(0,(new Point(box.X+12,box.Y+10),id,null));
+                    nodeHints[id]=$"{Stars[id].Name.Resolve()} · 星系内坐标，各自适配 · 已估 {series.Known[n]}/{n} · 缺坐标 {n-located}";
+                }
                 if(located==0)Text("暂无带坐标的损失",box.X+7,box.Y+height/2);
                 if(Mode==0 && unit>0)
                 {
@@ -185,15 +346,17 @@ internal sealed class BattlePlot : FrameworkElement
                     dc.DrawLine(outlines[2],centre,centre+new Vector(cy,-sy*cp)*23);
                     dc.DrawLine(outlines[3],centre,centre+new Vector(0,-sp)*23);
                     dc.DrawLine(outlines[1],centre,centre+new Vector(sy,cy*cp)*23);
-                    Text($"60 px ≈ {60/unit:N0} m    有坐标 {located}/{n} · 重叠点合并显示",9,h-21);
+                    Text($"60 px ≈ {60/unit:N0} m    有坐标 {located}/{n} · 缺 {n-located} · 重叠点合并显示",9,h-21);
                 }
                 dc.Pop();
             }
         }
-        var timeline=Mode==0?Systems[FocusId]:Total;
+    }
+
+    void DrawTimeline(DrawingContext dc,LossTimeline timeline,int count,double w,double h)
+    {
         double X(DateTimeOffset t)=>(t-Scope.From).TotalSeconds/(Scope.To-Scope.From).TotalSeconds*w;
         dc.DrawLine(axis,new(0,h),new(w,h));
-        int count=timeline.CountAt(CursorUtc);
         double max=(double)Math.Max(1,timeline.Values[^1]);
         Point prev=new(0,h+35);
         // One vertical step per pixel column bounds drawing cost at large event counts.
@@ -205,9 +368,9 @@ internal sealed class BattlePlot : FrameworkElement
             dc.DrawLine(line,prev,new(x,prev.Y));dc.DrawLine(line,new(x,prev.Y),p);prev=p;
         }
         if(timeline.Known[count]>0)dc.DrawLine(line,prev,new(X(CursorUtc),prev.Y));
-        else if(count>0)Text("暂无估值",6,h+9);
+        else if(count>0)Label(dc,"暂无估值",6,h+9,null,120);
         dc.DrawLine(axis,new(X(CursorUtc),h),new(X(CursorUtc),h+37));
-        Text($"{Scope.From:MM-dd HH:mm} UTC   ·   累计估值 {timeline.Known[count]}/{count}",6,h+38);
-        if(w>370)Text($"{Scope.To:MM-dd HH:mm} UTC",w-114,h+38);
+        Label(dc,$"{Scope.From:MM-dd HH:mm} UTC   ·   累计 ISK {timeline.Known[count]}/{count}",6,h+38,null,w>370?w-126:w-8);
+        if(w>370)Label(dc,$"{Scope.To:MM-dd HH:mm} UTC",w-114,h+38,null,114);
     }
 }

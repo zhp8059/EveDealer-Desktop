@@ -49,7 +49,7 @@ internal sealed class CcpCombatGateway(DealerDb db) : ICombatGateway
     public T? Cached<T>(string key) where T:class=>PublicIntel.Cached<T>(key)?.Value;
     public async Task Prime<T>(string key) where T:class
     {
-        if(Cached<T>(key)!=null)return;
+        if(Cached<T>(key)!=null || !PublicIntel.Available(key))return;
         try{await PublicIntel.Read<T>(key,diskOnly:true);}catch(FileNotFoundException){}
     }
     public Task<T> Read<T>(string key,Func<Task<T>>? fetch=null) where T:class=>PublicIntel.Read(key,fetch);

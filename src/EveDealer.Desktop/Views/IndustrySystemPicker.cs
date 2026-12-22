@@ -21,6 +21,8 @@ internal sealed class IndustrySystemPicker : WrapPanel
     internal IndustrySystemPicker(DesktopServices services,TextBox primary,TextBox? te=null,ComboBox? activity=null)
     {
         var input=new ComboBox { Width=151,IsEditable=true,IsTextSearchEnabled=false,ToolTip="输入星系中英文全名或 ID，读取本地工业系数" };
+        input.SetResourceReference(Control.TemplateProperty,"EditableList");
+        System.Windows.Automation.AutomationProperties.SetName(input,"星系名称或 ID");
         var status=new TextBlock{Margin=new Thickness(8,4,0,2),TextWrapping=TextWrapping.Wrap};
         var save=new Button{Content="保存星系"};
         var remove=new Button{Content="删除星系"};
@@ -29,10 +31,12 @@ internal sealed class IndustrySystemPicker : WrapPanel
         var favorites=services.Config.IndustrySystems ??= [];
         void Refresh()
         {
+            if(input.Items.Cast<string>().SequenceEqual(favorites))return;
             string text=input.Text;
             input.ItemsSource=favorites.ToArray();
             input.Text=text;
         }
+        Refresh();
         input.DropDownOpened+=(_,_)=>Refresh();
         int revision=0;
         async Task Lookup(bool persist)
@@ -43,7 +47,7 @@ internal sealed class IndustrySystemPicker : WrapPanel
             try
             {
                 if(!persist)await Task.Delay(280);
-                if(current!=revision)return;
+                if(current!=revision || !IsLoaded)return;
                 var atlas=await services.Portal.Atlas();
                 if(current!=revision)return;
                 var star=Match(atlas.Map.Systems,key);
@@ -52,9 +56,12 @@ internal sealed class IndustrySystemPicker : WrapPanel
                 if(persist && !favorites.Contains(name))
                 {
                     favorites.Add(name);
-                    services.Config.Save(services.ConfigPath);
+                    try{services.Config.Save(services.ConfigPath);}
+                    catch{favorites.Remove(name);throw;}
                 }
-                var sample=services.IndustryStore.CostSamples((int)star.Id).LastOrDefault();
+                if(persist)Refresh();
+                var sample=await Task.Run(()=>services.IndustryStore.CostSamples((int)star.Id).LastOrDefault());
+                if(current!=revision)return;
                 if(sample.Values==null || sample.Values[activity?.SelectedIndex==1?5:te==null?0:1] is not double index ||
                     te!=null && !sample.Values[2].HasValue)
                 {
@@ -67,14 +74,16 @@ internal sealed class IndustrySystemPicker : WrapPanel
             }
             catch(Exception ex){if(current==revision)status.Text=ex.Message;}
         }
+        Unloaded+=(_,_)=>revision++;
         input.AddHandler(TextBox.TextChangedEvent,new TextChangedEventHandler(async (_,_)=>await Lookup(false)));
         input.PreviewKeyDown+=async (_,e)=>{if(e.Key==Key.Enter){e.Handled=true;await Lookup(false);}};
         if(activity!=null)activity.SelectionChanged+=async (_,_)=>await Lookup(false);
         save.Click+=async (_,_)=>await Lookup(true);
         remove.Click+=(_,_)=>{
-            if(!favorites.Remove(input.Text.Trim())){status.Text="请从下拉列表选择已保存的星系";return;}
+            var saved=input.Text.Trim();
+            if(!favorites.Remove(saved)){status.Text="请从下拉列表选择已保存的星系";return;}
             try{services.Config.Save(services.ConfigPath);input.Text="";Refresh();status.Text="已删除，仍使用框内指数";}
-            catch(Exception ex){status.Text=ex.Message;}
+            catch(Exception ex){favorites.Add(saved);status.Text=ex.Message;}
         };
     }
 }

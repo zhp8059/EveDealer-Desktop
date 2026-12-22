@@ -32,7 +32,7 @@ public sealed class SettingsView : UserControl
         "  本版本基于 MIT 许可的 eve-industry-calculator 内核重构，许可证见 LICENSE / NOTICE.md。\n\n" +
         "隐私\n" +
         "  登录使用 EVE 官方 SSO（PKCE，公开客户端）；令牌经 Windows DPAPI 加密保存在本机 data/ 目录，\n" +
-        "不会提供给第三方。仅在战场复盘中手动选择 zKillboard 并点击导入，才向该站发送星系 ID、年月与页码。\n该站可见 IP。资产、钱包和备份等本地文件可能包含隐私，请勿分享整个数据目录。";
+        "不会提供给第三方。仅在战场复盘中手动选择 zKillboard 并点击导入，才向该站发送星系 ID、年月与页码。\n从链接导入会将战报编号发送至 br.evetools.org。以上网站可见 IP。资产、钱包和备份等本地文件可能包含隐私，请勿分享整个数据目录。";
 
     private static readonly string[] ExtendedCorpScopes =
     [

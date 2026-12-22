@@ -404,7 +404,7 @@ internal sealed partial class PortalView : UserControl
         if (version != rotationVersion || !IsLoaded) return;
         try
         {
-            var detail = await Task.Run(LayerSnapshot(map));
+            var detail = await Task.Run(LayerSnapshot(map,true));
             if (version != rotationVersion) return;
             showingPreview = false;
             layer = detail;
@@ -425,8 +425,15 @@ internal sealed partial class PortalView : UserControl
     {
         if (map == null || layer == null || Spatial.IsChecked != true) return;
         // Only the live drag bitmap is smaller. Marker positions and the final vector layer use the 800-unit canvas.
-        const int size = 512;
-        const double scale = size / 800d;
+        int size = Camera.RenderTransform.Value.M11 > 1.3 ? 512 : 448;
+        if (preview!=null && preview.PixelWidth!=size)
+        {
+            preview=null;
+            pixels=null;
+            previousPixels=Rect.Empty;
+            showingPreview=false;
+        }
+        double scale = size / 800d;
         preview ??= new(size,size,96,96,PixelFormats.Pbgra32,null);
         pixels ??= new int[size*size];
         if (!previousPixels.IsEmpty)
@@ -627,7 +634,7 @@ internal sealed partial class PortalView : UserControl
     }
 
     private sealed record StarLayer(DrawingImage Image, Dictionary<long, Point> Points, Dictionary<long,int> Colors,
-        (long Id, MapPosition V)[] Scene, bool Flat);
+        (long Id, MapPosition V)[] Scene, bool Flat, IGrouping<string,long>[] Tints, IGrouping<long,long>[] Regions);
 
     private void Rebuild()
     {
@@ -680,7 +687,7 @@ internal sealed partial class PortalView : UserControl
             points[id] = new Point(400+v.X*cy+v.Z*sy,400+(v.Z*cy-v.X*sy)*cos-v.Y*sin);
     }
 
-    private Func<StarLayer?> LayerSnapshot(StarmapIndex stars)
+    private Func<StarLayer?> LayerSnapshot(StarmapIndex stars,bool rotating=false)
     {
         bool flat = Flat.IsChecked == true;
         var war = War.IsChecked == true ? warData : null;
@@ -688,16 +695,18 @@ internal sealed partial class PortalView : UserControl
         var mode = Region.IsChecked == true ? MapColorMode.Region : MapColorMode.Security;
         double pitch = tilt, heading = yaw;
         var cached = map == stars && layer?.Flat == flat ? layer.Scene : null;
-        return () => BuildLayer(stars,flat,pitch,heading,mode,war,raid,cached ?? PrepareScene(stars,flat));
+        // Membership and color stay fixed during camera motion. Only read the immutable lookup tables.
+        var style=rotating && cached!=null ? layer : null;
+        return () => BuildLayer(stars,flat,pitch,heading,mode,war,raid,cached ?? PrepareScene(stars,flat),style);
     }
 
     private static StarLayer? BuildLayer(StarmapIndex stars, bool flat, double tilt, double yaw,
-        MapColorMode mode, FwSystemsResponse? warData, IncursionSystemsResponse? raidData, (long Id, MapPosition V)[] positions)
+        MapColorMode mode, FwSystemsResponse? warData, IncursionSystemsResponse? raidData, (long Id, MapPosition V)[] positions, StarLayer? style)
     {
         var points = new Dictionary<long,Point>(stars.SystemsById.Count);
         Project(positions,points,flat ? 0 : tilt,flat ? 0 : yaw);
         if (points.Count == 0) return null;
-        var colors = new Dictionary<long,int>(points.Count);
+        var colors = style?.Colors ?? new Dictionary<long,int>(points.Count);
         var gates = new StreamGeometry();
         using(var edges = gates.Open())
             foreach(var pair in stars.Data.Jumps)
@@ -708,14 +717,17 @@ internal sealed partial class PortalView : UserControl
                 }
         var fw = warData != null ? StarmapAnalyzer.BuildFwOverlay(stars,warData) : null;
         var raid = raidData != null ? StarmapAnalyzer.BuildIncursionOverlay(stars,raidData) : null;
+        var tints=style?.Tints ?? points.Keys.GroupBy(id=>StarmapAnalyzer.GetPointColor(
+            stars.SystemsById[id],mode,fw,incursionOverlay:raid)).ToArray();
+        var regions=style?.Regions ?? points.Keys.GroupBy(id=>stars.SystemsById[id].RegionId)
+            .OrderByDescending(g=>g.Count()).ToArray();
         var scene = new DrawingGroup();
         using (var dc = scene.Open())
         {
             dc.DrawRectangle(Brushes.Transparent,null,new Rect(0,0,800,800));
             dc.DrawGeometry(null,new Pen(new SolidColorBrush(Color.FromRgb(52,69,89)),0.65),gates);
             // One WPF drawing per color. Nonzero winding keeps overlapping stars filled.
-            foreach(var group in points.Keys.GroupBy(id=>StarmapAnalyzer.GetPointColor(
-                stars.SystemsById[id],mode,fw,incursionOverlay:raid)))
+            foreach(var group in tints)
             {
                 var c = (Color)ColorConverter.ConvertFromString(group.Key);
                 var argb = unchecked((int)0xff000000) | c.R << 16 | c.G << 8 | c.B;
@@ -723,7 +735,7 @@ internal sealed partial class PortalView : UserControl
                 using(var path=dots.Open())
                     foreach(var id in group)
                     {
-                        colors[id]=argb;
+                        if(style==null)colors[id]=argb;
                         Circle(path,points[id],1.32);
                     }
                 dc.DrawGeometry(new SolidColorBrush(c),null,dots);
@@ -739,13 +751,13 @@ internal sealed partial class PortalView : UserControl
             var labels = new List<Rect>();
             var backdrop = new SolidColorBrush(Color.FromArgb(170,9,14,22));
             var type = new Typeface("Microsoft YaHei UI");
-            foreach(var group in points.GroupBy(x=>stars.SystemsById[x.Key].RegionId).OrderByDescending(g=>g.Count()))
+            foreach(var group in regions)
             {
                 var name = stars.RegionName(group.Key);
                 if(name.Length==0) continue;
                 var label = new FormattedText(name,System.Globalization.CultureInfo.CurrentCulture,FlowDirection.LeftToRight,
                     type,14,Brushes.LightSteelBlue,1);
-                var area = new Rect(group.Average(x=>x.Value.X)-label.Width/2,group.Average(x=>x.Value.Y)-10,label.Width+4,19);
+                var area = new Rect(group.Average(id=>points[id].X)-label.Width/2,group.Average(id=>points[id].Y)-10,label.Width+4,19);
                 if(labels.Any(area.IntersectsWith) || area.Left<0 || area.Right>800) continue;
                 labels.Add(area);
                 dc.DrawRectangle(backdrop,null,area);
@@ -754,7 +766,7 @@ internal sealed partial class PortalView : UserControl
         }
         var image = new DrawingImage(scene);
         image.Freeze();
-        return new StarLayer(image, points, colors, positions, flat);
+        return new StarLayer(image, points, colors, positions, flat,tints,regions);
     }
 
     private void Draw(IReadOnlyList<long> routeIds)

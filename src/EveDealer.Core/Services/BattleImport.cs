@@ -12,7 +12,7 @@ public record BattlePoint(double X,double Y,double Z)
         && Math.Max(Math.Abs(X),Math.Max(Math.Abs(Y),Math.Abs(Z)))<1e20;
 }
 
-public record Pilot(long Character,long Corporation,long Alliance,int Ship,long Damage)
+public record Pilot(long Character,long Corporation,long Alliance,int Ship,long Damage,bool? FinalBlow=null,int Weapon=0,bool DamageKnown=true)
 {
     [JsonIgnore] public string Org => Alliance>0 ? $"联盟 #{Alliance}" : Corporation>0 ? $"军团 #{Corporation}" : "";
 }
@@ -87,8 +87,13 @@ public sealed class BattleImport(IEsiClient esi)
     static Pilot Person(JsonElement item,bool victim)
     {
         if(item.ValueKind!=JsonValueKind.Object)throw new InvalidDataException("人员数据缺失");
+        var damageKey=victim?"damage_taken":"damage_done";
+        var blow=Field(item,"final_blow");
         return new(Number(item,"character_id"),Number(item,"corporation_id"),Number(item,"alliance_id"),
-            checked((int)Number(item,"ship_type_id")),Number(item,victim?"damage_taken":"damage_done"));
+            checked((int)Number(item,"ship_type_id")),Number(item,damageKey),
+            blow.ValueKind is JsonValueKind.True or JsonValueKind.False?blow.GetBoolean():null,
+            checked((int)Number(item,"weapon_type_id")),Field(item,damageKey) is {ValueKind:JsonValueKind.Number} raw &&
+            raw.TryGetInt64(out var damage) && damage>=0);
     }
     static Loss Detail(Reference r,string body)
     {
@@ -109,7 +114,7 @@ public sealed class BattleImport(IEsiClient esi)
     }
 
     public async Task<BattleSnapshot> Import(BattleScope scope,string? indexPath,long warId,
-        BattleSnapshot? cache,IProgress<string>? progress,CancellationToken ct,KillboardIndex? online=null)
+        BattleSnapshot? cache,IProgress<string>? progress,CancellationToken ct,KillboardIndex? online=null,EveToolsReport? report=null)
     {
         scope.Check();
         var refs=new Dictionary<long,Reference>();
@@ -117,6 +122,20 @@ public sealed class BattleImport(IEsiClient esi)
         var issues=new HashSet<string>();
         int failed=0;
         void Fail(string reason){failed++;if(issues.Count<12)issues.Add(reason);}
+        void Add(Reference entry)
+        {
+            var id=entry.Id;
+            if(conflicts.Contains(id))return;
+            if(refs.TryGetValue(id,out var old))
+            {
+                if((old with {Value=entry.Value})!=entry || old.Value!=null && entry.Value!=null && old.Value!=entry.Value)
+                {refs.Remove(id);conflicts.Add(id);Fail("重复索引冲突");}
+                else if(old.Value==null)refs[id]=entry;
+                return;
+            }
+            refs.Add(id,entry);
+            if(refs.Count>Limit)throw new InvalidDataException("候选邮件超过 10,000 条，请缩小导入范围。");
+        }
         void Page(JsonElement items,bool war)
         {
             if(items.ValueKind!=JsonValueKind.Array)throw new InvalidDataException("索引须为 JSON 数组。");
@@ -133,20 +152,20 @@ public sealed class BattleImport(IEsiClient esi)
                 if(!war && !scope.Includes((int)system,time!.Value) || conflicts.Contains(id))continue;
                 decimal? value=decimal.TryParse(Field(z,"totalValue").ToString(),NumberStyles.Float,CultureInfo.InvariantCulture,out var price)
                     && price is >=0 and <=1e21m?price:null;
-                var entry=new Reference(id,hash,war?null:(int)system,war?null:time,value);
-                if(refs.TryGetValue(id,out var old))
-                {
-                    if((old with {Value=value})!=entry || old.Value!=null && value!=null && old.Value!=value)
-                    {refs.Remove(id);conflicts.Add(id);Fail("重复索引冲突");}
-                    else if(old.Value==null)refs[id]=entry;
-                    continue;
-                }
-                refs.Add(id,entry);
-                if(refs.Count>Limit)throw new InvalidDataException("候选邮件超过 10,000 条，请缩小导入范围。");
+                Add(new(id,hash,war?null:(int)system,war?null:time,value));
             }
         }
         string source;
-        if(online!=null)
+        if(report!=null)
+        {
+            scope=report.Scope;
+            source="EVE Tools 战报 "+report.Id;
+            issues.UnionWith(report.Issues);
+            failed=report.Rejected;
+            foreach(var row in report.Records)Add(new(row.Id,row.Hash,row.System,row.Time,row.Price));
+            if(issues.Count>0 && failed==0)failed++;
+        }
+        else if(online!=null)
         {
             source="zKillboard 索引";
             await online.Enumerate(scope,a=>Page(a,false),Fail,progress,ct);
