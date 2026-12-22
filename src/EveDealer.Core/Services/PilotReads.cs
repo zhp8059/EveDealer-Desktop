@@ -12,11 +12,21 @@ public sealed class PilotReads(IEsiClient esi)
     public record Bid(long bid_id,long bidder_id,decimal amount,DateTimeOffset date_bid);
     public record Standing(long from_id,string from_type,decimal standing);
     public record Division(int division,string name);
-    public record Divisions(Division[]? hangar,Division[]? wallet);
+    public record Divisions(Division[]? hangar,Division[]? wallet)
+    {
+        public string WalletName(int i)=>wallet?.FirstOrDefault(d=>d.division==i)?.name?.Trim() is {Length:>0} n?n:i==1?"主账户":$"钱包 {i}";
+        public string HangarName(int i)=>hangar?.FirstOrDefault(d=>d.division==i)?.name?.Trim() is {Length:>0} n?n:$"机库 {i}";
+    }
     public record Order(long order_id,long location_id,int type_id,bool is_buy_order,decimal price,long volume_remain,long min_volume);
     public record Level(int Type,bool Buy,decimal Price,long Quantity,long Cumulative,int Orders);
     public record Colony(long owner_id,long planet_id,string planet_type,long solar_system_id,int num_pins,int upgrade_level,DateTimeOffset last_update);
-    public record Pin(long pin_id,int type_id,int? schematic_id,double latitude,double longitude,DateTimeOffset? expiry_time,Stock[]? contents);
+    public record Extractor(int? product_type_id,int? cycle_time,int? qty_per_cycle);
+    public record Factory(int? schematic_id);
+    public record Pin(long pin_id,int type_id,int? schematic_id,double latitude,double longitude,DateTimeOffset? expiry_time,Stock[]? contents,
+        Extractor? extractor_details,Factory? factory_details,DateTimeOffset? install_time,DateTimeOffset? last_cycle_start)
+    {
+        public int? Recipe=>schematic_id??factory_details?.schematic_id;
+    }
     public record Stock(int type_id,long amount);
     public record Link(long source_pin_id,long destination_pin_id,int link_level);
     public record Route(long route_id,long source_pin_id,long destination_pin_id,int content_type_id,long quantity,long[]? waypoints);
@@ -49,6 +59,35 @@ public sealed class PilotReads(IEsiClient esi)
         var seen=new HashSet<long>();
         if(rows.Any(x=>key(x)<=0 || !seen.Add(key(x))))throw new InvalidDataException("分页重复或编号缺失，请稍后重试");
         return rows;
+    }
+
+    record Entity(long id,string name);
+    public async Task<Dictionary<long,string>> ResolveNames(Storage.CharacterStore store,IEnumerable<long> ids,CancellationToken ct,string? structureToken=null)
+    {
+        var wanted=ids.Where(i=>i>0).Distinct().ToArray();
+        var names=store.GetUniverseNames(wanted);
+        // Keep private structure IDs out of public lookups. Resolve one category at a time so a stale ID cannot hide other categories.
+        foreach(var group in wanted.Where(i=>i<=int.MaxValue && !names.ContainsKey(i)).GroupBy(i=>i switch{
+            <1000000=>0,<3000000=>1,<4000000=>2,<60000000=>3,<64000000=>4,_=>5}))
+        foreach(var batch in group.Chunk(500))
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                var result=await esi.PostAsync("/universe/names/",batch,maxRetries:0,ct:ct);
+                foreach(var e in EsiClient.Deserialize<Entity[]>(result.Body))
+                    if(!string.IsNullOrWhiteSpace(e.name))names[e.id]=e.name;
+            }
+            catch(EsiHttpException ex) when(ex.StatusCode==System.Net.HttpStatusCode.NotFound){continue;}
+            catch(Exception ex) when(!ct.IsCancellationRequested && ex is EsiHttpException or HttpRequestException or OperationCanceledException or System.Text.Json.JsonException or InvalidDataException){return names;}
+        }
+        if(structureToken!=null)
+        {
+            var structures=new List<(long,string,string)>();
+            await CharacterSyncService.ResolveStructuresAsync(esi,store,wanted.Where(i=>!names.ContainsKey(i)),structureToken,structures,ct);
+            foreach(var (key,name,_) in structures)names[key]=name;
+        }
+        return names;
     }
 
     static string ContractsPath(long pilot,long? corp)=>corp.HasValue?$"/corporations/{corp}/contracts/":$"/characters/{pilot}/contracts/";

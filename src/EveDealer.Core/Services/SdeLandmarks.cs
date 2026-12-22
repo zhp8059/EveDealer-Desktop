@@ -50,13 +50,17 @@ public sealed partial class SdeImportService
         }
     }
 
+    static readonly string[] Digits=["","I","II","III","IV","V","VI","VII","VIII","IX"];
+
     public BattleLandmark[] Landmarks(int systemId)
     {
         using var db=_db.OpenConnection();
         using var cmd=db.CreateCommand();
         cmd.CommandText="""
             SELECT object_id,kind,planet,moon,x,y,z,name,COALESCE(NULLIF(s.name_zh,''),NULLIF(s.name_en,''),'#'||destination_system_id)
+                 ,COALESCE(NULLIF(home.name_zh,''),NULLIF(home.name_en,''),'#'||l.system_id)
             FROM sde_landmarks l
+            LEFT JOIN sde_solar_systems home ON home.system_id=l.system_id
             LEFT JOIN sde_station_names ON station_id=object_id
             LEFT JOIN sde_solar_systems s ON s.system_id=destination_system_id
             WHERE l.system_id=$s
@@ -69,11 +73,14 @@ public sealed partial class SdeImportService
         {
             var id=reader.GetInt32(0);
             var kind=reader.GetString(1);
+            var star=reader.GetString(9);
+            int index=reader.GetInt32(2);
+            var planet=index is >0 and <40?new string('X',index/10)+Digits[index%10]:index.ToString();
             var label=kind switch{
-                "sun"=>"恒星",
+                "sun"=>$"{star} 恒星",
                 "stargate"=>reader.IsDBNull(8)?$"星门 #{id}":$"星门 → {reader.GetString(8)}",
-                "planet"=>$"{reader.GetInt32(2)} 号行星",
-                "moon"=>$"{reader.GetInt32(2)} 号行星 · 卫星 {reader.GetInt32(3)}",
+                "planet"=>$"{star} {planet}",
+                "moon"=>$"{star} {planet} · 卫星 {reader.GetInt32(3)}",
                 _=>reader.IsDBNull(7)?$"空间站 #{id}":reader.GetString(7)};
             result.Add(new(id,kind,label,new(reader.GetDouble(4),reader.GetDouble(5),reader.GetDouble(6))));
         }

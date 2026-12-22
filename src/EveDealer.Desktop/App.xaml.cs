@@ -57,7 +57,7 @@ public partial class App : Application
                 var dir=Directory.CreateDirectory(Path.Combine(Services.Config.DataDirectory,"logs"));
                 var file=Path.Combine(dir.FullName,"runtime-events.log");
                 if(File.Exists(file) && new FileInfo(file).Length>65536)File.Move(file,file+".previous",true);
-                File.AppendAllText(file,$"{DateTimeOffset.UtcNow:O} {VersionLabel} CLR={Environment.Version} pid={Environment.ProcessId} {stage} {page}{detail}{Environment.NewLine}");
+                File.AppendAllText(file,$"{DateTimeOffset.UtcNow:O} {VersionLabel} CLR={Environment.Version} pid={Environment.ProcessId} thread={Environment.CurrentManagedThreadId} cpuSample={Thread.GetCurrentProcessorId()} {stage} {page}{detail}{Environment.NewLine}");
             }
         }
         catch(Exception) { /* Keep the original failure. */ }
@@ -104,6 +104,7 @@ public partial class App : Application
             }
 
             main.Show();
+            Installer.ConfirmStartup(e.Args);
         }
         catch (Exception ex)
         {

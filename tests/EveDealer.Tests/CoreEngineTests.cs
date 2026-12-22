@@ -513,6 +513,7 @@ public sealed class CoreEngineTests
                 WriteEntry(zip, "blueprints.jsonl", """{"_key":683,"maxProductionLimit":30,"activities":{"manufacturing":{"time":3600,"materials":[{"typeID":34,"quantity":1000}],"products":[{"typeID":587,"quantity":1}]}}}""");
                 WriteEntry(zip, "typeMaterials.jsonl", """{"_key":1230,"materials":[{"materialTypeID":34,"quantity":400}]}""");
                 WriteEntry(zip, "planetSchematics.jsonl", """{"_key":121,"name":{"zh":"水","en":"Water"},"cycleTime":1800,"types":[{"_key":2268,"quantity":3000,"isInput":true},{"_key":3645,"quantity":20,"isInput":false}],"pins":[2469]}""");
+                WriteEntry(zip, "npcCharacters.jsonl", """{"_key":3019999,"name":{"zh":"代理人甲","en":"Agent"}}""");
                 WriteEntry(zip, "factions.jsonl", """{"_key":500001,"name":{"zh":"加达里合众国","en":"Caldari State"},"corporationID":1000035,"militiaCorporationID":1000180}""");
                 WriteEntry(zip, "npcCorporations.jsonl", """{"_key":1000035,"name":{"zh":"加达里海军","en":"Caldari Navy"},"factionID":500001,"tickerName":"CN","lpOfferTables":[1],"deleted":false}""");
             }
@@ -523,6 +524,11 @@ public sealed class CoreEngineTests
             using var esi = new EsiClient("test-agent/1.0");
             var sde = new SdeImportService(db, esi, indStore, extStore);
             await sde.ImportFromZipAsync(zipPath);
+
+            var npcNames=new CharacterStore(db).GetUniverseNames([500001,1000035,3019999]);
+            Assert.Equal("加达里合众国",npcNames[500001]);
+            Assert.Equal("加达里海军",npcNames[1000035]);
+            Assert.Equal("代理人甲",npcNames[3019999]);
 
             // SDE extended tables
             Assert.Single(extStore.ListPlanetSchematics());

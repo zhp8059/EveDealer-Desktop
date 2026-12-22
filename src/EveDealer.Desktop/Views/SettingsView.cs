@@ -233,10 +233,12 @@ public sealed class SettingsView : UserControl
 
         if (_host is MainWindow shell)
         {
+            var rollback = Btn("回滚上一版", () => shell.UpdateAsync(true));
+            if (!File.Exists(Installer.Backup)) rollback.Visibility = Visibility.Collapsed;
             panel.Children.Add(SectionTitle("应用更新 · " + App.VersionLabel));
             panel.Children.Add(new WrapPanel { Children = {
                 Btn("检查更新", () => shell.UpdateAsync(false)),
-                Btn("回滚上一版", () => shell.UpdateAsync(true)),
+                rollback,
                 new TextBlock { Text="启动检查 GitHub Releases · 确认后下载、校验 SHA-256 并重启",
                     VerticalAlignment=VerticalAlignment.Center,TextWrapping=TextWrapping.Wrap } } });
         }
@@ -1066,8 +1068,12 @@ public sealed class SettingsView : UserControl
     private static string PreferencesPath(AppConfig config) => Path.Combine(config.DataDirectory, "settings-prefs.json");
 
     internal static async Task<bool> PrepareLoginAsync(DesktopServices services,Window? owner,CancellationToken ct)
-        => !ct.IsCancellationRequested && PrepareLogin(services,owner) &&
-           await Dealer.LoginCertificatePrompt.EnsureAsync(services.Config,owner,ct:ct);
+    {
+        if (ct.IsCancellationRequested || !PrepareLogin(services,owner)) return false;
+        var config=services.Config;
+        EveDealer.Core.Auth.SsoAuthService.Options(config.ResolveClientId(),config.ResolveCallbackUrl(),ToolbarLoginScopes(config));
+        return await Dealer.LoginCertificatePrompt.EnsureAsync(config,owner,ct:ct);
+    }
 
     static bool PrepareLogin(DesktopServices services,Window? owner)
     {
@@ -1090,9 +1096,15 @@ public sealed class SettingsView : UserControl
                 (choice is "all" or "personal_plus" ? "包含 ESI 行星管理权限，程序仅读取。" : "军团数据还需游戏内对应角色权限。");
         }
         tier.SelectionChanged+=(_,_)=>Hint();Hint();
-        var ok=new Button{Content="前往 EVE 授权",IsDefault=true};
-        var dlg=new Window{Owner=owner,Title="首次登录 · 选择授权范围",Width=530,SizeToContent=SizeToContent.Height,
-            WindowStartupLocation=WindowStartupLocation.CenterOwner,Content=new StackPanel{Margin=new(16),Children={tier,custom,fields,info,ok}}};
+        var ok=new Button{Content="继续检查证书",IsDefault=true};
+        var cancel=new Button{Content="取消",IsCancel=true,Margin=new(8,0,0,0)};
+        var next=new TextBlock{TextWrapping=TextWrapping.Wrap,Margin=new(0,0,0,14),
+            Text="无需安装 SDK。若缺少 HTTPS 回调证书，将单独询问是否信任。随后在浏览器授权，返回后自动同步该角色和今日净值。"};
+        var actions=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right,Children={ok,cancel}};
+        var dlg=new Window{Owner=owner,Title="首次登录 · 选择授权范围",Width=Math.Min(530,SystemParameters.WorkArea.Width),
+            MaxHeight=SystemParameters.WorkArea.Height,SizeToContent=SizeToContent.Height,WindowStartupLocation=WindowStartupLocation.CenterOwner,
+            Content=new ScrollViewer{VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
+                Content=new StackPanel{Margin=new(16),Children={tier,custom,fields,info,next,actions}}}};
         dlg.SetResourceReference(Window.BackgroundProperty,"AppBgBrush");
         ok.Click+=(_,_)=>{
             var choice=(ChoiceItem)tier.SelectedItem;

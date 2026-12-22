@@ -60,6 +60,11 @@ public sealed class DesktopServices : IDisposable
             RestoreStatus = DealerDb.ApplyPendingRestoreIfAny(Config.DataDirectory, Config.DbPath)
                 ? "已恢复主库备份"
                 : "未恢复，备份缺失、无法读取或与主库不兼容。原库未替换。";
+        if (RestoreStatus == null && !File.Exists(Config.DbPath))
+        {
+            using var seed = typeof(DesktopServices).Assembly.GetManifestResourceStream("dealer-seed.zip");
+            if (seed != null) StarterData.Install(Config.DataDirectory, seed);
+        }
         Db = new DealerDb(Config.DbPath);
         Characters = new CharacterStore(Db);
         IndustryStore = new IndustryStore(Db);

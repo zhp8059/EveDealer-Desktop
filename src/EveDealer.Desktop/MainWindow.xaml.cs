@@ -89,12 +89,12 @@ public partial class MainWindow : Window, IHostNavigator
         }
         try
         {
-            if (!StartupMarketSync.FreshAt(_services.Db.GetGlobalPricesUpdatedAt(),DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
-                await _services.MarketSync.SyncGlobalPricesAsync(ct);
+            var quotes = _services.MarketSync.SyncPlexAsync(ct);
+            var global = StartupMarketSync.FreshAt(_services.Db.GetGlobalPricesUpdatedAt(),DateTimeOffset.UtcNow.ToUnixTimeSeconds())
+                ? Task.CompletedTask : _services.MarketSync.SyncGlobalPricesAsync(ct);
+            await Task.WhenAll(quotes,global);
         }
         catch (Exception) when (!ct.IsCancellationRequested) { /* The snapshot reports gaps in cached prices. */ }
-        try { await _services.MarketSync.SyncPlexAsync(ct); }
-        catch (Exception) when (!ct.IsCancellationRequested) { /* Keep the previous PLEX quote. */ }
     }
 
     private T GetOrCreateView<T>(string key, Func<T> factory) where T : UserControl
@@ -436,11 +436,13 @@ public partial class MainWindow : Window, IHostNavigator
         {
             var app=Application.Current as App;
             app?.RecordStage("login certificate begin");
+            p.Report(("正在检查授权范围和本机 HTTPS 证书…", 5));
             if(!await SettingsView.PrepareLoginAsync(_services,owner,ct))throw new OperationCanceledException();
             ct.ThrowIfCancellationRequested();
             app?.RecordStage("login certificate verified");
             p.Report(("正在打开系统浏览器等待 EVE SSO 授权...", 30));
-            var rec = await _services.Sso.LoginInteractiveAsync(SettingsView.ToolbarLoginScopes(_services.Config), ct: ct);
+            var scopes = SettingsView.ToolbarLoginScopes(_services.Config);
+            var rec = await Task.Run(() => _services.Sso.LoginInteractiveAsync(scopes, ct),ct);
             app?.RecordStage("login sync begin");
             RefreshCharactersDropdown(rec.CharacterId);
             p.Report(($"已登录 {rec.CharacterName} · 正在同步角色与今日净值", 35));
@@ -859,7 +861,7 @@ public partial class MainWindow : Window, IHostNavigator
             if (active.IsCancellationRequested || _closing) return;
             if (startup && _startupCts==active) _startupProgress=p;
             if (!VisibleTask()) return;
-            if (startup && !IsActive && p.Percent < 100 &&
+            if (!IsActive && p.Percent is >0 and <100 && !login &&
                 (WindowState==WindowState.Minimized || Environment.TickCount64-lastPaint<1000)) return;
             lastPaint=Environment.TickCount64;
             if (startup && p.Percent>=100) TaskLabel.ToolTip=p.Message;

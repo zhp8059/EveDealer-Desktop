@@ -49,6 +49,18 @@ public interface IEsiClient : IDisposable
 public sealed class EsiClient : IEsiClient
 {
     private readonly HttpClient _http;
+    private long maintenanceUntil;
+
+    internal void CheckMaintenance(HttpStatusCode status, string body)
+    {
+        if (status!=HttpStatusCode.ServiceUnavailable ||
+            !body.Contains("maintenance mode",StringComparison.OrdinalIgnoreCase)) return;
+        Interlocked.Exchange(ref maintenanceUntil, Environment.TickCount64 + 30000);
+        throw Maintenance();
+    }
+
+    private static EsiHttpException Maintenance() => new(HttpStatusCode.ServiceUnavailable,
+        "ESI 正在维护（503），本次请求未完成。请在维护结束后重试，程序将暂停请求 30 秒。");
     private static readonly JsonSerializerOptions JsonOpts = new() { PropertyNameCaseInsensitive = true };
 
     public EsiClient(string userAgent)
@@ -83,6 +95,7 @@ public sealed class EsiClient : IEsiClient
             ct.ThrowIfCancellationRequested();
             try
             {
+                if (Environment.TickCount64 < Interlocked.Read(ref maintenanceUntil)) throw Maintenance();
                 using var req = new HttpRequestMessage(HttpMethod.Get, url);
                 if (!string.IsNullOrWhiteSpace(bearerToken))
                     req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
@@ -90,6 +103,7 @@ public sealed class EsiClient : IEsiClient
                 using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseContentRead, ct);
                 var body = await resp.Content.ReadAsStringAsync(ct);
 
+                CheckMaintenance(resp.StatusCode,body);
                 var xPages = TryGetIntHeader(resp, "X-Pages");
                 var remain = TryGetIntHeader(resp, "X-Esi-Error-Limit-Remain");
                 var reset = TryGetIntHeader(resp, "X-Esi-Error-Limit-Reset");
@@ -149,6 +163,7 @@ public sealed class EsiClient : IEsiClient
             ct.ThrowIfCancellationRequested();
             try
             {
+                if (Environment.TickCount64 < Interlocked.Read(ref maintenanceUntil)) throw Maintenance();
                 using var req = new HttpRequestMessage(HttpMethod.Post, url)
                 {
                     Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json")
@@ -159,6 +174,7 @@ public sealed class EsiClient : IEsiClient
                 using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseContentRead, ct);
                 var body = await resp.Content.ReadAsStringAsync(ct);
 
+                CheckMaintenance(resp.StatusCode,body);
                 var xPages = TryGetIntHeader(resp, "X-Pages");
                 var remain = TryGetIntHeader(resp, "X-Esi-Error-Limit-Remain");
                 var reset = TryGetIntHeader(resp, "X-Esi-Error-Limit-Reset");

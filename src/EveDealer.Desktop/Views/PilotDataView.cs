@@ -38,7 +38,7 @@ internal sealed class PilotDataView:UserControl
                 e.PropertyType==typeof(DateTime) || e.PropertyType==typeof(DateTime?)?"yyyy-MM-dd HH:mm:ss":
                 e.PropertyName is "数量" or "累计数量" or "挂单数"?"N0":null;
             col.Binding=new Binding(e.PropertyName){StringFormat=format,TargetNullValue="—",Mode=BindingMode.OneWay};
-            col.MinWidth=82;
+            col.MinWidth=format=="yyyy-MM-dd HH:mm:ss"?158:82;
             var style=new Style(typeof(TextBlock));
             style.Setters.Add(new Setter(TextBlock.TextAlignmentProperty,TextAlignment.Center));
             style.Setters.Add(new Setter(VerticalAlignmentProperty,VerticalAlignment.Center));
@@ -72,6 +72,18 @@ internal sealed class PilotDataView:UserControl
         DockPanel.SetDock(bar,Dock.Top);root.Children.Add(bar);
         DockPanel.SetDock(note,Dock.Top);root.Children.Add(note);
         grid.SelectionChanged+=(_,_)=>{details.Visibility=Visibility.Collapsed;details.Items.Clear();};
+        if(actions.Count>0)
+        {
+            grid.ToolTip=source==Resource.Colony?"双击或按 Enter 查看设施、路线与库存":"双击或按 Enter 查看合同物品";
+            grid.MouseDoubleClick+=async(_,e)=>{
+                if(e.OriginalSource is DependencyObject original && ItemsControl.ContainerFromElement(grid,original) is DataGridRow)
+                    await Read((string)actions[0].Content);
+            };
+            grid.PreviewKeyDown+=async(_,e)=>{
+                if(e.Key!=System.Windows.Input.Key.Enter || grid.SelectedItem==null)return;
+                e.Handled=true;await Read((string)actions[0].Content);
+            };
+        }
         var split=new Grid();
         split.RowDefinitions.Add(new());
         split.RowDefinitions.Add(new(){Height=GridLength.Auto});
@@ -123,6 +135,12 @@ internal sealed class PilotDataView:UserControl
             throw new InvalidOperationException("缺少 "+Required(source)+"。请在设置中选择对应档位并重新登录。");
         return await s.Sso.GetValidAccessTokenAsync(id,ct);
     }
+    internal Task ReadDivisions()=>Read("列表");
+    static string Entity(Dictionary<long,string> names,long key)=>key<=0?"—":names.GetValueOrDefault(key,key>int.MaxValue?$"建筑 #{key}":$"#{key}");
+    internal static string Status(string value)=>value switch{
+        "outstanding"=>"待接受","in_progress"=>"进行中","finished"=>"已完成","finished_issuer"=>"发布方已完成",
+        "finished_contractor"=>"承接方已完成","cancelled"=>"已取消","rejected"=>"已拒绝","failed"=>"失败",
+        "deleted"=>"已删除","reversed"=>"已撤回",_=>value};
     async Task Read(string action)
     {
         if(request!=null)return;
@@ -159,22 +177,30 @@ internal sealed class PilotDataView:UserControl
                         {
                             var items=await api.Items(id,org,chosen,token,ct);
                             var names=Names(items.Select(x=>x.type_id));
-                            content.Add(($"合同 {chosen} · 物品",items.Select(x=>new{方向=x.is_included?"提供":"索取",物品=names.GetValueOrDefault(x.type_id,$"#{x.type_id}"),数量=x.quantity,蓝图=x.raw_quantity==-2?"拷贝":x.raw_quantity==-1?"原件":"—",类型ID=x.type_id}).ToArray()));
+                            info=items.Length==0?"此合同未返回可见物品。":$"合同 {chosen} · 提供 {items.Count(x=>x.is_included)} 行，索取 {items.Count(x=>!x.is_included)} 行";
+                            content.Add(($"合同 {chosen} · 物品",items.Select(x=>new{方向=x.is_included?"提供":"索取",物品=names.GetValueOrDefault(x.type_id,$"#{x.type_id}"),数量=x.quantity,
+                                状态=x.raw_quantity==-2?"蓝图拷贝":x.is_singleton?"独立物品":"可堆叠",类型ID=x.type_id,记录ID=x.record_id}).ToArray()));
                         }
                         else if(action=="拍卖出价")
                         {
                             var bids=await api.Bids(id,org,chosen,token,ct);
-                            content.Add(($"合同 {chosen} · 出价",bids.OrderByDescending(x=>x.amount).Select(x=>new{出价人=x.bidder_id,出价ISK=x.amount,时间=x.date_bid.LocalDateTime}).ToArray()));
+                            var bidders=await api.ResolveNames(services.Characters,bids.Select(x=>x.bidder_id),ct);
+                            content.Add(($"合同 {chosen} · 出价",bids.OrderByDescending(x=>x.amount).Select(x=>new{出价人=Entity(bidders,x.bidder_id),出价ISK=x.amount,时间=x.date_bid.LocalDateTime,出价人ID=x.bidder_id}).ToArray()));
                         }
                         else
                         {
                             var list=await api.Contracts(id,org,token,ct);
                             var who=org??id;
+                            var canReadStructures=services.Db.GetToken(id)?.Scopes.Split(' ').Contains("esi-universe.read_structures.v1")==true;
+                            var parties=await api.ResolveNames(services.Characters,list.SelectMany(x=>new[]{x.issuer_id,x.issuer_corporation_id,x.acceptor_id,x.assignee_id,x.start_location_id,x.end_location_id}),ct,canReadStructures?token:null);
+                            info="双击合同或按 Enter 查看物品";
+                            string Label(long key)=>Entity(parties,key);
                             rows=list.OrderByDescending(x=>x.date_issued).Select(x=>new{合同ID=x.contract_id,标题=x.title,
                                 关系=string.Join("、",new[]{(org.HasValue?x.for_corporation&&x.issuer_corporation_id==who:x.issuer_id==who)?"发布":null,x.acceptor_id==who?"接受":null,x.assignee_id==who?"指派":null}.OfType<string>()),
-                                类型=x.type switch{"auction"=>"拍卖","courier"=>"快递","item_exchange"=>"物品交换",_=>x.type},状态=x.status,
+                                类型=x.type switch{"auction"=>"拍卖","courier"=>"快递","item_exchange"=>"物品交换","loan"=>"贷款",_=>x.type},状态=Status(x.status),
+                                发布人=Label(x.issuer_id),发布军团=Label(x.issuer_corporation_id),接受者=Label(x.acceptor_id),指派人=Label(x.assignee_id),起点=Label(x.start_location_id),终点=Label(x.end_location_id),
                                 标价ISK=x.price,奖励ISK=x.reward,保证金ISK=x.collateral,一口价ISK=x.buyout,发布时间=x.date_issued.LocalDateTime,到期=x.date_expired.LocalDateTime,
-                                发布人=x.issuer_id,发布军团=x.issuer_corporation_id,接受者=x.acceptor_id,指派人=x.assignee_id,起点=x.start_location_id,终点=x.end_location_id}).ToArray();
+                                发布人ID=x.issuer_id,发布军团ID=x.issuer_corporation_id,接受者ID=x.acceptor_id,指派人ID=x.assignee_id,起点ID=x.start_location_id,终点ID=x.end_location_id}).ToArray();
                         }
                         break;
                     case Resource.Market:
@@ -185,7 +211,7 @@ internal sealed class PilotDataView:UserControl
                         break;
                     case Resource.Divisions:
                         var div=await api.Departments(org!.Value,token,ct);
-                        rows=Enumerable.Range(1,7).Select(i=>new{部门=i,机库=div.hangar?.FirstOrDefault(x=>x.division==i)?.name??$"机库 {i}",钱包=div.wallet?.FirstOrDefault(x=>x.division==i)?.name??$"钱包 {i}"}).ToArray();
+                        rows=Enumerable.Range(1,7).Select(i=>new{部门=i,机库=div.HangarName(i),钱包=div.WalletName(i)}).ToArray();
                         await Dispatcher.InvokeAsync(()=>{Check();DivisionNames?.Invoke(div);});
                         break;
                     case Resource.Standings:
@@ -193,7 +219,7 @@ internal sealed class PilotDataView:UserControl
                         var skills=services.Characters.GetSkills(id);
                         var level=skills.FirstOrDefault(x=>x.SkillId==3446)?.ActiveLevel??0;
                         info=skills.Count==0?"缺少技能快照，刷新角色后可计算吉他费率":$"经纪人关系学 {level} 级 · 吉他 4-4 中介费 {JitaRate(standings,level):0.####}%";
-                        var owners=services.Characters.GetUniverseNames(standings.Select(x=>x.from_id));
+                        var owners=await api.ResolveNames(services.Characters,standings.Select(x=>x.from_id),ct);
                         rows=standings.OrderByDescending(x=>x.standing).Select(x=>new{类别=x.from_type switch{"agent"=>"代理人","npc_corp"=>"NPC 军团","faction"=>"势力",_=>x.from_type},
                             名称=x.from_id switch{1000035=>"加达里海军",500001=>"加达里合众国",_=>owners.GetValueOrDefault(x.from_id,$"#{x.from_id}")},原始声望=x.standing.ToString("0.####"),对象ID=x.from_id}).ToArray();
                         break;
@@ -201,17 +227,31 @@ internal sealed class PilotDataView:UserControl
                         if(!detail)
                         {
                             var colonies=await api.Colonies(id,token,ct);
-                            rows=colonies.Select(x=>new{行星ID=x.planet_id,类型=x.planet_type,星系ID=x.solar_system_id,设施数=x.num_pins,指挥中心等级=x.upgrade_level,更新时间=x.last_update.LocalDateTime}).ToArray();
+                            var systems=await api.ResolveNames(services.Characters,colonies.Select(x=>x.solar_system_id),ct);
+                            var planets=colonies.Select(x=>checked((int)x.solar_system_id)).Distinct().SelectMany(services.Sde.Landmarks)
+                                .Where(x=>x.Kind=="planet").ToDictionary(x=>(long)x.Id,x=>x.Label);
+                            info="双击行星或按 Enter 查看设施、开采、路线与库存";
+                            rows=colonies.Select(x=>new{星系=Entity(systems,x.solar_system_id),行星=planets.GetValueOrDefault(x.planet_id,$"#{x.planet_id}"),
+                                类型=x.planet_type switch{"barren"=>"贫瘠","gas"=>"气体","ice"=>"冰体","lava"=>"熔岩","oceanic"=>"海洋","plasma"=>"等离子","storm"=>"风暴","temperate"=>"温和",_=>x.planet_type},
+                                设施数=x.num_pins,指挥中心等级=x.upgrade_level,更新时间=x.last_update.LocalDateTime,行星ID=x.planet_id,星系ID=x.solar_system_id}).ToArray();
                         }
                         else
                         {
                             var layout=await api.Planet(id,chosen,token,ct);
                             var goods=layout.pins.SelectMany(p=>p.contents??[]).GroupBy(x=>x.type_id).ToList();
-                            var names=Names(layout.pins.Select(p=>p.type_id).Concat(layout.routes.Select(r=>r.content_type_id)).Concat(goods.Select(g=>g.Key)));
+                            var names=Names(layout.pins.Select(p=>p.type_id).Concat(layout.routes.Select(r=>r.content_type_id)).Concat(goods.Select(g=>g.Key))
+                                .Concat(layout.pins.Select(p=>p.extractor_details?.product_type_id??0)));
+                            var formulas=services.ExtendedStore.ListPlanetSchematics().ToDictionary(x=>x.SchematicId,x=>string.IsNullOrWhiteSpace(x.NameZh)?x.NameEn:x.NameZh);
                             string Name(int t)=>names.GetValueOrDefault(t,$"#{t}");
-                            content.Add(("设施",layout.pins.Select(p=>new{设施ID=p.pin_id,设施=Name(p.type_id),配方ID=p.schematic_id,纬度=p.latitude,经度=p.longitude,到期=p.expiry_time?.LocalDateTime}).ToArray()));
-                            content.Add(("连接",layout.links.Select(l=>new{起点=l.source_pin_id,终点=l.destination_pin_id,等级=l.link_level}).ToArray()));
-                            content.Add(("路线",layout.routes.Select(r=>new{物品=Name(r.content_type_id),数量=r.quantity,起点=r.source_pin_id,终点=r.destination_pin_id,途经=string.Join(" → ",r.waypoints??[])}).ToArray()));
+                            var pins=layout.pins.ToDictionary(p=>p.pin_id,p=>$"{Name(p.type_id)} #{p.pin_id}");
+                            string PinName(long key)=>pins.GetValueOrDefault(key,$"#{key}");
+                            info=$"行星 {chosen} · {layout.pins.Length} 设施 · {layout.links.Length} 连接 · {layout.routes.Length} 路线";
+                            content.Add(("设施与开采",layout.pins.Select(p=>new{设施=Name(p.type_id),配方=p.Recipe is int r?formulas.GetValueOrDefault(r,$"#{r}"):"—",
+                                开采资源=p.extractor_details?.product_type_id is int product?Name(product):"—",周期秒=p.extractor_details?.cycle_time,每周期数量=p.extractor_details?.qty_per_cycle,
+                                到期=p.expiry_time?.LocalDateTime,上次启动=p.last_cycle_start?.LocalDateTime,安装=p.install_time?.LocalDateTime,
+                                库存=string.Join("、",(p.contents??[]).Select(x=>$"{Name(x.type_id)} × {x.amount:N0}")),设施ID=p.pin_id,纬度=p.latitude,经度=p.longitude}).ToArray()));
+                            content.Add(("连接",layout.links.Select(l=>new{起点=PinName(l.source_pin_id),终点=PinName(l.destination_pin_id),等级=l.link_level}).ToArray()));
+                            content.Add(("路线",layout.routes.Select(r=>new{物品=Name(r.content_type_id),数量=r.quantity,起点=PinName(r.source_pin_id),终点=PinName(r.destination_pin_id),途经=string.Join(" → ",(r.waypoints??[]).Select(PinName))}).ToArray()));
                             content.Add(("可用库存",goods.Select(g=>new{物品=Name(g.Key),数量=g.Sum(x=>x.amount),类型ID=g.Key}).ToArray()));
                         }
                         break;

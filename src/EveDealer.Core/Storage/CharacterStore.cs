@@ -192,11 +192,13 @@ public sealed partial class CharacterStore
         tx.Commit();
     }
 
-    public IReadOnlyList<CharacterProfileRecord> ListCharacters()
+    public IReadOnlyList<CharacterProfileRecord> ListCharacters(long? characterId = null)
     {
         using var conn = _db.OpenConnection();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT character_id, name, corporation_id, corporation_name, alliance_id, wallet_balance, roles_json, solar_system_id, station_id, updated_at FROM characters ORDER BY character_id;";
+        cmd.CommandText = "SELECT character_id, name, corporation_id, corporation_name, alliance_id, wallet_balance, roles_json, solar_system_id, station_id, updated_at FROM characters " +
+            (characterId.HasValue ? "WHERE character_id=$id" : "ORDER BY character_id");
+        if (characterId.HasValue) cmd.Parameters.AddWithValue("$id",characterId.Value);
         using var r = cmd.ExecuteReader();
         var list = new List<CharacterProfileRecord>();
         while (r.Read())
@@ -693,11 +695,10 @@ public sealed partial class CharacterStore
             WITH inventory AS (
                 SELECT a.owner_id, a.owner_type, a.type_id, a.quantity AS qty,
                        a.is_blueprint_copy OR COALESCE(b.quantity=-2 OR b.runs>=0,0) AS copy,
-                       CASE WHEN a.type_id=44992 THEN p.price
+                       CASE WHEN a.type_id=44992 THEN (SELECT price FROM plex_quote WHERE type_id=44992)
                             WHEN m.average_price>0 THEN m.average_price ELSE m.adjusted_price END AS unit
                 FROM assets a LEFT JOIN blueprints b USING(owner_id,owner_type,item_id,type_id)
                 LEFT JOIN market_prices m ON m.type_id=a.type_id
-                LEFT JOIN plex_quote p ON p.type_id=a.type_id
                 WHERE a.quantity>0 AND a.type_id<>29668 {filter}
             )
             SELECT owner_id, owner_type,
@@ -829,7 +830,7 @@ public sealed partial class CharacterStore
                     if (flag != "Hangar" && !(safety && flag == "AssetSafety")) parts.Push(Hangar(flag));
                 }
                 details.Push($"{name} #{id}");
-                if (!safety) parts.Push(custom == null || repeated.Contains(id) ? $"{name} #{id}" : name);
+                if (!safety && parent.LocationFlag != "OfficeFolder") parts.Push(custom == null || repeated.Contains(id) ? $"{name} #{id}" : name);
                 flag = parent.LocationFlag;
                 id = parent.LocationId;
             }
@@ -854,6 +855,7 @@ public sealed partial class CharacterStore
 
     public static string Hangar(string flag) => flag switch
     {
+        "CorporationGoalDeliveries" => "军团目标交付", "CorpDeliveries" => "军团交付机库",
         "Hangar" => "物品机库", "Cargo" => "货柜舱", "FleetHangar" => "舰队机库",
         "ShipHangar" => "舰船机库", "Deliveries" => "交付机库", "AssetSafety" => "资产安全",
         "Unlocked" => "未锁定", "Locked" => "已锁定", "AutoFit" => "自动装配",
@@ -875,6 +877,7 @@ public sealed partial class CharacterStore
             var marks = string.Join(",", chunk.Select((_, i) => $"$p{i}"));
             cmd.CommandText = $"""
                 SELECT id, name, category FROM universe_names WHERE id IN ({marks})
+                UNION ALL SELECT id, name, 'npc' FROM sde_npc_names WHERE id IN ({marks})
                 UNION ALL SELECT system_id, COALESCE(NULLIF(name_zh,''),name_en), 'system' FROM sde_solar_systems WHERE system_id IN ({marks})
                 UNION ALL SELECT station_id, name, 'station' FROM sde_station_names WHERE station_id IN ({marks});
                 """;

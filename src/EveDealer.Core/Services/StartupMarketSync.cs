@@ -41,6 +41,7 @@ public static class StartupMarketSync
         double[] weights = [5,10,55,15,15];
         var done = new double[names.Length];
         var failed = new bool[names.Length];
+        var maintenance = new bool[names.Length];
         string pilots = "";
         long lastReport = -100;
         async Task Run(int index, Func<StageProgress,Task> action)
@@ -63,6 +64,7 @@ public static class StartupMarketSync
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
                 failed[index] = true;
+                maintenance[index] = ex is Networking.EsiHttpException { StatusCode: System.Net.HttpStatusCode.ServiceUnavailable } && ex.Message.Contains("维护");
                 System.Diagnostics.Debug.WriteLine(ex.Message);
             }
             finally
@@ -96,6 +98,7 @@ public static class StartupMarketSync
         string summary = failed.Any(f => f)
             ? "启动同步未完成 · " + string.Join(" / ", names.Where((_,i) => failed[i]))
             : "启动同步完成";
+        if (maintenance.Contains(true)) summary += " · ESI 维护中，结束后请重试";
         progress.Report(($"{summary} · {watch.Elapsed.TotalSeconds:F1} 秒" + (pilots.Length > 0 ? " · " + pilots : ""), 100));
     }
 

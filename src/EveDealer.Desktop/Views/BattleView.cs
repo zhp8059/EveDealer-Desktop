@@ -22,7 +22,7 @@ internal sealed class BattleView:UserControl
         ToolTip="XZ 参考面与 XYZ 三轴使用同一动态间距，右上角显示实际格距。聚焦后以选中损失点为原点。"};
     readonly ComboBox scenery=new(){Width=108,Visibility=Visibility.Collapsed,
         ItemsSource=new[]{"战场参照","星系全景","仅战损"},SelectedIndex=0,
-        ToolTip="战场参照保留局部比例。星系全景显示恒星、行星、卫星、星门与 NPC 空间站。悬停查看名称，滚轮缩放。"};
+        ToolTip="战场参照保留局部比例，距离相对战场中心或聚焦位置。星系全景显示恒星、行星、卫星、星门与 NPC 空间站。悬停查看名称，滚轮缩放。"};
     readonly ComboBox heat=new(){ItemsSource=new[]{"损失数量","损失估值"},SelectedIndex=0,Width=100,Visibility=Visibility.Collapsed};
     readonly ComboBox faction=new(){Width=108,Visibility=Visibility.Collapsed,ToolTip="按受损方筛选"};
     readonly ComboBox saved=new(){Width=220,DisplayMemberPath="Label"};
@@ -40,6 +40,8 @@ internal sealed class BattleView:UserControl
     readonly ComboBox mode=new(){Width=114,ItemsSource=new[]{"单星系 3D","多星系汇总","星图热度"},SelectedIndex=0};
     readonly ComboBox segment=new(){Width=200,DisplayMemberPath="Label",Visibility=Visibility.Collapsed,
         ToolTip="3D 每段最长 48 小时（UTC）。多星系汇总和星图热度可查看全部日期。"};
+    internal static readonly double[] Rates=[.1,.25,.5,.75,1,1.5,2,4];
+    readonly ComboBox multiplier=new(){Width=80,ItemsSource=Rates,ItemStringFormat="{}{0:0.##}×",SelectedIndex=4,ToolTip="基于左侧时间比例调整播放倍速"};
     readonly ComboBox speed=new(){Width=108,ItemsSource=new[]{"适配 20 秒","1 分钟/秒","10 分钟/秒","60 分钟/秒","实时 1×","10×"},SelectedIndex=0};
     readonly TextBox filter=new(){Width=124,ToolTip="按舰船、船型、受害者、军团或联盟筛选"};
     readonly TextBlock stamp=new(){VerticalAlignment=VerticalAlignment.Center,MinWidth=160};
@@ -167,7 +169,9 @@ internal sealed class BattleView:UserControl
         Dock(options);
         var stats=new WrapPanel{Children={summary,legend}};
         Dock(stats);
-        var bar=new DockPanel{Margin=new Thickness(0,5,0,0),Children={play,speed,stamp,slider}};
+        System.Windows.Automation.AutomationProperties.SetName(multiplier,"播放倍速");
+        var bar=new DockPanel{Margin=new Thickness(0,5,0,0),Children={new WrapPanel{Children={play,speed,multiplier,stamp}},slider}};
+        DockPanel.SetDock(bar.Children[0],System.Windows.Controls.Dock.Top);
         Dock(bar,System.Windows.Controls.Dock.Bottom);
         var trim=new WrapPanel{Children={
             ActionButton("聚焦选中",(_,_)=>{if(list.SelectedItem is EventRow row){Pick(row.Kill.SystemId,row.Kill);plot?.FocusLoss();}}),
@@ -179,13 +183,19 @@ internal sealed class BattleView:UserControl
             if(plot==null)return;
             if(timer.IsEnabled){Pause();return;}
             if(slider.Value>=1)slider.Value=0;
+            StartPlayback();
+        };
+        void StartPlayback()
+        {
+            if(plot==null)return;
             double seconds=(plot.Scope.To-plot.Scope.From).TotalSeconds;
             double pixelTime=seconds/PlaybackRate(seconds)/Math.Max(1,plot.ActualWidth);
             timer.Interval=TimeSpan.FromSeconds(Math.Clamp(pixelTime,VisibleSeries().Items.Length>=2000 ? .08 : .05,.25));
             origin=slider.Value;elapsed.Restart();timer.Start();play.Content="暂停";
-        };
-        speed.SelectionChanged+=(_,_)=>Pause();
-        double PlaybackRate(double duration)=>speed.SelectedIndex switch{1=>60,2=>600,3=>3600,4=>1,5=>10,_=>duration/20};
+        }
+        speed.SelectionChanged+=(_,_)=>{if(timer.IsEnabled)StartPlayback();};
+        multiplier.SelectionChanged+=(_,_)=>{if(timer.IsEnabled)StartPlayback();};
+        double PlaybackRate(double duration)=>(double)multiplier.SelectedItem*(speed.SelectedIndex switch{1=>60,2=>600,3=>3600,4=>1,5=>10,_=>duration/20});
         timer.Tick+=(_,_)=>{
             if(plot==null){Pause();return;}
             double duration=(plot.Scope.To-plot.Scope.From).TotalSeconds;
@@ -731,37 +741,45 @@ internal sealed class BattleView:UserControl
                 var directory=Current;
                 var stop=new CancellationTokenSource();
                 window.Closed+=(_,_)=>{stop.Cancel();stop.Dispose();};
-                var repair=new Button{Margin=new Thickness(2),ToolTip="从 CCP 图像服务补取缺失的联盟和军团图标，保存到本次快照。每次最多 32 个。"};
+                var repair=new Button{Margin=new Thickness(2),ToolTip="从 CCP 图像服务补取缺失的联盟和军团图标，保存到本次快照。每批最多 32 个，关闭窗口即停止。"};
                 void Caption()
                 {
                     repair.IsEnabled=pending.Count>0;
                     repair.Content=pending.Count==0?"图标已补齐":$"补齐图标（缺 {pending.Count}）";
                 }
                 Caption();
-                repair.Click+=async (_,_)=>{
+                async Task FillMissing()
+                {
+                    if(!repair.IsEnabled || stop.IsCancellationRequested)return;
                     repair.IsEnabled=false;
-                    var batch=pending.Take(32).ToArray();
                     var token=stop.Token;
-                    repair.Content="读取图标…";
                     try
                     {
-                        await BattleAssets.LoadLogos(batch,directory,true,token);
-                        if(token.IsCancellationRequested)return;
-                        foreach(var org in batch)
+                        // One pass per open or retry, so offline failures never spin.
+                        for(int left=pending.Count;left>0;left-=32)
                         {
-                            pending.Dequeue();
-                            if(org.Logo==null)pending.Enqueue(org);
+                            repair.Content=$"读取图标… 剩余 {left}";
+                            var batch=pending.Take(Math.Min(32,left)).ToArray();
+                            await BattleAssets.LoadLogos(batch,directory,true,token);
+                            if(token.IsCancellationRequested)return;
+                            foreach(var org in batch)
+                            {
+                                pending.Dequeue();
+                                if(org.Logo==null)pending.Enqueue(org);
+                            }
+                            foreach(var box in groups)box.Items.Refresh();
                         }
-                        foreach(var box in groups)box.Items.Refresh();
                         Caption();
-                        if(batch.Any(o=>o.Logo==null))repair.Content=$"重试图标（缺 {pending.Count}）";
+                        if(pending.Count>0)repair.Content=$"重试图标（缺 {pending.Count}）";
                     }
                     catch(OperationCanceledException) when(token.IsCancellationRequested){}
                     catch(Exception e){Caption();repair.ToolTip=e.Message;}
-                };
+                }
+                window.ContentRendered+=async (_,_)=>await FillMissing();
+                repair.Click+=async (_,_)=>await FillMissing();
                 tools.Children.Add(repair);
             }
-            var help=Label("联盟优先，未加入联盟的按军团归类。括号内为参战人数。左右移动后点击保存，单条改派优先。");
+            var help=Label("打开时从 CCP 自动补齐图标。联盟优先，未加入联盟的按军团归类。括号内为参战人数。左右移动后点击保存，单条改派优先。");
             DockPanel.SetDock(help,Dock.Top);root.Children.Add(help);
         }
         if(!single){DockPanel.SetDock(assignment,Dock.Top);root.Children.Add(assignment);}

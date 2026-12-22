@@ -6,7 +6,7 @@ namespace EveDealer.Desktop.Services;
 // CCP Brackets, Tranquility build 3857798. Keep the original alpha and shadow for every side.
 internal static class HullMarkers
 {
-    internal static readonly SolidColorBrush[] Palette=[Brushes.LightSlateGray,Brushes.DeepSkyBlue,Brushes.Tomato,Brushes.MediumSpringGreen,Brushes.Violet,Brushes.Orange];
+    internal static readonly SolidColorBrush[] Palette=[Brushes.LightSlateGray,Brushes.SkyBlue,Brushes.IndianRed,Brushes.MediumSpringGreen,Brushes.Violet,Brushes.Orange];
     internal sealed record Marker(string Name,ImageSource?[] Colors);
 
     internal static BitmapSource Bracket(string file)
@@ -42,6 +42,14 @@ internal static class HullMarkers
         return new(name,variants);
     }
 
+    // Local vector bracket for the drill, which has no matching ship class.
+    static readonly Marker Drill=new("梅特诺克斯卫星钻探",Palette.Select(brush=>{
+        var shape=Geometry.Parse("M1,5 L10,1 L19,5 L19,12 L10,20 L1,12 Z M5,7 H15 M10,7 V15 M7,12 L10,15 L13,12");
+        var image=new DrawingImage(new GeometryDrawing(null,new Pen(brush,1.6),shape));
+        image.Freeze();
+        return (ImageSource)image;
+    }).ToArray());
+
     static readonly Marker Frigate=Symbol("护卫舰","frigate"),Destroyer=Symbol("驱逐舰","destroyer"),
         Cruiser=Symbol("巡洋舰","cruiser"),Battlecruiser=Symbol("战列巡洋舰","battlecruiser"),
         Battleship=Symbol("战列舰","battleship"),Dread=Symbol("无畏舰","dreadnought"),
@@ -55,6 +63,8 @@ internal static class HullMarkers
 
     internal static Marker For(int group,int type=0)=>group switch
     {
+        4744=>Drill,
+        0 when type==81826=>Drill,
         25 when type is 32880 or 89648=>Miner,
         420 when type is 89240 or 89647 or 91174=>MinerDestroyer,
         1283=>Miner,

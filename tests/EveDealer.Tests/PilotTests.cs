@@ -20,8 +20,33 @@ public sealed class PilotTests
             int page=int.Parse(query?.GetValueOrDefault("page")??"1");
             return Task.FromResult(new EsiResponse(System.Net.HttpStatusCode.OK,page==1?Json:Next,Pages,null,null,null,null));
         }
-        public Task<EsiResponse> PostAsync(string path,object payload,Dictionary<string,string>? query=null,string? bearerToken=null,int maxRetries=2,CancellationToken ct=default)=>throw new NotSupportedException();
+        public Task<EsiResponse> PostAsync(string path,object payload,Dictionary<string,string>? query=null,string? bearerToken=null,int maxRetries=2,CancellationToken ct=default)
+        {
+            Assert.Null(bearerToken);
+            Assert.Equal("/universe/names/",path);
+            Assert.Equal(123456789,Assert.Single(Assert.IsType<long[]>(payload)));
+            return Task.FromResult(new EsiResponse(System.Net.HttpStatusCode.OK,"""[{"id":123456789,"name":"发布人"}]""",null,null,null,null,null));
+        }
         public void Dispose(){}
+    }
+
+    [Fact]
+    public async Task ResolvePublicPartiesAndPrivateStructuresSeparately()
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var db=new DealerDb(Path.Combine(dir.FullName,"names.db"));
+            var store=new CharacterStore(db);
+            using var e=new Sample{Path="/universe/structures/1000000000001/",Json="""{"name":"军团中心","solar_system_id":30000001}"""};
+            var api=new PilotReads(e);
+            long[] ids=[0,123456789,1000000000001];
+            Assert.Equal("发布人",Assert.Single(await api.ResolveNames(store,ids,default)).Value);
+            var names=await api.ResolveNames(store,ids,default,"sample");
+            Assert.Contains("军团中心",names[1000000000001]);
+            Assert.Empty(store.GetUniverseNames(ids));
+        }
+        finally{dir.Delete(true);}
     }
 
     [Fact]
@@ -43,10 +68,13 @@ public sealed class PilotTests
         e.Path="/characters/1/contracts/10/items/";
         e.Json="""[{"record_id":5,"type_id":34,"quantity":5000000000,"is_included":true}]""";
         Assert.Equal(5000000000,Assert.Single(await api.Items(1,null,10,"sample",default)).quantity);
+        e.Path="/corporations/2/contracts/10/items/";
+        Assert.Equal(34,Assert.Single(await api.Items(1,2,10,"sample",default)).type_id);
         e.Path="/corporations/2/divisions/";
         e.Json="""{"hangar":[{"division":1,"name":"生产"}],"wallet":[{"division":1,"name":"采购"}]}""";
         var div=await api.Departments(2,"sample",default);
-        Assert.Equal("生产",div.hangar![0].name);Assert.Equal("采购",div.wallet![0].name);
+        Assert.Equal("生产",div.HangarName(1));Assert.Equal("采购",div.WalletName(1));
+        Assert.Equal("主账户",new PilotReads.Divisions(null,[new(1," ")]).WalletName(1));
     }
 
     [Fact]
@@ -78,6 +106,10 @@ public sealed class PilotTests
         Assert.Equal(20,layout.pins[0].contents![0].amount);
         Assert.Equal(13,layout.links[0].destination_pin_id);
         Assert.Equal(20,layout.routes[0].quantity);
+        e.Json="""{"pins":[{"pin_id":12,"extractor_details":{"product_type_id":34,"qty_per_cycle":31,"cycle_time":900}},{"pin_id":13,"factory_details":{"schematic_id":121}}],"links":[],"routes":[]}""";
+        var pins=(await api.Planet(1,5,"sample",default)).pins;
+        Assert.Equal(31,pins[0].extractor_details!.qty_per_cycle);
+        Assert.Equal(121,pins[1].Recipe);
         e.Path="/characters/1/standings/";
         e.Json="""[{"from_type":"agent","from_id":4,"standing":10},{"from_type":"faction","from_id":500001,"standing":5},{"from_type":"npc_corp","from_id":1000035,"standing":8}]""";
         Assert.Equal(1.19m,PilotReads.JitaRate(await api.Standings(1,"sample",default),5));

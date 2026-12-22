@@ -48,8 +48,9 @@ internal static class LoginCertificatePrompt
                 "请核对 Windows 弹窗中的 localhost 和 EVE Dealer。选择「否」将取消本次操作。";
             if (MessageBox.Show(owner, prompt, "确认信任本机登录证书", MessageBoxButton.YesNo,
                 MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return false;
-            if (owner is { IsLoaded: false }) return false;
+            if (ct.IsCancellationRequested || owner is { IsLoaded: false }) return false;
             await Task.Run(() => LoginCertificate.InstallAfterConfirmation(host),ct);
+            if (ct.IsCancellationRequested || owner is { IsLoaded: false }) return false;
             if (repair) MessageBox.Show(owner, "证书已通过检查，可以登录。", "登录证书");
             return true;
         }

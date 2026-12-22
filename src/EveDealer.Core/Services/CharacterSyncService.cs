@@ -197,50 +197,62 @@ public sealed class CharacterSyncService
         var warnings = new List<string>();
         // 1. 角色公开信息与军团名
         progress?.Report(($"正在同步角色资料 ({tokenRec.CharacterName})...", 10));
-        var prior=_chars.ListCharacters().FirstOrDefault(x=>x.CharacterId==characterId);
+        var prior=_chars.ListCharacters(characterId).SingleOrDefault();
         long corpId = prior?.CorporationId??0, allyId = prior?.AllianceId??0;
         var corpName = prior?.CorporationName??"";
-        try
+        // Location and roles do not depend on public affiliation. Join both branches before saving.
+        long sysId = prior?.SolarSystemId??0, staId = prior?.StationId??0;
+        string? newRoles = null, profileWarning = null;
+        await Task.WhenAll(ProfileAsync(),LocationAndRolesAsync());
+        if (profileWarning != null) warnings.Add(profileWarning);
+        var rolesJson = newRoles ?? (prior?.CorporationId==corpId ? prior.RolesJson : "[]");
+
+        async Task ProfileAsync()
         {
-            var resp = await _esi.GetAsync($"/characters/{characterId}/", ct: ct);
-            var info = EsiClient.Deserialize<CharPublicDto>(resp.Body);
-            if(info.CorporationId<=0)throw new InvalidDataException("角色资料缺少军团 ID");
-            if(corpId!=info.CorporationId)corpName="";
-            corpId = info.CorporationId;
-            allyId = info.AllianceId ?? 0;
-            if (corpId > 0)
+            try
             {
-                try
+                var resp = await _esi.GetAsync($"/characters/{characterId}/", ct: ct);
+                var info = EsiClient.Deserialize<CharPublicDto>(resp.Body);
+                if(info.CorporationId<=0)throw new InvalidDataException("角色资料缺少军团 ID");
+                if(corpId!=info.CorporationId)corpName="";
+                corpId = info.CorporationId;
+                allyId = info.AllianceId ?? 0;
+                if (corpId > 0)
                 {
-                    var cResp = await _esi.GetAsync($"/corporations/{corpId}/", ct: ct);
-                    var cInfo = EsiClient.Deserialize<CorpPublicDto>(cResp.Body);
-                    corpName = cInfo.Name ?? "";
+                    try
+                    {
+                        var cResp = await _esi.GetAsync($"/corporations/{corpId}/", ct: ct);
+                        var cInfo = EsiClient.Deserialize<CorpPublicDto>(cResp.Body);
+                        corpName = cInfo.Name ?? "";
+                    }
+                    catch (Exception) when (!ct.IsCancellationRequested) { }
                 }
-                catch { }
             }
+            catch (Exception ex) when(!ct.IsCancellationRequested) { profileWarning=$"公开资料：{ex.Message}"; }
         }
-        catch (Exception ex) when(!ct.IsCancellationRequested) { warnings.Add($"公开资料：{ex.Message}"); }
 
         // 2. 位置与职位
-        long sysId = prior?.SolarSystemId??0, staId = prior?.StationId??0;
-        var rolesJson = prior?.CorporationId==corpId?prior.RolesJson:"[]";
-        if (scopes.Contains("esi-location.read_location.v1"))
-        try
+        async Task LocationAndRolesAsync()
         {
-            var locResp = await _esi.GetAsync($"/characters/{characterId}/location/", bearerToken: accessToken, ct: ct);
-            var loc = EsiClient.Deserialize<CharLocationDto>(locResp.Body);
-            sysId = loc.SolarSystemId;
-            staId = loc.StationId ?? loc.StructureId ?? 0;
-        }
-        catch (Exception ex) when(!ct.IsCancellationRequested) { warnings.Add($"位置：{ex.Message}"); }
+            if (scopes.Contains("esi-location.read_location.v1"))
+            try
+            {
+                var locResp = await _esi.GetAsync($"/characters/{characterId}/location/", bearerToken: accessToken, ct: ct);
+                var loc = EsiClient.Deserialize<CharLocationDto>(locResp.Body);
+                sysId = loc.SolarSystemId;
+                staId = loc.StationId ?? loc.StructureId ?? 0;
+            }
+            catch (Exception ex) when(!ct.IsCancellationRequested) { warnings.Add($"位置：{ex.Message}"); }
 
-        if (scopes.Contains("esi-characters.read_corporation_roles.v1"))
-        try
-        {
-            var rResp = await _esi.GetAsync($"/characters/{characterId}/roles/", bearerToken: accessToken, ct: ct);
-            rolesJson = rResp.Body;
+            if (scopes.Contains("esi-characters.read_corporation_roles.v1"))
+            try
+            {
+                var rResp = await _esi.GetAsync($"/characters/{characterId}/roles/", bearerToken: accessToken, ct: ct);
+                newRoles = rResp.Body;
+            }
+            catch (Exception ex) when(!ct.IsCancellationRequested) { warnings.Add($"职位：{ex.Message}"); }
+
         }
-        catch (Exception ex) when(!ct.IsCancellationRequested) { warnings.Add($"职位：{ex.Message}"); }
 
         // 3. 技能
         progress?.Report(("正在同步角色技能...", 25));
@@ -391,18 +403,67 @@ public sealed class CharacterSyncService
             pages=total;
             var rows=EsiClient.Deserialize<List<T>>(response.Body);
             if(pages>1 && rows.Count==0 && typeof(T)!=typeof(EsiAssetDto))throw new InvalidDataException("分页内容为空，保留上次快照");
-            result.AddRange(rows);
+            if (page == 1) result = rows;
+            else result.AddRange(rows);
         }
         ct.ThrowIfCancellationRequested();
         return result;
+    }
+
+    public async Task<string> SyncCorporationAssetsAsync(long? corporationId, CancellationToken ct)
+    {
+        var pilots = _db.ListPilots(signedInOnly:true)
+            .Where(p=>p.Scopes.Split(' ').Contains("esi-assets.read_corporation_assets.v1"))
+            .ToDictionary(p=>p.CharacterId);
+        var groups = _chars.ListCharacters().Where(c=>c.CorporationId>0 &&
+            (!corporationId.HasValue || c.CorporationId==corporationId)).GroupBy(c=>c.CorporationId);
+        int updated=0, skipped=0, count=0;
+        string? failure=null;
+        foreach (var group in groups)
+        {
+            ct.ThrowIfCancellationRequested();
+            var done=false;
+            foreach (var pilot in group.Where(c=>pilots.ContainsKey(c.CharacterId)))
+            {
+                try
+                {
+                    var token=await _sso.GetValidAccessTokenAsync(pilot.CharacterId,ct);
+                    var assets=await ReadAssetsAsync(_esi,group.Key,true,token,ct);
+                    ct.ThrowIfCancellationRequested();
+                    _chars.ReplaceAssets(group.Key,"corporation",assets);
+                    count+=assets.Count;
+                    updated++;
+                    done=true;
+                    await ResolvePlacesAsync(_esi,_chars,group.Key,true,token,ct,assets,
+                        readStructures:pilots[pilot.CharacterId].Scopes.Split(' ').Contains("esi-universe.read_structures.v1"));
+                    break;
+                }
+                catch (EsiHttpException ex) when (ex.StatusCode is System.Net.HttpStatusCode.Forbidden or System.Net.HttpStatusCode.Unauthorized)
+                {
+                    failure="请检查军团资产授权和游戏内职位";
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    failure=ex.Message;
+                    break;
+                }
+            }
+            if (!done) skipped++;
+        }
+        ct.ThrowIfCancellationRequested();
+        if (updated==0) throw new InvalidOperationException(failure ?? "该范围没有已授权军团资产的角色，请检查角色授权及军团归属。");
+        return $"已刷新 {updated} 个军团 · 库存 {count} 条" +
+            (skipped>0 ? $" · {skipped} 个未刷新，{failure ?? "缺少军团资产授权"}" : "");
     }
 
     internal static async Task<List<AssetRow>> ReadAssetsAsync(IEsiClient esi,long id,bool corp,string token,CancellationToken ct)
     {
         var owner=corp?"corporation":"character";
         var rows=await ReadPagesAsync<EsiAssetDto>(esi,$"/{owner}s/{id}/assets/",token,ct);
-        if(rows.Select(a=>a.ItemId).Distinct().Count()!=rows.Count || rows.Any(a=>a.ItemId<=0 || a.TypeId<=0 || a.Quantity<=0 || a.LocationId<=0))
-            throw new InvalidDataException("资产记录不完整");
+        var seen = new HashSet<long>(rows.Count);
+        foreach (var a in rows)
+            if(a.ItemId<=0 || a.TypeId<=0 || a.Quantity<=0 || a.LocationId<=0 || !seen.Add(a.ItemId))
+                throw new InvalidDataException("资产记录不完整");
         return rows.Select(a=>new AssetRow(id,owner,a.ItemId,a.TypeId,a.LocationId,a.LocationType??"",
             a.LocationFlag??"",a.Quantity,a.IsSingleton,a.IsBlueprintCopy??false)).ToList();
     }
@@ -502,10 +563,10 @@ public sealed class CharacterSyncService
         var kind = corp ? "corporation" : "character";
         assets ??= store.GetAssets(owner,kind);
         blueprints ??= store.GetBlueprints(owner,kind);
-        var parents = assets.Select(a=>a.ItemId).ToHashSet();
         var jobs = store.GetIndustryJobs(owner,kind);
         var ids = assets.Select(a=>a.LocationId).Concat(blueprints.Select(b=>b.LocationId))
-            .Concat(jobs.Select(j=>j.FacilityId)).Concat(jobs.Select(j=>j.StationId)).Where(id=>id>0).Distinct().ToArray();
+            .Concat(jobs.Select(j=>j.FacilityId)).Concat(jobs.Select(j=>j.StationId)).Where(id=>id>0).ToHashSet();
+        var parents = assets.Where(a=>ids.Contains(a.ItemId)).Select(a=>a.ItemId).ToHashSet();
         var existing = store.GetUniverseNames(ids);
         var found = new List<(long,string,string)>();
         foreach (var batch in ids.Where(parents.Contains).Chunk(1000))
@@ -530,7 +591,15 @@ public sealed class CharacterSyncService
             }
             catch (Exception) when (!ct.IsCancellationRequested) { }
         }
-        foreach (var id in roots.Where(id=>readStructures && id>=1_000_000_000_000))
+        if(readStructures)await ResolveStructuresAsync(esi,store,roots,token,found,ct);
+        ct.ThrowIfCancellationRequested();
+        if (found.Count>0) store.UpsertUniverseNames(found);
+    }
+
+    internal static async Task ResolveStructuresAsync(IEsiClient esi,CharacterStore store,IEnumerable<long> roots,
+        string token,List<(long,string,string)> found,CancellationToken ct)
+    {
+        foreach (var id in roots.Where(id=>id>=1_000_000_000_000))
         {
             ct.ThrowIfCancellationRequested();
             try
@@ -545,7 +614,6 @@ public sealed class CharacterSyncService
             catch (Exception) when (!ct.IsCancellationRequested) { break; }
         }
         ct.ThrowIfCancellationRequested();
-        if (found.Count>0) store.UpsertUniverseNames(found);
     }
 
     private sealed record AssetName(long item_id,string name);

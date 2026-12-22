@@ -36,7 +36,11 @@ dotnet build EveDealer.sln -c Release --no-restore -m:1 -p:UseSharedCompilation=
 $env:EVE_TEST_SDE = 'D:\samples\sde-latest-jsonl.zip'
 dotnet test tests/EveDealer.Tests/EveDealer.Tests.csproj -c Release --no-build
 dotnet run --project tests/MaoshaPort.Tests -c Release --no-build
-dotnet publish src/EveDealer.Desktop -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:DebugType=None
+# 将 3857798 替换为本地官方 ZIP 对应的构建号。初始库由独立临时目录创建，只写入公开静态数据。
+$seed = Join-Path ([IO.Path]::GetTempPath()) ("seed-" + [guid]::NewGuid().ToString("N") + ".zip")
+dotnet run --project tools/BuildSeed -c Release -- $env:EVE_TEST_SDE 3857798 $seed
+if ($LASTEXITCODE -ne 0) { throw "生成初始库失败" }
+dotnet publish src/EveDealer.Desktop -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=false -p:DebugType=None "-p:DealerSeed=$seed"
 ```
 
 部署到全新可写目录。检查 `--verify-all-views` 和 `--self-test` 时使用隔离副本，参见[验收记录](TESTING.md)。不要用真实账号跑自动测试。新增版本先手动选择文件提交、本地分包、从源码归档重建并保留旧包。公开推送与 GitHub Releases 发布须由维护者明确授权，发布前检查敏感信息、许可证与校验值；测试与构建过程不上传用户数据。

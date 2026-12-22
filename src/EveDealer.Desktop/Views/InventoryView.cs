@@ -131,7 +131,6 @@ public sealed class InventoryView : UserControl
         root.Children.Add(_distribution);
         BusinessWorkspace.Band(root, filterBar, pagerBar);
         Content = root;
-        SelectActive();
     }
 
     private UIElement BuildFilterBar()
@@ -377,6 +376,7 @@ public sealed class InventoryView : UserControl
 
     private void ClearInventory(Exception ex)
     {
+        _loadVersion++;
         _loadedScope = null;
         _pageAssets.Clear();
         _places = null;
@@ -389,6 +389,7 @@ public sealed class InventoryView : UserControl
     internal static void VerifyDistribution(DesktopServices services, IHostNavigator host)
     {
         var view = new InventoryView(services, host);
+        view.SelectActive();
         void Scope(string key) => view._scopeCombo.SelectedItem =
             view._scopeCombo.Items.Cast<ScopeOption>().Single(x => x.Key == key);
         InventoryRowVm Row() => view._grid.Items.Cast<InventoryRowVm>().Single();
@@ -461,70 +462,84 @@ public sealed class InventoryView : UserControl
         }
     }
 
-    private void LoadInventory(int page = 0)
+    private readonly SemaphoreSlim _inventoryGate = new(1,1);
+    private int _loadVersion;
+    private async void LoadInventory(int page = 0)
     {
+        int version = ++_loadVersion;
         if (page < 0) page = 0;
         if (_scopeCombo.SelectedItem is not ScopeOption scope) return;
         var selected = _loadedScope == scope.Key ? _grid.SelectedItem as InventoryRowVm : null;
         if (_loadedScope != scope.Key) page = 0;
         var query = (_searchBox.Text ?? "").Trim();
 
+        if (_loadedScope != scope.Key) { _grid.ItemsSource=null; _parts.ItemsSource=null; }
+        _hintText.Text = "正在汇总库存…";
+        await _inventoryGate.WaitAsync();
         try
         {
-            IReadOnlyList<AssetRow> rawAssets = scope.Key == "all"
-                ? _services.Characters.GetAssets(null, null)
-                : _services.Characters.GetAssets(scope.OwnerId, scope.OwnerType);
-
-            var typeIds = rawAssets.Select(a => a.TypeId).Distinct().ToList();
-            var typeMap = LoadTypeMetadata(typeIds);
-
-            var grouped = new List<GroupedAsset>();
-            _places = _services.Characters.AssetPaths(rawAssets,[],typeMap.ToDictionary(k=>k.Key,
-                k=>string.IsNullOrWhiteSpace(k.Value.NameZh) ? k.Value.NameEn : k.Value.NameZh));
             var owners = _scopeCombo.Items.Cast<ScopeOption>().Where(x=>x.OwnerId.HasValue)
                 .ToDictionary(x=>(x.OwnerType,x.OwnerId!.Value),x=>x.Label);
-            var byType = rawAssets.GroupBy(a => (a.TypeId, a.BlueprintLabel));
-            foreach (var g in byType)
+            if (version != _loadVersion) return;
+            (IReadOnlyList<AssetRow> Assets, List<GroupedAsset> Groups, Func<string,long,long,string,EveDealer.Core.Storage.CharacterStore.AssetPlace> Places) Read()
             {
-                var tid = g.Key.TypeId;
-                typeMap.TryGetValue(tid, out var meta);
-                var nameZh = meta?.NameZh ?? "";
-                var nameEn = meta?.NameEn ?? "";
-                var displayName = !string.IsNullOrWhiteSpace(nameZh)
-                    ? nameZh
-                    : (!string.IsNullOrWhiteSpace(nameEn) ? nameEn : $"物品 #{tid}");
+                IReadOnlyList<AssetRow> rawAssets = scope.Key == "all"
+                    ? _services.Characters.GetAssets(null, null)
+                    : _services.Characters.GetAssets(scope.OwnerId, scope.OwnerType);
 
-                displayName += g.Key.BlueprintLabel;
-                if (!string.IsNullOrEmpty(query))
+                var typeIds = rawAssets.Select(a => a.TypeId).Distinct().ToList();
+                var typeMap = LoadTypeMetadata(typeIds);
+
+                var grouped = new List<GroupedAsset>();
+                var places = _services.Characters.AssetPaths(rawAssets,[],typeMap.ToDictionary(k=>k.Key,
+                    k=>string.IsNullOrWhiteSpace(k.Value.NameZh) ? k.Value.NameEn : k.Value.NameZh));
+                var byType = rawAssets.GroupBy(a => (a.TypeId, a.BlueprintLabel));
+                foreach (var g in byType)
                 {
-                    var match = displayName.Contains(query, StringComparison.OrdinalIgnoreCase)
-                        || nameEn.Contains(query, StringComparison.OrdinalIgnoreCase)
-                        || tid.ToString(CultureInfo.InvariantCulture).Contains(query, StringComparison.OrdinalIgnoreCase);
-                    if (!match)
-                        continue;
+                    var tid = g.Key.TypeId;
+                    typeMap.TryGetValue(tid, out var meta);
+                    var nameZh = meta?.NameZh ?? "";
+                    var nameEn = meta?.NameEn ?? "";
+                    var displayName = !string.IsNullOrWhiteSpace(nameZh)
+                        ? nameZh
+                        : (!string.IsNullOrWhiteSpace(nameEn) ? nameEn : $"物品 #{tid}");
+
+                    displayName += g.Key.BlueprintLabel;
+                    if (!string.IsNullOrEmpty(query))
+                    {
+                        var match = displayName.Contains(query, StringComparison.OrdinalIgnoreCase)
+                            || nameEn.Contains(query, StringComparison.OrdinalIgnoreCase)
+                            || tid.ToString(CultureInfo.InvariantCulture).Contains(query, StringComparison.OrdinalIgnoreCase);
+                        if (!match)
+                            continue;
+                    }
+
+                    var qty = g.Sum(a => a.Quantity);
+                    var stacks = g.Count();
+                    var locations = g.Select(a => places(a.OwnerType,a.OwnerId,a.LocationId,a.LocationFlag)).Distinct().ToArray();
+
+                    var vol = meta?.Volume ?? 0;
+                    var pkgVol = meta?.PackagedVolume ?? 0;
+                    var totalVol = vol * qty;
+
+                    grouped.Add(new GroupedAsset(
+                        tid,
+                        displayName,
+                        nameEn,
+                        qty,
+                        stacks,
+                        vol,
+                        pkgVol,
+                        totalVol,
+                        locations.Length > 1 ? $"{locations.Length} 个位置" : locations[0].Display,
+                        string.Join("、",g.Select(a=>(a.OwnerType,a.OwnerId)).Distinct().Select(key=>owners.GetValueOrDefault(key)??$"#{key.OwnerId}").Distinct()),g.Key.BlueprintLabel));
                 }
-
-                var qty = g.Sum(a => a.Quantity);
-                var stacks = g.Count();
-                var locations = g.Select(a => _places(a.OwnerType,a.OwnerId,a.LocationId,a.LocationFlag)).Distinct().ToArray();
-
-                var vol = meta?.Volume ?? 0;
-                var pkgVol = meta?.PackagedVolume ?? 0;
-                var totalVol = vol * qty;
-
-                grouped.Add(new GroupedAsset(
-                    tid,
-                    displayName,
-                    nameEn,
-                    qty,
-                    stacks,
-                    vol,
-                    pkgVol,
-                    totalVol,
-                    locations.Length > 1 ? $"{locations.Length} 个位置" : locations[0].Display,
-                    string.Join("、",g.Select(a=>owners.GetValueOrDefault((a.OwnerType,a.OwnerId),$"#{a.OwnerId}")).Distinct()),g.Key.BlueprintLabel));
+                return (rawAssets,grouped,places);
             }
 
+            var (rawAssets,grouped,paths) = IsLoaded ? await Task.Run(Read) : Read();
+            if (version != _loadVersion) return;
+            _places=paths;
             var sorted = ApplySorting(grouped);
             page = Math.Min(page, Math.Max(0, sorted.Count - 1) / PageSize);
             var slice = sorted.Skip(page * PageSize).Take(PageSize + 1).ToList();
@@ -565,8 +580,9 @@ public sealed class InventoryView : UserControl
         }
         catch (Exception ex)
         {
-            ClearInventory(ex);
+            if (version == _loadVersion) ClearInventory(ex);
         }
+        finally { _inventoryGate.Release(); }
     }
 
     private List<GroupedAsset> ApplySorting(List<GroupedAsset> items)
@@ -661,9 +677,13 @@ public sealed class InventoryView : UserControl
 
     private async void OnRefreshFromEsiClick(object sender, RoutedEventArgs e)
     {
-        if (_scopeCombo.SelectedItem is ScopeOption { OwnerType: "corporation" })
+        if (_scopeCombo.SelectedItem is ScopeOption { OwnerType: "corporation" } scope)
         {
-            MessageBox.Show("请在「军团总监」中选择有权限的角色并刷新军团数据。", "军团同步");
+            await _host.RunTaskAsync("刷新军团库存", async (progress,ct) =>
+            {
+                var result=await Task.Run(()=>_services.CharacterSync.SyncCorporationAssetsAsync(scope.OwnerId,ct),ct);
+                progress.Report((result,100));
+            }, refreshSnapshots:true);
             return;
         }
         var targetCharacterId = ResolveRefreshCharacterId();

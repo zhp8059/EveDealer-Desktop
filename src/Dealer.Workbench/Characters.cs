@@ -133,7 +133,8 @@ public partial class Shell
             }
             var timer=new System.Windows.Threading.DispatcherTimer{Interval=TimeSpan.FromSeconds(1)};
             timer.Tick+=(_,_)=>Update();
-            win.Loaded+=(_,_)=>timer.Start();
+            win.Activated+=(_,_)=>{Update();timer.Start();};
+            win.Deactivated+=(_,_)=>timer.Stop();
             win.Closed+=(_,_)=>timer.Stop();
             left.SelectionChanged+=(_,_)=>Update();
             right.SelectionChanged+=(_,_)=>Update();

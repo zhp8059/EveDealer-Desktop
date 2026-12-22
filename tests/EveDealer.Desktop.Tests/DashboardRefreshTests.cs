@@ -88,10 +88,14 @@ public sealed class DashboardRefreshTests
         };
         plot.Stars[1]=new(){Id=1};
         plot.Groups[603]=25;
-        plot.Set([new(1,"",time.AddSeconds(-1),1,10,new(1,1,1,603,1),new(1,2,3),[])]);
+        plot.Landmarks[1]=[new(123,"planet","吉他 IV",new(48000,2,3))];
+        var loss=new EveDealer.Core.Services.Loss(1,"",time.AddSeconds(-1),1,10,new(1,1,1,603,1),new(1,2,3),[]);
+        plot.Set(Enumerable.Range(1,100).Select(i=>loss with{Id=i}).ToArray());
         plot.Measure(new Size(800,600));plot.Arrange(new Rect(0,0,800,600));
         var map=Assert.IsType<System.Windows.Media.DrawingVisual>(System.Windows.Media.VisualTreeHelper.GetChild(plot,0));
         Assert.False(map.ContentBounds.IsEmpty);
+        Assert.Equal(100,Field<System.Collections.ICollection>(plot,"hits").Count);
+        Assert.Single(Field<List<Rect>>(plot,"labels"));
         var chart=Field<object>(plot,"chartDrawing");
         plot.Reset();
         plot.Arrange(new Rect(0,0,800,600));
@@ -180,6 +184,35 @@ public sealed class DashboardRefreshTests
             await Task.Delay(10);
         }
     }
+
+    [Fact]
+    public Task InventoryKeepsOnlyLastRequestedScope() => RunOnSta(async () =>
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var services=new DesktopServices(dir.FullName);
+            services.Characters.UpsertCharacter(new(101,"P",9001,"C",0,0,"[]",0,0,1));
+            services.Characters.ReplaceAssets(101,"character",[new(101,"character",1,34,55,"station","Hangar",3,false,false)]);
+            services.Characters.ReplaceAssets(9001,"corporation",[new(9001,"corporation",2,34,56,"station","CorpSAG1",6,false,false)]);
+            var view=new InventoryView(services,new Host());
+            var window=new Window{Content=view,Opacity=0,ShowInTaskbar=false,ShowActivated=false};
+            try
+            {
+                window.Show();
+                await WaitUntil(()=>view.IsLoaded,"库存加载");
+                view.RefreshData();
+                var box=Field<ComboBox>(view,"_scopeCombo");
+                foreach (var key in new[]{"character","all","corporation"})
+                    box.SelectedItem=box.Items.Cast<ScopeOption>().Single(x=>x.Key==key);
+                await WaitUntil(()=>Field<string?>(view,"_loadedScope")=="corporation","范围切换");
+                var grid=Field<DataGrid>(view,"_grid");
+                Assert.Equal(6,Assert.Single(grid.Items.Cast<InventoryView.InventoryRowVm>()).Quantity);
+            }
+            finally {window.Close();}
+        }
+        finally {dir.Delete(true);}
+    });
 
     static async Task WithDashboard(Func<DashboardView, DesktopServices, Task> body)
     {

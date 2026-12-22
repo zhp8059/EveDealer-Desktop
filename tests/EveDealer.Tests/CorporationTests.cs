@@ -9,6 +9,19 @@ namespace EveDealer.Tests;
 
 public sealed class CorporationTests
 {
+    [Fact]
+    public async Task MaintenanceSuppressesGetAndPostOnlyForExplicitDowntime()
+    {
+        using var esi=new EsiClient("test-agent/1.0");
+        esi.CheckMaintenance(System.Net.HttpStatusCode.ServiceUnavailable,"busy");
+        esi.CheckMaintenance(System.Net.HttpStatusCode.OK,"maintenance mode");
+        var error=Assert.Throws<EsiHttpException>(()=>esi.CheckMaintenance(System.Net.HttpStatusCode.ServiceUnavailable,
+            """{"error":"ESI is currently in maintenance mode. Please try again later."}"""));
+        Assert.Contains("维护",error.Message);
+        Assert.Equal(error.Message,(await Assert.ThrowsAsync<EsiHttpException>(()=>esi.GetAsync("/status/"))).Message);
+        Assert.Equal(error.Message,(await Assert.ThrowsAsync<EsiHttpException>(()=>esi.PostAsync("/universe/names/",new[]{1}))).Message);
+    }
+
     static readonly string WithWallet = string.Join(' ',AppConfig.CharacterScopes) + " esi-wallet.read_character_wallet.v1";
 
     [Fact]
@@ -855,6 +868,16 @@ public sealed class CorporationTests
             await Assert.ThrowsAsync<InvalidOperationException>(()=>svc.SyncCorpDirectorDataAsync(102,9002));
             for(int i=0;i<2;i++)
                 Assert.Empty((await svc.SyncCorpDirectorDataAsync(102,9001)).Warnings);
+            var inventory=new CharacterSyncService(esi,new SsoAuthService(new AppConfig(),db),db,store);
+            await Assert.ThrowsAsync<InvalidOperationException>(()=>inventory.SyncCorporationAssetsAsync(null,default));
+            db.SaveToken(db.GetToken(102)! with {Scopes="esi-assets.read_corporation_assets.v1"});
+            esi.Paths.Clear();
+            Assert.Contains("1 个军团",await inventory.SyncCorporationAssetsAsync(null,default));
+            Assert.Equal(2,esi.Paths.Count(p=>p=="/corporations/9001/assets/"));
+            Assert.DoesNotContain(esi.Paths,p=>p.Contains("wallet") || p.Contains("jobs"));
+            await Assert.ThrowsAsync<InvalidOperationException>(()=>inventory.SyncCorporationAssetsAsync(9002,default));
+            Assert.Equal("军团目标交付",CharacterStore.Hangar("CorporationGoalDeliveries"));
+            Assert.Single(store.ListCharacters(102));
             var before=store.SnapshotTimes();
             Assert.True(before[(9001,"corp.assets")]>0);
             esi.FailSecond=true;

@@ -94,6 +94,7 @@ public sealed class DealerDb : IDisposable
                 x REAL NOT NULL, y REAL NOT NULL, z REAL NOT NULL,
                 PRIMARY KEY(system_id,object_id)
             ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS sde_npc_names (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS sde_station_names (
                 station_id INTEGER PRIMARY KEY,
                 name TEXT NOT NULL
@@ -350,6 +351,7 @@ public sealed class DealerDb : IDisposable
         Exec("DELETE FROM sde_groups;");
         Exec("DELETE FROM sde_types;");
         Exec("DELETE FROM sde_station_names;");
+        Exec("DELETE FROM sde_npc_names;");
         Exec("DELETE FROM sde_landmarks;");
         Exec("DELETE FROM sde_compression;");
         Exec("DELETE FROM sde_solar_systems;");

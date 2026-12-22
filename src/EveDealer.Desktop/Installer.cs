@@ -40,7 +40,7 @@ internal static class Installer
         if(!await Task.Run(()=>ready.WaitOne(15000)))throw new IOException("更新器未就绪，已保留当前程序。");
     }
 
-    internal static void ReplaceAndStart(string path,string temp,Action start)
+    internal static void ReplaceAndStart(string path,string temp,Func<bool> start)
     {
         var backup=path+".previous.exe";
         var oldHash=Digest(path);
@@ -48,13 +48,30 @@ internal static class Installer
         try
         {
             File.WriteAllText(backup+".sha256",oldHash);
-            start();
+            if (!start()) return;
         }
         catch
         {
             if(Digest(backup)!=oldHash)throw new InvalidDataException("回滚备份已变更，已停止自动恢复。");
             File.Replace(backup,path,null);
             throw;
+        }
+        // Cleanup must never roll back a running, verified replacement.
+        try
+        {
+            if (File.ReadAllText(backup+".sha256")!=oldHash || Digest(backup)!=oldHash) return;
+            File.Delete(backup);
+            File.Delete(backup+".sha256");
+        }
+        catch(IOException){}catch(UnauthorizedAccessException){}
+    }
+
+    internal static void ConfirmStartup(string[] args)
+    {
+        if (args is ["--updated",var ticket] && Guid.TryParseExact(ticket,"N",out _)
+            && EventWaitHandle.TryOpenExisting(@"Local\EveDealer-"+ticket,out var ready))
+        {
+            using (ready) ready.Set();
         }
     }
 
@@ -70,6 +87,7 @@ internal static class Installer
             using var ready=EventWaitHandle.OpenExisting("Local\\EveDealer-"+args[2]);
             ready.Set();
             if(!parent.WaitForExit(90000))return 1;
+            ready.Reset();
             var backup=path+".previous.exe";
             var temp=Current+".tmp.exe";
             var directory=Path.GetDirectoryName(path)!;
@@ -86,6 +104,7 @@ internal static class Installer
                     using var app=Process.Start(new ProcessStartInfo(path){UseShellExecute=false,WorkingDirectory=directory,
                         ArgumentList={"--updated",args[2]}})??throw new IOException("启动失败");
                     if(app.WaitForExit(5000) && app.ExitCode!=0)throw new IOException("新版本启动失败");
+                    return ready.WaitOne(10000);
                 });
                 return 0;
             }

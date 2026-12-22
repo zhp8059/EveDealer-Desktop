@@ -89,7 +89,9 @@ public sealed partial class SdeImportService
                     bool noLandmarks=check.ExecuteScalar() is null;
                     check.CommandText = "SELECT 1 FROM sde_landmarks WHERE kind='stargate' LIMIT 1";
                     bool noGates=check.ExecuteScalar() is null;
-                    if (noNames || noCompression || noLandmarks || noGates)
+                    check.CommandText = "SELECT 1 FROM sde_npc_names LIMIT 1";
+                    bool noNpcs=check.ExecuteScalar() is null;
+                    if (noNames || noNpcs || noCompression || noLandmarks || noGates)
                     {
                         if (otherWriters != null) await otherWriters;
                         await Task.Run(async () =>
@@ -99,6 +101,7 @@ public sealed partial class SdeImportService
                             var names = noNames?StationNames(zip, ParseSystems(zip, ct), ParseNpcCorporations(zip, ct), ct):null;
                             using var tx = conn.BeginTransaction();
                             if(names!=null)WriteStations(tx, names, ct);
+                            if(noNpcs)WriteNpcNames(zip,tx,ParseFactions(zip,ct),ParseNpcCorporations(zip,ct),ct);
                             if(noCompression)WriteCompression(zip,tx,ct);
                             if(noLandmarks || noGates)await WriteLandmarks(zip,tx,ct,gatesOnly:!noLandmarks);
                             ct.ThrowIfCancellationRequested();
@@ -211,6 +214,7 @@ public sealed partial class SdeImportService
             DealerDb.WriteSdeData(tx,build, groups, types, systems, gates, categories,
                 atlasJson);
             WriteStations(tx, stations, ct);
+            WriteNpcNames(zip,tx,factions,npcCorps,ct);
             await WriteLandmarks(zip,tx,ct);
             WriteCompression(zip,tx,ct);
             ct.ThrowIfCancellationRequested();
@@ -574,6 +578,36 @@ public sealed partial class SdeImportService
             stations.Add(id,$"{star} {planet} 号行星{moon} - {corp}{operation}");
         }
         return stations;
+    }
+
+    static void WriteNpcNames(ZipArchive zip,Microsoft.Data.Sqlite.SqliteTransaction tx,
+        List<SdeNpcFactionRow> factions,List<SdeNpcCorpRow> corps,CancellationToken ct)
+    {
+        using var cmd=tx.Connection!.CreateCommand();
+        cmd.Transaction=tx;
+        cmd.CommandText="INSERT OR REPLACE INTO sde_npc_names(id,name) VALUES($id,$name)";
+        var id=cmd.Parameters.Add("$id",Microsoft.Data.Sqlite.SqliteType.Integer);
+        var name=cmd.Parameters.Add("$name",Microsoft.Data.Sqlite.SqliteType.Text);
+        void Add(int key,string zh,string en)
+        {
+            var label=string.IsNullOrWhiteSpace(zh)?en:zh;
+            if(key<=0 || string.IsNullOrWhiteSpace(label))return;
+            id.Value=key;name.Value=label;
+            cmd.ExecuteNonQuery();
+        }
+        foreach(var f in factions)Add(f.FactionId,f.NameZh,f.NameEn);
+        foreach(var c in corps)Add(c.CorporationId,c.NameZh,c.NameEn);
+        if(FindEntry(zip,"npcCharacters.jsonl") is not {} entry)return;
+        using var sr=new StreamReader(entry.Open());
+        while(sr.ReadLine() is {} line)
+        {
+            ct.ThrowIfCancellationRequested();
+            if(string.IsNullOrWhiteSpace(line))continue;
+            using var doc=JsonDocument.Parse(line);
+            if(!TryGetInt(doc.RootElement,"_key",out var key))continue;
+            var (zh,en)=ReadLocalized(doc.RootElement,"name");
+            Add(key,zh,en);
+        }
     }
 
     private static void WriteCompression(ZipArchive zip,Microsoft.Data.Sqlite.SqliteTransaction tx,CancellationToken ct)

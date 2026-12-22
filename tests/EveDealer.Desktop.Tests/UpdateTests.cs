@@ -112,7 +112,7 @@ public class UpdateTests
     }
 
     [Fact]
-    public void AtomicReplacementKeepsOneBackupAndRestoresOnFailure()
+    public void AtomicReplacementCleansOnlyAfterAcknowledgementAndRestoresOnFailure()
     {
         var dir=Directory.CreateTempSubdirectory();
         try
@@ -120,15 +120,70 @@ public class UpdateTests
             string path=Path.Combine(dir.FullName,"test"),temp=path+".candidate",backup=path+".previous.exe";
             File.WriteAllText(path,"initial");
             File.WriteAllText(temp,"upgrade");
-            Installer.ReplaceAndStart(path,temp,()=>Assert.Equal("upgrade",File.ReadAllText(path)));
+            Installer.ReplaceAndStart(path,temp,()=>{Assert.Equal("upgrade",File.ReadAllText(path));return false;});
             Assert.Equal("initial",File.ReadAllText(backup));
             Assert.Equal(Installer.Digest(backup),File.ReadAllText(backup+".sha256"));
             File.Copy(backup,temp);
-            Installer.ReplaceAndStart(path,temp,()=>Assert.Equal("initial",File.ReadAllText(path)));
-            Assert.Equal("upgrade",File.ReadAllText(backup));
+            Installer.ReplaceAndStart(path,temp,()=>{Assert.Equal("initial",File.ReadAllText(path));return true;});
+            Assert.False(File.Exists(backup));
+            Assert.False(File.Exists(backup+".sha256"));
             File.WriteAllText(temp,"invalid");
             Assert.Throws<IOException>(()=>Installer.ReplaceAndStart(path,temp,()=>throw new IOException()));
             Assert.Equal("initial",File.ReadAllText(path));
+        }
+        finally {dir.Delete(true);}
+    }
+
+    [Fact]
+    public void UpdateRequiresMatchingStartupTicketAndUnchangedBackup()
+    {
+        var ticket=Guid.NewGuid().ToString("N");
+        using var signal=new EventWaitHandle(false,EventResetMode.ManualReset,@"Local\EveDealer-"+ticket);
+        Installer.ConfirmStartup(["--updated",Guid.NewGuid().ToString("N")]);
+        Assert.False(signal.WaitOne(0));
+        Installer.ConfirmStartup(["--updated",ticket]);
+        Assert.True(signal.WaitOne(0));
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            string path=Path.Combine(dir.FullName,"test"),temp=path+".candidate",backup=path+".previous.exe";
+            File.WriteAllText(path,"old");
+            File.WriteAllText(temp,"new");
+            Installer.ReplaceAndStart(path,temp,()=>{File.WriteAllText(backup,"changed");return true;});
+            Assert.Equal("new",File.ReadAllText(path));
+            Assert.Equal("changed",File.ReadAllText(backup));
+        }
+        finally {dir.Delete(true);}
+    }
+
+    [Fact]
+    public void SeedOnlyInitializesFreshDatabaseAndNeverReplacesCache()
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var file=new MemoryStream();
+            using(var zip=new ZipArchive(file,ZipArchiveMode.Create,true))
+            {
+                using(var sde=zip.CreateEntry("sde-123.zip").Open())sde.Write("sde"u8);
+                using(var db=zip.CreateEntry("dealer.db").Open())db.Write("initial"u8);
+            }
+            var path=Path.Combine(dir.FullName,"dealer.db");
+            var cache=Path.Combine(dir.FullName,"sde","sde-123.zip");
+            File.WriteAllText(path+"-wal","pending");
+            Services.StarterData.Install(dir.FullName,file);
+            Assert.False(File.Exists(path));
+            File.Delete(path+"-wal");
+            Services.StarterData.Install(dir.FullName,file);
+            Assert.Equal("initial",File.ReadAllText(path));
+            Assert.Equal("sde",File.ReadAllText(cache));
+            File.WriteAllText(cache,"cache");
+            File.Delete(path);
+            Services.StarterData.Install(dir.FullName,file);
+            Assert.Equal("cache",File.ReadAllText(cache));
+            File.WriteAllText(path,"existing");
+            Services.StarterData.Install(dir.FullName,file);
+            Assert.Equal("existing",File.ReadAllText(path));
         }
         finally {dir.Delete(true);}
     }

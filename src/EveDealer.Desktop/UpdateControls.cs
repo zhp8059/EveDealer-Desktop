@@ -65,7 +65,7 @@ public partial class MainWindow
                     if(_closing)return;
                     var prompt=$"当前 {App.VersionLabel}，发现 v{release.Version}（{release.Size/1048576d:N1} MiB）。\n\n"+
                         (Installer.SingleFile
-                            ? "是否从 GitHub 下载并更新？\n\n校验 SHA-256 和程序版本后将自动退出并重启。保留上一版程序和本地数据，请先保存工作。"
+                            ? "是否从 GitHub 下载并更新？\n\n校验 SHA-256 和程序版本后将自动退出并重启。启动成功后清理旧版程序，保留本地数据。请先保存工作并另行备份。"
                             : "当前从开发目录运行。是否打开 GitHub 发布页下载单文件运行包？");
                     if(MessageBox.Show(this,prompt,"发现新版本",MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)!=MessageBoxResult.Yes)
                     {progress.Report(("暂不更新",0));return;}

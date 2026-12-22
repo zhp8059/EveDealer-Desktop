@@ -403,7 +403,7 @@ public sealed class CorpDirectorView : UserControl
         Grid.SetRow(balHeader, 2);
         root.Children.Add(balHeader);
 
-        AddTextColumn(_walletBalanceGrid, "分区", nameof(WalletBalanceVm.Division), new DataGridLength(85), _centerCellStyle);
+        AddTextColumn(_walletBalanceGrid, "分区", nameof(WalletBalanceVm.Division), new DataGridLength(190), _centerCellStyle);
         AddTextColumn(_walletBalanceGrid, "余额", nameof(WalletBalanceVm.BalanceDisplay), new DataGridLength(195), _rightCellStyle);
         Grid.SetRow(_walletBalanceGrid, 3);
         root.Children.Add(_walletBalanceGrid);
@@ -475,10 +475,19 @@ public sealed class CorpDirectorView : UserControl
 
     private void InitWalletDivisions(Core.Services.PilotReads.Divisions? names = null)
     {
+        var selected=names==null?0:Math.Max(0,_walletDivisionCombo.SelectedIndex);
         _walletDivisionCombo.Items.Clear();
         for (var i = 1; i <= 7; i++)
-            _walletDivisionCombo.Items.Add(new DivisionOption(i, names?.wallet?.FirstOrDefault(d=>d.division==i)?.name));
-        _walletDivisionCombo.SelectedIndex = 0;
+            _walletDivisionCombo.Items.Add(new DivisionOption(i, names?.WalletName(i)??(i==1?"主账户":null)));
+        _walletDivisionCombo.SelectedIndex = selected;
+        if(names!=null)LoadWallet();
+    }
+
+    private async Task ReadDivisionNames(long corpId,long pilot)
+    {
+        if(IsLoaded && _corpId==corpId && _viewerCharacterId==pilot &&
+           _viewerScopes.Contains(Core.Services.PilotReads.Required(Core.Services.PilotReads.Resource.Divisions)))
+            await _departments.ReadDivisions();
     }
 
     private void WireEvents()
@@ -690,7 +699,11 @@ public sealed class CorpDirectorView : UserControl
             _viewerCharacterId = null;
             _viewerScopes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         }
-        if(previousViewer != _viewerCharacterId) InitWalletDivisions();
+        if(previousViewer != _viewerCharacterId)
+        {
+            InitWalletDivisions();
+            LoadWallet();
+        }
         _departments.EnsurePilot();
         _corpContracts.EnsurePilot();
         UpdateScopeHints();
@@ -1185,7 +1198,8 @@ public sealed class CorpDirectorView : UserControl
 
         var balances = _services.ExtendedStore.ListCorpWalletBalances(_corpId.Value)
             .OrderBy(b => b.Division)
-            .Select(b => new WalletBalanceVm(b.Division, b.Balance, FormatIsk(b.Balance)))
+            .Select(b => new WalletBalanceVm(b.Division is >=1 and <=7
+                ? _walletDivisionCombo.Items[b.Division-1].ToString()! : b.Division.ToString(), b.Balance, FormatIsk(b.Balance)))
             .ToList();
         _walletBalanceGrid.ItemsSource = balances;
 
@@ -1264,6 +1278,7 @@ public sealed class CorpDirectorView : UserControl
                 syncResult = await _services.Extended.SyncCorpDirectorDataAsync(charId, corpId, progress, ct);
             }, refreshSnapshots: true);
 
+            if(syncResult!=null)await ReadDivisionNames(corpId,charId);
             if (syncResult is { Warnings.Count: > 0 })
             {
                 var summary = string.Join("；", syncResult.Warnings);
@@ -1436,6 +1451,7 @@ public sealed class CorpDirectorView : UserControl
             });
 
             LoadWallet();
+            await ReadDivisionNames(corpId,charId);
         }
         finally
         {
@@ -1915,7 +1931,7 @@ public sealed class CorpDirectorView : UserControl
         string QuantityDisplay);
 
     private sealed record WalletBalanceVm(
-        int Division,
+        string Division,
         double Balance,
         string BalanceDisplay);
 
