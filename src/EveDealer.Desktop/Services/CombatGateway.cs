@@ -157,9 +157,10 @@ internal sealed class CcpCombatGateway(DealerDb db) : ICombatGateway
         var rows=await PublicIntel.Read<Invasion[]>("esi_incursions");
         var time=PublicIntel.Cached<Invasion[]>("esi_incursions")!.Time;
         var data=await Atlas();
-        return await Task.Run(()=>BuildIncursions(data.Map,rows,time));
+        var claims=PublicIntel.Cached<Map>("sovereignty/systems");
+        return await Task.Run(()=>BuildIncursions(data.Map,rows,time,claims));
     });
-    internal IncursionListResponse BuildIncursions(StarmapResponse data,Invasion[] rows,DateTimeOffset time)
+    internal IncursionListResponse BuildIncursions(StarmapResponse data,Invasion[] rows,DateTimeOffset time,PublicIntel.Snapshot<Map>? claims=null)
     {
         var index=new StarmapIndex(data);
         StarSystem Star(long id)=>index.SystemsById.GetValueOrDefault(id)??throw new InvalidDataException($"SDE 缺少星系 {id}，请更新静态数据。");
@@ -173,6 +174,7 @@ internal sealed class CcpCombatGateway(DealerDb db) : ICombatGateway
                 Region=new(){Id=s.RegionId,Name=index.RegionsById.GetValueOrDefault(s.RegionId)?.Name??new()}};
             foreach(var n in r.infested_solar_systems.Append(s.Id).Distinct().Select(Star))
                 item.Systems.Add(new(){System=new(){Id=n.Id,Name=n.Name,Security=n.Security,ConstellationId=n.ConstellationId,RegionId=n.RegionId},Staging=n.Id==s.Id});
+            item.Sov=ObservedClaim(claims,s.Id,time);
             item.InfestedCount=item.Systems.Count;
             items.Add(item);
         }

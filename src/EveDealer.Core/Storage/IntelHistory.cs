@@ -92,6 +92,7 @@ public sealed class IntelHistory(DealerDb db)
             active.Remove(item.Staging.Id,out var old);
             item.UpdatedAt=time;
             item.FirstSeenAt=old?.FirstSeenAt??time;
+            if(old!=null && item.Sov.AllianceId==0 && item.Sov.FactionId==0)item.Sov=old.Sov;
             item.BossSeenAt=old?.BossSeenAt??(item.HasBoss?time:null);
             if(old==null)
                 item.Id=long.Parse(sql("INSERT INTO intel_incursions(staging,payload) VALUES($0,'') RETURNING CAST(id AS TEXT)",[item.Staging.Id]).Single());

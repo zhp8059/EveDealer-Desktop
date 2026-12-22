@@ -10,6 +10,31 @@ namespace EveDealer.Desktop.Tests;
 public sealed class CcpDataTests
 {
     [Fact]
+    public void CampaignProgressSeparatesLevelFiveFromLocalProgress()
+    {
+        var label=Views.CombatView.CampaignProgress("腐蚀",0,12,49.25);
+        Assert.Contains("0/12（0%）",label.Target);
+        Assert.Contains("49.25%",label.Peak);
+        Assert.Contains("50%",Views.CombatView.CampaignProgress("镇压",3,6,100).Target);
+        Assert.Contains("未公布",Views.CombatView.CampaignProgress("镇压",0,0,0).Target);
+        Assert.Contains("暂无",Views.CombatView.CampaignProgress("镇压",0,0,null).Peak);
+        Assert.Contains("0%",Views.CombatView.CampaignProgress("镇压",0,5,0).Peak);
+    }
+
+    [Fact]
+    public void IncursionKeepsOnlyContemporaneousClaims()
+    {
+        var now=DateTimeOffset.UtcNow;
+        var feed=new PublicIntel.Map([new(1,new(new(42,now.AddDays(-1)),null,false)),
+            new(2,new(null,new(500001),false)),new(3,new(new(55,now.AddMinutes(1)),null,false))]);
+        var map=new PublicIntel.Snapshot<PublicIntel.Map>(feed,now,null,now.AddHours(1));
+        Assert.Equal(42,PublicIntel.ObservedClaim(map,1,now).AllianceId);
+        Assert.Equal(500001,PublicIntel.ObservedClaim(map,2,now).FactionId);
+        Assert.Equal(0,PublicIntel.ObservedClaim(map,3,now).AllianceId);
+        Assert.Equal(0,PublicIntel.ObservedClaim(map,1,now.AddDays(1)).AllianceId);
+    }
+
+    [Fact]
     public void ReplayIncludesSecondDayAndSplitsOnlyAfter48Hours()
     {
         var start=new DateTimeOffset(2026,12,31,12,0,0,TimeSpan.Zero);

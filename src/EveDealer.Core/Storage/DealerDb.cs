@@ -688,7 +688,7 @@ public sealed class DealerDb : IDisposable
         tx.Commit();
     }
 
-    public void ReplaceHubOrders(int regionId, int pages, IReadOnlyCollection<HubOrderRow> rows)
+    public void ReplaceHubOrders(int regionId, int pages, IReadOnlyCollection<HubOrderRow> rows,int? typeId=null)
     {
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         using var conn = OpenConnection();
@@ -697,7 +697,13 @@ public sealed class DealerDb : IDisposable
         using (var del = conn.CreateCommand())
         {
             del.Transaction = tx;
-            del.CommandText = "DELETE FROM hub_orders WHERE region_id = $region;";
+            del.CommandText = "DELETE FROM hub_orders WHERE region_id = $region";
+            if(typeId is int selected)
+            {
+                if(selected<=0 || rows.Any(r=>r.TypeId!=selected))throw new InvalidDataException("物品订单类型不匹配。");
+                del.CommandText+=" AND type_id=$type";
+                del.Parameters.AddWithValue("$type",selected);
+            }
             del.Parameters.AddWithValue("$region", regionId);
             del.ExecuteNonQuery();
         }
@@ -730,7 +736,16 @@ public sealed class DealerDb : IDisposable
             }
         }
 
-        using (var sync = conn.CreateCommand())
+        // A per-item refresh must not advance the whole region's freshness timestamp.
+        if(typeId!=null)
+        {
+            using var update=conn.CreateCommand();
+            update.Transaction=tx;
+            update.CommandText="UPDATE hub_sync SET order_count=(SELECT COUNT(*) FROM hub_orders WHERE region_id=$region) WHERE region_id=$region";
+            update.Parameters.AddWithValue("$region",regionId);
+            update.ExecuteNonQuery();
+        }
+        else using (var sync = conn.CreateCommand())
         {
             sync.Transaction = tx;
             sync.CommandText = """

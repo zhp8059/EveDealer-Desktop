@@ -141,7 +141,7 @@ public sealed class ItemsView : UserControl
         long BuyQty,
         int BuyCount);
 
-    public ItemsView(DesktopServices services, IHostNavigator _)
+    public ItemsView(DesktopServices services, IHostNavigator host)
     {
         _services = services;
 
@@ -180,7 +180,7 @@ public sealed class ItemsView : UserControl
         root.Children.Add(splitter);
 
         // ===== 右侧：上方物品列表 + 下方物品详情 =====
-        var rightPanel = BuildRightPane();
+        var rightPanel = BuildRightPane(host);
         Grid.SetColumn(rightPanel, 2);
         root.Children.Add(rightPanel);
 
@@ -213,7 +213,7 @@ public sealed class ItemsView : UserControl
         return leftGrid;
     }
 
-    private UIElement BuildRightPane()
+    private UIElement BuildRightPane(IHostNavigator host)
     {
         var rightGrid = new Grid();
         rightGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -254,6 +254,45 @@ public sealed class ItemsView : UserControl
         btnClear.Click += (_, _) => ClearSearch();
         bar.Children.Add(btnClear);
 
+        var refresh=new Button{Content="刷新价格",Margin=new Thickness(6,0,0,0),
+            ToolTip="更新全服均价和调整价。选中物品时同时更新吉他与艾玛的该物品订单，伊甸币使用全球市场。"};
+        refresh.Click+=async (_,_)=>{
+            int? id=(_grid.SelectedItem as ItemVm)?.TypeId;
+            refresh.IsEnabled=false;
+            try
+            {
+                await host.RunTaskAsync("刷新物品价格",(progress,ct)=>Task.Run(async ()=>{
+                    progress.Report(("更新全服均价与调整价…",5));
+                    int count=await _services.MarketSync.SyncGlobalPricesAsync(ct);
+                    if(id==44992)
+                    {
+                        progress.Report(("更新伊甸币全球市场…",60));
+                        await _services.MarketSync.SyncPlexAsync(ct,force:true);
+                    }
+                    else if(id is >0)
+                    {
+                        foreach(var region in new[]{JitaRegionId,AmarrRegionId})
+                        {
+                            progress.Report((region==JitaRegionId?"更新吉他单品报价…":"更新艾玛单品报价…",region==JitaRegionId?50:75));
+                            await _services.MarketSync.SyncHubOrdersAsync(region,2,ct:ct,typeId:id);
+                        }
+                    }
+                    progress.Report(($"物价已更新 · 全服 {count:N0} 项"+(id==null?"":$" · 物品 #{id}"),100));
+                },ct));
+            }
+            finally
+            {
+                refresh.IsEnabled=true;
+                var selected=(_grid.SelectedItem as ItemVm)?.TypeId;
+                RefreshList();
+                if(selected!=null && _grid.Items.OfType<ItemVm>().FirstOrDefault(x=>x.TypeId==selected) is {} row)
+                {
+                    _grid.SelectedItem=row;
+                    _grid.ScrollIntoView(row);
+                }
+            }
+        };
+        bar.Children.Add(refresh);
         bar.Children.Add(_countText);
         Grid.SetRow(bar, 0);
         rightGrid.Children.Add(bar);

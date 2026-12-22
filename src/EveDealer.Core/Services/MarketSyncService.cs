@@ -27,9 +27,9 @@ public sealed class MarketSyncService
         _db = db;
     }
 
-    public async Task SyncPlexAsync(CancellationToken ct)
+    public async Task SyncPlexAsync(CancellationToken ct,bool force=false)
     {
-        if (StartupMarketSync.Fresh(_db.PlexQuoteTime())) return;
+        if (!force && StartupMarketSync.Fresh(_db.PlexQuoteTime())) return;
         double lowest = double.PositiveInfinity, highest = 0;
         int pages = 1;
         for (int page = 1; page <= pages; page++)
@@ -73,6 +73,7 @@ public sealed class MarketSyncService
         if (rows.Count < 1000)
             throw new InvalidDataException($"全服均价条数异常偏少：{rows.Count}");
 
+        ct.ThrowIfCancellationRequested();
         _db.ReplaceGlobalPrices(rows);
         return rows.Count;
     }
@@ -82,8 +83,10 @@ public sealed class MarketSyncService
         int maxConcurrency = 6,
         int? pageLimit = null,
         IProgress<(string Message, double Percent)>? progress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        int? typeId = null)
     {
+        if(typeId is <=0 || typeId!=null && pageLimit!=null)throw new ArgumentException("单品刷新需要有效的物品 ID 和完整分页。");
         if (!AppConfig.Hubs.TryGetValue(regionId, out var hub))
             throw new ArgumentException($"未知贸易中心星域：{regionId}", nameof(regionId));
         using var lease = MarketWriterLease.Acquire();
@@ -96,26 +99,29 @@ public sealed class MarketSyncService
 
         async Task<(int TotalPages, List<EsiOrderDto> Orders)> FetchPageAsync(int page)
         {
-            var resp = await _esi.GetAsync(
-                $"/markets/{regionId}/orders/",
-                new Dictionary<string, string> { ["order_type"] = "all", ["page"] = page.ToString() },
-                ct: ct);
+            var query=new Dictionary<string,string>{["order_type"]="all",["page"]=page.ToString()};
+            if(typeId is int selected)query["type_id"]=selected.ToString();
+            var resp = await _esi.GetAsync($"/markets/{regionId}/orders/",query,ct:ct);
             var totalPages = resp.XPages ?? 1;
             var orders = EsiClient.Deserialize<List<EsiOrderDto>>(resp.Body);
-            if (totalPages < page || orders.Count == 0)
+            if(typeId.HasValue && (resp.XPages is null || totalPages>10000 || orders.Any(o=>o.TypeId!=typeId)))
+                throw new InvalidDataException("物品订单类型或页数不匹配，保留原报价。");
+            if (totalPages < page || orders.Count == 0 && !(typeId.HasValue && totalPages==1))
                 throw new InvalidDataException($"第 {page} 页不完整或总页数变化 (X-Pages={totalPages})");
             return (totalPages, orders);
         }
 
         void MergePage(int page, int reportedPages, List<EsiOrderDto> orders)
         {
+            if(typeId.HasValue && serverPages>0 && serverPages!=reportedPages)
+                throw new InvalidDataException("单品订单页数变化，保留原报价。");
             if (serverPages > 0 && Math.Abs(reportedPages - serverPages) > Math.Max(2, serverPages / 50))
                 throw new InvalidOperationException($"市场分页变化过大 ({serverPages} -> {reportedPages})，请稍后重试");
             serverPages = reportedPages;
 
             bool anyNew = false;
             foreach (var o in orders) anyNew |= seenPageOrders.Add(o.OrderId);
-            if (!anyNew) throw new InvalidDataException($"第 {page} 页完全重复");
+            if (!anyNew && orders.Count>0) throw new InvalidDataException($"第 {page} 页完全重复");
             rawOrderCount += orders.Count;
 
             foreach (var o in orders)
@@ -167,11 +173,11 @@ public sealed class MarketSyncService
             start = batchEnd + 1;
         }
 
-        if (stationRows.Count == 0 && !pageLimit.HasValue)
+        if (stationRows.Count == 0 && !pageLimit.HasValue && !typeId.HasValue)
             throw new InvalidDataException($"目标站 {hub.Name} 未获取到有效订单");
 
         ct.ThrowIfCancellationRequested();
-        _db.ReplaceHubOrders(regionId, fetched, stationRows.Values);
+        _db.ReplaceHubOrders(regionId, fetched, stationRows.Values, typeId);
         sw.Stop();
         return new HubSyncResult(regionId, hub.Name, serverPages, fetched, stationRows.Count, rawOrderCount, sw.ElapsedMilliseconds);
     }

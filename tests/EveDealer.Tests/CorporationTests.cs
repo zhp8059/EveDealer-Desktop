@@ -448,6 +448,35 @@ public sealed class CorporationTests
     }
 
     [Fact]
+    public async Task ItemRefreshPreservesOtherItemsAndRegionalSyncTime()
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var db=new DealerDb(Path.Combine(dir.FullName,"items.db"));
+            using var esi=new Pages{Hub=true};
+            var sync=new MarketSyncService(esi,db);
+            db.ReplaceHubOrders(10000002,4,[new(10000002,100,35,false,55,4,1)]);
+            var stamp=db.GetHubSyncInfos()[10000002];
+            await sync.SyncHubOrdersAsync(10000002,typeId:34);
+            Assert.Equal("34",esi.LastHubType);
+            Assert.Equal(8,db.GetTypeOrders(10000002,34,false).Count);
+            Assert.Single(db.GetTypeOrders(10000002,35,false));
+            var after=db.GetHubSyncInfos()[10000002];
+            Assert.Equal(stamp.StampUnix,after.StampUnix);
+            Assert.Equal(stamp.Pages,after.Pages);
+            Assert.Equal(9,after.OrderCount);
+            Assert.Equal(after.OrderCount,after.StoredOrderCount);
+            await Assert.ThrowsAsync<InvalidDataException>(()=>sync.SyncHubOrdersAsync(10000002,typeId:35));
+            Assert.Single(db.GetTypeOrders(10000002,35,false));
+            esi.FailSecond=true;
+            await Assert.ThrowsAsync<IOException>(()=>sync.SyncHubOrdersAsync(10000002,typeId:34));
+            Assert.Equal(8,db.GetTypeOrders(10000002,34,false).Count);
+        }
+        finally{dir.Delete(true);}
+    }
+
+    [Fact]
     public async Task HubBatchesKeepPreviousOrdersWhenPageTwoFails()
     {
         var dir=Directory.CreateTempSubdirectory("eve-hub-");
@@ -482,6 +511,7 @@ public sealed class CorporationTests
         public bool Duplicate {get;set;}
         public string? Wallet { get; set; }
         public bool FailOrders { get; set; }
+        public string? LastHubType;
         public HttpClient? Http;
         public HttpClient RawHttpClient=>Http??throw new NotSupportedException();
         public void Dispose(){}
@@ -508,7 +538,8 @@ public sealed class CorporationTests
             }
             if(Hub && path=="/markets/10000002/orders/")
             {
-                int n=int.Parse(query!["page"]);
+                LastHubType=query!.GetValueOrDefault("type_id");
+                int n=int.Parse(query["page"]);
                 if(FailSecond && n==2)return Task.FromException<EsiResponse>(new IOException("test"));
                 var hubBody=System.Text.Json.JsonSerializer.Serialize(new[]{new {order_id=n,type_id=34,price=9,location_id=60003760,volume_remain=20}});
                 return Task.FromResult(new EsiResponse(System.Net.HttpStatusCode.OK,hubBody,8,null,null,null,null));

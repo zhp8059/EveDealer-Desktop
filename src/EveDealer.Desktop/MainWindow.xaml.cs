@@ -449,7 +449,7 @@ public partial class MainWindow : Window, IHostNavigator
 
     private async void OnLoginEve(object sender, RoutedEventArgs e)
     {
-        if(!SettingsView.PrepareLogin(_services,this))return;
+        if(!await SettingsView.PrepareLoginAsync(_services,this))return;
         await RunTaskAsync("EVE SSO 登录", async (p, ct) =>
         {
             p.Report(("正在打开系统浏览器等待 EVE SSO 授权...", 30));

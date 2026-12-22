@@ -104,6 +104,15 @@ internal static class PublicIntel
     internal static string FactionName(long id) => Cached<Faction[]>("universe/factions")?.Value
         .FirstOrDefault(x=>x.faction_id==id)?.name ?? (id>0 ? $"#{id}" : "—");
 
+    internal static MaoshaPort.Incursion.IncursionSovereignty ObservedClaim(Snapshot<Map>? map,long system,DateTimeOffset at)
+    {
+        var claim=map?.Value.solar_systems.FirstOrDefault(x=>x.solar_system_id==system)?.claim;
+        if(claim==null || (at-map!.Time).Duration()>TimeSpan.FromMinutes(15))return new();
+        if(claim.alliance is {} a && !(a.claimed_since>at))return new(){AllianceId=a.alliance_id};
+        if(claim.faction is {} f)return new(){FactionId=f.faction_id};
+        return new();
+    }
+
     internal static async Task<(string Name,string? Logo)> Sovereignty(long system, DateTimeOffset? at=null)
     {
         var map=Cached<Map>("sovereignty/systems");

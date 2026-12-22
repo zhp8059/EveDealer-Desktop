@@ -16,7 +16,7 @@ public sealed class SsoAuthService(AppConfig config, DealerDb db)
 
     public static X509Certificate2? TrustedCallbackCertificate(string host)
     {
-        if (host!="localhost") return null;
+        if (host is not ("localhost" or "127.0.0.1")) return null;
         using var certs=new X509Store(StoreName.My,StoreLocation.CurrentUser);
         certs.Open(OpenFlags.ReadOnly|OpenFlags.OpenExistingOnly);
         // Only use a development HTTPS certificate for localhost, never an unrelated personal certificate.
@@ -48,7 +48,8 @@ public sealed class SsoAuthService(AppConfig config, DealerDb db)
     {
         var settings = Options(clientId, callback, scopes);
         using var cert = TrustedCallbackCertificate(settings.RedirectUri.Host);
-        using var client = new EveSsoClient(cert==null ? settings : Options(clientId,callback,scopes,cert));
+        if(cert==null)throw new InvalidDataException("HTTPS 本机回调证书不受信任。请先到「设置 → 角色授权 → 修复登录证书」完成检查，再登录。");
+        using var client = new EveSsoClient(Options(clientId,callback,scopes,cert));
         try
         {
             var session = await client.AuthenticateInteractiveAsync(cancellationToken: ct);

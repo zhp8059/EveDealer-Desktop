@@ -407,16 +407,17 @@ public sealed class SettingsView : UserControl
         clientRow.Children.Add(_callbackUrlBox);
         clientRow.Children.Add(Btn("保存授权配置", () => { SaveClientConfig(); return Task.CompletedTask; }));
         clientRow.Children.Add(Btn("检查登录证书", () => {
-            if (!Uri.TryCreate(_services.Config.ResolveCallbackUrl(),UriKind.Absolute,out var callback) || callback.Host!="localhost")
+            if (!Uri.TryCreate(_services.Config.ResolveCallbackUrl(),UriKind.Absolute,out var callback) || callback.Host is not ("localhost" or "127.0.0.1"))
             {
                 MessageBox.Show("证书检查适用于默认 localhost 回调地址。");
                 return Task.CompletedTask;
             }
             using var cert=EveDealer.Core.Auth.SsoAuthService.TrustedCallbackCertificate(callback.Host);
             MessageBox.Show(cert!=null?$"已找到受信任的 localhost 开发证书，有效期至 {cert.NotAfter:g}。":
-                "未检测到受信任的 localhost 开发证书。临时证书可能触发浏览器警告。请勿忽略证书错误。\n可用本机 .NET SDK 执行 dotnet dev-certs https --trust，经本人确认后重新登录。程序不会自动修改系统信任设置。","本机 HTTPS 回调");
+                "未检测到匹配回调地址的受信任开发证书。可点击「修复登录证书」，确认后再执行。请勿忽略浏览器证书错误。","本机 HTTPS 回调");
             return Task.CompletedTask;
         }));
+        panel.Children.Add(Btn("修复登录证书",async ()=>{await EnsureCallbackAsync(_services.Config,Window.GetWindow(this),true);}));
         panel.Children.Add(new Expander{Header="自定义 Client ID 与回调地址",Content=clientRow});
         panel.Children.Add(MutedHint("EVE SSO · PKCE · 内置配置无需填写，仅支持 HTTPS 本机回调。"));
 
@@ -850,7 +851,7 @@ public sealed class SettingsView : UserControl
 
     private async Task LoginEveAsync()
     {
-        if(!PrepareLogin(_services,Window.GetWindow(this)))return;
+        if(!await PrepareLoginAsync(_services,Window.GetWindow(this)))return;
         _prefs=LoadExtendedSettings(_services.Config);
         var scopes = GetScopesForTier(_prefs.ScopeTier);
         await _host.RunTaskAsync("EVE SSO 登录", async (p, ct) =>
@@ -1076,7 +1077,55 @@ public sealed class SettingsView : UserControl
 
     private static string PreferencesPath(AppConfig config) => Path.Combine(config.DataDirectory, "settings-prefs.json");
 
-    internal static bool PrepareLogin(DesktopServices services,Window? owner)
+    internal static async Task<bool> PrepareLoginAsync(DesktopServices services,Window? owner)
+        =>PrepareLogin(services,owner) && await EnsureCallbackAsync(services.Config,owner,false);
+
+    static async Task<bool> EnsureCallbackAsync(AppConfig config,Window? owner,bool fromSettings)
+    {
+        try
+        {
+            if(!Uri.TryCreate(config.ResolveCallbackUrl(),UriKind.Absolute,out var uri) ||
+               uri.Scheme!="https" || uri.Host is not ("localhost" or "127.0.0.1"))
+                throw new InvalidDataException("请检查设置中的 HTTPS 本机回调地址。");
+            bool Trusted()
+            {
+                using var cert=EveDealer.Core.Auth.SsoAuthService.TrustedCallbackCertificate(uri.Host);
+                return cert!=null;
+            }
+            if(await Task.Run(Trusted))
+            {
+                if(fromSettings)MessageBox.Show(owner,"当前回调证书已受信任，无需修复。","登录证书");
+                return true;
+            }
+            if(!fromSettings)
+            {
+                MessageBox.Show(owner,"尚未找到受信任的本机 HTTPS 回调证书。已暂停打开浏览器，请到「设置 → 角色授权」点击「修复登录证书」。","EVE 登录");
+                return false;
+            }
+            var sdk=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"dotnet");
+            if(!Directory.Exists(Path.Combine(sdk,"sdk")))
+            {
+                var pick=new OpenFileDialog{Title="选择微软 .NET SDK 目录里的 dotnet.exe（仅运行时不够）",
+                    Filter="微软 .NET SDK|dotnet.exe",CheckFileExists=true};
+                if(pick.ShowDialog(owner)!=true)return false;
+                sdk=Path.GetDirectoryName(pick.FileName)!;
+            }
+            var exe=Path.Combine(sdk,"dotnet.exe");
+            if(!File.Exists(exe) || !Directory.Exists(Path.Combine(sdk,"sdk")))
+                throw new InvalidDataException("未找到 .NET SDK。请在 SDK 所在目录选择 dotnet.exe。");
+            if(MessageBox.Show(owner,$"将运行微软开发证书工具，创建或信任当前 Windows 用户的本机开发证书。这会影响使用该证书的其他本机服务。\n\n{exe} dev-certs https --trust\n\n请核对程序路径并按 Windows 提示确认。继续吗？",
+                "确认修复登录证书",MessageBoxButton.YesNo,MessageBoxImage.Warning,MessageBoxResult.No)!=MessageBoxResult.Yes)return false;
+            using var tool=Process.Start(new ProcessStartInfo(exe,"dev-certs https --trust")
+                {UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=sdk})??throw new IOException("无法启动证书工具。");
+            await tool.WaitForExitAsync();
+            if(tool.ExitCode!=0 || !await Task.Run(Trusted))throw new InvalidDataException("回调证书仍未通过检查。请核对系统确认结果和证书适用地址，勿跳过浏览器警告。");
+            MessageBox.Show(owner,"证书检查通过，可重新登录。","登录证书");
+            return true;
+        }
+        catch(Exception ex){MessageBox.Show(owner,ex.Message,"本机 HTTPS 回调");return false;}
+    }
+
+    static bool PrepareLogin(DesktopServices services,Window? owner)
     {
         var config=services.Config;
         var prefs=LoadExtendedSettings(config);
