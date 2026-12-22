@@ -377,11 +377,15 @@ public sealed class CorporationTests
 
     private sealed class StaticData : HttpMessageHandler
     {
-        public int Build=123,Downloads;
+        public int Build=123,Downloads,Checks;
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage req,CancellationToken ct)
         {
             if(req.RequestUri!.AbsoluteUri==AppConfig.SdeLatestUrl)
+            {
+                Checks++;
                 return Task.FromResult(new HttpResponseMessage{Content=new StringContent($"{{\"buildNumber\":{Build}}}")});
+            }
+            Assert.Equal($"https://developers.eveonline.com/static-data/tranquility/eve-online-static-data-{Build}-jsonl.zip", req.RequestUri.AbsoluteUri);
             Downloads++;
             using var bytes=new MemoryStream();
             using(var zip=new System.IO.Compression.ZipArchive(bytes,System.IO.Compression.ZipArchiveMode.Create,true))
@@ -438,6 +442,11 @@ public sealed class CorporationTests
             await sde.DownloadAndImportLatestAsync(dir.FullName);
             Assert.Equal("124",db.GetSdeMeta("build_number"));
             Assert.Equal(2,data.Downloads);
+            int before=data.Checks;
+            for(int i=0;i<2;i++)await sde.CheckOnStartupAsync(dir.FullName,new Progress<(string,double)>(),Task.CompletedTask,default);
+            Assert.Equal(before+1,data.Checks);
+            await sde.DownloadAndImportLatestAsync(dir.FullName);
+            Assert.Equal(before+2,data.Checks);
             foreach(string pref in new[]{"{","""{"AutoSyncOnStartup":false}"""})
             {
                 File.WriteAllText(Path.Combine(dir.FullName,"settings-prefs.json"),pref);
@@ -539,7 +548,7 @@ public sealed class CorporationTests
             if(Hub && path=="/markets/10000002/orders/")
             {
                 LastHubType=query!.GetValueOrDefault("type_id");
-                int n=int.Parse(query["page"]);
+                int n=int.Parse(query!["page"]);
                 if(FailSecond && n==2)return Task.FromException<EsiResponse>(new IOException("test"));
                 var hubBody=System.Text.Json.JsonSerializer.Serialize(new[]{new {order_id=n,type_id=34,price=9,location_id=60003760,volume_remain=20}});
                 return Task.FromResult(new EsiResponse(System.Net.HttpStatusCode.OK,hubBody,8,null,null,null,null));

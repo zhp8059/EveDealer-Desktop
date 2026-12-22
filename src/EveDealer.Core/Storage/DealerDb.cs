@@ -688,7 +688,7 @@ public sealed class DealerDb : IDisposable
         tx.Commit();
     }
 
-    public void ReplaceHubOrders(int regionId, int pages, IReadOnlyCollection<HubOrderRow> rows,int? typeId=null)
+    public void ReplaceHubOrders(int regionId, int pages, IReadOnlyCollection<HubOrderRow> rows,int? typeId=null, CancellationToken ct=default)
     {
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         using var conn = OpenConnection();
@@ -724,8 +724,10 @@ public sealed class DealerDb : IDisposable
             var pMin = ins.Parameters.Add("$min", SqliteType.Integer);
 
             pRegion.Value = regionId;
+            int written = 0;
             foreach (var r in rows)
             {
+                if ((written++ & 511) == 0) ct.ThrowIfCancellationRequested();
                 pOid.Value = r.OrderId;
                 pTid.Value = r.TypeId;
                 pBuy.Value = r.IsBuyOrder ? 1 : 0;
@@ -763,6 +765,7 @@ public sealed class DealerDb : IDisposable
             sync.ExecuteNonQuery();
         }
 
+        ct.ThrowIfCancellationRequested();
         tx.Commit();
     }
 

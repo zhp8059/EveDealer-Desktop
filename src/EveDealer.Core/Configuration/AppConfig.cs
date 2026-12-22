@@ -13,7 +13,7 @@ public sealed class AppConfig
     public string CallbackUrl { get; set; } = "";
     public string UserAgent { get; set; } = "eve-dealer-csharp/3.1 (+https://developers.eveonline.com/)";
     public string DataDirectory { get; set; } = "data";
-    public bool DarkTheme { get; set; } = true;
+    public bool DarkTheme { get; set; } = false;
     public bool CompactRows { get; set; } = false;
     public int DefaultOriginRegion { get; set; } = 10000002;      // Jita
     public int DefaultDestinationRegion { get; set; } = 10000043; // Amarr
@@ -23,7 +23,8 @@ public sealed class AppConfig
 
 
     public const string SdeLatestUrl = "https://developers.eveonline.com/static-data/tranquility/latest.jsonl";
-    public const string SdeZipUrl = "https://developers.eveonline.com/static-data/eve-online-static-data-latest-jsonl.zip";
+    public static string SdeZipUrl(long build) =>
+        $"https://developers.eveonline.com/static-data/tranquility/eve-online-static-data-{build}-jsonl.zip";
 
     public const string BuiltinClientId = MaoshaPort.Auth.EveSsoDefaults.ClientId;
     public const string BuiltinCallbackUrl = MaoshaPort.Auth.EveSsoDefaults.RedirectUri;

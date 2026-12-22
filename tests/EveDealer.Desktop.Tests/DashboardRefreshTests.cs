@@ -16,6 +16,91 @@ namespace EveDealer.Desktop.Tests;
 public sealed class DashboardRefreshTests
 {
     [Fact]
+    public void FreshAndLegacyConfigsDefaultToLightWithoutOverwritingDark()
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            string file=Path.Combine(dir.FullName,"config.json");
+            Assert.False(AppConfig.Load(file).DarkTheme);
+            File.WriteAllText(file,"{}");
+            Assert.False(AppConfig.Load(file).DarkTheme);
+            new AppConfig{DarkTheme=true}.Save(file);
+            Assert.True(AppConfig.Load(file).DarkTheme);
+        }
+        finally {dir.Delete(true);}
+    }
+
+    [Fact]
+    public Task StartupDoesNotBlockLoginAndKeepsItsOwnProgressAndCancellation() => RunOnSta(async () =>
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var services=new DesktopServices(dir.FullName);
+            var window=new MainWindow(services){SuppressStartupAutomation=true};
+            using var guard=new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var resume=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            IProgress<(string,double)>? background=null;
+            var startup=window.RunWorkAsync("启动",(p,ct)=>{
+                background=p;
+                p.Report(("吉他 213/426",50));
+                return resume.Task.WaitAsync(ct);
+            },false,startup:true);
+            try
+            {
+                await Dispatcher.Yield(DispatcherPriority.DataBind);
+                Assert.Equal("吉他 213/426",window.TaskLabel.Text);
+                bool entered=false;
+                string? during=null;
+                await window.RunWorkAsync("登录",async (_,ct)=>{
+                    entered=!ct.IsCancellationRequested;
+                    background!.Report(("吉他 214/426",51));
+                    await Dispatcher.Yield(DispatcherPriority.DataBind);
+                    during=window.TaskLabel.Text;
+                    throw new OperationCanceledException();
+                },false,login:true).WaitAsync(guard.Token);
+                Assert.True(entered);
+                Assert.Equal("登录",during);
+                Assert.False(startup.IsCompleted);
+                Assert.Equal("吉他 214/426",window.TaskLabel.Text);
+                Assert.True(window.CancelTaskButton.IsEnabled);
+            }
+            finally
+            {
+                resume.TrySetResult();
+                await startup.WaitAsync(guard.Token);
+                window.Close();
+            }
+            Assert.False(window.CancelTaskButton.IsEnabled);
+        }
+        finally {dir.Delete(true);}
+    });
+
+    [Fact]
+    public Task ReplayCameraDrawsTheMapSeparatelyFromTheTimeline() => RunOnSta(() =>
+    {
+        var time=DateTimeOffset.UtcNow;
+        var plot=new BattlePlot
+        {
+            Sides=new(1,Guid.NewGuid(),[],[],[],[]),Scope=new([1],time.AddHours(-48),time),
+            FocusId=1,CursorUtc=time,Pick=(_,_)=>{},Description=_=>"",Seek=_=>{}
+        };
+        plot.Stars[1]=new(){Id=1};
+        plot.Groups[603]=25;
+        plot.Set([new(1,"",time.AddSeconds(-1),1,10,new(1,1,1,603,1),new(1,2,3),[])]);
+        plot.Measure(new Size(800,600));plot.Arrange(new Rect(0,0,800,600));
+        var map=Assert.IsType<System.Windows.Media.DrawingVisual>(System.Windows.Media.VisualTreeHelper.GetChild(plot,0));
+        Assert.False(map.ContentBounds.IsEmpty);
+        var chart=Field<object>(plot,"chartDrawing");
+        plot.Reset();
+        plot.Arrange(new Rect(0,0,800,600));
+        Assert.Same(chart,Field<object>(plot,"chartDrawing"));
+        Assert.True(map.ContentBounds.Bottom<=543);
+        return Task.CompletedTask;
+    });
+
+    [Fact]
     public void ToolbarRequestsWalletOnlyAfterOptIn()
     {
         var dir = Directory.CreateTempSubdirectory();

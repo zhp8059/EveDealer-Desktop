@@ -38,14 +38,37 @@ public sealed partial class SdeImportService
         throw new InvalidDataException("CCP 未返回有效 SDE 版本号。");
     }
 
-    public async Task<SdeImportResult> DownloadAndImportLatestAsync(
+    internal async Task CheckOnStartupAsync(string cacheDir, IProgress<(string Message,double Percent)> progress,
+        Task otherWriters, CancellationToken ct)
+    {
+        // Skip only a successful recent check for this exact local build. Manual updates always check CCP.
+        var build = _db.GetSdeMeta("build_number");
+        var checkedAt = _db.GetSdeMeta("startup_checked").Split('/');
+        if (build.Length > 0 && checkedAt.Length == 2 && checkedAt[0] == build &&
+            long.TryParse(checkedAt[1], out var stamp) && StartupMarketSync.Fresh(stamp) && _db.SdeCounts().Types > 1000)
+            return;
+        var result = await DownloadAndImportLatestAsync(cacheDir,progress,ct,otherWriters);
+        ct.ThrowIfCancellationRequested();
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "INSERT OR REPLACE INTO sde_meta(key,value) VALUES('startup_checked',$stamp)";
+        cmd.Parameters.AddWithValue("$stamp", $"{result.BuildNumber}/{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}");
+        cmd.ExecuteNonQuery();
+    }
+
+    public Task<SdeImportResult> DownloadAndImportLatestAsync(
         string cacheDir,
         IProgress<(string Message, double Percent)>? progress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default) => DownloadAndImportLatestAsync(cacheDir,progress,ct,null);
+
+    private async Task<SdeImportResult> DownloadAndImportLatestAsync(string cacheDir,
+        IProgress<(string Message, double Percent)>? progress, CancellationToken ct, Task? otherWriters)
     {
         Directory.CreateDirectory(cacheDir);
         progress?.Report(("正在检查 CCP 官方 SDE 最新版本...", 2));
-        var latestBuild = await FetchLatestBuildNumberAsync(ct);
+        using var checkTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        if (otherWriters != null) checkTimeout.CancelAfter(TimeSpan.FromSeconds(12));
+        var latestBuild = await FetchLatestBuildNumberAsync(checkTimeout.Token);
         var zipPath = Path.Combine(cacheDir, $"sde-{latestBuild}.zip");
         var currentBuild = _db.GetSdeMeta("build_number", "");
         if (!string.IsNullOrEmpty(currentBuild) && currentBuild == latestBuild)
@@ -67,6 +90,8 @@ public sealed partial class SdeImportService
                     check.CommandText = "SELECT 1 FROM sde_landmarks WHERE kind='stargate' LIMIT 1";
                     bool noGates=check.ExecuteScalar() is null;
                     if (noNames || noCompression || noLandmarks || noGates)
+                    {
+                        if (otherWriters != null) await otherWriters;
                         await Task.Run(async () =>
                         {
                             using var zip = ZipFile.OpenRead(zipPath);
@@ -79,6 +104,7 @@ public sealed partial class SdeImportService
                             ct.ThrowIfCancellationRequested();
                             tx.Commit();
                         }, ct);
+                    }
                 }
                 progress?.Report(($"本地 SDE 已是最新版本 ({latestBuild})，跳过下载。", 100));
                 return new SdeImportResult(latestBuild, stats.Groups, stats.Types, 0, 0);
@@ -89,17 +115,26 @@ public sealed partial class SdeImportService
         {
             var tmp = zipPath + ".part";
             progress?.Report(($"正在下载 SDE JSONL 包 (Build {latestBuild})...", 5));
-            using var resp = await _esi.RawHttpClient.GetAsync(AppConfig.SdeZipUrl, HttpCompletionOption.ResponseHeadersRead, ct);
+            // CCP's latest ZIP alias returns 302. Request the exact build already checked on this host.
+            using var resp = await _esi.RawHttpClient.GetAsync(AppConfig.SdeZipUrl(long.Parse(latestBuild)), HttpCompletionOption.ResponseHeadersRead, ct);
             resp.EnsureSuccessStatusCode();
+            if (resp.StatusCode != System.Net.HttpStatusCode.OK)
+                throw new InvalidDataException("SDE 下载不完整，保留原版本。");
             var total = resp.Content.Headers.ContentLength ?? -1L;
+            using var idle = CancellationTokenSource.CreateLinkedTokenSource(ct);
             await using (var src = await resp.Content.ReadAsStreamAsync(ct))
             await using (var dst = File.Create(tmp))
             {
                 var buf = new byte[81920];
                 long readTotal = 0, reported = 0;
                 int n;
-                while ((n = await src.ReadAsync(buf, ct)) > 0)
+                while (true)
                 {
+                    idle.CancelAfter(TimeSpan.FromSeconds(30));
+                    try { n = await src.ReadAsync(buf, idle.Token); }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                    { throw new TimeoutException("SDE 下载 30 秒未收到数据，请稍后重试。"); }
+                    if (n==0) break;
                     await dst.WriteAsync(buf.AsMemory(0, n), ct);
                     readTotal += n;
                     if (total > 0 && (readTotal - reported >= 524288 || readTotal == total))
@@ -110,9 +145,14 @@ public sealed partial class SdeImportService
                     }
                 }
             }
+            ct.ThrowIfCancellationRequested();
+            if (total >= 0 && new FileInfo(tmp).Length != total)
+                throw new InvalidDataException("SDE 包长度不符，请稍后重试。");
             File.Move(tmp, zipPath, overwrite: true);
         }
 
+        // Download while ESI is busy, but don't hold the long SDE write transaction over other saves.
+        if (otherWriters != null) await otherWriters;
         try { return await ImportFromZipAsync(zipPath, latestBuild, progress, ct); }
         catch(Exception ex) when (ex is InvalidDataException or JsonException)
         {

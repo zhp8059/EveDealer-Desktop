@@ -32,6 +32,8 @@ public partial class MainWindow : Window, IHostNavigator
     private bool _isInitializing = true;
     private int _navVersion;
     private CancellationTokenSource? _activeCts;
+    private CancellationTokenSource? _startupCts;
+    private (string Message,double Percent) _startupProgress;
 
     public MainWindow(DesktopServices services)
     {
@@ -63,57 +65,22 @@ public partial class MainWindow : Window, IHostNavigator
     {
         if (SuppressStartupAutomation || _closing || !StartupMarketSync.ReadAutoSyncPreference(_services.Config.DataDirectory))
             return false;
-        if (_activeCts is not null) return false;
-        await RunTaskAsync("启动自动同步行情与工业任务", async (p, ct) =>
+        if (_activeCts != null || _startupCts != null) return false;
+        await RunWorkAsync("启动自动同步行情与工业任务", async (p, ct) =>
         {
             await Task.Run(() => StartupMarketSync.RunStartupAsync(_services.MarketSync, _services.Sde,
-                _services.Db, _services.Config.DataDirectory, p, ct), ct);
-            await SyncIndustryOnStartAsync(null,p,ct);
-        }, refreshSnapshots: true);
+                _services.Db, _services.Config.DataDirectory, p, ct,
+                token => _services.CharacterSync.SyncIndustryAsync(_services.Extended,null,token)), ct);
+        }, refreshSnapshots: true, startup:true);
         return true;
     }
 
-    internal async Task SyncIndustryOnStartAsync(long? login,IProgress<(string Message,double Percent)> progress,CancellationToken ct)
+    internal async Task SyncIndustryOnStartAsync(long login,IProgress<(string Message,double Percent)> progress,CancellationToken ct)
     {
-        var result=await Task.Run(async ()=>
-        {
-            var corporations=new HashSet<long>();
-            int pilots=0,failures=0;
-            foreach(var (id,_,scopes) in _services.Db.ListPilots())
-            {
-                ct.ThrowIfCancellationRequested();
-                if(login!=null && login!=id)continue;
-                var grants=scopes.Split(' ');
-                var personal=grants.Contains("esi-industry.read_character_jobs.v1");
-                var corp=grants.Contains("esi-industry.read_corporation_jobs.v1");
-                if(!personal && !corp)continue;
-                progress.Report(("同步工业任务历史…",99));
-                try
-                {
-                    var token=await _services.Sso.GetValidAccessTokenAsync(id,ct);
-                    if(personal)
-                    {
-                        try { await _services.CharacterSync.SyncJobsAsync(id,token,ct);pilots++; }
-                        catch(Exception) when(!ct.IsCancellationRequested){failures++;}
-                    }
-                    if(corp)
-                    {
-                        var response=await _services.Esi.GetAsync($"/characters/{id}/",ct:ct);
-                        using var profile=System.Text.Json.JsonDocument.Parse(response.Body);
-                        long owner=profile.RootElement.GetProperty("corporation_id").GetInt64();
-                        if(owner<=0 || corporations.Contains(owner))continue;
-                        await _services.Extended.SyncJobsAsync(owner,token,ct);
-                        corporations.Add(owner);
-                    }
-                }
-                catch(Exception) when(!ct.IsCancellationRequested){failures++;}
-            }
-            return (pilots,corps:corporations.Count,failures);
-        },ct);
-        if(result.pilots+result.corps+result.failures==0)return;
-        progress.Report(($"工业任务已更新 {result.pilots} 个角色、{result.corps} 个军团"+
-            (result.failures>0?$" · {result.failures} 项未更新，保留历史，请核对军职与授权或稍后重试":""),100));
-        if(login.HasValue && _viewCache.TryGetValue("工业项目",out var view) && view is IndustryJobsView jobs)jobs.RefreshData();
+        var message=await Task.Run(() => _services.CharacterSync.SyncIndustryAsync(_services.Extended,login,ct),ct);
+        if(message.Length==0)return;
+        progress.Report((message,100));
+        if(_viewCache.TryGetValue("工业项目",out var view) && view is IndustryJobsView jobs)jobs.RefreshData();
     }
 
     private T GetOrCreateView<T>(string key, Func<T> factory) where T : UserControl
@@ -136,6 +103,7 @@ public partial class MainWindow : Window, IHostNavigator
         _updateCheck.Cancel();
         _membership?.Cancel();
         _activeCts?.Cancel();
+        _startupCts?.Cancel();
         foreach (var window in _floating.Values.ToArray()) window.Close();
         base.OnClosed(e);
     }
@@ -446,17 +414,20 @@ public partial class MainWindow : Window, IHostNavigator
         return executed;
     }
 
-    private async void OnLoginEve(object sender, RoutedEventArgs e)
+    private async void OnLoginEve(object sender, RoutedEventArgs e) => await LoginEveAsync(this);
+
+    internal Task LoginEveAsync(Window owner)
     {
-        if(!await SettingsView.PrepareLoginAsync(_services,this))return;
-        await RunTaskAsync("EVE SSO 登录", async (p, ct) =>
+        return RunWorkAsync("EVE SSO 登录", async (p, ct) =>
         {
+            if(!await SettingsView.PrepareLoginAsync(_services,owner))throw new OperationCanceledException();
+            ct.ThrowIfCancellationRequested();
             p.Report(("正在打开系统浏览器等待 EVE SSO 授权...", 30));
             var rec = await _services.Sso.LoginInteractiveAsync(SettingsView.ToolbarLoginScopes(_services.Config), ct: ct);
             p.Report(($"已登录：{rec.CharacterName} ({rec.CharacterId})", 100));
             RefreshCharactersDropdown(rec.CharacterId);
             await SyncIndustryOnStartAsync(rec.CharacterId,p,ct);
-        });
+        }, refreshSnapshots:false, login:true);
     }
 
     private async void OnRefreshData(object sender, RoutedEventArgs e)
@@ -834,24 +805,32 @@ public partial class MainWindow : Window, IHostNavigator
         TrySelect(NavTree);
     }
 
-    public async Task RunTaskAsync(string title, Func<IProgress<(string Message, double Percent)>, CancellationToken, Task> work, bool refreshSnapshots = false)
+    public Task RunTaskAsync(string title, Func<IProgress<(string Message, double Percent)>, CancellationToken, Task> work, bool refreshSnapshots = false)
+        => RunWorkAsync(title,work,refreshSnapshots);
+
+    internal async Task RunWorkAsync(string title, Func<IProgress<(string Message, double Percent)>, CancellationToken, Task> work,
+        bool refreshSnapshots, bool startup=false, bool login=false)
     {
-        if (_activeCts is not null)
+        if (_activeCts != null || _startupCts != null && !login)
         {
             MessageBox.Show("当前已有后台任务正在运行，请等待完成或先取消。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
 
-        _activeCts = new CancellationTokenSource();
+        using var active = new CancellationTokenSource();
+        if(startup) { _startupCts=active; _startupProgress=(title,0); }
+        else _activeCts=active;
         CancelTaskButton.IsEnabled = true;
         TaskLabel.ToolTip = null;
         TaskLabel.Text = title;
         GlobalProgress.Value = 0;
 
-        var active = _activeCts;
+        bool VisibleTask() => (_activeCts ?? _startupCts) == active;
         var progress = new Progress<(string Message, double Percent)>(p =>
         {
-            if (_activeCts != active || active.IsCancellationRequested) return;
+            if (active.IsCancellationRequested || _closing) return;
+            if (startup && _startupCts==active) _startupProgress=p;
+            if (!VisibleTask()) return;
             TaskLabel.Text = p.Message;
             GlobalProgress.Value = Math.Clamp(p.Percent, 0, 100);
         });
@@ -861,26 +840,30 @@ public partial class MainWindow : Window, IHostNavigator
             await work(progress, active.Token);
             await Dispatcher.Yield(DispatcherPriority.DataBind);
             active.Token.ThrowIfCancellationRequested();
-            if (GlobalProgress.Value < 100) GlobalProgress.Value = 100;
+            if (VisibleTask() && GlobalProgress.Value < 100) GlobalProgress.Value = 100;
         }
         catch (OperationCanceledException)
         {
-            TaskLabel.Text = "已取消";
-            GlobalProgress.Value = 0;
+            if(VisibleTask()){TaskLabel.Text = "已取消";GlobalProgress.Value = 0;}
         }
         catch (Exception ex)
         {
             var message = PublicIntel.DisplayError(ex);
-            TaskLabel.Text = $"失败：{message}";
+            if(VisibleTask()) TaskLabel.Text = $"失败：{message}";
             MessageBox.Show(message, title, MessageBoxButton.OK, MessageBoxImage.Warning);
         }
         finally
         {
-            _activeCts.Dispose();
-            _activeCts = null;
-            CancelTaskButton.IsEnabled = false;
+            if(startup) _startupCts=null;
+            else _activeCts=null;
+            CancelTaskButton.IsEnabled = _activeCts!=null || _startupCts!=null;
+            if(login && _startupCts!=null)
+            {
+                TaskLabel.Text=_startupProgress.Message;
+                GlobalProgress.Value=Math.Clamp(_startupProgress.Percent,0,100);
+            }
             if (refreshSnapshots)RefreshDbStatus();
-            RefreshCharactersDropdown(refreshIntel:refreshSnapshots);
+            RefreshCharactersDropdown(refreshIntel:refreshSnapshots && !startup);
             _loadedRoutes.Clear();
             if (refreshSnapshots)
             {
@@ -912,5 +895,5 @@ public partial class MainWindow : Window, IHostNavigator
         if (_pendingUpdate != null) await OfferPendingUpdate();
     }
 
-    private void OnCancelTask(object sender, RoutedEventArgs e) => _activeCts?.Cancel();
+    private void OnCancelTask(object sender, RoutedEventArgs e) => (_activeCts ?? _startupCts)?.Cancel();
 }

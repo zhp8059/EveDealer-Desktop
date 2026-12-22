@@ -28,7 +28,7 @@ public partial class MainWindow
 
     private async Task OfferPendingUpdate()
     {
-        if(_pendingUpdate is not {} release || _closing || !IsActive || WindowState==WindowState.Minimized || _activeCts!=null)return;
+        if(_pendingUpdate is not {} release || _closing || !IsActive || WindowState==WindowState.Minimized || _activeCts!=null || _startupCts!=null)return;
         _pendingUpdate=null;
         await UpdateAsync(false,release);
     }

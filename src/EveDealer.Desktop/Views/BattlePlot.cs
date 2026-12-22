@@ -8,7 +8,7 @@ using MaoshaPort.Starmap;
 
 namespace EveDealer.Desktop.Views;
 
-// One visual per viewport. The timeline and labels are independent of the camera.
+// The map has its own retained visual so camera input doesn't invalidate the timeline.
 internal sealed class BattlePlot : FrameworkElement
 {
     internal static readonly Brush[] Palette=HullMarkers.Palette;
@@ -54,13 +54,19 @@ internal sealed class BattlePlot : FrameworkElement
     internal LossTimeline Total=new([]);
     internal long Selected;
     readonly List<(Point Point,int Id,Loss? Kill)> hits=[];
-    readonly HashSet<(int,int)> cells=[];
+    readonly Dictionary<(int,int),Point> cells=[];
+    ImageSource?[] brackets=[];
     readonly Dictionary<int,Point> nodes=[];
     readonly Dictionary<int,(BattlePoint Centre,double Radius)> bounds=[];
     double yaw=.2,pitch=.4,roll,zoom=1;
     Point start,last;
     Vector pan;
     bool rotate;
+    MouseButton? dragButton;
+    bool dragged, cameraPending;
+    readonly DrawingVisual map = new();
+    protected override int VisualChildrenCount => 1;
+    protected override Visual GetVisualChild(int index) => index == 0 ? map : throw new ArgumentOutOfRangeException(nameof(index));
 
     static BattlePlot()
     {
@@ -71,15 +77,20 @@ internal sealed class BattlePlot : FrameworkElement
 
     public BattlePlot()
     {
+        AddVisualChild(map);
         ClipToBounds=true;
         Focusable=true;
+        Unloaded+=(_,_)=>CancelCameraFrame();
+        LostMouseCapture+=(_,_)=>{dragButton=null; if(cameraPending) Redraw();};
         System.Windows.Automation.AutomationProperties.SetName(this,"战场复盘 · 损失点、星门热度与累计估值曲线");
         MouseDown+=(_,e)=>{
-            if(e.ChangedButton is not (MouseButton.Left or MouseButton.Right))return;
+            if(dragButton!=null || e.ChangedButton is not (MouseButton.Left or MouseButton.Right))return;
             start=last=e.GetPosition(this);
             if(start.Y>=ActualHeight-58 && ActualWidth>0){Seek!(start.X/ActualWidth);e.Handled=true;return;}
             rotate=e.ChangedButton==MouseButton.Left;
-            CaptureMouse();
+            dragged=false;
+            ToolTip=null;
+            if(CaptureMouse()){dragButton=e.ChangedButton;e.Handled=true;}
         };
         MouseMove+=(_,e)=>{
             var at=e.GetPosition(this);
@@ -97,21 +108,16 @@ internal sealed class BattlePlot : FrameworkElement
                         }
                 return;
             }
-            if(Mode==1)return;
-            var delta=at-last;
-            if(rotate && Mode==0)
-            {
-                if((Keyboard.Modifiers&ModifierKeys.Shift)!=0)roll=Math.IEEERemainder(roll+delta.X*.009,Math.Tau);
-                else {yaw=Math.IEEERemainder(yaw+delta.X*.009,Math.Tau);pitch=Math.IEEERemainder(pitch+delta.Y*.009,Math.Tau);}
-            }
-            else pan+=delta;
-            last=at;Redraw();
+            MoveCamera(at);
+            e.Handled=true;
         };
         MouseUp+=(_,e)=>{
-            if(!IsMouseCaptured)return;
-            ReleaseMouseCapture();
+            if(!IsMouseCaptured || dragButton!=e.ChangedButton)return;
             var at=e.GetPosition(this);
-            if((at-start).Length<4 && Find(at) is {Id:>0} hit)Pick!(hit.Id,hit.Kill);
+            MoveCamera(at);
+            ReleaseMouseCapture();
+            if(!dragged && (at-start).LengthSquared<16 && Find(at) is {Id:>0} hit)Pick!(hit.Id,hit.Kill);
+            e.Handled=true;
         };
         MouseWheel+=(_,e)=>{
             if(Mode==1)return;
@@ -119,7 +125,7 @@ internal sealed class BattlePlot : FrameworkElement
             var offset=e.GetPosition(this)-new Point(ActualWidth/2,(ActualHeight-58)/2);
             pan=offset-(offset-pan)*(next/zoom);
             zoom=next;
-            Redraw();e.Handled=true;
+            QueueCameraFrame();e.Handled=true;
         };
         (Point Point,int Id,Loss? Kill) Find(Point at)
         {
@@ -132,6 +138,43 @@ internal sealed class BattlePlot : FrameworkElement
             }
             return nearest;
         }
+    }
+
+    void MoveCamera(Point at)
+    {
+        if (Mode==1 || at==last) return;
+        var delta=at-last;
+        dragged |= (at-start).LengthSquared>=16;
+        if(rotate && Mode==0)
+        {
+            if((Keyboard.Modifiers&ModifierKeys.Shift)!=0)roll=Math.IEEERemainder(roll+delta.X*.009,Math.Tau);
+            else {yaw=Math.IEEERemainder(yaw+delta.X*.009,Math.Tau);pitch=Math.IEEERemainder(pitch+delta.Y*.009,Math.Tau);}
+        }
+        else pan+=delta;
+        last=at;
+        QueueCameraFrame();
+    }
+
+    // Integrate every input delta, submit just the final camera state of each WPF frame.
+    void QueueCameraFrame()
+    {
+        if (cameraPending) return;
+        cameraPending=true;
+        CompositionTarget.Rendering+=CameraFrame;
+    }
+
+    void CancelCameraFrame()
+    {
+        if(!cameraPending)return;
+        CompositionTarget.Rendering-=CameraFrame;
+        cameraPending=false;
+    }
+
+    void CameraFrame(object? sender,EventArgs e)
+    {
+        CancelCameraFrame();
+        if (!IsVisible || RenderSize!=mapSize || mapDirty) {Redraw();return;}
+        PaintMap(ActualWidth,ActualHeight-58);
     }
 
     BattlePoint? pivot;
@@ -178,6 +221,7 @@ internal sealed class BattlePlot : FrameworkElement
             var dx=x*(span/Math.Max(.001,x.Length));
             var dz=z*(span/Math.Max(.001,z.Length));
             var grid=new StreamGeometry();
+            double limit=(box.Width*box.Width+box.Height*box.Height)*.25;
             using(var lines=grid.Open())
             for(int i=-range;i<=range;i++)
             {
@@ -185,8 +229,8 @@ internal sealed class BattlePlot : FrameworkElement
                 var q=pivotOnPlane+a*i;
                 p+=x*(Vector.Multiply(centre-p,x)/x.LengthSquared);
                 q+=z*(Vector.Multiply(centre-q,z)/z.LengthSquared);
-                if(iz+i!=0 && (centre-p).Length<span){lines.BeginFigure(p-dx,false,false);lines.LineTo(p+dx,true,false);}
-                if(ix+i!=0 && (centre-q).Length<span){lines.BeginFigure(q-dz,false,false);lines.LineTo(q+dz,true,false);}
+                if(iz+i!=0 && (centre-p).LengthSquared<=limit){lines.BeginFigure(p-dx,false,false);lines.LineTo(p+dx,true,false);}
+                if(ix+i!=0 && (centre-q).LengthSquared<=limit){lines.BeginFigure(q-dz,false,false);lines.LineTo(q+dz,true,false);}
             }
             grid.Freeze();
             dc.DrawGeometry(null,gridLine,grid);
@@ -223,11 +267,14 @@ internal sealed class BattlePlot : FrameworkElement
     {
         chartDrawing=null;
         Total=new(filtered);
+        brackets=[];
         Systems.Clear();bounds.Clear();teams.Clear();
         foreach(int id in Scope.Systems)
         {
             var list=filtered.Where(k=>k.SystemId==id).ToArray();
             Systems[id]=new(list);
+            if(Mode==0 && id==FocusId)
+                brackets=list.Select(k=>Icon(k.Victim.Ship,Sides.Side(k))).ToArray();
             if(Mode==2)continue;
             if(Mode==1)teams[id]=list.GroupBy(Sides.Side).ToDictionary(g=>g.Key,g=>new LossTimeline(g.ToArray()));
             var points=list.Select(k=>k.Position).OfType<BattlePoint>().ToArray();
@@ -243,32 +290,39 @@ internal sealed class BattlePlot : FrameworkElement
         else Redraw();
     }
 
-    DrawingGroup? mapDrawing,chartDrawing;
+    DrawingGroup? chartDrawing;
+    bool mapDirty=true;
     Point chartEnd;
     Size mapSize;
     int drawnCount=-1;
-    internal void Redraw(){mapDrawing=null;InvalidateVisual();}
+    internal void Redraw(){CancelCameraFrame();mapDirty=true;InvalidateVisual();}
+
+    void PaintMap(double w,double h)
+    {
+        hits.Clear();references.Clear();
+        using var pen=map.RenderOpen();
+        if(w<80 || h<40 || Systems.Count==0)return;
+        pen.PushClip(new RectangleGeometry(new Rect(0,0,w,h)));
+        DrawMap(pen,w,h);
+        pen.Pop();
+        mapDirty=false;
+    }
 
     protected override void OnRender(DrawingContext dc)
     {
         double w=ActualWidth,h=ActualHeight-58;
         dc.DrawRectangle(space,null,new Rect(RenderSize));
-        if(w<80 || h<40 || Systems.Count==0)return;
+        if(w<80 || h<40 || Systems.Count==0){mapDirty=true;PaintMap(w,h);return;}
         var timeline=Mode==0?Systems[FocusId]:Total;
         int count=timeline.CountAt(CursorUtc);
         if(mapSize!=RenderSize || drawnCount!=count)chartDrawing=null;
-        if(mapDrawing==null || chartDrawing==null)
+        if(mapDirty || cameraPending || chartDrawing==null)
         {
-            hits.Clear();references.Clear();
+            CancelCameraFrame();
             mapSize=RenderSize;
             drawnCount=count;
-            mapDrawing=new DrawingGroup();
-            using var pen=mapDrawing.Open();
-            pen.PushClip(new RectangleGeometry(new Rect(0,0,w,h)));
-            DrawMap(pen,w,h);
-            pen.Pop();
+            PaintMap(w,h);
         }
-        dc.DrawDrawing(mapDrawing);
         if(chartDrawing==null)
         {
             chartDrawing=new DrawingGroup();
@@ -281,12 +335,25 @@ internal sealed class BattlePlot : FrameworkElement
         dc.DrawLine(axis,new(x,h),new(x,h+37));
     }
 
+    readonly Dictionary<(string Label,Brush Color,double Width,double Dpi),DrawingGroup> captions=[];
     void Label(DrawingContext dc,string label,double x,double y,Brush? brush=null,double width=320)
     {
-        var formatted=new FormattedText(label,CultureInfo.CurrentCulture,FlowDirection.LeftToRight,font,11,
-            brush??Brushes.Gainsboro,VisualTreeHelper.GetDpi(this).PixelsPerDip)
-            {MaxTextWidth=Math.Max(1,width),MaxLineCount=1,Trimming=TextTrimming.CharacterEllipsis};
-        dc.DrawText(formatted,new Point(x,y));
+        var color=brush??Brushes.Gainsboro;
+        double dpi=VisualTreeHelper.GetDpi(this).PixelsPerDip;
+        var key=(label,color,width,dpi);
+        if(!captions.TryGetValue(key,out var caption))
+        {
+            if(captions.Count>=64)captions.Clear();
+            var formatted=new FormattedText(label,CultureInfo.CurrentCulture,FlowDirection.LeftToRight,font,11,color,dpi)
+                {MaxTextWidth=Math.Max(1,width),MaxLineCount=1,Trimming=TextTrimming.CharacterEllipsis};
+            caption=new DrawingGroup();
+            using(var ctx=caption.Open())ctx.DrawText(formatted,new Point());
+            caption.Freeze();
+            captions.Add(key,caption);
+        }
+        dc.PushTransform(new TranslateTransform(x,y));
+        dc.DrawDrawing(caption);
+        dc.Pop();
     }
 
     void DrawMap(DrawingContext dc,double w,double h)
@@ -365,17 +432,22 @@ internal sealed class BattlePlot : FrameworkElement
                         Plane(dc,mid,ax,ay,az,unit,box);
                     }
                     var size=Mode==0?28:13;
+                    // Keep clusters attached to the scene during pan, even at astronomical zoom.
+                    double ox=Mode==0?pan.X%size:0, oy=Mode==0?pan.Y%size:0;
+                    (int,int) Cell(Point p)=>((int)Math.Floor((p.X-ox)/size),(int)Math.Floor((p.Y-oy)/size));
+                    Point? selection=null;
                     for(int i=n-1;i>=0;i--)
                     {
                         var k=series.Items[i];
                         if(k.Position is not {} pos)continue;
                         located++;
                         var p=Project(pos);
-                        if(!box.Contains(p) || k.Id!=Selected && !cells.Add(((int)p.X/size,(int)p.Y/size)))continue;
-                        int side=Sides.Side(k);
+                        if(!box.Contains(p))continue;
+                        if(k.Id==Selected)selection=p;
+                        else if(!cells.TryAdd(Cell(p),p))continue;
                         var rect=new Rect(p.X-size/2d,p.Y-size/2d,size,size);
-                        if(Mode==1)dc.DrawRectangle(Brushes.Black,outlines[side],rect);
-                        if(Icon(k.Victim.Ship,side) is {} icon)dc.DrawImage(icon,rect);
+                        if(Mode==1)dc.DrawRectangle(Brushes.Black,outlines[Sides.Side(k)],rect);
+                        if((Mode==0?brackets[i]:Images.GetValueOrDefault(k.Victim.Ship)) is {} icon)dc.DrawImage(icon,rect);
                         else Text("?",p.X-3,p.Y-8);
                         if(k.Id==Selected)dc.DrawEllipse(null,new Pen(Brushes.White,1),p,size*.66,size*.66);
                         hits.Add((p,id,k));
@@ -397,6 +469,17 @@ internal sealed class BattlePlot : FrameworkElement
                         foreach(var item in references)
                             dc.DrawImage(symbols[item.Mark.Kind].Image,new Rect(item.Display.X-10,item.Display.Y-10,20,20));
 
+                        bool NearLoss(Point p)
+                        {
+                            if(selection is {} selected && (selected-p).LengthSquared<484)return true;
+                            // The exclusion radius (22 DIP) is smaller than one 3D cell (28 DIP).
+                            var (col,row)=Cell(p);
+                            for(int x=col-1;x<=col+1;x++)
+                                for(int y=row-1;y<=row+1;y++)
+                                    if(cells.TryGetValue((x,y),out var point) && (point-p).LengthSquared<484)return true;
+                            return false;
+                        }
+
                         void AddReference(BattleLandmark mark,Point anchor)
                         {
                             // Collapse only like kinds. Leader lines keep the true projected position visible.
@@ -408,9 +491,7 @@ internal sealed class BattlePlot : FrameworkElement
                                 if(p.Y<29 || p.Y>height-30 || p.X<10 || p.X>width-10 || p.Y<48 && p.X<295)continue;
                                 bool overlap=false;
                                 foreach(var other in references)if((other.Display-p).LengthSquared<400){overlap=true;break;}
-                                if(overlap)continue;
-                                foreach(var hit in hits)if((hit.Point-p).LengthSquared<484){overlap=true;break;}
-                                if(overlap)continue;
+                                if(overlap || NearLoss(p))continue;
                                 references.Add(new(mark,anchor,p));
                                 return;
                             }

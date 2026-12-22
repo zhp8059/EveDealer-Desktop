@@ -96,15 +96,18 @@ public sealed class MarketSyncService
         var seenPageOrders = new HashSet<long>();
         var rawOrderCount = 0;
         var serverPages = 0;
+        using var requests = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
         async Task<(int TotalPages, List<EsiOrderDto> Orders)> FetchPageAsync(int page)
         {
             var query=new Dictionary<string,string>{["order_type"]="all",["page"]=page.ToString()};
             if(typeId is int selected)query["type_id"]=selected.ToString();
-            var resp = await _esi.GetAsync($"/markets/{regionId}/orders/",query,ct:ct);
-            var totalPages = resp.XPages ?? 1;
+            var resp = await _esi.GetAsync($"/markets/{regionId}/orders/",query,ct:requests.Token);
+            if (resp.XPages is not (>= 1 and <= 10000))
+                throw new InvalidDataException("订单分页信息缺失或异常，保留原报价。");
+            var totalPages = resp.XPages.Value;
             var orders = EsiClient.Deserialize<List<EsiOrderDto>>(resp.Body);
-            if(typeId.HasValue && (resp.XPages is null || totalPages>10000 || orders.Any(o=>o.TypeId!=typeId)))
+            if(typeId.HasValue && orders.Any(o=>o.TypeId!=typeId))
                 throw new InvalidDataException("物品订单类型或页数不匹配，保留原报价。");
             if (totalPages < page || orders.Count == 0 && !(typeId.HasValue && totalPages==1))
                 throw new InvalidDataException($"第 {page} 页不完整或总页数变化 (X-Pages={totalPages})");
@@ -120,12 +123,11 @@ public sealed class MarketSyncService
             serverPages = reportedPages;
 
             bool anyNew = false;
-            foreach (var o in orders) anyNew |= seenPageOrders.Add(o.OrderId);
-            if (!anyNew && orders.Count>0) throw new InvalidDataException($"第 {page} 页完全重复");
             rawOrderCount += orders.Count;
 
             foreach (var o in orders)
             {
+                anyNew |= seenPageOrders.Add(o.OrderId);
                 if (o.LocationId != hub.StationId) continue;
                 if (o.VolumeRemain < 0 || o.Price <= 0 || !double.IsFinite(o.Price))
                     throw new InvalidDataException($"第 {page} 页订单价格或数量无效");
@@ -144,6 +146,7 @@ public sealed class MarketSyncService
                 stationRows[o.OrderId] = new HubOrderRow(
                     regionId, o.OrderId, o.TypeId, o.IsBuyOrder, price, qty, Math.Max(1, o.MinVolume));
             }
+            if (!anyNew && orders.Count>0) throw new InvalidDataException($"第 {page} 页完全重复");
         }
 
         progress?.Report(($"正在同步 {hub.ShortName} 第 1 页...", 1));
@@ -152,32 +155,54 @@ public sealed class MarketSyncService
 
         var targetPages = pageLimit.HasValue ? Math.Min(serverPages, Math.Max(1, pageLimit.Value)) : serverPages;
         var fetched = 1;
-        progress?.Report(($"同步 {hub.ShortName}：{fetched}/{targetPages} 页", 100.0 * fetched / targetPages));
+        progress?.Report(($"同步 {hub.ShortName}：{fetched}/{targetPages} 页", 92.0 * fetched / targetPages));
 
-        var batchSize = Math.Clamp(maxConcurrency, 1, 24);
-        var start = 2;
-        while (start <= targetPages)
+        // Refill each released slot immediately, but merge in page order even when responses race.
+        int window = Math.Clamp(maxConcurrency, 1, 24), next = 2;
+        var pending = new Dictionary<int,Task<(int TotalPages, List<EsiOrderDto> Orders)>>();
+        var ready = new Dictionary<int,(int TotalPages, List<EsiOrderDto> Orders)>();
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            var batchEnd = Math.Min(start + batchSize - 1, targetPages);
-            var pages = await Task.WhenAll(Enumerable.Range(start, batchEnd-start+1).Select(FetchPageAsync)).ConfigureAwait(false);
-            for (int pageNum = start; pageNum <= batchEnd && pageNum <= targetPages; pageNum++)
+            while (fetched < targetPages)
             {
                 ct.ThrowIfCancellationRequested();
-                var (rp, orders) = pages[pageNum-start];
-                MergePage(pageNum, rp, orders);
-                fetched++;
-                targetPages = pageLimit.HasValue ? Math.Min(serverPages, Math.Max(1, pageLimit.Value)) : serverPages;
-                progress?.Report(($"同步 {hub.ShortName}：{fetched}/{targetPages} 页", 100.0 * fetched / targetPages));
+                // Bound early responses to a second window if a single page stalls.
+                while (next <= targetPages && pending.Count < window && next <= fetched + 2 * window)
+                {
+                    pending.Add(next, FetchPageAsync(next));
+                    next++;
+                }
+                var completed = await Task.WhenAny(pending.Values).ConfigureAwait(false);
+                int number = pending.First(pair => pair.Value == completed).Key;
+                pending.Remove(number);
+                ready.Add(number, await completed.ConfigureAwait(false));
+                while (fetched < targetPages && ready.Remove(fetched+1, out var page))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    MergePage(++fetched, page.TotalPages, page.Orders);
+                    targetPages = pageLimit.HasValue ? Math.Min(serverPages, Math.Max(1, pageLimit.Value)) : serverPages;
+                    progress?.Report(($"同步 {hub.ShortName}：{fetched}/{targetPages} 页", 92.0 * fetched / targetPages));
+                }
             }
-            start = batchEnd + 1;
+        }
+        finally
+        {
+            if (pending.Count != 0)
+            {
+                requests.Cancel();
+                // Observe all in-flight tasks without replacing the triggering failure.
+                try { await Task.WhenAll(pending.Values).ConfigureAwait(false); }
+                catch (Exception) when (requests.IsCancellationRequested) { }
+            }
         }
 
         if (stationRows.Count == 0 && !pageLimit.HasValue && !typeId.HasValue)
             throw new InvalidDataException($"目标站 {hub.Name} 未获取到有效订单");
 
         ct.ThrowIfCancellationRequested();
-        _db.ReplaceHubOrders(regionId, fetched, stationRows.Values, typeId);
+        progress?.Report(($"保存 {hub.ShortName} {stationRows.Count:N0} 条订单", 95));
+        _db.ReplaceHubOrders(regionId, fetched, stationRows.Values, typeId, ct);
+        progress?.Report(($"{hub.ShortName} 订单已保存", 100));
         sw.Stop();
         return new HubSyncResult(regionId, hub.Name, serverPages, fetched, stationRows.Count, rawOrderCount, sw.ElapsedMilliseconds);
     }

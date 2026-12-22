@@ -83,6 +83,72 @@ public sealed class CharacterSyncService
         }
     }
 
+    sealed record Affiliation(long character_id,long corporation_id);
+
+    public async Task<string> SyncIndustryAsync(ExtendedServices extended, long? login, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var pilots = _db.ListPilots(signedInOnly:true).Where(p => login == null || login == p.CharacterId).ToArray();
+        var stamps = _chars.SnapshotTimes();
+        bool Cached(long id,string module) => login == null && StartupMarketSync.Fresh(stamps.GetValueOrDefault((id,module)));
+        long[] WithScope(string scope) => pilots.Where(p => p.Scopes.Split(' ').Contains(scope)).Select(p => p.CharacterId).ToArray();
+        var personal = WithScope("esi-industry.read_character_jobs.v1");
+        var corporate = WithScope("esi-industry.read_corporation_jobs.v1");
+        if (personal.Length + corporate.Length == 0) return "";
+        int updated = 0, companies = 0, failures = 0, cached = 0;
+        var options = new ParallelOptions { MaxDegreeOfParallelism = 3, CancellationToken = ct };
+        await Parallel.ForEachAsync(personal, options, async (id, token) =>
+        {
+            if (Cached(id,"jobs")) { Interlocked.Increment(ref cached); return; }
+            try
+            {
+                await SyncJobsAsync(id, await _sso.GetValidAccessTokenAsync(id,token), token);
+                Interlocked.Increment(ref updated);
+            }
+            catch (Exception) when (!token.IsCancellationRequested) { Interlocked.Increment(ref failures); }
+        });
+
+        // Resolve current memberships in bulk. Only try pilots in that corporation, one at a time.
+        var members = new Dictionary<long,long>();
+        foreach (var batch in corporate.Chunk(1000))
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                var response = await _esi.PostAsync("/characters/affiliation/",batch,ct:ct);
+                var rows = EsiClient.Deserialize<Affiliation[]>(response.Body).ToDictionary(a => a.character_id);
+                foreach (long id in batch)
+                {
+                    if (rows.TryGetValue(id,out var a) && a.corporation_id > 0) members.Add(id,a.corporation_id);
+                    else failures++;
+                }
+            }
+            catch (Exception) when (!ct.IsCancellationRequested) { failures += batch.Length; }
+        }
+        await Parallel.ForEachAsync(members.GroupBy(m => m.Value), options, async (group, token) =>
+        {
+            if (Cached(group.Key,"corp.jobs")) { Interlocked.Increment(ref cached); return; }
+            foreach (var member in group)
+            {
+                token.ThrowIfCancellationRequested();
+                try
+                {
+                    var access = await _sso.GetValidAccessTokenAsync(member.Key,token);
+                    await extended.SyncJobsAsync(group.Key,access,token);
+                    Interlocked.Increment(ref companies);
+                    return;
+                }
+                catch (EsiHttpException e) when ((int)e.StatusCode is 420 or 429) { break; }
+                catch (Exception) when (!token.IsCancellationRequested) { /* Try another authorized pilot. */ }
+            }
+            Interlocked.Increment(ref failures);
+        });
+        ct.ThrowIfCancellationRequested();
+        return $"工业任务已更新 {updated} 个角色、{companies} 个军团" +
+            (cached > 0 ? $" · 复用 {cached} 项缓存" : "") +
+            (failures > 0 ? $" · {failures} 项未更新，保留历史，请核对军职与授权或稍后重试" : "");
+    }
+
     public async Task<int> SyncJobsAsync(long characterId,string accessToken,CancellationToken ct)
     {
         var response=await _esi.GetAsync($"/characters/{characterId}/industry/jobs/",

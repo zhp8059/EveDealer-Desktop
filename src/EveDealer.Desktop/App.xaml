@@ -4,7 +4,7 @@
     <Application.Resources>
         <ResourceDictionary>
             <ResourceDictionary.MergedDictionaries>
-                <ResourceDictionary Source="Themes/DarkTheme.xaml"/>
+                <ResourceDictionary Source="Themes/LightTheme.xaml"/>
             </ResourceDictionary.MergedDictionaries>
             <!-- The themed selection-only template has no editor. Supply the WPF editing parts only for editable lists. -->
             <ControlTemplate x:Key="EditableList" TargetType="ComboBox">

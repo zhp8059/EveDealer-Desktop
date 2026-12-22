@@ -14,8 +14,16 @@ public static class EveLocalhostCertificate
     public static X509Certificate2 CreateSelfSigned(string host = "localhost", int validDays = 30)
     {
         using var rsa = RSA.Create(2048);
-        var request = new CertificateRequest($"CN={host}", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
-        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, false));
+        using var generated = CreateServerCertificate(rsa, $"CN={host}", validDays);
+        // Schannel needs a user-profile key container for a TLS server credential.
+        return X509CertificateLoader.LoadPkcs12(generated.Export(X509ContentType.Pfx), (string?)null,
+            X509KeyStorageFlags.Exportable | X509KeyStorageFlags.UserKeySet);
+    }
+
+    public static X509Certificate2 CreateServerCertificate(RSA rsa, string subject, int validDays)
+    {
+        var request = new CertificateRequest(subject, rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
         request.CertificateExtensions.Add(new X509KeyUsageExtension(
             X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.KeyEncipherment, false));
         request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(
@@ -25,11 +33,7 @@ public static class EveLocalhostCertificate
         san.AddIpAddress(IPAddress.Loopback);
         san.AddIpAddress(IPAddress.IPv6Loopback);
         request.CertificateExtensions.Add(san.Build());
-        using var generated = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddDays(validDays));
-        // Schannel does not accept EphemeralKeySet for a TLS server credential. A user-profile
-        // key container works without administrator rights and is released when the cert is disposed.
-        return X509CertificateLoader.LoadPkcs12(generated.Export(X509ContentType.Pfx), (string?)null,
-            X509KeyStorageFlags.Exportable | X509KeyStorageFlags.UserKeySet);
+        return request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddDays(validDays));
     }
 }
 

@@ -45,6 +45,10 @@ internal static class Login
     static async Task<T> Authorize<T>(string client,string[] scopes,CancellationToken cancel,
         Func<LoginIdentity,string,Task<T>> use)
     {
+        cancel.ThrowIfCancellationRequested();
+        if (!await LoginCertificatePrompt.EnsureAsync(Config, Application.Current?.MainWindow))
+            throw new OperationCanceledException(cancel);
+        cancel.ThrowIfCancellationRequested();
         var session=await SsoAuthService.AuthorizeOnceAsync(client,Callback,scopes,cancel);
         var identity=new LoginIdentity(session.CharacterId,session.CharacterName,session.ExpiresAt.UtcDateTime,
             session.Scopes.ToArray()){Requested=scopes};

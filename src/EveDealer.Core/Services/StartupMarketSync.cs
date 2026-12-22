@@ -26,28 +26,64 @@ public static class StartupMarketSync
     internal static bool Fresh(long? stamp) => FreshAt(stamp,DateTimeOffset.UtcNow.ToUnixTimeSeconds());
     public static bool FreshAt(long? stamp,long now) => stamp>0 && stamp<=now && stamp>now-300;
 
-    public static async Task RunStartupAsync(MarketSyncService market, SdeImportService sde,
-        EveDealer.Core.Storage.DealerDb db, string directory, IProgress<(string Message,double Percent)> progress, CancellationToken ct)
+    sealed class StageProgress(Action<string,double> report) : IProgress<(string Message,double Percent)>
     {
-        var failures = new List<string>();
-        async Task Run(string name, Func<Task> action)
+        public void Report((string Message,double Percent) value) => report(value.Message, value.Percent);
+    }
+
+    public static async Task RunStartupAsync(MarketSyncService market, SdeImportService sde,
+        EveDealer.Core.Storage.DealerDb db, string directory, IProgress<(string Message,double Percent)> progress,
+        CancellationToken ct, Func<CancellationToken,Task<string>>? syncIndustry = null)
+    {
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        string[] names = ["伊甸币", "全服参考价", "吉他", "工业任务", "SDE"];
+        double[] weights = [5,10,55,15,15];
+        var done = new double[names.Length];
+        var failed = new bool[names.Length];
+        string jobs = "";
+        async Task Run(int index, Func<StageProgress,Task> action)
         {
             ct.ThrowIfCancellationRequested();
-            progress.Report(($"启动同步 · {name}", 0));
-            try { await action(); }
-            catch (Exception ex) when (!ct.IsCancellationRequested) { failures.Add(name); System.Diagnostics.Debug.WriteLine(ex.Message); }
+            var stage = new StageProgress((message, percent) =>
+            {
+                lock (done)
+                {
+                    done[index] = Math.Max(done[index], Math.Clamp(percent,0,100) * weights[index] / 100);
+                    progress.Report((message, Math.Min(99,done.Sum())));
+                }
+            });
+            stage.Report(($"启动同步 · {names[index]}", 0));
+            try { await action(stage); }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                failed[index] = true;
+                System.Diagnostics.Debug.WriteLine(ex.Message);
+            }
             ct.ThrowIfCancellationRequested();
+            lock (done) done[index] = weights[index];
         }
-        await Run("伊甸币", () => market.SyncPlexAsync(ct));
-        await Run("全服参考价", async () => {
-            if (!Fresh(db.GetGlobalPricesUpdatedAt())) await market.SyncGlobalPricesAsync(ct);
-        });
-        await Run("SDE", () => sde.DownloadAndImportLatestAsync(Path.Combine(directory,"sde"), progress, ct));
-        await Run("吉他", async () => {
-            if (!Fresh(db.GetHubStamps().GetValueOrDefault(10000002)))
-                await market.SyncHubOrdersAsync(10000002, 3, null, progress, ct);
-        });
-        progress.Report((failures.Count == 0 ? "启动同步完成" : "启动同步未完成 · " + string.Join(" / ", failures),100));
+
+        // Prices and hub orders share MarketWriterLease. Overlap the other independent requests.
+        async Task PricesAndHub()
+        {
+            await Run(1, async _ => {
+                if (!Fresh(db.GetGlobalPricesUpdatedAt())) await market.SyncGlobalPricesAsync(ct);
+            });
+            await Run(2, async stage => {
+                if (!Fresh(db.GetHubStamps().GetValueOrDefault(10000002)))
+                    await market.SyncHubOrdersAsync(10000002, 5, null, stage, ct);
+            });
+        }
+        var writers = Task.WhenAll(
+            Run(0, _ => market.SyncPlexAsync(ct)), PricesAndHub(),
+            Run(3, async _ => { if (syncIndustry != null) jobs = await syncIndustry(ct); }));
+        var data = Run(4, stage => sde.CheckOnStartupAsync(Path.Combine(directory,"sde"), stage, writers, ct));
+        await Task.WhenAll(writers, data);
+        ct.ThrowIfCancellationRequested();
+        string summary = failed.Any(f => f)
+            ? "启动同步未完成 · " + string.Join(" / ", names.Where((_,i) => failed[i]))
+            : "启动同步完成";
+        progress.Report(($"{summary} · {watch.Elapsed.TotalSeconds:F1} 秒" + (jobs.Length > 0 ? " · " + jobs : ""), 100));
     }
 
     public static Task<StartupMarketSyncOutcome> RunAsync(MarketSyncService service,int originRegion,int destinationRegion,Action<string,double>? progress,CancellationToken ct)

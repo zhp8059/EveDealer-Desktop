@@ -14,21 +14,7 @@ public sealed class SsoAuthService(AppConfig config, DealerDb db)
 {
     private readonly ConcurrentDictionary<long, SemaphoreSlim> _gates = new();
 
-    public static X509Certificate2? TrustedCallbackCertificate(string host)
-    {
-        if (host is not ("localhost" or "127.0.0.1")) return null;
-        using var certs=new X509Store(StoreName.My,StoreLocation.CurrentUser);
-        certs.Open(OpenFlags.ReadOnly|OpenFlags.OpenExistingOnly);
-        // Only use a development HTTPS certificate for localhost, never an unrelated personal certificate.
-        foreach(var cert in certs.Certificates)
-        {
-            if (cert.Extensions["1.3.6.1.4.1.311.84.1.1"]!=null && cert.HasPrivateKey &&
-                cert.MatchesHostname(host,allowWildcards:false,allowCommonName:false) && cert.Verify())
-                return cert;
-            cert.Dispose();
-        }
-        return null;
-    }
+    public static X509Certificate2? TrustedCallbackCertificate(string host) => LoginCertificate.Find(host);
 
     public static EveSsoOptions Options(string clientId, string callback, IReadOnlyList<string> scopes, X509Certificate2? certificate=null)
     {
