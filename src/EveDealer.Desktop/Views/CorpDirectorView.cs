@@ -544,18 +544,15 @@ public sealed class CorpDirectorView : UserControl
                 }
                 foreach (var option in _corpOptions) _corpCombo.Items.Add(option);
                 _corpId = null;
-                _departments.EnsurePilot();
-                _corpContracts.EnsurePilot();
-                InitWalletDivisions();
                 _viewerCharacterId = null;
                 _viewerScopes.Clear();
                 _viewerCombo.Items.Clear();
                 _overviewText.Text = "当前角色无可用军团。请刷新角色资料或手动选择军团。";
                 ClearAllViews();
-                if(previousViewer != _viewerCharacterId) InitWalletDivisions();
-        _departments.EnsurePilot();
-        _corpContracts.EnsurePilot();
-        UpdateScopeHints();
+                InitWalletDivisions();
+                _departments.EnsurePilot();
+                _corpContracts.EnsurePilot();
+                UpdateScopeHints();
                 return;
             }
 
