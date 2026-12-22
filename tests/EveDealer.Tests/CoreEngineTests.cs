@@ -150,10 +150,23 @@ public sealed class CoreEngineTests
         Assert.Equal(("Pyerite", 200L), parsed[1]);
         Assert.Equal(("34", 50L), parsed[2]);
         Assert.Equal(("25000mm钢附甲板 II",1L),Assert.Single(AppraisalService.ParseInput("25000mm钢附甲板 II  1  装甲附甲板*  装备* 低能量槽")));
-        Assert.Equal(990,AppraisalService.NetValue(1000,10,0));
-        Assert.Equal(965,AppraisalService.NetValue(1000,10,2.5));
-        Assert.Equal(740,AppraisalService.NetValue(800,10,5,1000));
-        Assert.Throws<ArgumentOutOfRangeException>(()=>AppraisalService.NetValue(1000,0,101));
+    }
+
+    [Fact]
+    public void AppraisalUsesOriginalPriceForBothRatesAndAddsFreightOnce()
+    {
+        var freight = (decimal)AppraisalService.VolumeFreight(30, 10);
+        var sell = AppraisalService.QuoteTotals(18000m, .8m, freight, 5m);
+        var buy = AppraisalService.QuoteTotals(12000m, .8m, freight, 5m);
+        var middle = AppraisalService.QuoteTotals(15000m, .8m, freight, 5m);
+        Assert.Equal((18000m, 14400m, 900m, 15600m), sell);
+        Assert.Equal((12000m, 9600m, 600m, 10500m), buy);
+        Assert.Equal((15000m, 12000m, 750m, 13050m), middle);
+        Assert.Equal((sell.Final + buy.Final) / 2m, middle.Final);
+        Assert.Equal(60m, AppraisalService.QuoteTotals(1000m, 0m, 10m, 5m).Final);
+        Assert.Equal(12.345m, AppraisalService.QuoteTotals(12.345m, 1m, 0m, 0m).Final);
+        Assert.Throws<ArgumentOutOfRangeException>(() => AppraisalService.QuoteTotals(1000m, 1m, 0m, 101m));
+        Assert.Throws<ArgumentOutOfRangeException>(() => AppraisalService.QuoteTotals(1000m, 1m, -1m, 0m));
     }
 
     [Fact]

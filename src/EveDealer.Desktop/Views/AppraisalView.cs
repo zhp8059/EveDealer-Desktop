@@ -126,11 +126,11 @@ public sealed class AppraisalView : UserControl
     // ------------------------------------------------------------------
     // Tab 1：物资估价控件
     // ------------------------------------------------------------------
-    private readonly TextBox _discountBox = new() { Width = 56, Text = "1.0" };
-    private readonly TextBox _freightPercent = new() { Width=52, Text="0", ToolTip="按折扣前采用货值分别计算，可与每立方米运费叠加" };
-    private readonly TextBox _freightBox = new() { Width = 90, Text = "0" };
-    private readonly CheckBox _refineOresCheck = new() { Content = "原矿都精炼", IsChecked = true, Margin = new Thickness(8, 0, 0, 0) };
-    private readonly CheckBox _refineOtherCheck = new() { Content = "精炼其他物品", ToolTip = "对原矿以外的可精炼物品也进行精炼估价", IsChecked = false, Margin = new Thickness(8, 0, 0, 0) };
+    private readonly TextBox _discountBox = new() { Width = 56, Text = "1.0", ToolTip = "原始估价乘以折扣系数，例如 0.8 表示八折" };
+    private readonly TextBox _freightPercent = new() { Width=52, Text="0", ToolTip="按原始估价计算附加费，与折扣价和基础运费相加" };
+    private readonly TextBox _freightBox = new() { Width = 76, Text = "0" };
+    private readonly CheckBox _refineOresCheck = new() { Content = "原矿精炼对比", ToolTip = "仅影响明细对比，报价按原物品计算", IsChecked = true, Margin = new Thickness(8, 0, 0, 0) };
+    private readonly CheckBox _refineOtherCheck = new() { Content = "其他精炼对比", ToolTip = "对比非原矿物品的精炼价值，报价按原物品计算", IsChecked = false, Margin = new Thickness(8, 0, 0, 0) };
     private readonly Button _refreshPricesBtn = new() { Content = "刷新并估价", ToolTip = "刷新盘口并估价，可能需要较长时间", Margin = new Thickness(4, 0, 0, 0) };
     private readonly Expander _inputPanel = new() { Header = "清单输入    Ctrl + Enter 估价", IsExpanded = true };
     private readonly TextBox _appraisalInputBox = new()
@@ -144,6 +144,7 @@ public sealed class AppraisalView : UserControl
         FontFamily = new FontFamily("Consolas, Microsoft YaHei UI")
     };
     private readonly TextBlock _appraisalSummaryText = new() { Text = "尚未估价。", TextWrapping = TextWrapping.Wrap };
+    private readonly Grid _appraisalTotals = new() { ToolTip = "最终价格 = 折扣价 + 基础运费 + 货值附加费。精炼仅供对比。" };
     private readonly TextBlock _appraisalUnresolvedText = new()
     {
         Text = "",
@@ -1128,14 +1129,14 @@ public sealed class AppraisalView : UserControl
         var bar = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
         bar.Children.Add(MakeLabel("折扣 "));
         bar.Children.Add(_discountBox);
-        bar.Children.Add(MakeLabel("   运费 ISK/m³ "));
+        bar.Children.Add(MakeLabel(" 运费 ISK/m³ "));
         bar.Children.Add(_freightBox);
         bar.Children.Add(MakeLabel(" + 货值 % "));
         bar.Children.Add(_freightPercent);
         bar.Children.Add(_refineOresCheck);
         bar.Children.Add(_refineOtherCheck);
 
-        var btnClipboard = new Button { Content = "剪贴板估价", ToolTip = "读取剪贴板并估价", Margin = new Thickness(12, 0, 0, 0) };
+        var btnClipboard = new Button { Content = "剪贴板估价", ToolTip = "读取剪贴板并估价", Margin = new Thickness(6, 0, 0, 0) };
         btnClipboard.Click += (_, _) => ReadClipboardAndAppraise();
         bar.Children.Add(btnClipboard);
 
@@ -1184,15 +1185,30 @@ public sealed class AppraisalView : UserControl
             RunAppraisal();
         };
 
+        foreach (var inputBox in new[] { _discountBox, _freightBox, _freightPercent, _appraisalInputBox })
+            inputBox.TextChanged += (_, _) =>
+            {
+                if (_appraisalGrid.ItemsSource == null) return;
+                ResetQuote();
+                SetStatus("清单或报价参数已修改，请重新估价。");
+            };
+
         var summaryPanel = new StackPanel();
-        summaryPanel.Children.Add(_appraisalSummaryText);
+        for (int i = 0; i < 4; i++)
+            _appraisalTotals.ColumnDefinitions.Add(new ColumnDefinition { Width = i == 0 ? GridLength.Auto : new GridLength(1, GridUnitType.Star), MinWidth = 112 });
+        summaryPanel.Children.Add(new ScrollViewer
+        {
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            Content = _appraisalTotals
+        });
         _appraisalUnresolvedText.TextWrapping = TextWrapping.NoWrap;
         _appraisalUnresolvedText.TextTrimming = TextTrimming.CharacterEllipsis;
         _appraisalUnresolvedText.SetBinding(ToolTipProperty, new Binding("Text") { Source = _appraisalUnresolvedText });
         summaryPanel.Children.Add(_appraisalUnresolvedText);
         var summaryBox = new GroupBox
         {
-            Header = "估价汇总（先按原物品，再按所选精炼选项计算采用值）",
+            Header = _appraisalSummaryText,
             Margin = new Thickness(0, 0, 0, 6),
             Content = summaryPanel
         };
@@ -1321,11 +1337,18 @@ public sealed class AppraisalView : UserControl
     {
         _inputPanel.IsExpanded = true;
         _appraisalInputBox.Clear();
+        ResetQuote();
+        SetStatus("已清空。");
+    }
+
+    private void ResetQuote()
+    {
         _appraisalGrid.ItemsSource = null;
+        _appraisalTotals.Children.Clear();
+        _appraisalTotals.RowDefinitions.Clear();
         _appraisalSummaryText.Text = "尚未估价。";
         _appraisalUnresolvedText.Text = "";
         _appraisalUnresolvedText.Visibility = Visibility.Collapsed;
-        SetStatus("已清空。");
     }
 
     private void CopySelectedAppraisalName()
@@ -1371,8 +1394,9 @@ public sealed class AppraisalView : UserControl
 
     private void RunAppraisal()
     {
+        ResetQuote();
         try { CalculateAppraisal(); }
-        catch (Exception ex) { _appraisalGrid.ItemsSource=null; ShowError("物资估价",ex.Message); }
+        catch (Exception ex) { ResetQuote(); ShowError("物资估价",ex.Message); }
     }
 
     private void CalculateAppraisal()
@@ -1427,9 +1451,8 @@ public sealed class AppraisalView : UserControl
 
         var rows = new List<AppraisalGridRow>(merged.Count);
         var prices = UnitPrices(regionId);
-        bool rawComplete = merged.Count>0 && unresolved.Count==0, chosenComplete = rawComplete;
-        double totalRawSell = 0, totalRawBuy = 0;
-        double totalChosenSell = 0, totalChosenBuy = 0;
+        bool rawComplete = merged.Count > 0 && unresolved.Count == 0;
+        decimal totalRawSell = 0, totalRawBuy = 0;
         double totalVolume = 0;
         long totalQty = 0;
         var recipes = _services.IndustryStore.RefiningRecipes(merged.Keys);
@@ -1449,7 +1472,6 @@ public sealed class AppraisalView : UserControl
             recipes.TryGetValue(typeId, out var recipe);
             var shouldRefine = recipe != null && qty >= recipe.Portion && (recipe.IsOre ? refineOres : refineOther);
             var rate = recipe?.Gas==true ? rates.Gas : recipe?.IsOre == true ? rates.Ore : rates.Scrap;
-            if (!shouldRefine || qty % recipe!.Portion != 0) chosenComplete &= quoted;
 
             if (recipe != null)
             {
@@ -1463,8 +1485,7 @@ public sealed class AppraisalView : UserControl
                     {
                         var outQty = RefiningRates.Output(baseQty, batches, rate);
                         if (outQty <= 0) continue;
-                        var (ms, mb, materialQuoted) = prices(mid);
-                        if (shouldRefine) chosenComplete &= materialQuoted;
+                        var (ms, mb, _) = prices(mid);
                         rs += outQty * ms;
                         rb += outQty * mb;
                     }
@@ -1475,7 +1496,6 @@ public sealed class AppraisalView : UserControl
 
             var useRefined = shouldRefine && refSell.HasValue;
             var chosenSell = useRefined ? refSell!.Value : rawSell;
-            var chosenBuy = useRefined ? refBuy!.Value : rawBuy;
             var methodText = useRefined ? $"精炼 {rate:F2}%" : "原物品";
             var advice = "";
             if (refSell.HasValue)
@@ -1486,12 +1506,10 @@ public sealed class AppraisalView : UserControl
                     diff > 0 ? $"建议精炼(+{FormatCompactIsk(diff)})" : $"建议直卖({FormatCompactIsk(diff)})";
             }
 
-            totalRawSell += rawSell;
-            totalRawBuy += rawBuy;
-            totalChosenSell += chosenSell;
-            totalChosenBuy += chosenBuy;
+            totalRawSell += qty * (decimal)sellUnit;
+            totalRawBuy += qty * (decimal)buyUnit;
             totalVolume += volume;
-            totalQty += qty;
+            totalQty = checked(totalQty + qty);
 
             var perM3 = volume > 0 ? chosenSell / volume : 0.0;
             rows.Add(new AppraisalGridRow(
@@ -1505,31 +1523,21 @@ public sealed class AppraisalView : UserControl
                 methodText,
                 advice,
                 FormatIsk(perM3),
-                chosenSell * discount));
+                rawSell));
         }
 
         rows.Sort((a, b) => b.SortKey.CompareTo(a.SortKey));
         _appraisalGrid.ItemsSource = rows;
         if (rows.Count > 0 && ActualHeight < 620) _inputPanel.IsExpanded = false;
 
-        var discSell = totalChosenSell * discount;
-        var discBuy = totalChosenBuy * discount;
-        double cost;
-        try{cost=AppraisalService.VolumeFreight(totalVolume,freight);}
-        catch(ArgumentOutOfRangeException){SetStatus("运费或总体积超出范围");return;}
-        var netSell = AppraisalService.NetValue(discSell,cost,percent,totalChosenSell);
-        var netBuy = AppraisalService.NetValue(discBuy,cost,percent,totalChosenBuy);
-
-        static string Prices(double sell,double buy,bool complete)
+        if (rows.Count > 0)
         {
-            var middle = complete ? FormatCompactIsk((sell+buy)/2) : "缺双边报价";
-            return $"卖 {FormatCompactIsk(sell)} / 买 {FormatCompactIsk(buy)} / 中间价 {middle}";
+            var cost = (decimal)AppraisalService.VolumeFreight(totalVolume, freight);
+            _appraisalSummaryText.Text = $"估价汇总　{rows.Count:N0} 种 / {totalQty:N0} 件　{totalVolume:N2} m³　基础运费 {cost:N2} ISK"
+                + (unresolved.Count > 0 ? "　仅计已识别物品" : "")
+                + (rawComplete ? "" : "　报价不完整");
+            ShowQuote(totalRawSell, totalRawBuy, (decimal)discount, cost, (decimal)percent, rawComplete);
         }
-        _appraisalSummaryText.Text =
-            $"原物品　{Prices(totalRawSell,totalRawBuy,rawComplete)}　　{rows.Count} 种 / 数量 {totalQty:N0} / {totalVolume:N2} m³\n" +
-            $"采用估值（折扣 {discount:F2}）　{Prices(discSell,discBuy,chosenComplete)}\n" +
-            $"附加运费（折前货值 × {percent:0.##}%）　{Prices(totalChosenSell*percent/100,totalChosenBuy*percent/100,chosenComplete)}\n" +
-            $"净额（另扣基础运费 {FormatIsk(cost)}）　{Prices(netSell,netBuy,chosenComplete)}";
 
         if (unresolved.Count > 0)
         {
@@ -1549,6 +1557,37 @@ public sealed class AppraisalView : UserControl
             : "";
         var basis = parsedSettings == _settings ? "" : "（本次估价使用未保存的预览参数）";
         SetStatus($"估价完成：{rows.Count} 种物品，未识别 {unresolved.Count} 种。{basis}{refineHint}");
+    }
+
+    private void ShowQuote(decimal sell, decimal buy, decimal discount, decimal freight, decimal percent, bool complete)
+    {
+        var ask = AppraisalService.QuoteTotals(sell, discount, freight, percent);
+        var bid = AppraisalService.QuoteTotals(buy, discount, freight, percent);
+        var mid = AppraisalService.QuoteTotals((sell + buy) / 2m, discount, freight, percent);
+        void Row(bool highlight, params string[] cells)
+        {
+            int row = _appraisalTotals.RowDefinitions.Count;
+            _appraisalTotals.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            for (int column = 0; column < cells.Length; column++)
+            {
+                var cell = new TextBlock
+                {
+                    Text = cells[column], TextAlignment = TextAlignment.Center, Padding = new Thickness(8, 2, 8, 2),
+                    FontWeight = highlight ? FontWeights.SemiBold : FontWeights.Normal
+                };
+                if (highlight) cell.SetResourceReference(TextBlock.BackgroundProperty, "CardBgBrush");
+                Grid.SetRow(cell, row);
+                Grid.SetColumn(cell, column);
+                _appraisalTotals.Children.Add(cell);
+            }
+        }
+        static string Isk(decimal value) => value.ToString("N2", CultureInfo.InvariantCulture);
+        string Middle(decimal value) => complete ? Isk(value) : "缺双边报价";
+        Row(true, "价格项目", "卖价 (ISK)", "买价 (ISK)", "中间价 (ISK)");
+        Row(false, "原始估价", Isk(ask.Original), Isk(bid.Original), Middle(mid.Original));
+        Row(false, $"折扣价 × {discount:G29}", Isk(ask.Discounted), Isk(bid.Discounted), Middle(mid.Discounted));
+        Row(false, $"货值附加费 {percent:G29}%", Isk(ask.Surcharge), Isk(bid.Surcharge), Middle(mid.Surcharge));
+        Row(true, "最终价格", Isk(ask.Final), Isk(bid.Final), Middle(mid.Final));
     }
 
     private async Task RefreshPricesAndAppraiseAsync()

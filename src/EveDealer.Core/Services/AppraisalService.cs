@@ -27,11 +27,17 @@ public sealed partial class AppraisalService
         return total;
     }
 
-    public static double NetValue(double discounted, double freight, double percent, double? beforeDiscount=null)
+    public static (decimal Original, decimal Discounted, decimal Surcharge, decimal Final) QuoteTotals(
+        decimal original, decimal discount, decimal baseFreight, decimal percent)
     {
-        if (!double.IsFinite(percent) || percent is <0 or >100 || !double.IsFinite(freight) || freight<0)
-            throw new ArgumentOutOfRangeException(nameof(percent));
-        return discounted-(beforeDiscount??discounted)*percent/100-freight;
+        if (original < 0) throw new ArgumentOutOfRangeException(nameof(original));
+        if (discount is < 0 or > 10) throw new ArgumentOutOfRangeException(nameof(discount));
+        if (baseFreight < 0) throw new ArgumentOutOfRangeException(nameof(baseFreight));
+        if (percent is < 0 or > 100) throw new ArgumentOutOfRangeException(nameof(percent));
+
+        var discounted = original * discount;
+        var surcharge = original * percent / 100m;
+        return (original, discounted, surcharge, discounted + baseFreight + surcharge);
     }
 
     public static List<(string Token, long Quantity)> ParseInput(string rawText)
