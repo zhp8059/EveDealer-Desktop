@@ -391,7 +391,8 @@ public sealed class CorporationTests
                 Add("groups","""{"_key":18,"categoryID":4,"name":{"en":"Mineral"}}""");
                 Add("types",string.Join("\n",Enumerable.Range(1,1001).Select(i=>$"{{\"_key\":{i},\"groupID\":18,\"name\":{{\"en\":\"T{i}\"}}}}")));
                 Add("mapSolarSystems","""{"_key":30000142,"regionID":10000002,"name":{"en":"Jita"}}""");
-                Add("mapStargates","""{"solarSystemID":30000142,"destination":{"solarSystemID":30000144}}""");
+                Add("mapStars","""{"_key":40009076,"solarSystemID":30000142}""");
+                Add("mapStargates","""{"_key":50000001,"solarSystemID":30000142,"destination":{"solarSystemID":30000144},"position":{"x":10,"y":20,"z":30}}""");
             }
             return Task.FromResult(new HttpResponseMessage{Content=new ByteArrayContent(bytes.ToArray())});
         }
@@ -413,6 +414,22 @@ public sealed class CorporationTests
                 Assert.True(StartupMarketSync.ReadAutoSyncPreference(dir.FullName));
                 await sde.DownloadAndImportLatestAsync(dir.FullName);
                 Assert.Equal(1,data.Downloads);
+                var marks=sde.Landmarks(30000142);
+                Assert.Equal(2,marks.Length);
+                Assert.Equal("星门 → #30000144",Assert.Single(marks,m=>m.Kind=="stargate").Label);
+                if(i==0)
+                {
+                    // Model a previous install with the same cached build and only non-gate landmarks.
+                    using(var conn=new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={db.DbPath};Pooling=False"))
+                    {
+                        conn.Open();
+                        using var cmd=conn.CreateCommand();
+                        cmd.CommandText="DELETE FROM sde_landmarks WHERE kind='stargate'; ALTER TABLE sde_landmarks DROP COLUMN destination_system_id;";
+                        cmd.ExecuteNonQuery();
+                    }
+                    using var upgraded=new DealerDb(db.DbPath);
+                    Assert.Equal("sun",Assert.Single(sde.Landmarks(30000142)).Kind);
+                }
             }
             data.Build++;
             File.WriteAllText(Path.Combine(dir.FullName,"sde-124.zip"),"bad archive");

@@ -8,14 +8,15 @@ public sealed record BattleLandmark(int Id,string Kind,string Label,BattlePoint 
 
 public sealed partial class SdeImportService
 {
-    sealed record MapObject(int _key,int solarSystemID,int celestialIndex,int orbitIndex,LocalPosition? position);
+    sealed record MapObject(int _key,int solarSystemID,int celestialIndex,int orbitIndex,LocalPosition? position,GateTarget? destination);
+    sealed record GateTarget(int solarSystemID);
     sealed record LocalPosition(double? x,double? y,double? z);
 
-    static async Task WriteLandmarks(ZipArchive zip,SqliteTransaction tx,CancellationToken ct)
+    static async Task WriteLandmarks(ZipArchive zip,SqliteTransaction tx,CancellationToken ct,bool gatesOnly=false)
     {
         using var cmd=tx.Connection!.CreateCommand();
         cmd.Transaction=tx;
-        cmd.CommandText="INSERT INTO sde_landmarks(system_id,object_id,kind,planet,moon,x,y,z) VALUES ($s,$id,$k,$p,$m,$x,$y,$z)";
+        cmd.CommandText="INSERT INTO sde_landmarks(system_id,object_id,kind,planet,moon,x,y,z,destination_system_id) VALUES ($s,$id,$k,$p,$m,$x,$y,$z,$dest)";
         var system=cmd.Parameters.Add("$s",SqliteType.Integer);
         var id=cmd.Parameters.Add("$id",SqliteType.Integer);
         var kind=cmd.Parameters.Add("$k",SqliteType.Text);
@@ -24,9 +25,11 @@ public sealed partial class SdeImportService
         var x=cmd.Parameters.Add("$x",SqliteType.Real);
         var y=cmd.Parameters.Add("$y",SqliteType.Real);
         var z=cmd.Parameters.Add("$z",SqliteType.Real);
+        var target=cmd.Parameters.Add("$dest",SqliteType.Integer);
         cmd.Prepare();
-        foreach(var (name,symbol) in new[]{("mapStars","sun"),("mapPlanets","planet"),("mapMoons","moon"),("npcStations","station")})
+        foreach(var (name,symbol) in new[]{("mapStars","sun"),("mapPlanets","planet"),("mapMoons","moon"),("npcStations","station"),("mapStargates","stargate")})
         {
+            if(gatesOnly && symbol!="stargate")continue;
             if(FindEntry(zip,name+".jsonl") is not {} entry)continue;
             kind.Value=symbol;
             using var input=entry.Open();
@@ -38,6 +41,7 @@ public sealed partial class SdeImportService
                 // mapStars omits position for the primary sun at the system origin.
                 var pos=row.position??(symbol=="sun"?new LocalPosition(0,0,0):null);
                 if(pos is not {x:double px,y:double py,z:double pz} || !new BattlePoint(px,py,pz).Valid)continue;
+                target.Value=row.destination is { solarSystemID:>0 } gate ? gate.solarSystemID : DBNull.Value;
                 system.Value=row.solarSystemID;id.Value=row._key;
                 planet.Value=row.celestialIndex;moon.Value=row.orbitIndex;
                 x.Value=px;y.Value=py;z.Value=pz;
@@ -51,9 +55,12 @@ public sealed partial class SdeImportService
         using var db=_db.OpenConnection();
         using var cmd=db.CreateCommand();
         cmd.CommandText="""
-            SELECT object_id,kind,planet,moon,x,y,z,name FROM sde_landmarks
-            LEFT JOIN sde_station_names ON station_id=object_id WHERE system_id=$s
-            ORDER BY CASE kind WHEN 'station' THEN 0 WHEN 'sun' THEN 1 WHEN 'planet' THEN 2 ELSE 3 END,object_id
+            SELECT object_id,kind,planet,moon,x,y,z,name,COALESCE(NULLIF(s.name_zh,''),NULLIF(s.name_en,''),'#'||destination_system_id)
+            FROM sde_landmarks l
+            LEFT JOIN sde_station_names ON station_id=object_id
+            LEFT JOIN sde_solar_systems s ON s.system_id=destination_system_id
+            WHERE l.system_id=$s
+            ORDER BY CASE kind WHEN 'station' THEN 0 WHEN 'sun' THEN 1 WHEN 'stargate' THEN 2 WHEN 'planet' THEN 3 ELSE 4 END,object_id
             """;
         cmd.Parameters.AddWithValue("$s",systemId);
         using var reader=cmd.ExecuteReader();
@@ -64,6 +71,7 @@ public sealed partial class SdeImportService
             var kind=reader.GetString(1);
             var label=kind switch{
                 "sun"=>"恒星",
+                "stargate"=>reader.IsDBNull(8)?$"星门 #{id}":$"星门 → {reader.GetString(8)}",
                 "planet"=>$"{reader.GetInt32(2)} 号行星",
                 "moon"=>$"{reader.GetInt32(2)} 号行星 · 卫星 {reader.GetInt32(3)}",
                 _=>reader.IsDBNull(7)?$"空间站 #{id}":reader.GetString(7)};

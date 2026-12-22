@@ -18,10 +18,10 @@ internal sealed class BattleView:UserControl
     readonly TextBox reportLink=new(){Width=348,ToolTip="粘贴 https://br.evetools.org/br/… 的公开链接"};
     readonly Button reports=new(){Content="战斗报表",IsEnabled=false,ToolTip="按当前星系、筛选和游标统计伤害、人员和编成"};
     readonly CheckBox plane=new(){Content="XYZ 网格",IsChecked=true,VerticalAlignment=VerticalAlignment.Center,
-        ToolTip="XY 参考面和 XYZ 三轴每格 10 km，远景抽稀绘线。聚焦后以选中损失点为原点。"};
+        ToolTip="XY 参考面与 XYZ 三轴使用同一动态间距，右上角显示实际格距。聚焦后以选中损失点为原点。"};
     readonly ComboBox scenery=new(){Width=108,Visibility=Visibility.Collapsed,
         ItemsSource=new[]{"战场参照","星系全景","仅战损"},SelectedIndex=0,
-        ToolTip="战场参照保留局部比例。星系全景显示恒星、行星、卫星与 NPC 空间站。悬停查看名称，滚轮缩放。"};
+        ToolTip="战场参照保留局部比例。星系全景显示恒星、行星、卫星、星门与 NPC 空间站。悬停查看名称，滚轮缩放。"};
     readonly ComboBox heat=new(){ItemsSource=new[]{"损失数量","损失估值"},SelectedIndex=0,Width=100,Visibility=Visibility.Collapsed};
     readonly ComboBox faction=new(){Width=108,Visibility=Visibility.Collapsed,ToolTip="按受损方筛选"};
     readonly ComboBox saved=new(){Width=220,DisplayMemberPath="Label"};
@@ -30,7 +30,9 @@ internal sealed class BattleView:UserControl
     readonly TextBox systems=new(){Width=165,Text="吉他",ToolTip="中英文全名或 ID，逗号分隔，最多 16 个"};
     readonly TextBox start=new(){Width=147};
     readonly TextBox end=new(){Width=147};
-    readonly TextBlock status=new(){TextWrapping=TextWrapping.Wrap,Margin=new Thickness(3)};
+    readonly TextBlock status=new(){TextTrimming=TextTrimming.CharacterEllipsis,Margin=new Thickness(3)};
+    readonly TextBlock coverage=Label("");
+    readonly ProgressBar progressBar=new(){Height=3,Visibility=Visibility.Collapsed};
     readonly WrapPanel legend=new();
     readonly TextBlock summary=new(){TextWrapping=TextWrapping.Wrap,Margin=new Thickness(3)};
     readonly ComboBox focus=new(){Width=116,DisplayMemberPath="Label"};
@@ -47,15 +49,17 @@ internal sealed class BattleView:UserControl
         VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Center,LineHeight=24};
     readonly Button cancel=new(){Content="取消导入",IsEnabled=false};
     readonly Grid body=new();
-    readonly Expander timeline=new(){Header="阵营时间线 · 累计损失与击杀（展开后向下滚动）",Visibility=Visibility.Collapsed};
+    readonly CheckBox chartOptions=new(){Content="筛选与缩放",Margin=new Thickness(20,0,0,0),VerticalAlignment=VerticalAlignment.Center};
+    readonly Expander timeline=new(){Padding=new Thickness(1),Visibility=Visibility.Collapsed};
     void RefreshTimeline()
     {
         timeline.Visibility=plot?.Mode==0?Visibility.Visible:Visibility.Collapsed;
         timeline.Content=timeline.IsExpanded && plot?.Mode==0 ?
-            BattleTimeline.Panel(plot,VisibleSeries().Items,Seek,k=>Pick(k.SystemId,k)) : null;
+            BattleTimeline.Panel(plot,VisibleSeries().Items,Seek,k=>Pick(k.SystemId,k),chartOptions) : null;
     }
     readonly DockPanel side=new(){Width=230};
     readonly DispatcherTimer timer=new(DispatcherPriority.Background){Interval=TimeSpan.FromMilliseconds(50)};
+    readonly DispatcherTimer searchDelay=new(DispatcherPriority.Background){Interval=TimeSpan.FromMilliseconds(180)};
     readonly Stopwatch elapsed=new();
     readonly Button play=new(){Content="播放"};
     readonly Expander panel=new(){IsExpanded=true,Header="导入战报链接 / KB / ESI · UTC 起止时间，含起点不含终点"};
@@ -77,13 +81,20 @@ internal sealed class BattleView:UserControl
 
     record StarRow(int Id,string Label);
     record EventRow(Loss Kill,string Text,ImageSource? 图标);
-    record OrgRow(string Key,string Text,string Logo,int Count);
+    record OrgRow(string Key,string Text,ImageSource? Logo,int Count);
+    Dictionary<long,ImageSource> logos=[];
     BattleSnapshot? data;
     BattlePlot? plot;
     Dictionary<int,string> ships=[];
     CancellationTokenSource? running;
     double origin;
     bool updating;
+    DateTimeOffset? pickTime;
+    BattleScope? trimmed;
+    internal static DateTimeOffset ParseUtc(string text)=>DateTimeOffset.ParseExact(text.Trim(),
+        ["yyyy-MM-dd HH:mm","yyyy-MM-dd HH:mm:ss","yyyy-MM-dd HH:mm zzz","yyyy-MM-dd HH:mm:ss zzz",
+         "yyyy-MM-dd'T'HH:mmK","yyyy-MM-dd'T'HH:mm:ss.FFFFFFFK"],
+        CultureInfo.InvariantCulture,DateTimeStyles.AssumeUniversal|DateTimeStyles.AdjustToUniversal);
     Window? host;
     string Current=>Path.Combine(folder,data!.Id.ToString("N"));
     static Button ActionButton(string label,RoutedEventHandler handler)
@@ -133,7 +144,11 @@ internal sealed class BattleView:UserControl
         panel.Content=new StackPanel{Children={links,new WrapPanel{Children={source,war,Label("星系"),systems,Label("从"),start,Label("至"),end,
             ActionButton("近 48 小时",(_,_)=>Range(2)),ActionButton("近 30 天",(_,_)=>Range(30)),ActionButton("导入",async (_,_)=>await Run(true))}},info}};
         Dock(panel);
-        Dock(status);
+        start.ToolTip=end.ToolTip="默认 UTC，也可输入 2026-12-21 18:30 +08:00 或 ISO 8601 时间";
+        Dock(progressBar);
+        var infoLine=new DockPanel();
+        infoLine.Children.Add(coverage);infoLine.Children.Add(status);
+        Dock(infoLine);
         var options=new WrapPanel{Children={mode,focus,segment,Label("筛选"),filter,ActionButton("复位",(_,_)=>plot?.Reset()),
             ActionButton("势力划分",(_,_)=>EditSides(false)),ActionButton("改派本条",(_,_)=>EditSides(true))}};
         plane.Click+=(_,_)=>{if(plot!=null){plot.ShowPlane=plane.IsChecked==true;plot.Redraw();}};
@@ -160,13 +175,17 @@ internal sealed class BattleView:UserControl
             if(plot==null)return;
             if(timer.IsEnabled){Pause();return;}
             if(slider.Value>=1)slider.Value=0;
+            double seconds=(plot.Scope.To-plot.Scope.From).TotalSeconds;
+            double pixelTime=seconds/PlaybackRate(seconds)/Math.Max(1,plot.ActualWidth);
+            timer.Interval=TimeSpan.FromSeconds(Math.Clamp(pixelTime,VisibleSeries().Items.Length>=2000 ? .08 : .05,.25));
             origin=slider.Value;elapsed.Restart();timer.Start();play.Content="暂停";
         };
         speed.SelectionChanged+=(_,_)=>Pause();
+        double PlaybackRate(double duration)=>speed.SelectedIndex switch{1=>60,2=>600,3=>3600,4=>1,5=>10,_=>duration/20};
         timer.Tick+=(_,_)=>{
             if(plot==null){Pause();return;}
             double duration=(plot.Scope.To-plot.Scope.From).TotalSeconds;
-            double rate=speed.SelectedIndex switch{1=>60,2=>600,3=>3600,4=>1,5=>10,_=>duration/20};
+            double rate=PlaybackRate(duration);
             updating=true;slider.Value=Math.Min(1,origin+elapsed.Elapsed.TotalSeconds*rate/duration);updating=false;
             if(slider.Value>=1)Pause();
         };
@@ -174,52 +193,97 @@ internal sealed class BattleView:UserControl
         System.Windows.Automation.AutomationProperties.SetName(segment,"3D 演示时段（UTC，每段最多 48 小时）");
         mode.SelectionChanged+=(_,_)=>{
             if(plot==null)return;
-            if(segment.Items.Count>1 && (plot.Mode==0 || mode.SelectedIndex==0))SetRange(0);
+            if(segment.Items.Count>1 && (plot.Mode==0 || mode.SelectedIndex==0))
+            {
+                var at=pickTime??plot.CursorUtc;
+                if(mode.SelectedIndex==0)
+                    segment.SelectedItem=segment.Items.Cast<ReplaySegment>().Last(s=>s.Scope.From<=at);
+                SetRange(3);
+            }
             else {plot.Reset();Filter();}
         };
-        segment.SelectionChanged+=(_,_)=>{if(mode.SelectedIndex==0 && segment.SelectedIndex>=0)SetRange(0);};
+        segment.SelectionChanged+=(_,_)=>{if(plot?.Mode==0 && mode.SelectedIndex==0 && segment.SelectedIndex>=0)SetRange(0);};
         focus.SelectionChanged+=(_,_)=>{plot?.Reset();Filter();};
-        filter.TextChanged+=(_,_)=>Filter();
+        searchDelay.Tick+=(_,_)=>Filter();
+        filter.TextChanged+=(_,_)=>{
+            searchDelay.Stop();
+            if(plot==null)return;
+            Pause();
+            if(filter.Text.Length==0)Filter();
+            else searchDelay.Start();
+        };
         list.SelectionChanged+=(_,_)=>{
             if(plot==null || list.SelectedItem is not EventRow row)return;
             var k=row.Kill;
             if(plot.Selected!=k.Id)Pause();
             if(k.Time>plot.CursorUtc)slider.Value=Math.Min(1,((k.Time-plot.Scope.From).TotalSeconds+.001)/(plot.Scope.To-plot.Scope.From).TotalSeconds);
-            plot.Selected=k.Id;details.Text=Description(k);details.ToolTip=$"邮件 #{k.Id} · 承伤 {k.Victim.Damage:N0}\n{k.Time.ToLocalTime():yyyy-MM-dd HH:mm:ss zzz} · 本地时间\n"+string.Join("\n",k.Attackers.OrderByDescending(p=>p.Damage).Take(12).Select(p=>$"{PilotName(p.Character)}   {p.Damage:N0}"));plot.Redraw();
+            plot.Selected=k.Id;details.Text=Description(k);details.ToolTip=details.Text+$"\n邮件 #{k.Id} · 承伤 {k.Victim.Damage:N0}\n{k.Time.ToLocalTime():yyyy-MM-dd HH:mm:ss zzz} · 本地时间\n"+string.Join("\n",k.Attackers.OrderByDescending(p=>p.Damage).Take(12).Select(p=>$"{PilotName(p.Character)}   {p.Damage:N0}"));plot.Redraw();
         };
+        details.MaxHeight=68;
+        details.TextTrimming=TextTrimming.CharacterEllipsis;
         DockPanel.SetDock(details,System.Windows.Controls.Dock.Top);
+        // The theme's six-pixel overlay thumb collapses to a dot on long kill lists.
+        var barType=typeof(System.Windows.Controls.Primitives.ScrollBar);
+        list.Resources[barType]=new Style(barType){Setters={new Setter(MinWidthProperty,16d)}};
+        ScrollViewer.SetVerticalScrollBarVisibility(list,ScrollBarVisibility.Visible);
+        ScrollViewer.SetHorizontalScrollBarVisibility(list,ScrollBarVisibility.Disabled);
+        ScrollViewer.SetCanContentScroll(list,true);
+        VirtualizingPanel.SetVirtualizationMode(list,VirtualizationMode.Recycling);
+        System.Windows.Automation.AutomationProperties.SetName(list,"KB 战损列表");
         side.Children.Add(details);side.Children.Add(list);
-        DockPanel.SetDock(timeline,System.Windows.Controls.Dock.Bottom);
-        timeline.Expanded+=(_,_)=>RefreshTimeline();
-        timeline.Collapsed+=(_,_)=>timeline.Content=null;
-        timeline.MaxHeight=460;
         var area=new DockPanel();
         DockPanel.SetDock(side,System.Windows.Controls.Dock.Right);
         area.Children.Add(side);area.Children.Add(body);
-        area.MinHeight=242;
-        var playback=new DockPanel{Children={timeline,area}};
-        root.Children.Add(new ScrollViewer{Content=playback,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled});
+        // A finite viewport is required for the KB list's own scrolling and virtualization.
+        var playback=new Grid();
+        var mapRow=new RowDefinition();
+        var chartRow=new RowDefinition{Height=GridLength.Auto};
+        playback.RowDefinitions.Add(mapRow);
+        playback.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
+        playback.RowDefinitions.Add(chartRow);
+        var splitter=new GridSplitter{Height=5,HorizontalAlignment=HorizontalAlignment.Stretch,ShowsPreview=true,
+            ResizeDirection=GridResizeDirection.Rows,Visibility=Visibility.Collapsed,ToolTip="上下拖动调整演示和时间线高度"};
+        splitter.SetResourceReference(BackgroundProperty,"BorderBrushMain");
+        Grid.SetRow(splitter,1);Grid.SetRow(timeline,2);
+        playback.Children.Add(area);playback.Children.Add(splitter);playback.Children.Add(timeline);
+        void SizeLanes()
+        {
+            bool opened=timeline.IsExpanded && timeline.Visibility==Visibility.Visible;
+            splitter.Visibility=opened?Visibility.Visible:Visibility.Collapsed;
+            mapRow.Height=new GridLength(3,GridUnitType.Star);
+            chartRow.Height=opened?new GridLength(2,GridUnitType.Star):GridLength.Auto;
+            mapRow.MinHeight=opened?Math.Min(136,playback.ActualHeight*.54):0;
+            chartRow.MinHeight=opened?Math.Min(88,playback.ActualHeight*.36):0;
+        }
+        timeline.Header=new StackPanel{Orientation=Orientation.Horizontal,Children={Label("阵营时间线 · 累计损失与击杀"),chartOptions}};
+        chartOptions.Click+=(_,_)=>timeline.IsExpanded=true;
+        timeline.Expanded+=(_,_)=>{SizeLanes();RefreshTimeline();};
+        timeline.Collapsed+=(_,_)=>{timeline.Content=null;SizeLanes();};
+        timeline.IsVisibleChanged+=(_,_)=>SizeLanes();
+        root.Children.Add(playback);
         Content=root;
         SizeChanged+=(_,_)=>side.Width=ActualWidth<880?196:252;
         Loaded+=(_,_)=>{
             host=Window.GetWindow(this);
-            if(host!=null)host.Deactivated+=Backgrounded;
+            if(host!=null){host.Deactivated+=Backgrounded;host.Activated+=Foregrounded;}
+            if(plot!=null && filter.Text.Length>0)Filter();
             Refresh();
         };
         Unloaded+=(_,_)=>{
-            if(host!=null)host.Deactivated-=Backgrounded;
-            host=null;Pause();running?.Cancel();
+            if(host!=null){host.Deactivated-=Backgrounded;host.Activated-=Foregrounded;}
+            host=null;Pause();searchDelay.Stop();running?.Cancel();
         };
     }
 
-    void Backgrounded(object? sender,EventArgs e)=>Pause();
+    void Backgrounded(object? sender,EventArgs e){Pause();progressBar.IsIndeterminate=false;}
+    void Foregrounded(object? sender,EventArgs e)=>progressBar.IsIndeterminate=running!=null;
     void Pause(){timer.Stop();elapsed.Stop();play.Content="播放";}
     void Refresh()
     {
         try
         {
             var items=Directory.Exists(folder)?Directory.EnumerateDirectories(folder)
-                .Where(p=>Guid.TryParseExact(Path.GetFileName(p),"N",out _) && File.Exists(Path.Combine(p,"loss.gz")))
+                .Where(p=>Guid.TryParseExact(Path.GetFileName(p),"N",out _) && !File.GetAttributes(p).HasFlag(FileAttributes.ReparsePoint) && File.Exists(Path.Combine(p,"loss.gz")))
                 .OrderByDescending(p=>File.GetLastWriteTimeUtc(Path.Combine(p,"loss.gz")))
                 .Select(p=>new FileRow($"{File.GetLastWriteTime(Path.Combine(p,"loss.gz")):MM-dd HH:mm} · {Path.GetFileName(p)[..6]} · {Directory.EnumerateFiles(p).Sum(f=>new FileInfo(f).Length)/1024d:N0} KB",p)).ToArray():[];
             saved.ItemsSource=items;
@@ -233,7 +297,7 @@ internal sealed class BattleView:UserControl
     {
         if(!Directory.Exists(path) || File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint))return;
         foreach(string file in Directory.EnumerateFiles(path))
-            if(Path.GetFileName(file) is "loss.gz" or "sides.gz" || Path.GetExtension(file)==".img" && int.TryParse(Path.GetFileNameWithoutExtension(file),out _))
+            if(Path.GetFileName(file) is "loss.gz" or "sides.gz" || Path.GetExtension(file)==".img" && long.TryParse(Path.GetFileNameWithoutExtension(file),out _))
                 File.Delete(file);
         if(!Directory.EnumerateFileSystemEntries(path).Any())Directory.Delete(path);
     }
@@ -247,8 +311,8 @@ internal sealed class BattleView:UserControl
             RemoveFiles(row.Path);
             if(data!=null && Current==row.Path)
             {
-                Pause();body.Children.Clear();body.Children.Add(hint);plot=null;RefreshTimeline();data=null;ships.Clear();totals.Clear();
-                list.ItemsSource=null;focus.ItemsSource=null;details.Text=summary.Text="";legend.Children.Clear();stamp.Text="";panel.IsExpanded=true;reports.IsEnabled=false;
+                Pause();body.Children.Clear();body.Children.Add(hint);plot=null;RefreshTimeline();data=null;ships.Clear();logos.Clear();totals.Clear();
+                list.ItemsSource=null;focus.ItemsSource=null;details.Text=summary.Text="";legend.Children.Clear();stamp.Text=coverage.Text="";coverage.ToolTip=null;panel.IsExpanded=true;reports.IsEnabled=false;
             }
             status.Text="已清理所选快照";Refresh();
         }
@@ -264,6 +328,8 @@ internal sealed class BattleView:UserControl
         using var cts=new CancellationTokenSource();
         running=cts;
         cancel.IsEnabled=true;
+        progressBar.Visibility=Visibility.Visible;
+        progressBar.IsIndeterminate=host?.IsActive==true;
         panel.IsEnabled=false;
         reports.IsEnabled=false;
         var token=cts.Token;
@@ -277,8 +343,6 @@ internal sealed class BattleView:UserControl
             EveToolsReport? report=null;
             if(import)
             {
-                DateTimeOffset Utc(string text)=>DateTimeOffset.ParseExact(text.Trim(),["yyyy-MM-dd HH:mm","yyyy-MM-dd HH:mm:ss","yyyy-MM-dd'T'HH:mm:ss'Z'"],
-                    CultureInfo.InvariantCulture,DateTimeStyles.AssumeUniversal|DateTimeStyles.AdjustToUniversal);
                 if(link!=null)
                 {
                     status.Text="读取 EVE Tools 公开战报…";
@@ -289,7 +353,7 @@ internal sealed class BattleView:UserControl
                 var ids=report?.Scope.Systems??systems.Text.Split([',','，',';','；','\n'],StringSplitOptions.RemoveEmptyEntries)
                     .Select(key=>checked((int)(IndustrySystemPicker.Match(atlas.Map.Systems,key)?.Id??throw new ArgumentException("无法匹配星系 "+key))))
                     .Distinct().Order().ToArray();
-                var scope=report?.Scope??new BattleScope(ids,Utc(start.Text),Utc(end.Text));
+                var scope=report?.Scope??new BattleScope(ids,ParseUtc(start.Text),ParseUtc(end.Text));
                 scope.Check();
                 string? input=null;
                 int selection=report==null?source.SelectedIndex:3;
@@ -312,11 +376,11 @@ internal sealed class BattleView:UserControl
             {
                 if(saved.SelectedItem is not FileRow row)throw new InvalidOperationException("请先导入损失记录。");
                 path=row.Path;
-                snapshot=await Task.Run(()=>BattleSnapshot.Read<BattleSnapshot>(Path.Combine(path,"loss.gz")),token);
+                snapshot=await Task.Run(()=>BattleSnapshot.Read<BattleSnapshot>(Path.Combine(path,"loss.gz"),token),token);
                 if(snapshot.Id.ToString("N")!=Path.GetFileName(path))throw new InvalidDataException("快照编号不匹配");
             }
             var configPath=Path.Combine(path,"sides.gz");
-            var sides=await Task.Run(()=>File.Exists(configPath)?BattleSnapshot.Read<BattleSides>(configPath):report?.Group(snapshot)??BattleSides.Infer(snapshot),token);
+            var sides=await Task.Run(()=>File.Exists(configPath)?BattleSnapshot.Read<BattleSides>(configPath,token):report?.Group(snapshot)??BattleSides.Infer(snapshot),token);
             sides.Check(snapshot.Id);
             var assets=await Task.Run(()=>BattleAssets.Ships(services,snapshot,path,import,token),token);
             var map=await Task.Run(()=>new StarmapIndex(atlas.Map),token);
@@ -335,7 +399,7 @@ internal sealed class BattleView:UserControl
             }
             if(!IsLoaded)return;
             Pause();
-            data=snapshot;ships=assets.Names;
+            data=snapshot;ships=assets.Names;logos=assets.Logos;
             var graph=new BattlePlot{Landmarks=landmarks,Sides=sides,Scope=snapshot.Scope,Description=Description,Pick=Pick,Seek=Seek,HeatValue=heat.SelectedIndex==1};
             foreach(int id in snapshot.Scope.Systems)
             {
@@ -346,18 +410,26 @@ internal sealed class BattleView:UserControl
             graph.ShowPlane=plane.IsChecked==true;
             foreach(var pair in assets.Groups)graph.Groups.Add(pair.Key,pair.Value);
             foreach(var pair in assets.Icons)graph.Images.Add(pair.Key,pair.Value);
-            plot=null;
+            plot=null;trimmed=null;
             segment.ItemsSource=Segments(snapshot.Scope).ToArray();
             segment.SelectedIndex=0;
             faction.ItemsSource=new[]{"全部受损方"}.Concat(sides.Labels).ToArray();faction.SelectedIndex=0;
             focus.ItemsSource=graph.Stars.Select(x=>new StarRow(x.Key,x.Value.Name.Resolve())).ToArray();
             focus.SelectedIndex=0;mode.SelectedIndex=graph.Stars.Count==1?0:1;
             if(mode.SelectedIndex==0)graph.Scope=((ReplaySegment)segment.SelectedItem).Scope;
+            filter.Text="";
             body.Children.Clear();body.Children.Add(graph);plot=graph;
-            filter.Text="";panel.IsExpanded=false;slider.Value=1;Refresh();Filter();
+            panel.IsExpanded=false;slider.Value=1;Refresh();Filter();
+            var flags=new List<string>();
+            if(snapshot.Failed>0)flags.Add("不完整");
+            if(snapshot.Kills.Any(k=>k.Value==null))flags.Add("缺估值");
+            if(snapshot.Kills.Any(k=>k.Position==null))flags.Add("缺坐标");
+            coverage.Text=string.Join(" · ",flags);
+            coverage.FontWeight=FontWeights.Bold;
+            coverage.ToolTip=string.Join("\n",snapshot.Issues);
             status.Text=$"{snapshot.Source} · 详情 CCP ESI · {snapshot.Kills.Length:N0} 条，失败 {snapshot.Failed} · 缺价 {snapshot.Kills.Count(k=>!k.Value.HasValue):N0} · 缺坐标 {snapshot.Kills.Count(k=>k.Position==null):N0} · 仅损失点，非航迹。"+
-                (snapshot.Failed>0?"数据不完整。":"")+string.Join(" · ",snapshot.Issues);
-            status.ToolTip="估值来自索引 totalValue，不含保险或战利品结算。左键旋转，Shift + 左键绕 Z 轴旋转，右键平移，滚轮缩放。切到后台自动暂停。";
+                string.Join(" · ",snapshot.Issues);
+            status.ToolTip=status.Text+"\n估值来自索引 totalValue，不含保险或战利品结算。左键旋转，Shift + 左键绕 Z 轴旋转，右键平移，滚轮缩放。切到后台自动暂停。";
         }
         catch(OperationCanceledException){status.Text="已取消，保留已有快照。";}
         catch(Exception e){status.Text="复盘未载入 · "+e.Message;}
@@ -365,6 +437,7 @@ internal sealed class BattleView:UserControl
         {
             running=null;
             cancel.IsEnabled=false;
+            progressBar.IsIndeterminate=false;progressBar.Visibility=Visibility.Collapsed;
             panel.IsEnabled=true;
             reports.IsEnabled=plot!=null;
             if(partial!=null)try{RemoveFiles(partial);}catch(Exception e){status.Text+=" · 临时文件清理失败 "+e.Message;}
@@ -377,7 +450,7 @@ internal sealed class BattleView:UserControl
     {
         var p=k.Victim;
         var s=plot!.Sides;
-        return $"{plot.Stars[k.SystemId].Name.Resolve()} · {k.Time:MM-dd HH:mm:ss} UTC · {s.Labels[s.Side(k)]}\n{Ship(k)} · {PilotName(p.Character)}\n"+
+        return $"{plot.Stars[k.SystemId].Name.Resolve()} · {k.Time:MM-dd HH:mm:ss} UTC · {s.Labels[s.Side(k)]}\n{Ship(k)} (#{p.Ship}) · {PilotName(p.Character)}\n"+
             $"{PilotName(p.Corporation)} / {PilotName(p.Alliance)}\n{(k.Value is {} v?$"{v:N2} ISK":"估值未知")} · {k.Attackers.Length} 名攻击者"+
             (k.Position==null?" · 缺坐标":"")+(plot.Mode==0?$" · 吨位 {plot.Marker(p.Ship).Name}":plot.Images.ContainsKey(p.Ship)?"":" · 图标缺失")+
             (s.Overrides.ContainsKey(k.Id)?" · 本条已改派":"");
@@ -386,12 +459,8 @@ internal sealed class BattleView:UserControl
     void Pick(int id,Loss? kill)
     {
         focus.SelectedItem=focus.Items.Cast<StarRow>().First(r=>r.Id==id);
-        if(mode.SelectedIndex!=0 && segment.Items.Count>1)
-        {
-            var time=kill?.Time??plot!.CursorUtc;
-            segment.SelectedItem=segment.Items.Cast<ReplaySegment>().Last(s=>s.Scope.From<=time);
-        }
-        mode.SelectedIndex=0;
+        pickTime=kill?.Time;
+        try{mode.SelectedIndex=0;}finally{pickTime=null;}
         if(kill==null)return;
         list.SelectedItem=list.Items.Cast<EventRow>().FirstOrDefault(r=>r.Kill==kill);
         if(list.SelectedItem!=null)list.ScrollIntoView(list.SelectedItem);
@@ -400,6 +469,7 @@ internal sealed class BattleView:UserControl
     Dictionary<int,LossTimeline> totals=[];
     void Filter()
     {
+        searchDelay.Stop();
         if(plot==null || data==null || focus.SelectedItem is not StarRow star)return;
         plot.Mode=mode.SelectedIndex;
         plot.FocusId=star.Id;
@@ -439,13 +509,18 @@ internal sealed class BattleView:UserControl
         if(plot==null || data==null || plot.Systems.Count==0)return;
         var scope=plot.Scope;
         var cursor=slider.Value==1?scope.To:scope.From+(scope.To-scope.From)*slider.Value;
-        stamp.Text=$"  {cursor:MM-dd HH:mm:ss} UTC";
+        if(!updating || cursor.ToUnixTimeSeconds()!=plot.CursorUtc.ToUnixTimeSeconds())stamp.Text=$"  {cursor:MM-dd HH:mm:ss} UTC";
         var series=VisibleSeries();
         int count=series.CountAt(cursor);
-        bool redraw=series.CountAt(plot.CursorUtc)!=count || (int)(slider.Value*ActualWidth)!=(int)((plot.CursorUtc-scope.From)/(scope.To-scope.From)*ActualWidth);
         bool changed=series.CountAt(plot.CursorUtc)!=count;
+        bool redraw=changed || (int)(slider.Value*plot.ActualWidth)!=(int)((plot.CursorUtc-scope.From)/(scope.To-scope.From)*plot.ActualWidth);
         plot.CursorUtc=cursor;
         if(redraw)plot.InvalidateVisual();
+        if(changed && list.SelectedItem is EventRow picked && picked.Kill.Time>cursor)
+        {
+            list.SelectedItem=null;details.ToolTip=null;details.Text="选择损失查看详情 · 列表含整个区间";
+            plot.Selected=0;plot.Redraw();
+        }
         if(updating && !changed)return;
         string Amount(LossTimeline t,int n)=>t.Known[n]==0?"未知":t.Values[n].ToString("N0");
         summary.Text=$"{count:N0} 条 · 已知估值 {Amount(series,count)} ISK（覆盖 {series.Known[count]:N0}） · 区间缺坐标 {series.MissingPosition}";
@@ -489,13 +564,21 @@ internal sealed class BattleView:UserControl
             1=>plot.Scope with{From=plot.CursorUtc},
             2=>plot.Scope with{To=plot.CursorUtc},
             _=>mode.SelectedIndex==0 && segment.SelectedItem is ReplaySegment s?s.Scope:data.Scope};
-        if(action!=0 && scope.To-scope.From<TimeSpan.FromSeconds(1))
+        if(action is 1 or 2 && scope.To-scope.From<TimeSpan.FromSeconds(1))
         {
             MessageBox.Show("请先将游标移动到区间内，至少保留 1 秒。","选择复盘时间");return;
         }
+        if(action is 1 or 2)trimmed=scope;
+        else if(action==0)trimmed=null;
+        else if(trimmed!=null)
+        {
+            var start=scope.From>trimmed.From?scope.From:trimmed.From;
+            var end=scope.To<trimmed.To?scope.To:trimmed.To;
+            if(start<end)scope=scope with{From=start,To=end};
+        }
         plot.Scope=scope;
         plot.Reset();
-        slider.Value=action==1?0:1;
+        slider.Value=action==3?Math.Clamp(((pickTime??plot.CursorUtc)-scope.From)/(scope.To-scope.From),0,1):action==1?0:1;
         Filter();
     }
 
@@ -503,6 +586,7 @@ internal sealed class BattleView:UserControl
     {
         if(plot==null || data==null || host==null || running!=null)return;
         Pause();
+        if(searchDelay.IsEnabled)Filter();
         var graph=plot;
         var snapshot=data;
         var series=VisibleSeries();
@@ -544,6 +628,7 @@ internal sealed class BattleView:UserControl
         var columns=new StackPanel{Orientation=Orientation.Horizontal};
         var groups=new ListBox[6];
         var headers=new TextBlock[6];
+        var assignment=Label("");
         OrgRow? selectedOrg=null;
         if(single)slot.SelectedIndex=next.Overrides.GetValueOrDefault(kill!.Id,-1)+1;
         else
@@ -554,8 +639,7 @@ internal sealed class BattleView:UserControl
                     var p=g.First();
                     long id=p.Alliance>0?p.Alliance:p.Corporation;
                     int count=g.Where(x=>x.Character>0).DistinctBy(x=>x.Character).Count();
-                    return new OrgRow(p.Org,$"({count}) {PilotName(id)}",
-                        $"https://images.evetech.net/{(p.Alliance>0?"alliances":"corporations")}/{id}/logo?size=64",count);
+                    return new OrgRow(p.Org,$"({count}) {PilotName(id)}",logos.GetValueOrDefault(id),count);
                 }).OrderByDescending(o=>o.Count).ThenBy(o=>o.Key).ToArray();
             var row=new FrameworkElementFactory(typeof(DockPanel));
             void Arrow(int delta)
@@ -612,6 +696,8 @@ internal sealed class BattleView:UserControl
                 box.SelectionChanged+=(_,_)=>{
                     if(box.SelectedItem is not OrgRow org)return;
                     selectedOrg=org;
+                    assignment.Text=$"自动  {next.Labels[next.Auto.GetValueOrDefault(org.Key)]}     当前  {next.Labels[next.Side(org.Key)]}"+
+                        (next.Manual.ContainsKey(org.Key)?"  ·  已修改":"");
                     foreach(var other in groups)if(other!=box)other.SelectedItem=null;
                     slot.SelectedIndex=next.Manual.GetValueOrDefault(org.Key,-1)+1;
                     box.ToolTip=$"{org.Key} · 损失 {losses.GetValueOrDefault(org.Key)} · 自动归入 {next.Labels[next.Auto.GetValueOrDefault(org.Key)]}";
@@ -632,6 +718,7 @@ internal sealed class BattleView:UserControl
             var help=Label("联盟优先，未加入联盟的按军团归类。括号内为参战人数。左右移动后点击保存，单条改派优先。");
             DockPanel.SetDock(help,Dock.Top);root.Children.Add(help);
         }
+        if(!single){DockPanel.SetDock(assignment,Dock.Top);root.Children.Add(assignment);}
         tools.Children.Add(ActionButton("应用并保存",(_,_)=>{
             int selected=slot.SelectedIndex-1;
             if(selected>0 && name.Text.Trim().Length>0)next.Labels[selected]=name.Text.Trim();

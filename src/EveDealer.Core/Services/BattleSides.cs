@@ -7,7 +7,7 @@ public sealed record BattleSides(int Version,Guid Snapshot,Dictionary<string,int
     public int Side(string org) => Manual.GetValueOrDefault(org,Auto.GetValueOrDefault(org));
     public void Check(Guid id)
     {
-        if(Version!=1 || Snapshot!=id || Labels.Length!=6 || Labels.Any(x=>string.IsNullOrWhiteSpace(x) || x.Length>18)
+        if(Version!=1 || Snapshot!=id || Auto==null || Manual==null || Overrides==null || Labels is not {Length:6} || Labels.Any(x=>string.IsNullOrWhiteSpace(x) || x.Length>18)
             || Auto.Values.Concat(Manual.Values).Concat(Overrides.Values).Any(x=>x is <0 or >5))
             throw new InvalidDataException("势力配置无效或版本不支持。");
     }

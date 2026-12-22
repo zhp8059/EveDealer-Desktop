@@ -183,6 +183,15 @@ public sealed class DealerDb : IDisposable
             """;
         cmd.ExecuteNonQuery();
 
+        cmd.CommandText = "SELECT 1 FROM pragma_table_info('sde_landmarks') WHERE name='destination_system_id'";
+        if (cmd.ExecuteScalar() is null)
+        {
+            cmd.CommandText = "ALTER TABLE sde_landmarks ADD COLUMN destination_system_id INTEGER";
+            cmd.ExecuteNonQuery();
+        }
+        cmd.CommandText = "CREATE INDEX IF NOT EXISTS idx_landmark_gates ON sde_landmarks(kind) WHERE kind='stargate'";
+        cmd.ExecuteNonQuery();
+
         // 幂等升级既有库：若 sde_types 缺少 portion_size / base_price / meta_group_id 列则补充
         var existingCols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         using (var info = conn.CreateCommand())

@@ -36,6 +36,7 @@ internal sealed class BattleTimeline : FrameworkElement
     const int left=156, right=58;
     readonly List<(Rect Box,Loss Kill)> hits=[];
     readonly BattlePlot graph;
+    double bottom=132;
     Lane[] lanes=[];
     DateTimeOffset from,to;
     private BattleTimeline(BattlePlot graph,Action<double> seek,Action<Loss> pick)
@@ -58,10 +59,10 @@ internal sealed class BattleTimeline : FrameworkElement
         };
     }
 
-    internal static FrameworkElement Panel(BattlePlot graph,Loss[] events,Action<double> seek,Action<Loss> pick)
+    internal static FrameworkElement Panel(BattlePlot graph,Loss[] events,Action<double> seek,Action<Loss> pick,CheckBox options)
     {
         var chart=new BattleTimeline(graph,seek,pick);
-        var layout=new DockPanel();
+        var layout=new StackPanel();
         var bar=new WrapPanel{Margin=new(2)};
         var mode=new ComboBox{ItemsSource=new[]{"损失","击杀","两者"},SelectedIndex=0,Width=84};
         var zoom=new ComboBox{ItemsSource=new[]{"1×","2×","4×","8×"},SelectedIndex=0,Width=68};
@@ -82,7 +83,7 @@ internal sealed class BattleTimeline : FrameworkElement
             chart.from=a;chart.to=b;
             chart.lanes=Series(events,graph.Sides,a,b,min*1000000,mode.SelectedIndex,
                 Enumerable.Range(0,teams.Length).Where(i=>teams[i].IsChecked==true).ToArray());
-            chart.Height=166+chart.lanes.Length*52;
+            chart.Height=chart.bottom+34+chart.lanes.Length*52;
             chart.Width=Math.Max(740,layout.ActualWidth-18)*(1<<zoom.SelectedIndex);
             chart.InvalidateVisual();
             note.Text=chart.lanes.Length==0?"当前条件没有匹配事件。":"累计估值 · 实线为损失，虚线为击杀（按最后一击归属）。缺价只标记事件，密集图标合并显示。点击定位。";
@@ -94,14 +95,22 @@ internal sealed class BattleTimeline : FrameworkElement
         apply.Click+=(_,_)=>Draw();
         mode.SelectionChanged+=(_,_)=>Draw();
         zoom.SelectionChanged+=(_,_)=>Draw();
-        DockPanel.SetDock(bar,Dock.Top);layout.Children.Add(bar);
-        DockPanel.SetDock(note,Dock.Top);layout.Children.Add(note);
-        layout.Children.Add(new ScrollViewer{Content=chart,HorizontalScrollBarVisibility=ScrollBarVisibility.Auto,VerticalScrollBarVisibility=ScrollBarVisibility.Auto});
+        var settings=new StackPanel{Children={bar,note}};
+        settings.SetBinding(VisibilityProperty,new System.Windows.Data.Binding("IsChecked"){Source=options,Converter=new BooleanToVisibilityConverter()});
+        layout.Children.Add(settings);
+        layout.Children.Add(new ScrollViewer{Content=chart,HorizontalScrollBarVisibility=ScrollBarVisibility.Auto,VerticalScrollBarVisibility=ScrollBarVisibility.Disabled});
         layout.SizeChanged+=(_,e)=>{
             if(e.WidthChanged)chart.Width=Math.Max(740,e.NewSize.Width-18)*(1<<zoom.SelectedIndex);
         };
         Draw();
-        return layout;
+        var view=new ScrollViewer{Content=layout,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};
+        view.SizeChanged+=(_,e)=>{
+            chart.bottom=Math.Clamp(e.NewSize.Height-26,48,132);
+            chart.Height=chart.bottom+34+chart.lanes.Length*52;
+            chart.InvalidateVisual();
+        };
+        return view;
     }
 
     protected override void OnRender(DrawingContext dc)
@@ -120,20 +129,21 @@ internal sealed class BattleTimeline : FrameworkElement
         double X(Loss k)=>left+w*(k.Time-from).Ticks/(to-from).Ticks;
         decimal max=Math.Max(1m,lanes.Select(l=>l.Total).DefaultIfEmpty().Max());
         var grid=new Pen(new SolidColorBrush(Color.FromRgb(48,65,79)),1);
-        for(int i=0;i<=4;i++)
+        int rows=bottom<100?2:4;
+        for(int i=0;i<=rows;i++)
         {
-            double y=132-30*i;
+            double y=bottom-(bottom-12)*i/rows;
             dc.DrawLine(grid,new(left,y),new(left+w,y));
-            Text($"{max/4*i:N0} ISK",6,y-7,Brushes.LightGray);
+            Text($"{max/rows*i:N0} ISK",6,y-7,Brushes.LightGray);
         }
         int ticks=Math.Max(2,(int)(w/116));
         for(int i=0;i<=ticks;i++)
         {
             double x=left+w*i/ticks;
-            dc.DrawLine(grid,new(x,12),new(x,132));
-            Text(from.AddTicks((to-from).Ticks*i/ticks).ToString("MM-dd HH:mm:ss"),x-43,136,Brushes.LightGray);
+            dc.DrawLine(grid,new(x,12),new(x,bottom));
+            Text(from.AddTicks((to-from).Ticks*i/ticks).ToString("MM-dd HH:mm:ss"),x-43,bottom+4,Brushes.LightGray);
         }
-        double top=162;
+        double top=bottom+30;
         foreach(var lane in lanes)
         {
             var color=BattlePlot.Palette[lane.Side];
@@ -141,15 +151,15 @@ internal sealed class BattleTimeline : FrameworkElement
             var path=new StreamGeometry();
             using(var ctx=path.Open())
             {
-                ctx.BeginFigure(new(left,132),false,false);
+                ctx.BeginFigure(new(left,bottom),false,false);
                 decimal total=0;
-                double y=132;
+                double y=bottom;
                 foreach(var item in lane.Events)
                 {
                     total+=item.Value??0;
                     double x=X(item);
                     ctx.LineTo(new(x,y),true,false);
-                    y=132-120*(double)(total/max);
+                    y=bottom-(bottom-12)*(double)(total/max);
                     ctx.LineTo(new(x,y),true,false);
                 }
                 ctx.LineTo(new(left+w,y),true,false);

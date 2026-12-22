@@ -26,13 +26,27 @@ public sealed class CcpDataTests
             Assert.Single(parts,p=>p.From<=at && at<p.To);
     }
 
-    [Fact]
-    public void AxisGridUsesTenKilometresInMetres()
+    [Theory]
+    [InlineData("2026-12-21 10:30")]
+    [InlineData("2026-12-21 18:30 +08:00")]
+    [InlineData("2026-12-21T10:30:00Z")]
+    [InlineData("2026-12-21T06:30-04:00")]
+    public void ImportTimeIsNormalizedToUtc(string input)
     {
-        Assert.Equal(10_000,Views.BattlePlot.CellMetres);
-        Assert.Equal(1,Views.BattlePlot.GridStride(.001,.5));
-        double stride=Views.BattlePlot.GridStride(.000001,.5);
-        Assert.True(stride>1 && stride==Math.Truncate(stride));
+        var time=Views.BattleView.ParseUtc(input);
+        Assert.Equal(TimeSpan.Zero,time.Offset);
+        Assert.Equal(new DateTimeOffset(2026,12,21,10,30,0,TimeSpan.Zero),time);
+    }
+
+    [Fact]
+    public void AxisGridUsesDynamicMetricStepsAtAllScales()
+    {
+        Assert.Equal(1,Views.BattlePlot.GridMetres(100,1));
+        Assert.Equal(200,Views.BattlePlot.GridMetres(.2,1));
+        Assert.Equal(10_000,Views.BattlePlot.GridMetres(.0036,1));
+        Assert.Equal(50_000,Views.BattlePlot.GridMetres(.001,-.5));
+        Assert.Equal(1e12,Views.BattlePlot.GridMetres(1e-10,0));
+        Assert.Equal(Views.BattlePlot.GridMetres(.01,.4),Views.BattlePlot.GridMetres(.01,-.4));
     }
 
     [Fact]
@@ -45,7 +59,7 @@ public sealed class CcpDataTests
         Assert.All(HullMarkers.For(485).Colors,icon=>Assert.True(icon?.IsFrozen));
         Assert.Same(HullMarkers.For(1283),HullMarkers.For(25,32880));
         Assert.NotSame(HullMarkers.For(420,89240),HullMarkers.For(420));
-        foreach(string kind in new[]{"sun","moon","planet","station"})
+        foreach(string kind in new[]{"sun","moon","planet","station","stargate"})
             Assert.True(HullMarkers.Bracket(kind).IsFrozen);
         var original=HullMarkers.Bracket("frigate_32");
         var blue=Assert.IsAssignableFrom<System.Windows.Media.Imaging.BitmapSource>(HullMarkers.For(25).Colors[1]);

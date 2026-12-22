@@ -36,34 +36,70 @@ public sealed record BattleSnapshot(int Version,Guid Id,BattleScope Scope,string
 {
     public void Validate()
     {
+        if(Scope==null || Kills==null || Issues==null || Names==null || string.IsNullOrWhiteSpace(Source))
+            throw new InvalidDataException("快照缺少必要字段。");
         Scope.Check();
         if(Version!=1 || Id==Guid.Empty || Kills.Length>BattleImport.Limit || Failed<0 ||
-           Kills.Any(k=>k.Id<=0 || !BattleImport.HashValid(k.Hash) || !Scope.Includes(k.SystemId,k.Time) ||
+           Issues.Any(i=>i==null) || Names.Values.Any(n=>n==null) ||
+           Kills.Any(k=>k==null || k.Victim==null || k.Attackers==null || k.Id<=0 || !BattleImport.HashValid(k.Hash) || !Scope.Includes(k.SystemId,k.Time) ||
                k.Victim.Ship<=0 || k.Position is {Valid:false} || k.Value is <0 or >1e21m || k.Attackers.Any(a=>a==null)) ||
            Kills.DistinctBy(k=>k.Id).Count()!=Kills.Length || !Kills.SequenceEqual(Kills.OrderBy(k=>k.Time).ThenBy(k=>k.Id)))
             throw new InvalidDataException("快照版本或数据无效，文件保留。");
     }
 
+    // Limit decompressed JSON on both paths so an oversized import never replaces a readable file.
+    sealed class SnapshotStream(GZipStream zip,CancellationToken ct):Stream
+    {
+        long remaining=256L*1024*1024;
+        void Consume(int count)
+        {
+            ct.ThrowIfCancellationRequested();
+            if((remaining-=count)<0)throw new InvalidDataException("战报解压后超过 256 MiB，请分段导入。原文件保留。");
+        }
+        public override bool CanRead=>zip.CanRead;
+        public override bool CanSeek=>false;
+        public override bool CanWrite=>zip.CanWrite;
+        public override long Length=>throw new NotSupportedException();
+        public override long Position{get=>throw new NotSupportedException();set=>throw new NotSupportedException();}
+        public override long Seek(long offset,SeekOrigin origin)=>throw new NotSupportedException();
+        public override void SetLength(long value)=>throw new NotSupportedException();
+        public override void Flush()=>zip.Flush();
+        public override void Write(byte[] buffer,int offset,int count)=>Write(buffer.AsSpan(offset,count));
+        public override void Write(ReadOnlySpan<byte> buffer){Consume(buffer.Length);zip.Write(buffer);}
+        public override int Read(byte[] buffer,int offset,int count)=>Read(buffer.AsSpan(offset,count));
+        public override int Read(Span<byte> buffer)
+        {
+            int n=zip.Read(buffer);
+            Consume(n);
+            return n;
+        }
+    }
+
     public static void Write<T>(string path,T data,CancellationToken ct=default)
     {
+        ct.ThrowIfCancellationRequested();
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
         string next=path+"."+Guid.NewGuid().ToString("N")+".tmp";
         try
         {
             using(var file=File.Create(next))
             using(var zip=new GZipStream(file,CompressionLevel.Fastest))
-                JsonSerializer.Serialize(zip,data);
+            using(var stream=new SnapshotStream(zip,ct))
+                JsonSerializer.Serialize(stream,data);
             ct.ThrowIfCancellationRequested();
             File.Move(next,path,true);
         }
         finally{File.Delete(next);}
     }
 
-    public static T Read<T>(string path) where T:class
+    public static T Read<T>(string path,CancellationToken ct=default) where T:class
     {
+        ct.ThrowIfCancellationRequested();
+        if(File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint))throw new InvalidDataException("不读取重定向的战报文件。");
         using var file=File.OpenRead(path);
         using var zip=new GZipStream(file,CompressionMode.Decompress);
-        var data=JsonSerializer.Deserialize<T>(zip) ?? throw new InvalidDataException("空文件");
+        using var stream=new SnapshotStream(zip,ct);
+        var data=JsonSerializer.Deserialize<T>(stream) ?? throw new InvalidDataException("空文件");
         if(data is BattleSnapshot snapshot)snapshot.Validate();
         return data;
     }

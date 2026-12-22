@@ -80,7 +80,7 @@ public class BattleTests
         var importer=new BattleImport(client);
         var result=await importer.Import(Scope with{To=Start.AddDays(1)},null,0,null,null,default,kb);
         Assert.Equal(100,pages.Paths.Count);Assert.Equal(1,result.Failed);
-        Assert.Contains("上限",Assert.Single(result.Issues));
+        Assert.Contains("SourceLimitReached",Assert.Single(result.Issues));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(()=>importer.Import(Scope,null,0,null,null,new(true),kb));
         Assert.Equal(100,pages.Paths.Count);
     }
@@ -130,7 +130,11 @@ public class BattleTests
         {
             BattleSnapshot.Write(temp,data);
             Assert.ThrowsAny<OperationCanceledException>(()=>BattleSnapshot.Write(temp,sides,new(true)));
+            Assert.ThrowsAny<OperationCanceledException>(()=>BattleSnapshot.Read<BattleSnapshot>(temp,new(true)));
             Assert.Equal(15,BattleSnapshot.Read<BattleSnapshot>(temp).Kills.Length);
+            Assert.Throws<InvalidDataException>(()=>(data with{Kills=[null!]}).Validate());
+            Assert.Throws<InvalidDataException>(()=>(data with{Kills=[kills[0] with{Attackers=null!}]}).Validate());
+            Assert.Throws<InvalidDataException>(()=>(sides with{Auto=null!}).Check(data.Id));
             BattleSnapshot.Write(temp,sides);
             var read=BattleSnapshot.Read<BattleSides>(temp);
             read.Check(data.Id);

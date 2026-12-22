@@ -64,7 +64,9 @@ public sealed partial class SdeImportService
                     bool noCompression=check.ExecuteScalar() is null;
                     check.CommandText = "SELECT 1 FROM sde_landmarks LIMIT 1";
                     bool noLandmarks=check.ExecuteScalar() is null;
-                    if (noNames || noCompression || noLandmarks)
+                    check.CommandText = "SELECT 1 FROM sde_landmarks WHERE kind='stargate' LIMIT 1";
+                    bool noGates=check.ExecuteScalar() is null;
+                    if (noNames || noCompression || noLandmarks || noGates)
                         await Task.Run(async () =>
                         {
                             using var zip = ZipFile.OpenRead(zipPath);
@@ -73,7 +75,8 @@ public sealed partial class SdeImportService
                             using var tx = conn.BeginTransaction();
                             if(names!=null)WriteStations(tx, names, ct);
                             if(noCompression)WriteCompression(zip,tx,ct);
-                            if(noLandmarks)await WriteLandmarks(zip,tx,ct);
+                            if(noLandmarks || noGates)await WriteLandmarks(zip,tx,ct,gatesOnly:!noLandmarks);
+                            ct.ThrowIfCancellationRequested();
                             tx.Commit();
                         }, ct);
                 }

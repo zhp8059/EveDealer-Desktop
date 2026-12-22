@@ -25,6 +25,15 @@ public sealed class CatalogCodecTests
         new Item(999999, "", "", "", 0m) { GroupId = 1, CategoryId = 2, Portion = 7 }
     ];
 
+    [Fact]
+    public void CatalogRoundTripsAcrossBufferBoundaries()
+    {
+        var items=Enumerable.Range(1,2500).Select(i=>new Item(i,"物品"+i,"Sample","分组",1m)).ToArray();
+        items[1500]=new Item(1501,new string('舰',25000),"Long","",2m);
+        var compressed=Compress(gzip=>Data.WriteCatalog(gzip,items));
+        AssertSame(items,Data.ReadCatalog(new MemoryStream(compressed)));
+    }
+
     static void AssertSame(Item[] expected, Item[] actual)
     {
         Assert.Equal(expected.Length, actual.Length);

@@ -30,7 +30,7 @@ internal static class BattleAssets
         }
     }
 
-    internal static async Task<(Dictionary<int,string> Names,Dictionary<int,ImageSource> Icons,Dictionary<int,int> Groups)> Ships(
+    internal static async Task<(Dictionary<int,string> Names,Dictionary<int,ImageSource> Icons,Dictionary<int,int> Groups,Dictionary<long,ImageSource> Logos)> Ships(
         DesktopServices services,BattleSnapshot snapshot,string path,bool online,CancellationToken ct)
     {
         var types=snapshot.Kills.Select(k=>k.Victim.Ship).Concat(snapshot.Kills.SelectMany(k=>k.Attackers).Select(a=>a.Ship))
@@ -38,17 +38,24 @@ internal static class BattleAssets
         var groups=new Dictionary<int,int>();
         var names=services.IndustryStore.ShipNames(types,groups);
         var images=new Dictionary<int,ImageSource>();
-        await Parallel.ForEachAsync(types.Take(256),new ParallelOptions{CancellationToken=ct,MaxDegreeOfParallelism=2},async (id,token)=>{
-            string file=Path.Combine(path,id+".img");
+        var logos=new Dictionary<long,ImageSource>();
+        var organizations=snapshot.Kills.SelectMany(k=>k.Attackers.Append(k.Victim))
+            .Select(p=>(Id:p.Alliance>0?p.Alliance:p.Corporation,Kind:p.Alliance>0?"alliances":"corporations"))
+            .Where(o=>o.Id>0).DistinctBy(o=>o.Id).Take(32);
+        var work=types.Take(256).Select(id=>(Id:(long)id,Kind:"types")).Concat(organizations);
+        await Parallel.ForEachAsync(work,new ParallelOptions{CancellationToken=ct,MaxDegreeOfParallelism=2},async (entry,token)=>{
+            var (id,kind)=entry;
+            bool ship=kind=="types";
+            string file=Path.Combine(path,(ship?id:-id)+".img");
             BitmapImage? bmp=null;
             try
             {
                 bool local=File.Exists(file);
                 if(local || online)
                 {
-                    if(local && new FileInfo(file).Length>256*1024)throw new InvalidDataException();
+                    if(local && (new FileInfo(file).Length>256*1024 || File.GetAttributes(file).HasFlag(FileAttributes.ReparsePoint)))throw new InvalidDataException();
                     var bytes=local?await File.ReadAllBytesAsync(file,token):
-                        await Images.GetByteArrayAsync($"https://images.evetech.net/types/{id}/render?size=64",token);
+                        await Images.GetByteArrayAsync($"https://images.evetech.net/{kind}/{id}/{(ship?"render":"logo")}?size=64",token);
                     using var stream=new MemoryStream(bytes);
                     var image=new BitmapImage();
                     image.BeginInit();image.CacheOption=BitmapCacheOption.OnLoad;image.DecodePixelWidth=64;
@@ -58,9 +65,13 @@ internal static class BattleAssets
             }
             catch(Exception ex) when(!token.IsCancellationRequested && ex is IOException or InvalidDataException or
                 HttpRequestException or OperationCanceledException or NotSupportedException or FormatException or ArgumentException){}
-            bmp??=services.GetIconImage(id);
-            if(bmp!=null)lock(images)images[id]=bmp;
+            if(ship)
+            {
+                bmp??=services.GetIconImage((int)id);
+                if(bmp!=null)lock(images)images[(int)id]=bmp;
+            }
+            else if(bmp!=null)lock(logos)logos[id]=bmp;
         });
-        return (names,images,groups);
+        return (names,images,groups,logos);
     }
 }

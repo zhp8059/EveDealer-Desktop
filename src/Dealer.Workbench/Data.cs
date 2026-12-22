@@ -66,7 +66,11 @@ internal static class Data
         }
         Item[]? items;
         if(got==prefix.Length && prefix.AsSpan().SequenceEqual(CatalogBinaryMagic))
-            items=ReadBinaryCatalog(new BoundedCatalogStream(gz,MaxCatalogBytes-got));
+        {
+            // Coalesce per-field reads before crossing into the native inflater.
+            using var buffer=new BufferedStream(new BoundedCatalogStream(gz,MaxCatalogBytes-got),64*1024);
+            items=ReadBinaryCatalog(buffer);
+        }
         else
         {
             // Legacy JSON needs a contiguous UTF-8 document to avoid resuming a partial token across gzip reads.
@@ -76,7 +80,7 @@ internal static class Data
             int count;
             while((count=gz.Read(chunk))>0)
             {
-                if(got+json.Length+count>MaxCatalogBytes)throw new InvalidDataException("物品目录解压后超过 128 MiB");
+                if(json.Length+count>MaxCatalogBytes)throw new InvalidDataException("物品目录解压后超过 128 MiB");
                 json.Write(chunk,0,count);
             }
             byte[] raw=json.GetBuffer();int length=(int)json.Length;
@@ -181,20 +185,15 @@ internal static class Data
         {
             int b=input.ReadByte();
             if(b<0)throw new EndOfStreamException("目录字符串长度不完整。");
+            if(shift==28 && b>7)throw new InvalidDataException("物品目录字符串长度无效。");
             length|=(b&0x7F)<<shift;
             if((b&0x80)==0){complete=true;break;}
             shift+=7;
         }
         if(!complete || length<0 || length>MaxCatalogStringBytes)
             throw new InvalidDataException($"物品目录字符串长度无效：{length}。");
-        byte[] bytes=new byte[length];
-        int got=0;
-        while(got<length)
-        {
-            int read=input.Read(bytes,got,length-got);
-            if(read==0)throw new EndOfStreamException("目录字符串内容不完整。");
-            got+=read;
-        }
+        Span<byte> bytes=length<=512?stackalloc byte[length]:new byte[length];
+        input.ReadExactly(bytes);
         return CatalogUtf8.GetString(bytes);
     }
 

@@ -157,8 +157,7 @@ internal sealed class UniverseView : UserControl
         Window? owner=null;
         void UpdateTimer(object? sender,EventArgs e)
         {
-            timer.IsEnabled=owner is { WindowState:not WindowState.Minimized } && IsVisible;
-            timer.Interval=TimeSpan.FromSeconds(owner?.IsActive==true?1:15);
+            timer.IsEnabled=sovereignty && owner is { IsActive:true, WindowState:not WindowState.Minimized } && IsVisible;
         }
         IsVisibleChanged+=(_,_)=>UpdateTimer(null,EventArgs.Empty);
         Loaded+=async (_,_)=>{

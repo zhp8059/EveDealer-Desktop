@@ -55,7 +55,7 @@ public sealed class KillboardIndex : IDisposable
                 if(array.ValueKind!=JsonValueKind.Array || array.GetArrayLength()>200)throw new JsonException();
                 accept(array);
                 if(array.GetArrayLength()<200)break;
-                if(page==100){issue($"来源页数上限 {id} {month:yyyy-MM}，可能不完整");break;}
+                if(page==100){issue($"SourceLimitReached · 来源页数上限 {id} {month:yyyy-MM}，可能不完整");break;}
                 if(array.EnumerateArray().All(k=>k.ValueKind==JsonValueKind.Object && k.TryGetProperty("killmail_time",out var v)
                     && v.ValueKind==JsonValueKind.String && v.TryGetDateTimeOffset(out var t) && t<scope.From))break;
             }

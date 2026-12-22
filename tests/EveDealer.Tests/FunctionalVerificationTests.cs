@@ -196,6 +196,10 @@ public sealed class FunctionalVerificationTests
             Assert.Contains(marks,m=>m.Id==40009077 && m.Kind=="planet" && m.Position.X==-35639949630);
             Assert.Contains(marks,m=>m.Id==40009081 && m.Kind=="moon" && m.Position.Y==21725629043);
             Assert.Contains(marks,m=>m.Id==60003760 && m.Kind=="station" && m.Position.Z==436489052160 && m.Label.Contains("吉他"));
+            Assert.Contains(marks,m=>m.Kind=="stargate" && m.Label.StartsWith("星门 → ") && !m.Label.Contains("#"));
+            var gate=Assert.Single(sde.Landmarks(30000777),m=>m.Id==50000001);
+            Assert.Equal("stargate",gate.Kind);
+            Assert.Equal(new BattlePoint(390565601280,41190481920,-893183385600),gate.Position);
             Assert.Empty(sde.Landmarks(-1));
             var station=new CharacterStore(db).GetUniverseNames([60003760])[60003760];
             Assert.Contains("吉他",station);

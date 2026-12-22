@@ -327,8 +327,8 @@ internal sealed class CombatView : UserControl
     }
     void WindowStateChanged(object? sender,EventArgs e)
     {
-        timer.IsEnabled=observedWindow?.WindowState!=WindowState.Minimized;
-        if(timer.IsEnabled && !busy) Tick();
+        timer.IsEnabled=observedWindow is { IsActive:true, WindowState:not WindowState.Minimized } && IsVisible;
+        if(!busy)Tick(); // Initial load and restore still refresh once, even before activation.
     }
     void ReleaseBusy(bool completedRefresh=true)
     {
