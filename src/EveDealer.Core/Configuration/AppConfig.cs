@@ -75,7 +75,7 @@ public sealed class AppConfig
             : CallbackUrl.Trim();
 
     public static IReadOnlyList<string> AuditScopes(IEnumerable<string> scopes) =>
-        scopes.Where(s => DangerousScopeMarkers.Any(m => s.Contains(m, StringComparison.OrdinalIgnoreCase))).ToList();
+        scopes.Where(s => s!="esi-planets.manage_planets.v1" && DangerousScopeMarkers.Any(m => s.Contains(m, StringComparison.OrdinalIgnoreCase))).ToList();
 
     public static AppConfig Load(string path)
     {

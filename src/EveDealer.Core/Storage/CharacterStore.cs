@@ -484,12 +484,14 @@ public sealed partial class CharacterStore
         return list;
     }
 
-    public void ReplaceIndustryJobs(long ownerId, string ownerType, IReadOnlyList<IndustryJobRow> rows)
+    public void ReplaceIndustryJobs(long ownerId, string ownerType, IReadOnlyList<IndustryJobRow> rows,bool merge=false)
     {
         if(ownerId<=0 || rows.Any(row=>row.OwnerId!=ownerId || row.OwnerType!=ownerType))
             throw new InvalidDataException("记录归属不符，保留原快照");
         using var conn = _db.OpenConnection();
         using var tx = conn.BeginTransaction();
+        // ESI returns a moving history window. Older rows must survive successful refreshes.
+        if(!merge)
         using (var del = conn.CreateCommand())
         {
             del.Transaction = tx;
@@ -510,7 +512,15 @@ public sealed partial class CharacterStore
                     $oid, $ot, $jid, $inst, $fac, $sta,
                     $act, $bpid, $bptid, $ptid,
                     $runs, $cost, $st, $dur, $sd, $ed
-                );
+                ) ON CONFLICT(owner_id, owner_type, job_id) DO UPDATE SET
+                    status=excluded.status,end_date=excluded.end_date, start_date=excluded.start_date,
+                    duration=excluded.duration,cost=excluded.cost,product_type_id=excluded.product_type_id,
+                    runs=excluded.runs, installer_id=excluded.installer_id,facility_id=excluded.facility_id,
+                    station_id=excluded.station_id,activity_id=excluded.activity_id,
+                    blueprint_id=excluded.blueprint_id,blueprint_type_id=excluded.blueprint_type_id
+                WHERE (status,end_date,start_date,duration,cost,product_type_id,runs,installer_id,facility_id,station_id,activity_id,blueprint_id,blueprint_type_id)
+                    IS NOT (excluded.status,excluded.end_date,excluded.start_date,excluded.duration,excluded.cost,excluded.product_type_id,excluded.runs,
+                    excluded.installer_id,excluded.facility_id,excluded.station_id,excluded.activity_id,excluded.blueprint_id,excluded.blueprint_type_id);
                 """;
             var pOid = ins.Parameters.Add("$oid", SqliteType.Integer);
             var pOt = ins.Parameters.Add("$ot", SqliteType.Text);

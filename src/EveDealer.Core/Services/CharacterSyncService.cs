@@ -83,6 +83,21 @@ public sealed class CharacterSyncService
         }
     }
 
+    public async Task<int> SyncJobsAsync(long characterId,string accessToken,CancellationToken ct)
+    {
+        var response=await _esi.GetAsync($"/characters/{characterId}/industry/jobs/",
+            new Dictionary<string,string>{["include_completed"]="true"},accessToken,ct:ct);
+        var dtos=EsiClient.Deserialize<List<EsiJobDto>>(response.Body);
+        if(dtos.Any(j=>j.JobId<=0 || j.ActivityId<=0 || string.IsNullOrWhiteSpace(j.Status)))
+            throw new InvalidDataException("工业任务记录不完整");
+        var jobs=dtos.Select(j=>new IndustryJobRow(characterId,"character",j.JobId,j.InstallerId,j.FacilityId,j.StationId,
+            j.ActivityId,j.BlueprintId,j.BlueprintTypeId,j.ProductTypeId,j.Runs,j.Cost??0,j.Status!,j.Duration,
+            j.StartDate??"",j.EndDate??"")).ToList();
+        ct.ThrowIfCancellationRequested();
+        _chars.ReplaceIndustryJobs(characterId,"character",jobs,merge:true);
+        return jobs.Count;
+    }
+
     private async Task<CharacterSyncSummary> SyncWithTokenAsync(long characterId, AuthTokenRecord tokenRec,
         string accessToken, IProgress<(string Message,double Percent)>? progress, CancellationToken ct, Action assetsDone)
     {
@@ -171,20 +186,8 @@ public sealed class CharacterSyncService
 
         // 6. 个人工业任务
         progress?.Report(("正在同步工业任务...", 78));
-        var jobs = new List<IndustryJobRow>();
-        try
-        {
-            var jResp = await _esi.GetAsync($"/characters/{characterId}/industry/jobs/", new Dictionary<string, string> { ["include_completed"] = "true" }, accessToken, ct: ct);
-            var jDto = EsiClient.Deserialize<List<EsiJobDto>>(jResp.Body);
-            foreach (var j in jDto)
-            {
-                jobs.Add(new IndustryJobRow(
-                    characterId, "character", j.JobId, j.InstallerId, j.FacilityId, j.StationId,
-                    j.ActivityId, j.BlueprintId, j.BlueprintTypeId, j.ProductTypeId,
-                    j.Runs, j.Cost ?? 0, j.Status ?? "unknown", j.Duration, j.StartDate ?? "", j.EndDate ?? ""));
-            }
-            _chars.ReplaceIndustryJobs(characterId, "character", jobs);
-        }
+        int jobs = 0;
+        try { jobs=await SyncJobsAsync(characterId,accessToken,ct); }
         catch (Exception ex) when(!ct.IsCancellationRequested) { warnings.Add($"工业任务：{ex.Message}"); }
 
         // 7. 个人市场挂单（活跃 + 历史）
@@ -253,7 +256,7 @@ public sealed class CharacterSyncService
         progress?.Report(($"角色 {tokenRec.CharacterName} 同步完成", 100));
         return new CharacterSyncSummary(
             characterId, tokenRec.CharacterName,
-            assets.Count, blueprints.Count, jobs.Count, activeOrders.Count, skills.Count, wallet, warnings, snapshotNotice);
+            assets.Count, blueprints.Count, jobs, activeOrders.Count, skills.Count, wallet, warnings, snapshotNotice);
     }
 
     private double? EstimateAssetsValue(IReadOnlyList<AssetRow> assets)
@@ -277,7 +280,7 @@ public sealed class CharacterSyncService
         return total;
     }
 
-    internal static async Task<List<T>> ReadPagesAsync<T>(IEsiClient esi,string path,string token,CancellationToken ct,bool completed=false)
+    internal static async Task<List<T>> ReadPagesAsync<T>(IEsiClient esi,string path,string token,CancellationToken ct,bool completed=false,bool requirePages=false)
     {
         List<T> result=[];
         int pages=1;
@@ -287,7 +290,7 @@ public sealed class CharacterSyncService
             var query=new Dictionary<string,string>{{"page",page.ToString()}};
             if(completed)query["include_completed"]="true";
             var response=await esi.GetAsync(path,query,token,ct:ct);
-            if (response.XPages is null && (typeof(T)==typeof(EsiAssetDto) || typeof(T)==typeof(EsiOrderDto) || typeof(T)==typeof(EsiBlueprintDto)))
+            if (response.XPages is null && (requirePages || typeof(T)==typeof(EsiAssetDto) || typeof(T)==typeof(EsiOrderDto) || typeof(T)==typeof(EsiBlueprintDto)))
                 throw new InvalidDataException("分页数缺失，保留上次快照");
             var total=response.XPages??1;
             if(total<1 || total>10000 || (page>1 && total!=pages))

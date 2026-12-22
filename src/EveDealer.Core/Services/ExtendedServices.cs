@@ -26,6 +26,21 @@ public sealed class ExtendedServices
         _chars = chars;
     }
 
+    public async Task<int> SyncJobsAsync(long corporationId,string accessToken,CancellationToken ct)
+    {
+        var dtos=await CharacterSyncService.ReadPagesAsync<EsiCorpJobDto>(_esi,
+            $"/corporations/{corporationId}/industry/jobs/",accessToken,ct,completed:true,requirePages:true);
+        if(dtos.Any(j=>j.JobId<=0 || j.ActivityId<=0 || string.IsNullOrWhiteSpace(j.Status)))
+            throw new InvalidDataException("工业任务记录不完整");
+        var rows = dtos.Select(j => new IndustryJobRow(
+            corporationId, "corporation", j.JobId, j.InstallerId, j.FacilityId, j.LocationId,
+            j.ActivityId, j.BlueprintId, j.BlueprintTypeId, j.ProductTypeId,
+            j.Runs, j.Cost ?? 0, j.Status ?? "unknown", j.Duration, j.StartDate ?? "", j.EndDate ?? "")).ToList();
+        ct.ThrowIfCancellationRequested();
+        _chars.ReplaceIndustryJobs(corporationId, "corporation", rows,merge:true);
+        return rows.Count;
+    }
+
     public async Task<int> SyncPublicContractsAsync(
         int regionId,
         int maxPages = 5,
@@ -133,16 +148,7 @@ public sealed class ExtendedServices
         progress?.Report(("正在同步军团工业任务...", 50));
         try
         {
-            var dtos=await CharacterSyncService.ReadPagesAsync<EsiCorpJobDto>(_esi,
-                $"/corporations/{corporationId}/industry/jobs/",accessToken,ct,completed:true);
-            if(dtos.Any(j=>j.JobId<=0 || j.ActivityId<=0 || string.IsNullOrWhiteSpace(j.Status)))
-                throw new InvalidDataException("工业任务记录不完整");
-            var rows = dtos.Select(j => new IndustryJobRow(
-                corporationId, "corporation", j.JobId, j.InstallerId, j.FacilityId, j.LocationId,
-                j.ActivityId, j.BlueprintId, j.BlueprintTypeId, j.ProductTypeId,
-                j.Runs, j.Cost ?? 0, j.Status ?? "unknown", j.Duration, j.StartDate ?? "", j.EndDate ?? "")).ToList();
-            _chars.ReplaceIndustryJobs(corporationId, "corporation", rows);
-            jobsCount = rows.Count;
+            jobsCount = await SyncJobsAsync(corporationId,accessToken,ct);
         }
         catch (Exception ex) when(!ct.IsCancellationRequested) { warnings.Add($"军团工业任务：{ex.Message}"); }
 

@@ -31,6 +31,7 @@ public sealed class CorpDirectorView : UserControl
     ];
 
     private readonly DesktopServices _services;
+    private readonly PilotDataView _departments, _corpContracts;
     private readonly IHostNavigator _host;
 
     // 顶部栏控件
@@ -63,7 +64,7 @@ public sealed class CorpDirectorView : UserControl
     private readonly TextBox _miningDetailBox = CreateReadOnlyTextBox(110);
 
     // 标签 4：军团钱包
-    private readonly ComboBox _walletDivisionCombo = new() { Width = 72, VerticalAlignment = VerticalAlignment.Center };
+    private readonly ComboBox _walletDivisionCombo = new() { Width = 160, VerticalAlignment = VerticalAlignment.Center };
     private readonly TextBlock _walletSummaryText = new() { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0), TextWrapping = TextWrapping.Wrap };
     private readonly Button _walletRefreshButton = new() { Content = "刷新钱包", VerticalAlignment = VerticalAlignment.Center };
     private readonly TextBlock _walletScopeText = new() { Margin = new Thickness(2, 0, 2, 4) };
@@ -119,6 +120,11 @@ public sealed class CorpDirectorView : UserControl
         tabs.Items.Add(BuildStructuresTab());
         tabs.Items.Add(BuildMiningTab());
         tabs.Items.Add(BuildWalletTab());
+        _departments = new(_services, Core.Services.PilotReads.Resource.Divisions, () => _viewerCharacterId, () => _corpId)
+        { DivisionNames = InitWalletDivisions };
+        _corpContracts = new(_services, Core.Services.PilotReads.Resource.CorpContracts, () => _viewerCharacterId, () => _corpId);
+        tabs.Items.Add(new TabItem { Header = "机库与钱包部门", Content = _departments });
+        tabs.Items.Add(new TabItem { Header = "军团合同", Content = _corpContracts });
         tabs.Items.Add(BuildExtraTab());
         Grid.SetRow(tabs, 2);
         root.Children.Add(tabs);
@@ -439,15 +445,7 @@ public sealed class CorpDirectorView : UserControl
             TextWrapping = TextWrapping.Wrap,
             LineHeight = 22,
             Text =
-                "当前内置登录档位包含 13 个只读 scope，已覆盖军团工业项目、蓝图、资产、建筑与部门；" +
-                "军团月矿周期/开采明细和军团钱包日志需要额外只读 scope，本窗口已在「月矿周期」和「军团钱包」页接入读取；" +
-                "但必须选择「个人 + 军团 + 月矿/钱包」扩展授权档位并重新登录。\n\n" +
-                "需要的额外 scope：\n" +
-                "  • esi-industry.read_corporation_mining.v1（月矿提取周期、观察者、开采明细）\n" +
-                "  • esi-wallet.read_corporation_wallets.v1（军团钱包日志/余额）\n\n" +
-                "要读取这些数据，需要使用在 EVE 开发者门户登记过对应 scope 的自定义 Client ID，" +
-                "并在设置中选择扩展授权档位、重新登录。内置 Client ID 不保证支持这些额外 scope；" +
-                "使用前请先在 EVE 开发者门户确认。\n\n" +
+                "选择「个人 + 军团 + 月矿与军团钱包」可读取月矿和钱包。需要军团合同请选「个人和军团全功能」。更换档位后请重新登录。\n\n" +
                 "月矿页会读取提取周期、观察者及各观察者的开采明细；钱包页会读取分区余额、指定分区的日志和交易。" +
                 "军团职位/角色权限仍然有效，缺少军职或只读权限时会提示。"
         };
@@ -475,11 +473,11 @@ public sealed class CorpDirectorView : UserControl
         return new TabItem { Header = "扩展授权", Content = scroll };
     }
 
-    private void InitWalletDivisions()
+    private void InitWalletDivisions(Core.Services.PilotReads.Divisions? names = null)
     {
         _walletDivisionCombo.Items.Clear();
         for (var i = 1; i <= 7; i++)
-            _walletDivisionCombo.Items.Add(new DivisionOption(i));
+            _walletDivisionCombo.Items.Add(new DivisionOption(i, names?.wallet?.FirstOrDefault(d=>d.division==i)?.name));
         _walletDivisionCombo.SelectedIndex = 0;
     }
 
@@ -546,12 +544,18 @@ public sealed class CorpDirectorView : UserControl
                 }
                 foreach (var option in _corpOptions) _corpCombo.Items.Add(option);
                 _corpId = null;
+                _departments.EnsurePilot();
+                _corpContracts.EnsurePilot();
+                InitWalletDivisions();
                 _viewerCharacterId = null;
                 _viewerScopes.Clear();
                 _viewerCombo.Items.Clear();
                 _overviewText.Text = "当前角色无可用军团。请刷新角色资料或手动选择军团。";
                 ClearAllViews();
-                UpdateScopeHints();
+                if(previousViewer != _viewerCharacterId) InitWalletDivisions();
+        _departments.EnsurePilot();
+        _corpContracts.EnsurePilot();
+        UpdateScopeHints();
                 return;
             }
 
@@ -647,6 +651,7 @@ public sealed class CorpDirectorView : UserControl
         if (!_corpById.TryGetValue(corpId, out var entry))
             return;
 
+        if (_corpId != corpId) InitWalletDivisions();
         _corpId = corpId;
         _loading = true;
         try
@@ -677,6 +682,7 @@ public sealed class CorpDirectorView : UserControl
 
     private void OnViewerSelected()
     {
+        var previousViewer = _viewerCharacterId;
         if (_viewerCombo.SelectedItem is ViewerOption v)
         {
             _viewerCharacterId = v.CharacterId;
@@ -687,6 +693,9 @@ public sealed class CorpDirectorView : UserControl
             _viewerCharacterId = null;
             _viewerScopes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         }
+        if(previousViewer != _viewerCharacterId) InitWalletDivisions();
+        _departments.EnsurePilot();
+        _corpContracts.EnsurePilot();
         UpdateScopeHints();
     }
 
@@ -701,7 +710,7 @@ public sealed class CorpDirectorView : UserControl
         if (!haveMining && !haveWallet)
         {
             _extraStateText.Text =
-                "当前读取角色没有月矿/军团钱包扩展 scope。请在设置里选择扩展授权档位并使用自定义 Client ID 重新登录。";
+                "当前读取角色没有月矿/军团钱包扩展 scope。请在设置里选择月矿与军团钱包或全功能档位重新登录。";
         }
         else if (haveMining && haveWallet)
         {
@@ -1280,7 +1289,7 @@ public sealed class CorpDirectorView : UserControl
         if (!_viewerScopes.Contains(MiningScope))
         {
             MessageBox.Show(
-                $"当前角色没有 {MiningScope}。\n请在设置里选择扩展授权档位，使用已登记该 scope 的 Client ID 重新登录。",
+                $"当前角色没有 {MiningScope}。\n请在设置里选择月矿与军团钱包或全功能档位重新登录。",
                 "缺少月矿授权",
                 MessageBoxButton.OK,
                 MessageBoxImage.Warning);
@@ -1388,7 +1397,7 @@ public sealed class CorpDirectorView : UserControl
         if (!_viewerScopes.Contains(WalletScope))
         {
             MessageBox.Show(
-                $"当前角色没有 {WalletScope}。\n请在设置里选择扩展授权档位，使用已登记该 scope 的 Client ID 重新登录。",
+                $"当前角色没有 {WalletScope}。\n请在设置里选择月矿与军团钱包或全功能档位重新登录。",
                 "缺少军团钱包授权",
                 MessageBoxButton.OK,
                 MessageBoxImage.Warning);
@@ -1845,9 +1854,9 @@ public sealed class CorpDirectorView : UserControl
         public override string ToString() => Name;
     }
 
-    private sealed record DivisionOption(int Division)
+    private sealed record DivisionOption(int Division, string? Name)
     {
-        public override string ToString() => Division.ToString(CultureInfo.InvariantCulture);
+        public override string ToString() => string.IsNullOrWhiteSpace(Name) ? Division.ToString(CultureInfo.InvariantCulture) : $"{Division} · {Name}";
     }
 
     private sealed record FacilitySummaryVm(

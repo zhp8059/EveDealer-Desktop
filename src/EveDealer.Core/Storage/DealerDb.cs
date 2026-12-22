@@ -116,6 +116,9 @@ public sealed class DealerDb : IDisposable
             CREATE TABLE IF NOT EXISTS manual_vault (
                 label TEXT PRIMARY KEY COLLATE NOCASE, qty INTEGER NOT NULL CHECK(qty>=0), stamp INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS plex_bid (
+                type_id INTEGER PRIMARY KEY CHECK(type_id=44992), price REAL, updated_at INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS plex_quote (
                 type_id INTEGER PRIMARY KEY CHECK(type_id=44992), price REAL NOT NULL, updated_at INTEGER NOT NULL
             );
@@ -611,6 +614,15 @@ public sealed class DealerDb : IDisposable
         }
 
         tx.Commit();
+    }
+
+    public (double? Sell,double? Buy,long Time) PlexBook()
+    {
+        using var db=OpenConnection();
+        using var cmd=db.CreateCommand();
+        cmd.CommandText="SELECT q.price,b.price,q.updated_at FROM plex_quote q LEFT JOIN plex_bid b ON q.type_id=b.type_id AND b.updated_at=q.updated_at";
+        using var r=cmd.ExecuteReader();
+        return r.Read()?(r.GetDouble(0),r.IsDBNull(1)?null:r.GetDouble(1),r.GetInt64(2)):default;
     }
 
     public long PlexQuoteTime()

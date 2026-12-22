@@ -24,6 +24,7 @@ public sealed class BlueprintCalcView : UserControl
     private const int SearchLimit = 200;
 
     private readonly DesktopServices _services;
+    private readonly IHostNavigator _host;
 
     // 标题与状态
     private readonly TextBlock _calcTitle = new()
@@ -150,7 +151,7 @@ public sealed class BlueprintCalcView : UserControl
     public BlueprintCalcView(DesktopServices services, IHostNavigator host)
     {
         _services = services;
-        _ = host;
+        _host = host;
 
         _actionHint.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
         _feeInfoText.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
@@ -372,6 +373,27 @@ public sealed class BlueprintCalcView : UserControl
         row.Children.Add(Lbl("  中介费 % "));
         _brokerFeeBox.KeyDown += OnParamEnterKeyDown;
         row.Children.Add(_brokerFeeBox);
+        var broker = new Button { Content = "吉他声望费率", ToolTip = "用当前角色的 ESI 声望及本地技能快照计算吉他 4-4 中介费" };
+        broker.Click += async (_, _) =>
+        {
+            broker.IsEnabled = false;
+            try
+            {
+                var id = _host.ActiveCharacterId ?? throw new InvalidOperationException("请先选择角色。");
+                var skills = _services.Characters.GetSkills(id);
+                if (skills.Count == 0) throw new InvalidOperationException("请先刷新角色技能。");
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                var token = await PilotDataView.Token(_services, id, PilotReads.Resource.Standings, timeout.Token);
+                var standings = await new PilotReads(_services.Esi).Standings(id, token, timeout.Token);
+                if (_host.ActiveCharacterId != id || !IsLoaded) return;
+                var level = skills.FirstOrDefault(x => x.SkillId == 3446)?.ActiveLevel ?? 0;
+                _brokerFeeBox.Text = PilotReads.JitaRate(standings, level).ToString("0.####", CultureInfo.InvariantCulture);
+                Calculate();
+            }
+            catch (Exception ex) { MessageBox.Show(ex.Message, "吉他中介费"); }
+            finally { broker.IsEnabled = true; }
+        };
+        row.Children.Add(broker);
 
         var btnApply = new Button { Content = "应用并重算", Margin = new Thickness(10, 0, 0, 0) };
         btnApply.Click += (_, _) => Calculate();

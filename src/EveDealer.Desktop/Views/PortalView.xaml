@@ -52,7 +52,8 @@
                     </DockPanel>
                     <StackPanel x:Name="Planner" Visibility="Collapsed">
                         <StackPanel x:Name="JumpOptions" Margin="0,8">
-                            <ComboBox x:Name="Ships" AutomationProperties.Name="旗舰" DisplayMemberPath="Label" SelectedValuePath="Ship"/>
+                            <ComboBox x:Name="Ships" AutomationProperties.Name="旗舰船型" DisplayMemberPath="Label"/>
+                            <ComboBox x:Name="Drive" AutomationProperties.Name="燃料与跳跃参数" DisplayMemberPath="Label" SelectedValuePath="Ship" ToolTip="相同船型可能使用不同同位素、基础射程和油耗，按实际舰船选择参数。"/>
                             <DockPanel Margin="0,6">
                                 <TextBlock Text="引擎校准" VerticalAlignment="Center"/>
                                 <ComboBox x:Name="Jdc" Width="52" AutomationProperties.Name="跳跃引擎校准"/>

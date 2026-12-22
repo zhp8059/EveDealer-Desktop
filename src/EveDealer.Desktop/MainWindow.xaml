@@ -124,6 +124,8 @@
                             <TreeViewItem Header="价格对比" Tag="价格对比"/>
                             <TreeViewItem Header="物资估价" Tag="appraisal"/>
                             <TreeViewItem Header="合同分析" Tag="contracts"/>
+                            <TreeViewItem Header="个人合同" Tag="pilot-contracts"/>
+                            <TreeViewItem Header="建筑市场" Tag="structure-market"/>
                             <TreeViewItem Header="忠诚点价值" Tag="lp-store"/>
                             <TreeViewItem Header="宏观经济" Tag="macro-economy"/>
                             <TreeViewItem Header="自定义价格" Tag="custom-prices"/>
@@ -169,6 +171,7 @@
 
         <Border x:Name="StatusBar" Grid.Row="3" Background="{DynamicResource AppBgBrush}" BorderBrush="{DynamicResource BorderBrushMain}" BorderThickness="0,1,0,0" Padding="10,2">
             <DockPanel LastChildFill="True" VerticalAlignment="Center">
+                <Button x:Name="UpdateButton" Content="检查更新" Visibility="Collapsed" DockPanel.Dock="Right" Click="OnCheckUpdate" Padding="8,1" Margin="6,0,0,0"/>
                 <Button Content="同步详情" DockPanel.Dock="Right" Padding="8,1" Click="OnOpenSyncDetails" Margin="10,0,0,0"/>
                 <TextBlock x:Name="DbStatusLabel" Text="等待数据库检查" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" DockPanel.Dock="Right"/>
                 <TextBlock x:Name="StatusText" Text="The Forge（吉他 Jita）" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>

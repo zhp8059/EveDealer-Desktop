@@ -139,7 +139,8 @@ internal sealed partial class PortalView : UserControl
         Jdc.SelectedIndex = Jfc.SelectedIndex = 5;
         ShowRange.Click += (_,_) => UpdateRange();
         Start.TextChanged += (_,_) => UpdateRange();
-        Ships.SelectionChanged += (_,_) => UpdateRange();
+        Ships.SelectionChanged += (_,_) => LoadDrives();
+        Drive.SelectionChanged += (_,_) => UpdateRange();
         Jdc.SelectionChanged += (_,_) => UpdateRange();
         UpdateRange();
         Modes.SelectionChanged += (_,_) =>
@@ -202,9 +203,21 @@ internal sealed partial class PortalView : UserControl
     private void LoadShips(JumpShipsResponse response)
     {
         if(response.Ships.Count == 0) throw new InvalidDataException("舰船列表为空。");
-        var id = (Ships.SelectedValue as JumpShip)?.TypeId ?? 23757;
-        Ships.ItemsSource = response.Ships.Select(x=>new { Label=x.Name.Resolve(), Ship=x }).ToList();
-        Ships.SelectedIndex = Math.Max(0,response.Ships.FindIndex(x=>x.TypeId==id));
+        var id = (Drive.SelectedValue as JumpShip)?.TypeId ?? 23757;
+        var options=response.Ships.GroupBy(x=>x.GroupId).Select(g=>new HullClass(g.First().GroupName.Resolve(),g.ToArray())).ToList();
+        Ships.ItemsSource=options;
+        Ships.SelectedIndex=Math.Max(0,options.FindIndex(g=>g.Hulls.Any(x=>x.TypeId==id)));
+        LoadDrives(id);
+    }
+
+    sealed record HullClass(string Label,JumpShip[] Hulls);
+    void LoadDrives(long id=0)
+    {
+        if(Ships.SelectedItem is not HullClass group)return;
+        var profiles=group.Hulls.GroupBy(s=>(s.FuelTypeId,s.FuelPerLy,s.BaseRangeLy,s.FatigueMultiplier))
+            .Select(g=>g.FirstOrDefault(x=>x.TypeId==id)??g.First()).ToList();
+        Drive.ItemsSource=profiles.Select(s=>new{Label=$"{s.FuelName.Resolve()} · {s.FuelPerLy:N0}/ly · {s.BaseRangeLy:0.##} ly · 疲劳 {s.FatigueMultiplier:P0}",Ship=s}).ToList();
+        Drive.SelectedIndex=Math.Max(0,profiles.FindIndex(x=>x.TypeId==id));
         UpdateRange();
     }
 
@@ -220,7 +233,7 @@ internal sealed partial class PortalView : UserControl
     private void UpdateRange()
     {
         Reach.Source = null;
-        if(Ships.SelectedValue is not JumpShip ship) return;
+        if(Drive.SelectedValue is not JumpShip ship) return;
         var range = StarmapAnalyzer.GetDisplayedRangeLy(ship,Jdc.SelectedIndex);
         RangeText.Text = $"射程 {range:F2} ly  ·  {ship.FuelName.Resolve()}";
         if(Modes.SelectedIndex != 2 || ShowRange.IsChecked != true || layer == null || map == null) return;
@@ -296,7 +309,7 @@ internal sealed partial class PortalView : UserControl
             ShowPath(gates,$"本地星门路线 · {gates.Count-1} 跳");
             return;
         }
-        var ship=(JumpShip)Ships.SelectedValue;
+        if(Drive.SelectedValue is not JumpShip ship)throw new InvalidDataException("请先选择船型和燃料。");
         var query=new JumpRouteQuery {From=from,To=to,Waypoints=via,Avoid=avoid,Ship=ship.TypeId,Jdc=Jdc.SelectedIndex,Jfc=Jfc.SelectedIndex};
         var path=await Task.Run(()=>LocalNavigation.Jump(index,ship,query,ct),ct);
         var ids = StarmapAnalyzer.GetJumpRouteSystemIds(path);

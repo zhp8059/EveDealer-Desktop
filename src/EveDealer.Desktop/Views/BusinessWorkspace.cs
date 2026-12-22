@@ -26,6 +26,8 @@ internal sealed class BusinessWorkspace : DockPanel
         ["product-analysis"] = (700, 420, "蓝图计算", "价格对比"),
         ["利润排行"] = (700, 420, "routes", "product-analysis"),
         ["价格对比"] = (700, 420, "routes", "custom-prices"),
+        ["pilot-contracts"] = (700, 420, "contracts", "structure-market"),
+        ["structure-market"] = (700, 420, "价格对比", "pilot-contracts"),
         ["contracts"] = (700, 420, "价格对比", "appraisal"),
         ["lp-store"] = (700, 450, "价格对比", "custom-prices"),
         ["macro-economy"] = (700, 450, "product-analysis", "价格对比"),

@@ -127,7 +127,7 @@ public sealed class AppraisalView : UserControl
     // Tab 1：物资估价控件
     // ------------------------------------------------------------------
     private readonly TextBox _discountBox = new() { Width = 56, Text = "1.0" };
-    private readonly TextBox _freightPercent = new() { Width=52, Text="0", ToolTip="按折后估值分别计算，可与每立方米运费叠加" };
+    private readonly TextBox _freightPercent = new() { Width=52, Text="0", ToolTip="按折扣前采用货值分别计算，可与每立方米运费叠加" };
     private readonly TextBox _freightBox = new() { Width = 90, Text = "0" };
     private readonly CheckBox _refineOresCheck = new() { Content = "原矿都精炼", IsChecked = true, Margin = new Thickness(8, 0, 0, 0) };
     private readonly CheckBox _refineOtherCheck = new() { Content = "精炼其他物品", ToolTip = "对原矿以外的可精炼物品也进行精炼估价", IsChecked = false, Margin = new Thickness(8, 0, 0, 0) };
@@ -1377,7 +1377,7 @@ public sealed class AppraisalView : UserControl
 
     private void CalculateAppraisal()
     {
-        if (!TryParseDouble(_freightPercent.Text,out var percent) || percent is <0 or >100)
+        if (!TryParseDouble(_freightPercent.Text,out var percent) || !double.IsFinite(percent) || percent is <0 or >100)
         {
             ShowError("运费","百分比请输入 0 至 100。");
             return;
@@ -1517,8 +1517,8 @@ public sealed class AppraisalView : UserControl
         double cost;
         try{cost=AppraisalService.VolumeFreight(totalVolume,freight);}
         catch(ArgumentOutOfRangeException){SetStatus("运费或总体积超出范围");return;}
-        var netSell = AppraisalService.NetValue(discSell,cost,percent);
-        var netBuy = AppraisalService.NetValue(discBuy,cost,percent);
+        var netSell = AppraisalService.NetValue(discSell,cost,percent,totalChosenSell);
+        var netBuy = AppraisalService.NetValue(discBuy,cost,percent,totalChosenBuy);
 
         static string Prices(double sell,double buy,bool complete)
         {
@@ -1528,7 +1528,8 @@ public sealed class AppraisalView : UserControl
         _appraisalSummaryText.Text =
             $"原物品　{Prices(totalRawSell,totalRawBuy,rawComplete)}　　{rows.Count} 种 / 数量 {totalQty:N0} / {totalVolume:N2} m³\n" +
             $"采用估值（折扣 {discount:F2}）　{Prices(discSell,discBuy,chosenComplete)}\n" +
-            $"净额（运费 {FormatIsk(cost)} + {percent:0.##}%）　{Prices(netSell,netBuy,chosenComplete)}";
+            $"附加运费（折前货值 × {percent:0.##}%）　{Prices(totalChosenSell*percent/100,totalChosenBuy*percent/100,chosenComplete)}\n" +
+            $"净额（另扣基础运费 {FormatIsk(cost)}）　{Prices(netSell,netBuy,chosenComplete)}";
 
         if (unresolved.Count > 0)
         {

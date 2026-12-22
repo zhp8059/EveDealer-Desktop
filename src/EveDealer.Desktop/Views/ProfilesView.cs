@@ -79,6 +79,7 @@ public sealed class ProfilesView : UserControl
 
     private readonly DesktopServices _services;
     private readonly IHostNavigator _host;
+    private readonly PilotDataView _standings;
 
     // 顶部角色栏控件
     private readonly ComboBox _characterCombo = new() { Width = 240 };
@@ -184,6 +185,8 @@ public sealed class ProfilesView : UserControl
         var tabs = new TabControl();
         tabs.Items.Add(BuildSkillsTab());
         tabs.Items.Add(BuildMetaTab());
+        _standings = new(_services, Core.Services.PilotReads.Resource.Standings, () => _characterId);
+        tabs.Items.Add(new TabItem { Header = "NPC 声望", Content = _standings });
         Grid.SetRow(tabs, 2);
         root.Children.Add(tabs);
 
@@ -463,6 +466,7 @@ public sealed class ProfilesView : UserControl
             _characterCombo.Items.Add(new CharacterOption(0, "（未登录）", "", false, "（未登录）"));
             _characterCombo.SelectedIndex = 0;
             _characterId = null;
+            _standings.EnsurePilot();
             _profile = CreateDefaultProfile(null);
             _esiLevels = new Dictionary<int, double>();
             _esiLoaded = false;
@@ -509,6 +513,7 @@ public sealed class ProfilesView : UserControl
     private void LoadCharacter(long characterId)
     {
         _characterId = characterId;
+        _standings.EnsurePilot();
         var storeFile = LoadProfilesStore();
         var key = characterId.ToString(CultureInfo.InvariantCulture);
         _profile = storeFile.Profiles.TryGetValue(key, out var existing)

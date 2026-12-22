@@ -85,7 +85,7 @@ public partial class App : Application
             Services = new DesktopServices();
             ApplyTheme(Services.Config.DarkTheme);
 
-            var main = new MainWindow(Services) { SuppressStartupAutomation = e.Args.Length > 0 };
+            var main = new MainWindow(Services) { SuppressStartupAutomation = e.Args.Length > 0 && e.Args[0]!="--updated" };
             MainWindow = main;
 
             var verifyIdx = Array.IndexOf(e.Args, "--verify-all-views");
@@ -114,11 +114,12 @@ public partial class App : Application
         [
             "home", "定向扫描", "萨沙入侵", "势力战争", "叛乱", "星图与跳跃", "战场复盘", "工业系数", "主权", "物品", "蓝图计算", "blueprint-library", "instances", "研究模拟", "生产规划",
             "batch", "工业项目", "refining", "smelting", "planets", "routes", "product-analysis", "利润排行",
-            "价格对比", "appraisal", "contracts", "lp-store", "macro-economy", "custom-prices",
+            "价格对比", "appraisal", "contracts", "pilot-contracts", "structure-market", "lp-store", "macro-economy", "custom-prices",
             "库存", "locations", "asset-wealth", "overview", "character-profile", "corp-director",
             "maintenance", "设置", "secretary"
         ];
 
+        if(!main.IntelVisible)routes=routes.Where(r=>!EveDealer.Desktop.MainWindow.Restricted(r)).ToArray();
         var lines = new List<string>();
         var originalDark = Services.Config.DarkTheme;
         var exitCode = 0;
@@ -139,7 +140,7 @@ public partial class App : Application
             main.Show();
 
             main.UpdateLayout(); lines.Add($"layout={start.Elapsed.TotalMilliseconds:F2} ms {main.ActualWidth}x{main.ActualHeight} dpi={System.Windows.Media.VisualTreeHelper.GetDpi(main).PixelsPerInchX}"); var samples = Environment.GetEnvironmentVariable("EVE_VERIFY_FIXTURES");
-            if(Environment.GetCommandLineArgs().Contains("--verify-public"))
+            if(main.IntelVisible && Environment.GetCommandLineArgs().Contains("--verify-public"))
             {
                 foreach(var key in new[]{"势力战争","叛乱","萨沙入侵"})
                 {

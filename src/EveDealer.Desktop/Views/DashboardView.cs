@@ -76,6 +76,12 @@ public sealed class DashboardView : UserControl
     private DashboardPrefs _prefs = new();
     private bool _suppressPrefEvents;
     private IReadOnlyList<(string Date, double Value)> _trendSeries = [];
+    private readonly List<Button> restrictedFeeds=[];
+    internal void ShowIntel(bool visible)
+    {
+        foreach(var button in restrictedFeeds)button.Visibility=visible?Visibility.Visible:Visibility.Collapsed;
+        if(visible && IsVisible)foreach(var update in _feedUpdates)_=update();
+    }
     private readonly List<Func<Task>> _feedUpdates = [];
     private Window? _observedWindow;
     private CancellationTokenSource? _refreshCts;
@@ -264,6 +270,7 @@ public sealed class DashboardView : UserControl
             var shortcut = new Button { Content = text, Margin = new Thickness(2) };
             shortcut.Click += (_,_) => host.NavigateTo(key);
             feeds.Children.Add(shortcut);
+            if(MainWindow.Restricted(key))restrictedFeeds.Add(shortcut);
         }
         var api=services.Portal;
         void Feed<T>(string key,string label,string target,Func<Task<T>> load,Func<T,string> describe) where T:class
@@ -271,9 +278,10 @@ public sealed class DashboardView : UserControl
             var button=new Button{Content=label+"  —",Margin=new(2)};
             button.Click+=(_,_)=>host.NavigateTo(target);
             feeds.Children.Add(button);
+            restrictedFeeds.Add(button);
             async Task Update()
             {
-                if(!IsVisible || Window.GetWindow(this)?.WindowState==WindowState.Minimized || PublicIntel.Testing)return;
+                if(!button.IsVisible || Window.GetWindow(this)?.WindowState==WindowState.Minimized || PublicIntel.Testing)return;
                 try
                 {
                     if(PublicIntel.Cached<T>(key)==null)
@@ -296,6 +304,7 @@ public sealed class DashboardView : UserControl
             AttachObservedWindow();pulse.IsEnabled=_observedWindow is { IsActive:true, WindowState:not WindowState.Minimized };ExpireSlots();
             if(_refreshInterrupted){_refreshInterrupted=false;_=RefreshStatsAsync();}
         };
+        ShowIntel(host is MainWindow {IntelVisible:true});
         pulse.Tick+=(_,_)=>{nextFeedResume=DateTime.UtcNow.AddMinutes(2);foreach(var update in _feedUpdates.ToArray())_=update();ExpireSlots();};
         Unloaded+=(_,_)=>{pulse.Stop();CancelRefresh(markInterrupted:true);DetachObservedWindow();};
         var shortcuts = new StackPanel();

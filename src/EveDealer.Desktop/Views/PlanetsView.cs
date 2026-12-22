@@ -20,6 +20,8 @@ namespace EveDealer.Desktop.Views;
 public sealed class PlanetsView : UserControl
 {
     private readonly DesktopServices _services;
+    private readonly PilotDataView _colonies;
+    internal void SelectActive() => _colonies.EnsurePilot();
     private readonly string _settingsPath;
 
     // 设施规格：PG（能量栅格）、CPU（与 app/dealer/planets.py FACILITY_SPECS 一致）
@@ -209,7 +211,7 @@ public sealed class PlanetsView : UserControl
     public PlanetsView(DesktopServices services, IHostNavigator host)
     {
         _services = services;
-        _ = host;
+        _colonies = new(services, Core.Services.PilotReads.Resource.Colony, () => host.ActiveCharacterId);
 
         var cfgDir = Path.GetDirectoryName(_services.ConfigPath);
         _settingsPath = Path.Combine(string.IsNullOrEmpty(cfgDir) ? AppContext.BaseDirectory : cfgDir, "planet-settings.json");
@@ -237,6 +239,7 @@ public sealed class PlanetsView : UserControl
         var tabs = new TabControl();
         tabs.Items.Add(new TabItem { Header = "加工链", Content = BuildChainTab() });
         tabs.Items.Add(new TabItem { Header = "加工方案", Content = BuildPlanTab() });
+        tabs.Items.Add(new TabItem { Header = "角色殖民地", Content = _colonies });
         Grid.SetRow(tabs, 0);
         root.Children.Add(tabs);
 

@@ -32,7 +32,7 @@ public sealed class SettingsView : UserControl
         "  本版本基于 MIT 许可的 eve-industry-calculator 内核重构，许可证见 LICENSE / NOTICE.md。\n\n" +
         "隐私\n" +
         "  登录使用 EVE 官方 SSO（PKCE，公开客户端）；令牌经 Windows DPAPI 加密保存在本机 data/ 目录，\n" +
-        "不会提供给第三方。仅在战场复盘中手动选择 zKillboard 并点击导入，才向该站发送星系 ID、年月与页码。\n从链接导入会将战报编号发送至 br.evetools.org。以上网站可见 IP。资产、钱包和备份等本地文件可能包含隐私，请勿分享整个数据目录。";
+        "不会提供给第三方。仅在战场复盘中手动选择 zKillboard 并点击导入，才向该站发送星系 ID、年月与页码。\n从链接导入会将战报编号发送至 br.evetools.org。启动时向 GitHub 查询公开更新，点击下载后获取安装程序。以上网站可见 IP。资产、钱包和备份等本地文件可能包含隐私，请勿分享整个数据目录。";
 
     private static readonly string[] ExtendedCorpScopes =
     [
@@ -75,7 +75,8 @@ public sealed class SettingsView : UserControl
         public bool IncludeJobTax { get; set; } = true;
         public int InventionDecryptorTypeId { get; set; }
 
-        public string ScopeTier { get; set; } = "corporation";
+        public bool LoginConfigured {get;set;}
+        public string ScopeTier { get; set; } = "character";
     }
 
     public sealed record CharRow(
@@ -147,11 +148,13 @@ public sealed class SettingsView : UserControl
 
     private static readonly ChoiceItem[] ScopeTierChoices =
     [
-        new("character", "只授权个人数据（最小权限，8 项）"),
+        new("character", "个人基础（8 项）"),
+        new("personal_plus", "个人全功能（13 项，含行星、声望、合同、建筑市场、钱包）"),
         new("corporation", "授权个人 + 军团数据（推荐，13 项）"),
         new("corp_wallet", "个人 + 军团 + 个人 ISK 钱包"),
-        new("wallet", "个人 + ISK 钱包（需 Client ID 支持）"),
-        new("corporation_extended", "个人 + 军团 + 月矿/钱包（扩展 15 项，需要自定义 Client ID 支持）")
+        new("wallet", "个人 + ISK 钱包"),
+        new("corporation_extended", "个人 + 军团 + 月矿与军团钱包（15 项）"),
+        new("all", "个人和军团全功能（21 项，含行星和军团合同）")
     ];
 
     private readonly DesktopServices _services;
@@ -176,7 +179,7 @@ public sealed class SettingsView : UserControl
     private readonly ComboBox _productPriceSourceBox = new() { Width = 145, Margin = new Thickness(0, 0, 12, 0) };
     private readonly TextBox _salesTaxBox = new() { Width = 70, Margin = new Thickness(0, 0, 12, 0) };
     private readonly TextBox _brokerFeeBox = new() { Width = 70, Margin = new Thickness(0, 0, 12, 0) };
-    private readonly CheckBox _autoSyncCheck = new() { Content = "启动检查 SDE 并同步吉他与伊甸币", VerticalAlignment = VerticalAlignment.Center };
+    private readonly CheckBox _autoSyncCheck = new() { Content = "启动检查 SDE 并同步吉他、伊甸币和工业任务", VerticalAlignment = VerticalAlignment.Center };
     private readonly TextBlock _marketInfo = new() { Margin = new Thickness(0, 6, 0, 12), TextWrapping = TextWrapping.Wrap };
 
     // Tab 3: 工业与发明
@@ -228,6 +231,15 @@ public sealed class SettingsView : UserControl
     {
         var panel = new StackPanel { Margin = new Thickness(12) };
 
+        if (_host is MainWindow shell)
+        {
+            panel.Children.Add(SectionTitle("应用更新 · " + App.VersionLabel));
+            panel.Children.Add(new WrapPanel { Children = {
+                Btn("检查更新", () => shell.UpdateAsync(false)),
+                Btn("回滚上一版", () => shell.UpdateAsync(true)),
+                new TextBlock { Text="启动自动检查 GitHub Releases · 安装前核验文件与发布者签名",
+                    VerticalAlignment=VerticalAlignment.Center,TextWrapping=TextWrapping.Wrap } } });
+        }
         panel.Children.Add(SectionTitle("数据库"));
         panel.Children.Add(_dbInfo);
         var dbBtns = new WrapPanel { Margin = new Thickness(0, 0, 0, 12) };
@@ -405,8 +417,8 @@ public sealed class SettingsView : UserControl
                 "未检测到受信任的 localhost 开发证书。临时证书可能触发浏览器警告。请勿忽略证书错误。\n可用本机 .NET SDK 执行 dotnet dev-certs https --trust，经本人确认后重新登录。程序不会自动修改系统信任设置。","本机 HTTPS 回调");
             return Task.CompletedTask;
         }));
-        panel.Children.Add(clientRow);
-        panel.Children.Add(MutedHint("EVE SSO · PKCE · 默认 https://localhost:8001/sso/callback/，仅支持 HTTPS 本机回调。"));
+        panel.Children.Add(new Expander{Header="自定义 Client ID 与回调地址",Content=clientRow});
+        panel.Children.Add(MutedHint("EVE SSO · PKCE · 内置配置无需填写，仅支持 HTTPS 本机回调。"));
 
         foreach (var tier in ScopeTierChoices) _scopeTierBox.Items.Add(tier);
         _scopeTierBox.SelectionChanged += (_, _) =>
@@ -417,7 +429,7 @@ public sealed class SettingsView : UserControl
         var scopeRow = new WrapPanel { Margin = new Thickness(0, 2, 0, 10), VerticalAlignment = VerticalAlignment.Center };
         scopeRow.Children.Add(FieldLabel("登录授权档位"));
         scopeRow.Children.Add(_scopeTierBox);
-        scopeRow.Children.Add(MutedHint("月矿/钱包档位需用自定义 Client ID 登记额外只读 scope"));
+        scopeRow.Children.Add(MutedHint("全功能档包含行星管理权限，程序仅发起读取请求。"));
         panel.Children.Add(scopeRow);
 
         panel.Children.Add(SectionTitle("角色与缓存"));
@@ -512,10 +524,10 @@ public sealed class SettingsView : UserControl
 
         var clientSource = string.IsNullOrWhiteSpace(_services.Config.ClientId) ? "内置" : "自定义";
         var tierScopes = GetScopesForTier(_prefs.ScopeTier);
-        var auditClean = AppConfig.AuditScopes(tierScopes).Count == 0 ? "只读审计通过" : "存在写权限警告";
+        var auditClean = AppConfig.AuditScopes(tierScopes).Count == 0 ? tierScopes.Contains("esi-planets.manage_planets.v1")?"含行星管理权限，应用仅读取":"只读审计通过" : "存在写权限警告";
         _tokenInfo.Text =
-            $"Client ID：{_services.Config.ResolveClientId()}（{clientSource}）   |   回调地址：{_services.Config.ResolveCallbackUrl()}\n" +
-            $"加密方式：Windows DPAPI   |   当前档位：{tierScopes.Count} 项只读 scope（{auditClean}）";
+             $"登录配置：{clientSource}   |   HTTPS 本机回调\n" +
+            $"加密方式：Windows DPAPI   |   当前档位：{tierScopes.Count} 项权限（{auditClean}）";
 
         DisplayIntegrity(s.QuickCheck);
 
@@ -698,7 +710,7 @@ public sealed class SettingsView : UserControl
         var s = _services.Db.GetStats(_services.LastDbCheck);
         var sb = new StringBuilder();
         sb.AppendLine($"数据库状态：{s.QuickCheck}");
-        sb.AppendLine($"启动检查 SDE 并同步吉他与伊甸币：{(_prefs.AutoSyncOnStartup ? "已开启" : "已关闭")}");
+        sb.AppendLine($"启动检查 SDE 并同步吉他、伊甸币和工业任务：{(_prefs.AutoSyncOnStartup ? "已开启" : "已关闭")}");
         sb.AppendLine($"全服参考价：{s.GlobalPricesCount:N0} 条   |   历史记录：{s.MarketHistoryCount:N0} 条");
         sb.AppendLine();
         sb.AppendLine("各枢纽订单同步状态：");
@@ -829,22 +841,7 @@ public sealed class SettingsView : UserControl
         if (_scopeTierBox.SelectedItem is not ChoiceItem selected) return;
         if (selected.Code == _prefs.ScopeTier) return;
 
-        if (selected.Code is ("corporation_extended" or "wallet" or "corp_wallet") && string.IsNullOrWhiteSpace(_services.Config.ClientId))
-        {
-            if (MessageBox.Show(
-                    "月矿/钱包扩展 scope 需要自定义 Client ID 在 EVE 开发者门户登记。\n" +
-                    "当前仍在使用内置 Client ID，它不保证支持这些额外 scope。\n" +
-                    "切换后需要重新登录才会生效。是否继续？",
-                    "扩展授权档位",
-                    MessageBoxButton.YesNo) != MessageBoxResult.Yes)
-            {
-                _isLoadingPrefs = true;
-                SelectChoice(_scopeTierBox, _prefs.ScopeTier, "corporation");
-                _isLoadingPrefs = false;
-                return;
-            }
-        }
-
+        _prefs.LoginConfigured=true;
         _prefs.ScopeTier = selected.Code;
         SaveExtendedSettings();
         _cacheInfo.Text = $"授权档位已保存：{selected.Label}（重新登录后生效）";
@@ -853,12 +850,16 @@ public sealed class SettingsView : UserControl
 
     private async Task LoginEveAsync()
     {
+        if(!PrepareLogin(_services,Window.GetWindow(this)))return;
+        _prefs=LoadExtendedSettings(_services.Config);
         var scopes = GetScopesForTier(_prefs.ScopeTier);
         await _host.RunTaskAsync("EVE SSO 登录", async (p, ct) =>
         {
-            p.Report(($"正在打开系统浏览器等待 EVE SSO 授权（{scopes.Count} 项只读 scope）...", 30));
+            p.Report(($"正在打开系统浏览器等待 EVE SSO 授权（{scopes.Count} 项权限）...", 30));
             var rec = await _services.Sso.LoginInteractiveAsync(scopes, ct: ct);
+            if(_host is MainWindow shell)shell.RefreshCharactersDropdown(rec.CharacterId);
             p.Report(($"登录成功：{rec.CharacterName}", 100));
+            if(_host is MainWindow window)await window.SyncIndustryOnStartAsync(rec.CharacterId,p,ct);
         });
         RefreshStats();
     }
@@ -994,18 +995,21 @@ public sealed class SettingsView : UserControl
         sb.AppendLine($"数据库完整性：{s.QuickCheck}");
         sb.AppendLine($"SDE 构建号：{s.SdeBuild}（物品 {s.SdeTypesCount:N0} / 分组 {s.SdeGroupsCount:N0}）");
         sb.AppendLine($"离线图标包：{(_services.Icons.IsLoaded ? $"已加载（{_services.Icons.IndexedCount:N0} 项）" : "未找到 icons.pack")}");
-        sb.AppendLine($"Client ID：{_services.Config.ResolveClientId()}（{(string.IsNullOrWhiteSpace(_services.Config.ClientId) ? "内置" : "自定义")}）");
-        sb.AppendLine($"回调地址：{_services.Config.ResolveCallbackUrl()}");
+        sb.AppendLine($"登录配置：{(string.IsNullOrWhiteSpace(_services.Config.ClientId) ? "内置" : "自定义")}");
+
         sb.AppendLine($"授权档位：{_prefs.ScopeTier}（{scopes.Count} 项 scope）");
-        sb.AppendLine($"只读 Scope 审计：{(risky.Count == 0 ? "通过（0 项写权限）" : "异常：" + string.Join(", ", risky))}");
+        sb.AppendLine($"只读 Scope 审计：{(risky.Count == 0 ? "通过（行星管理权限仅用于读取）" : "异常：" + string.Join(", ", risky))}");
         sb.AppendLine($"已保存角色令牌：{s.Tokens.Count} 个（Windows DPAPI）");
         MessageBox.Show(sb.ToString(), "环境自检");
     }
 
-    private static IReadOnlyList<string> GetScopesForTier(string? tier) =>
+    internal static IReadOnlyList<string> GetScopesForTier(string? tier) =>
         (tier ?? "corporation").Trim().ToLowerInvariant() switch
         {
             "character" => AppConfig.CharacterScopes,
+            "personal_plus"=>[..AppConfig.CharacterScopes,"esi-wallet.read_character_wallet.v1","esi-planets.manage_planets.v1",
+                "esi-markets.structure_markets.v1","esi-characters.read_standings.v1","esi-contracts.read_character_contracts.v1"],
+            "all"=>[..GetScopesForTier("personal_plus"),..AppConfig.CorporationScopes,..ExtendedCorpScopes,"esi-contracts.read_corporation_contracts.v1"],
             "corp_wallet" => [.. AppConfig.CharacterScopes, .. AppConfig.CorporationScopes, "esi-wallet.read_character_wallet.v1"],
             "wallet" => [.. AppConfig.CharacterScopes, "esi-wallet.read_character_wallet.v1"],
             "corporation_extended" => [.. AppConfig.CharacterScopes, .. AppConfig.CorporationScopes, .. ExtendedCorpScopes],
@@ -1072,11 +1076,44 @@ public sealed class SettingsView : UserControl
 
     private static string PreferencesPath(AppConfig config) => Path.Combine(config.DataDirectory, "settings-prefs.json");
 
+    internal static bool PrepareLogin(DesktopServices services,Window? owner)
+    {
+        var config=services.Config;
+        var prefs=LoadExtendedSettings(config);
+        if(prefs.LoginConfigured || services.Db.ListPilots().Count>0)return true;
+        var tier=new ComboBox{ItemsSource=ScopeTierChoices,SelectedItem=ScopeTierChoices.FirstOrDefault(t=>t.Code==prefs.ScopeTier)??ScopeTierChoices[0]};
+        var custom=new CheckBox{Content="使用自己的 Client ID 和 HTTPS 本机回调",IsChecked=config.ClientId.Length>0,Margin=new(0,12,0,6)};
+        var client=new TextBox{Text=config.ClientId};
+        var callback=new TextBox{Text=config.CallbackUrl};
+        var fields=new StackPanel{Children={new TextBlock{Text="Client ID"},client,new TextBlock{Text="回调地址"},callback}};
+        void Toggle()=>fields.Visibility=custom.IsChecked==true?Visibility.Visible:Visibility.Collapsed;
+        custom.Click+=(_,_)=>Toggle();Toggle();
+        var info=new TextBlock{TextWrapping=TextWrapping.Wrap,Margin=new(0,6,0,6)};
+        void Hint()=>info.Text=((ChoiceItem)tier.SelectedItem).Code is "all" or "personal_plus"?
+            "包含 ESI 行星管理权限。程序仅用于读取殖民地、设施、连接和路线。":"请按需选择。军团数据还需游戏内对应角色权限。";
+        tier.SelectionChanged+=(_,_)=>Hint();Hint();
+        var ok=new Button{Content="前往 EVE 授权",IsDefault=true};
+        var dlg=new Window{Owner=owner,Title="首次登录 · 选择授权范围",Width=530,SizeToContent=SizeToContent.Height,
+            WindowStartupLocation=WindowStartupLocation.CenterOwner,Content=new StackPanel{Margin=new(16),Children={tier,custom,fields,info,ok}}};
+        dlg.SetResourceReference(Window.BackgroundProperty,"AppBgBrush");
+        ok.Click+=(_,_)=>{
+            var choice=(ChoiceItem)tier.SelectedItem;
+            bool own=custom.IsChecked==true;
+            if(own)try{EveDealer.Core.Auth.SsoAuthService.Options(client.Text.Trim(),callback.Text.Trim(),GetScopesForTier(choice.Code));}
+            catch(InvalidDataException ex){info.Text=ex.Message;return;}
+            prefs.ScopeTier=choice.Code;prefs.LoginConfigured=true;
+            config.ClientId=own?client.Text.Trim():"";config.CallbackUrl=own?callback.Text.Trim():"";
+            try{config.Save(services.ConfigPath);File.WriteAllText(PreferencesPath(config),JsonSerializer.Serialize(prefs));dlg.DialogResult=true;}
+            catch(Exception ex){info.Text=ex.Message;}
+        };
+        return dlg.ShowDialog()==true;
+    }
+
     internal static IReadOnlyList<string> ToolbarLoginScopes(AppConfig config)
     {
-        // The settings page defaults to corporation scopes. Only explicit wallet choices change quick login.
+        if(!File.Exists(PreferencesPath(config)))return AppConfig.CharacterScopes;
         var tier = LoadExtendedSettings(config).ScopeTier;
-        return tier is "wallet" or "corp_wallet" ? GetScopesForTier(tier) : AppConfig.CharacterScopes;
+        return ScopeTierChoices.Any(x=>x.Code==tier)?GetScopesForTier(tier):AppConfig.CharacterScopes;
     }
 
     private static ExtendedSettings LoadExtendedSettings(AppConfig config)

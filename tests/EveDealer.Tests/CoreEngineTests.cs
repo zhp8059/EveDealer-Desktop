@@ -152,6 +152,7 @@ public sealed class CoreEngineTests
         Assert.Equal(("25000mm钢附甲板 II",1L),Assert.Single(AppraisalService.ParseInput("25000mm钢附甲板 II  1  装甲附甲板*  装备* 低能量槽")));
         Assert.Equal(990,AppraisalService.NetValue(1000,10,0));
         Assert.Equal(965,AppraisalService.NetValue(1000,10,2.5));
+        Assert.Equal(740,AppraisalService.NetValue(800,10,5,1000));
         Assert.Throws<ArgumentOutOfRangeException>(()=>AppraisalService.NetValue(1000,0,101));
     }
 

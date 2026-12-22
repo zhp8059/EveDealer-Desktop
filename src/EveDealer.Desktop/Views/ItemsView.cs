@@ -66,7 +66,7 @@ public sealed class ItemsView : UserControl
     };
     private readonly TextBlock _detailNameEn = new()
     {
-        Text = "在上方列表中点击任意物品查看本地基础属性与吉他/艾玛盘口快照。",
+        Text = "选择物品查看属性与吉他、艾玛盘口。伊甸币显示全球专用市场。",
         FontSize = 12,
         TextTrimming = TextTrimming.CharacterEllipsis
     };
@@ -86,6 +86,9 @@ public sealed class ItemsView : UserControl
     private readonly TextBlock _valAvgPrice = new() { Text = "—" };
     private readonly TextBlock _valAdjPrice = new() { Text = "—" };
 
+    private readonly TextBlock _plexSell=new(),_plexBuy=new(),_plexTime=new();
+    private Border _plexCard=null!;
+    private Grid _hubCards=null!;
     private readonly TextBlock _jitaSellText = new() { Text = "卖一：—" };
     private readonly TextBlock _jitaBuyText = new() { Text = "买一：—" };
     private readonly TextBlock _jitaMetaText = new() { Text = "尚未同步盘口", FontSize = 11 };
@@ -370,8 +373,14 @@ public sealed class ItemsView : UserControl
         AddPropCell(propsGrid, 0, 0, "Type ID：", _valTypeId);
         AddPropCell(propsGrid, 0, 1, "分类 / 分组：", _valCategoryGroup);
         AddPropCell(propsGrid, 0, 2, "体积 / 打包：", _valVolume);
-        AddPropCell(propsGrid, 1, 0, "全服平均价：", _valAvgPrice);
-        AddPropCell(propsGrid, 1, 1, "全服调整价：", _valAdjPrice);
+        var prices = new Grid();
+        prices.ColumnDefinitions.Add(new ColumnDefinition());
+        prices.ColumnDefinitions.Add(new ColumnDefinition());
+        AddPropCell(prices, 0, 0, "全服平均价：", _valAvgPrice);
+        AddPropCell(prices, 0, 1, "全服调整价：", _valAdjPrice);
+        Grid.SetRow(prices, 1);
+        Grid.SetColumnSpan(prices, 3);
+        propsGrid.Children.Add(prices);
         infoStack.Children.Add(propsGrid);
 
         // 吉他 / 艾玛 本地盘口快照
@@ -388,7 +397,11 @@ public sealed class ItemsView : UserControl
         Grid.SetColumn(amarrCard, 2);
         hubGrid.Children.Add(amarrCard);
 
+        _hubCards=hubGrid;
+        _plexCard=BuildHubCard("伊甸币全球专用市场",_plexSell,_plexBuy,_plexTime);
+        _plexCard.Visibility=Visibility.Collapsed;
         infoStack.Children.Add(hubGrid);
+        infoStack.Children.Add(_plexCard);
 
         box.Content = outer;
         return box;
@@ -396,7 +409,7 @@ public sealed class ItemsView : UserControl
 
     private static void AddPropCell(Grid grid, int row, int col, string label, TextBlock valueBlock)
     {
-        var sp = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 2, 10, 2) };
+        var sp = new WrapPanel { Margin = new Thickness(0, 2, 10, 2) };
         var lbl = new TextBlock { Text = label };
         lbl.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
         sp.Children.Add(lbl);
@@ -738,13 +751,15 @@ public sealed class ItemsView : UserControl
     private void UpdateDetailPanel(ItemVm? vm)
     {
         _currentItem = vm;
+        _hubCards.Visibility=vm?.TypeId==44992?Visibility.Collapsed:Visibility.Visible;
+        _plexCard.Visibility=vm?.TypeId==44992?Visibility.Visible:Visibility.Collapsed;
         _copyHint.Text = "";
 
         if (vm is null)
         {
             _detailIcon.Source = null;
             _detailNameZh.Text = "未选中物品";
-            _detailNameEn.Text = "在上方列表中点击任意物品查看本地基础属性与吉他/艾玛盘口快照。";
+            _detailNameEn.Text = "选择物品查看属性与吉他、艾玛盘口。伊甸币显示全球专用市场。";
             _btnCopyName.IsEnabled = false;
             _btnCopyEn.IsEnabled = false;
             _btnCopyId.IsEnabled = false;
@@ -781,6 +796,14 @@ public sealed class ItemsView : UserControl
         _valAvgPrice.Text = FormatIskWithShort(vm.AveragePrice);
         _valAdjPrice.Text = FormatIskWithShort(vm.AdjustedPrice);
 
+        if(vm.TypeId==44992)
+        {
+            var book=_services.Db.PlexBook();
+            _plexSell.Text=book.Sell is double sell?$"卖一：{sell:N2} ISK":"卖一：暂无数据";
+            _plexBuy.Text=book.Buy is double buy?$"买一：{buy:N2} ISK":"买一：暂无数据";
+            _plexTime.Text=book.Time>0?DateTimeOffset.FromUnixTimeSeconds(book.Time).ToLocalTime().ToString("MM-dd HH:mm"):"未同步";
+            return;
+        }
         var (jita, amarr) = QueryHubSnapshots(vm.TypeId);
         RenderHubSnapshot(jita, _jitaSellText, _jitaBuyText, _jitaMetaText);
         RenderHubSnapshot(amarr, _amarrSellText, _amarrBuyText, _amarrMetaText);

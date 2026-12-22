@@ -56,7 +56,7 @@ internal sealed class BattlePlot : FrameworkElement
     readonly HashSet<(int,int)> cells=[];
     readonly Dictionary<int,Point> nodes=[];
     readonly Dictionary<int,(BattlePoint Centre,double Radius)> bounds=[];
-    double yaw=.2,pitch=.4,zoom=1;
+    double yaw=.2,pitch=.4,roll,zoom=1;
     Point start,last;
     Vector pan;
     bool rotate;
@@ -91,7 +91,11 @@ internal sealed class BattlePlot : FrameworkElement
             }
             if(Mode==1)return;
             var delta=at-last;
-            if(rotate && Mode==0){yaw+=delta.X*.009;pitch=Math.Clamp(pitch+delta.Y*.009,-1.57,1.57);}
+            if(rotate && Mode==0)
+            {
+                if((Keyboard.Modifiers&ModifierKeys.Shift)!=0)roll=Math.IEEERemainder(roll+delta.X*.009,Math.Tau);
+                else {yaw=Math.IEEERemainder(yaw+delta.X*.009,Math.Tau);pitch=Math.IEEERemainder(pitch+delta.Y*.009,Math.Tau);}
+            }
             else pan+=delta;
             last=at;Redraw();
         };
@@ -124,7 +128,7 @@ internal sealed class BattlePlot : FrameworkElement
 
     BattlePoint? pivot;
     internal const double CellMetres=10_000;
-    internal void Reset(){yaw=.2;pitch=.4;zoom=1;pan=default;pivot=null;Redraw();}
+    internal void Reset(){yaw=.2;pitch=.4;roll=0;zoom=1;pan=default;pivot=null;Redraw();}
 
     internal void FocusLoss()
     {
@@ -308,6 +312,10 @@ internal sealed class BattlePlot : FrameworkElement
             int index=0;
             var (sy,cy)=Math.SinCos(yaw);
             var (sp,cp)=Math.SinCos(pitch);
+            var (sr,cr)=Math.SinCos(roll);
+            var ax=new Vector(cr*cy,-cr*sy*cp-sr*sp);
+            var ay=new Vector(-sr*cy,sr*sy*cp-cr*sp);
+            var az=new Vector(sy,cy*cp);
             foreach(var (id,series) in Systems)
             {
                 if(Mode==0 && id!=FocusId)continue;
@@ -325,14 +333,11 @@ internal sealed class BattlePlot : FrameworkElement
                     var mid=new Point(box.X+width/2,box.Y+height/2)+(Mode==0?pan:default);
                     Point Project(BattlePoint pos)
                     {
-                        double x=pos.X-c.X,z=pos.Z-c.Z;
-                        return mid+new Vector(x*cy+z*sy,(z*cy-x*sy)*cp-(pos.Y-c.Y)*sp)*unit;
+                        return mid+(ax*(pos.X-c.X)+ay*(pos.Y-c.Y)+az*(pos.Z-c.Z))*unit;
                     }
                     if(Mode==0 && ShowPlane)
                     {
-                        var ax=new Vector(cy,-sy*cp);
-                        var ay=new Vector(0,-sp);
-                        Plane(dc,mid,ax,ay,new Vector(sy,cy*cp),unit,box);
+                        Plane(dc,mid,ax,ay,az,unit,box);
                     }
                     var size=Mode==0?28:13;
                     for(int i=n-1;i>=0;i--)

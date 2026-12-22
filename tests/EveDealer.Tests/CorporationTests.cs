@@ -247,6 +247,8 @@ public sealed class CorporationTests
             Assert.Equal(10,Account().Total);
             Assert.Null(Account().Value);
             await new MarketSyncService(esi,db).SyncPlexAsync(default);
+            Assert.Equal(10,db.PlexBook().Sell);
+            Assert.Equal(9,db.PlexBook().Buy);
             Assert.Equal(100,Account().Value);
             esi.Duplicate=true;
             await service.SyncCharacterAsync(102);
@@ -497,8 +499,9 @@ public sealed class CorporationTests
             if(path=="/markets/19000001/orders/")
             {
                 Assert.Equal("44992",query!["type_id"]);
+                Assert.Equal("all",query["order_type"]);
                 return Task.FromResult(new EsiResponse(System.Net.HttpStatusCode.OK,
-                    """[{"type_id":44992,"price":12,"volume_remain":2},{"type_id":44992,"price":10,"volume_remain":5}]""",1,null,null,null,null));
+                    """[{"type_id":44992,"price":9,"volume_remain":100,"is_buy_order":true},{"type_id":44992,"price":12,"volume_remain":2},{"type_id":44992,"price":10,"volume_remain":5}]""",1,null,null,null,null));
             }
             if(bearerToken!="pilot-102" && path is not ("/characters/102/" or "/corporations/9001/"))throw new InvalidDataException("wrong viewer");
             int page=int.Parse(query?.GetValueOrDefault("page")??"1");
@@ -628,6 +631,8 @@ public sealed class CorporationTests
             esi.Plex=true;
             esi.Wallet="0";
             await new MarketSyncService(esi,db).SyncPlexAsync(default);
+            Assert.Equal(10,db.PlexBook().Sell);
+            Assert.Equal(9,db.PlexBook().Buy);
             Assert.Null((await service.SyncCharacterAsync(102)).SnapshotNotice);
             var plex=store.GetAssets(102,"character");
             Assert.All(plex,a=>Assert.Equal(44992,a.TypeId));

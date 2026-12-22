@@ -43,7 +43,7 @@ public partial class MainWindow : Window, IHostNavigator
         DarkThemeCheck.IsChecked = _services.Config.DarkTheme;
         CompactRowsCheck.IsChecked = _services.Config.CompactRows;
         RefreshCharactersDropdown();
-        Loaded += (_,_) => RefreshDbStatus();
+        Loaded += (_,_) => { RefreshDbStatus(); if(!SuppressStartupAutomation)CheckIntel(); };
         UpdateRouteBadge(_services.Config.DefaultOriginRegion, _services.Config.DefaultDestinationRegion);
 
         CharacterCombo.SelectionChanged+=(_,_)=>{
@@ -52,6 +52,7 @@ public partial class MainWindow : Window, IHostNavigator
         _isInitializing = false;
         SelectNavByTag("home");
         NavigateTo("home", recordHistory: false, selectTreeItem: false, immediate: false);
+        Loaded += async (_, _) => await CheckStartupUpdate();
         Loaded += async (_, _) => await TryRunStartupMarketSyncAsync();
     }
 
@@ -62,12 +63,56 @@ public partial class MainWindow : Window, IHostNavigator
         if (SuppressStartupAutomation || _closing || !StartupMarketSync.ReadAutoSyncPreference(_services.Config.DataDirectory))
             return false;
         if (_activeCts is not null) return false;
-        await RunTaskAsync("启动自动同步行情", async (p, ct) =>
+        await RunTaskAsync("启动自动同步行情与工业任务", async (p, ct) =>
         {
             await Task.Run(() => StartupMarketSync.RunStartupAsync(_services.MarketSync, _services.Sde,
                 _services.Db, _services.Config.DataDirectory, p, ct), ct);
+            await SyncIndustryOnStartAsync(null,p,ct);
         }, refreshSnapshots: true);
         return true;
+    }
+
+    internal async Task SyncIndustryOnStartAsync(long? login,IProgress<(string Message,double Percent)> progress,CancellationToken ct)
+    {
+        var result=await Task.Run(async ()=>
+        {
+            var corporations=new HashSet<long>();
+            int pilots=0,failures=0;
+            foreach(var (id,_,scopes) in _services.Db.ListPilots())
+            {
+                ct.ThrowIfCancellationRequested();
+                if(login!=null && login!=id)continue;
+                var grants=scopes.Split(' ');
+                var personal=grants.Contains("esi-industry.read_character_jobs.v1");
+                var corp=grants.Contains("esi-industry.read_corporation_jobs.v1");
+                if(!personal && !corp)continue;
+                progress.Report(("同步工业任务历史…",99));
+                try
+                {
+                    var token=await _services.Sso.GetValidAccessTokenAsync(id,ct);
+                    if(personal)
+                    {
+                        try { await _services.CharacterSync.SyncJobsAsync(id,token,ct);pilots++; }
+                        catch(Exception) when(!ct.IsCancellationRequested){failures++;}
+                    }
+                    if(corp)
+                    {
+                        var response=await _services.Esi.GetAsync($"/characters/{id}/",ct:ct);
+                        using var profile=System.Text.Json.JsonDocument.Parse(response.Body);
+                        long owner=profile.RootElement.GetProperty("corporation_id").GetInt64();
+                        if(owner<=0 || corporations.Contains(owner))continue;
+                        await _services.Extended.SyncJobsAsync(owner,token,ct);
+                        corporations.Add(owner);
+                    }
+                }
+                catch(Exception) when(!ct.IsCancellationRequested){failures++;}
+            }
+            return (pilots,corps:corporations.Count,failures);
+        },ct);
+        if(result.pilots+result.corps+result.failures==0)return;
+        progress.Report(($"工业任务已更新 {result.pilots} 个角色、{result.corps} 个军团"+
+            (result.failures>0?$" · {result.failures} 项未更新，保留历史，请核对军职与授权或稍后重试":""),100));
+        if(login.HasValue && _viewCache.TryGetValue("工业项目",out var view) && view is IndustryJobsView jobs)jobs.RefreshData();
     }
 
     private T GetOrCreateView<T>(string key, Func<T> factory) where T : UserControl
@@ -87,6 +132,8 @@ public partial class MainWindow : Window, IHostNavigator
     protected override void OnClosed(EventArgs e)
     {
         _closing = true;
+        _updateCheck.Cancel();
+        _membership?.Cancel();
         _activeCts?.Cancel();
         foreach (var window in _floating.Values.ToArray()) window.Close();
         base.OnClosed(e);
@@ -175,14 +222,19 @@ public partial class MainWindow : Window, IHostNavigator
         }
         finally{_bindingCharacters=false;}
         if(!_isInitializing && old!=ActiveCharacterId) CharacterChanged();
+        else if(_isInitializing)ShowIntel(false);
+        else if(preferred.HasValue || ActiveCharacterId==null)CheckIntel();
     }
 
     private void CharacterChanged()
     {
+        CheckIntel();
         foreach (var (route, view) in _viewCache.ToArray())
         {
             Action? select = view switch
             {
+                PilotDataView privateView => privateView.EnsurePilot,
+                PlanetsView pi => pi.SelectActive,
                 DashboardView dash => dash.RefreshStats,
                 OverviewView overview => overview.SelectActive,
                 ProfilesView profiles => profiles.SelectActive,
@@ -397,12 +449,14 @@ public partial class MainWindow : Window, IHostNavigator
 
     private async void OnLoginEve(object sender, RoutedEventArgs e)
     {
+        if(!SettingsView.PrepareLogin(_services,this))return;
         await RunTaskAsync("EVE SSO 登录", async (p, ct) =>
         {
             p.Report(("正在打开系统浏览器等待 EVE SSO 授权...", 30));
             var rec = await _services.Sso.LoginInteractiveAsync(SettingsView.ToolbarLoginScopes(_services.Config), ct: ct);
             p.Report(($"已登录：{rec.CharacterName} ({rec.CharacterId})", 100));
             RefreshCharactersDropdown(rec.CharacterId);
+            await SyncIndustryOnStartAsync(rec.CharacterId,p,ct);
         });
     }
 
@@ -487,6 +541,7 @@ public partial class MainWindow : Window, IHostNavigator
 
     private void NavigateTo(string routeKey, bool recordHistory, bool selectTreeItem = true, bool immediate = false)
     {
+        if (Restricted(routeKey) && !IntelVisible){SelectNavByTag(_currentRoute??"home");return;}
         if (_floating.TryGetValue(WindowKey(routeKey), out var floating))
         {
             if (routeKey is "refining" or "smelting" or "appraisal" && _viewCache["appraisal"] is AppraisalView tabs)
@@ -642,6 +697,14 @@ public partial class MainWindow : Window, IHostNavigator
                 PageHost.Content = priceCmp;
                 StatusText.Text = "市场交易：价格对比";
                 Schedule(priceCmp.RefreshData);
+                break;
+            case "pilot-contracts":
+            case "structure-market":
+                var personal = GetOrCreateView(routeKey, () => new PilotDataView(_services,
+                    routeKey=="pilot-contracts"?PilotReads.Resource.PersonalContracts:PilotReads.Resource.Market, () => ActiveCharacterId));
+                personal.EnsurePilot();
+                PageHost.Content = personal;
+                StatusText.Text = routeKey=="pilot-contracts"?"市场交易 · 个人合同":"市场交易 · 建筑市场";
                 break;
             case "contracts":
                 var contracts = GetOrCreateView("contracts", () => new ContractsView(_services, this));
@@ -817,7 +880,7 @@ public partial class MainWindow : Window, IHostNavigator
             _activeCts.Dispose();
             _activeCts = null;
             CancelTaskButton.IsEnabled = false;
-            if (refreshSnapshots) RefreshDbStatus();
+            if (refreshSnapshots){RefreshDbStatus();CheckIntel();}
             RefreshCharactersDropdown();
             _loadedRoutes.Clear();
             if (refreshSnapshots)

@@ -37,16 +37,23 @@ internal sealed class BattleView:UserControl
     readonly ComboBox mode=new(){Width=114,ItemsSource=new[]{"单星系 3D","多星系汇总","星图热度"},SelectedIndex=0};
     readonly ComboBox segment=new(){Width=200,DisplayMemberPath="Label",Visibility=Visibility.Collapsed,
         ToolTip="3D 每段最长 48 小时（UTC）。多星系汇总和星图热度可查看全部日期。"};
-    readonly ComboBox speed=new(){Width=108,ItemsSource=new[]{"适配 20 秒","1 分钟/秒","10 分钟/秒","60 分钟/秒"},SelectedIndex=0};
+    readonly ComboBox speed=new(){Width=108,ItemsSource=new[]{"适配 20 秒","1 分钟/秒","10 分钟/秒","60 分钟/秒","实时 1×","10×"},SelectedIndex=0};
     readonly TextBox filter=new(){Width=124,ToolTip="按舰船、船型、受害者、军团或联盟筛选"};
     readonly TextBlock stamp=new(){VerticalAlignment=VerticalAlignment.Center,MinWidth=160};
     readonly Slider slider=new(){Minimum=0,Maximum=1,IsMoveToPointEnabled=true,VerticalAlignment=VerticalAlignment.Center};
     readonly TextBlock details=new(){TextWrapping=TextWrapping.Wrap,Margin=new Thickness(4)};
     readonly ListBox list=new(){ItemTemplate=BattleReportWindow.ShipCell("Text")};
-    readonly TextBlock hint=new(){Text="从上方选择数据源导入，或离线打开已有快照。\n\n单星系 3D  ·  吨位图标，左键旋转，右键平移，滚轮缩放。\n多星系汇总  ·  共用 UTC 时间轴，各星系独立缩放。\n星图热度  ·  选择节点查看星系损失。",TextWrapping=TextWrapping.Wrap,
+    readonly TextBlock hint=new(){Text="从上方选择数据源导入，或离线打开已有快照。\n\n单星系 3D  ·  吨位图标，左键旋转，Shift + 左键绕 Z 轴旋转，右键平移，滚轮缩放。\n多星系汇总  ·  共用 UTC 时间轴，各星系独立缩放。\n星图热度  ·  选择节点查看星系损失。",TextWrapping=TextWrapping.Wrap,
         VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Center,LineHeight=24};
     readonly Button cancel=new(){Content="取消导入",IsEnabled=false};
     readonly Grid body=new();
+    readonly Expander timeline=new(){Header="阵营时间线 · 累计损失与击杀（展开后向下滚动）",Visibility=Visibility.Collapsed};
+    void RefreshTimeline()
+    {
+        timeline.Visibility=plot?.Mode==0?Visibility.Visible:Visibility.Collapsed;
+        timeline.Content=timeline.IsExpanded && plot?.Mode==0 ?
+            BattleTimeline.Panel(plot,VisibleSeries().Items,Seek,k=>Pick(k.SystemId,k)) : null;
+    }
     readonly DockPanel side=new(){Width=230};
     readonly DispatcherTimer timer=new(DispatcherPriority.Background){Interval=TimeSpan.FromMilliseconds(50)};
     readonly Stopwatch elapsed=new();
@@ -70,7 +77,7 @@ internal sealed class BattleView:UserControl
 
     record StarRow(int Id,string Label);
     record EventRow(Loss Kill,string Text,ImageSource? 图标);
-    record OrgRow(string Key,string Text);
+    record OrgRow(string Key,string Text,string Logo,int Count);
     BattleSnapshot? data;
     BattlePlot? plot;
     Dictionary<int,string> ships=[];
@@ -159,7 +166,7 @@ internal sealed class BattleView:UserControl
         timer.Tick+=(_,_)=>{
             if(plot==null){Pause();return;}
             double duration=(plot.Scope.To-plot.Scope.From).TotalSeconds;
-            double rate=speed.SelectedIndex switch{1=>60,2=>600,3=>3600,_=>duration/20};
+            double rate=speed.SelectedIndex switch{1=>60,2=>600,3=>3600,4=>1,5=>10,_=>duration/20};
             updating=true;slider.Value=Math.Min(1,origin+elapsed.Elapsed.TotalSeconds*rate/duration);updating=false;
             if(slider.Value>=1)Pause();
         };
@@ -182,10 +189,17 @@ internal sealed class BattleView:UserControl
         };
         DockPanel.SetDock(details,System.Windows.Controls.Dock.Top);
         side.Children.Add(details);side.Children.Add(list);
+        DockPanel.SetDock(timeline,System.Windows.Controls.Dock.Bottom);
+        timeline.Expanded+=(_,_)=>RefreshTimeline();
+        timeline.Collapsed+=(_,_)=>timeline.Content=null;
+        timeline.MaxHeight=460;
         var area=new DockPanel();
         DockPanel.SetDock(side,System.Windows.Controls.Dock.Right);
         area.Children.Add(side);area.Children.Add(body);
-        root.Children.Add(area);Content=root;
+        area.MinHeight=242;
+        var playback=new DockPanel{Children={timeline,area}};
+        root.Children.Add(new ScrollViewer{Content=playback,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled});
+        Content=root;
         SizeChanged+=(_,_)=>side.Width=ActualWidth<880?196:252;
         Loaded+=(_,_)=>{
             host=Window.GetWindow(this);
@@ -233,7 +247,7 @@ internal sealed class BattleView:UserControl
             RemoveFiles(row.Path);
             if(data!=null && Current==row.Path)
             {
-                Pause();body.Children.Clear();body.Children.Add(hint);plot=null;data=null;ships.Clear();totals.Clear();
+                Pause();body.Children.Clear();body.Children.Add(hint);plot=null;RefreshTimeline();data=null;ships.Clear();totals.Clear();
                 list.ItemsSource=null;focus.ItemsSource=null;details.Text=summary.Text="";legend.Children.Clear();stamp.Text="";panel.IsExpanded=true;reports.IsEnabled=false;
             }
             status.Text="已清理所选快照";Refresh();
@@ -343,7 +357,7 @@ internal sealed class BattleView:UserControl
             filter.Text="";panel.IsExpanded=false;slider.Value=1;Refresh();Filter();
             status.Text=$"{snapshot.Source} · 详情 CCP ESI · {snapshot.Kills.Length:N0} 条，失败 {snapshot.Failed} · 缺价 {snapshot.Kills.Count(k=>!k.Value.HasValue):N0} · 缺坐标 {snapshot.Kills.Count(k=>k.Position==null):N0} · 仅损失点，非航迹。"+
                 (snapshot.Failed>0?"数据不完整。":"")+string.Join(" · ",snapshot.Issues);
-            status.ToolTip="估值来自索引 totalValue，不含保险或战利品结算。左键旋转，右键平移，滚轮缩放。切到后台自动暂停。";
+            status.ToolTip="估值来自索引 totalValue，不含保险或战利品结算。左键旋转，Shift + 左键绕 Z 轴旋转，右键平移，滚轮缩放。切到后台自动暂停。";
         }
         catch(OperationCanceledException){status.Text="已取消，保留已有快照。";}
         catch(Exception e){status.Text="复盘未载入 · "+e.Message;}
@@ -403,6 +417,7 @@ internal sealed class BattleView:UserControl
             (key.Length==0 || Description(k).Contains(key,StringComparison.OrdinalIgnoreCase))).ToArray();
         plot.Set(filtered);
         var series=VisibleSeries();
+        RefreshTimeline();
         totals=series.Items.GroupBy(plot.Sides.Side).ToDictionary(g=>g.Key,g=>new LossTimeline(g.ToArray()));
         legend.Children.Clear();
         foreach(var color in totals.Keys.Order())
@@ -516,30 +531,107 @@ internal sealed class BattleView:UserControl
         if(single && kill==null){details.Text="请先选择损失记录";return;}
         var current=plot.Sides;
         var next=current with {Manual=new(current.Manual),Overrides=new(current.Overrides),Labels=current.Labels.ToArray()};
-        var window=new Window{Title="本地分组 · 根据击杀关系推断，可人工修正",Width=560,Height=single?205:485,
+        var window=new Window{Title="本地分组 · 根据击杀关系推断，可人工修正",Width=single?560:Math.Min(1050,SystemParameters.WorkArea.Width*.94),Height=single?205:485,
             Owner=Window.GetWindow(this),WindowStartupLocation=WindowStartupLocation.CenterOwner};
-        var orgs=new ListBox{DisplayMemberPath="Text"};
-        orgs.SetResourceReference(BackgroundProperty,"PanelBgBrush");
-        orgs.SetResourceReference(ForegroundProperty,"TextPrimaryBrush");
         window.SetResourceReference(BackgroundProperty,"PanelBgBrush");
         window.SetResourceReference(ForegroundProperty,"TextPrimaryBrush");
-        var root=new DockPanel{Margin=new Thickness(12)};
+        var root=new DockPanel();
         var tools=new WrapPanel();
         var slot=new ComboBox{Width=110,ItemsSource=new[]{"跟随自动","未分类","蓝方","红方","绿方","紫方","橙方"}};
         var name=new TextBox{Width=102,MaxLength=18,ToolTip="修改所选颜色的名称"};
         slot.SelectionChanged+=(_,_)=>{name.Text=slot.SelectedIndex>1?next.Labels[slot.SelectedIndex-1]:"";};
         tools.Children.Add(slot);tools.Children.Add(name);
-        void Reload()
+        var columns=new StackPanel{Orientation=Orientation.Horizontal};
+        var groups=new ListBox[6];
+        var headers=new TextBlock[6];
+        OrgRow? selectedOrg=null;
+        if(single)slot.SelectedIndex=next.Overrides.GetValueOrDefault(kill!.Id,-1)+1;
+        else
         {
-            if(single){slot.SelectedIndex=next.Overrides.GetValueOrDefault(kill!.Id,-1)+1;return;}
             var losses=data.Kills.GroupBy(k=>k.Victim.Org).ToDictionary(g=>g.Key,g=>g.Count());
             var rows=data.Kills.SelectMany(k=>k.Attackers.Append(k.Victim)).Where(p=>p.Org!="")
-                .DistinctBy(p=>p.Org).OrderBy(p=>p.Org).Select(p=>new OrgRow(p.Org,
-                    $"{PilotName(p.Alliance>0?p.Alliance:p.Corporation)} · {p.Org} · 损失 {losses.GetValueOrDefault(p.Org)}   自动 {next.Labels[next.Auto.GetValueOrDefault(p.Org)]} → {next.Labels[next.Side(p.Org)]}"+
-                    (next.Manual.ContainsKey(p.Org)?"（已修改）":""))).ToArray();
-            orgs.ItemsSource=rows;orgs.SelectedIndex=0;
+                .GroupBy(p=>p.Org).Select(g=>{
+                    var p=g.First();
+                    long id=p.Alliance>0?p.Alliance:p.Corporation;
+                    int count=g.Where(x=>x.Character>0).DistinctBy(x=>x.Character).Count();
+                    return new OrgRow(p.Org,$"({count}) {PilotName(id)}",
+                        $"https://images.evetech.net/{(p.Alliance>0?"alliances":"corporations")}/{id}/logo?size=64",count);
+                }).OrderByDescending(o=>o.Count).ThenBy(o=>o.Key).ToArray();
+            var row=new FrameworkElementFactory(typeof(DockPanel));
+            void Arrow(int delta)
+            {
+                var arrow=new FrameworkElementFactory(typeof(Button));
+                arrow.SetValue(ContentControl.ContentProperty,delta<0?"«":"»");
+                arrow.SetValue(DockPanel.DockProperty,delta<0?Dock.Left:Dock.Right);
+                arrow.SetValue(ToolTipProperty,delta<0?"移至左侧阵营":"移至右侧阵营");
+                arrow.SetValue(MinWidthProperty,26d);
+                arrow.AddHandler(Button.ClickEvent,new RoutedEventHandler((sender,_)=>{
+                    if(((Button)sender).DataContext is not OrgRow item)return;
+                    int target=(next.Side(item.Key)+delta+6)%6;
+                    next.Manual[item.Key]=target;
+                    Reload(item);
+                    groups[target].ScrollIntoView(item);
+                    groups[target].BringIntoView();
+                }));
+                row.AppendChild(arrow);
+            }
+            Arrow(-1);Arrow(1);
+            var icon=new FrameworkElementFactory(typeof(Image));
+            icon.SetValue(WidthProperty,30d);icon.SetValue(HeightProperty,30d);
+            icon.SetValue(MarginProperty,new Thickness(4,0,4,0));
+            icon.SetBinding(Image.SourceProperty,new System.Windows.Data.Binding("Logo"));
+            var plate=new FrameworkElementFactory(typeof(Border));
+            plate.SetValue(Border.BackgroundProperty,Brushes.LightGray);
+            plate.SetValue(Border.CornerRadiusProperty,new CornerRadius(3));
+            plate.SetValue(MarginProperty,new Thickness(3,2,3,2));
+            plate.AppendChild(icon);
+            row.AppendChild(plate);
+            var text=new FrameworkElementFactory(typeof(TextBlock));
+            text.SetBinding(TextBlock.TextProperty,new System.Windows.Data.Binding("Text"));
+            text.SetBinding(ToolTipProperty,new System.Windows.Data.Binding("Text"));
+            text.SetValue(TextBlock.ForegroundProperty,Brushes.White);
+            text.SetValue(VerticalAlignmentProperty,VerticalAlignment.Center);
+            text.SetValue(TextBlock.TextTrimmingProperty,TextTrimming.CharacterEllipsis);
+            row.AppendChild(text);
+            var template=new DataTemplate{VisualTree=row};
+            var itemStyle=new Style(typeof(ListBoxItem));
+            itemStyle.Setters.Add(new Setter(HorizontalContentAlignmentProperty,HorizontalAlignment.Stretch));
+            var itemBody=new FrameworkElementFactory(typeof(Border));
+            itemBody.SetValue(Border.BackgroundProperty,new System.Windows.Data.Binding("Background"){RelativeSource=System.Windows.Data.RelativeSource.TemplatedParent});
+            itemBody.AppendChild(new FrameworkElementFactory(typeof(ContentPresenter)));
+            itemStyle.Setters.Add(new Setter(TemplateProperty,new ControlTemplate(typeof(ListBoxItem)){VisualTree=itemBody}));
+            itemStyle.Triggers.Add(new Trigger{Property=ListBoxItem.IsSelectedProperty,Value=true,Setters={new Setter(BackgroundProperty,Brushes.DarkSlateBlue)}});
+            foreach(int i in new[]{1,2,3,4,5,0})
+            {
+                var pane=new DockPanel{Width=308,Margin=new Thickness(3)};
+                var title=headers[i]=new TextBlock{Background=Brushes.Black,Foreground=BattlePlot.Palette[i],Padding=new Thickness(6)};
+                DockPanel.SetDock(title,Dock.Top);pane.Children.Add(title);
+                var box=groups[i]=new ListBox{ItemTemplate=template,HorizontalContentAlignment=HorizontalAlignment.Stretch,
+                    Background=new SolidColorBrush(Color.FromRgb(14,24,36)),Foreground=Brushes.White,ItemContainerStyle=itemStyle};
+                ScrollViewer.SetHorizontalScrollBarVisibility(box,ScrollBarVisibility.Disabled);
+                box.SelectionChanged+=(_,_)=>{
+                    if(box.SelectedItem is not OrgRow org)return;
+                    selectedOrg=org;
+                    foreach(var other in groups)if(other!=box)other.SelectedItem=null;
+                    slot.SelectedIndex=next.Manual.GetValueOrDefault(org.Key,-1)+1;
+                    box.ToolTip=$"{org.Key} · 损失 {losses.GetValueOrDefault(org.Key)} · 自动归入 {next.Labels[next.Auto.GetValueOrDefault(org.Key)]}";
+                };
+                pane.Children.Add(box);columns.Children.Add(pane);
+            }
+            void Reload(OrgRow? selected)
+            {
+                for(int i=0;i<6;i++)
+                {
+                    var group=rows.Where(o=>next.Side(o.Key)==i).ToArray();
+                    headers[i].Text=$"{next.Labels[i]}  ·  {group.Length:N0} 组织  /  {group.Sum(o=>o.Count):N0} 人";
+                    groups[i].ItemsSource=group;
+                }
+                if(selected!=null)groups[next.Side(selected.Key)].SelectedItem=selected;
+            }
+            Reload(rows.FirstOrDefault());
+            var help=Label("联盟优先，未加入联盟的按军团归类。括号内为参战人数。左右移动后点击保存，单条改派优先。");
+            DockPanel.SetDock(help,Dock.Top);root.Children.Add(help);
         }
-        orgs.SelectionChanged+=(_,_)=>{if(orgs.SelectedItem is OrgRow org)slot.SelectedIndex=next.Manual.GetValueOrDefault(org.Key,-1)+1;};
         tools.Children.Add(ActionButton("应用并保存",(_,_)=>{
             int selected=slot.SelectedIndex-1;
             if(selected>0 && name.Text.Trim().Length>0)next.Labels[selected]=name.Text.Trim();
@@ -547,7 +639,7 @@ internal sealed class BattleView:UserControl
             {
                 if(selected<0)next.Overrides.Remove(kill!.Id);else next.Overrides[kill!.Id]=selected;
             }
-            else if(orgs.SelectedItem is OrgRow org)
+            else if(selectedOrg is {} org)
             {
                 if(selected<0)next.Manual.Remove(org.Key);else next.Manual[org.Key]=selected;
             }
@@ -571,7 +663,9 @@ internal sealed class BattleView:UserControl
         }));
         DockPanel.SetDock(tools,Dock.Bottom);root.Children.Add(tools);
         if(single)root.Children.Add(new TextBlock{Text=Description(kill!),TextWrapping=TextWrapping.Wrap});
-        else root.Children.Add(orgs);
-        Reload();window.Content=root;window.ShowDialog();
+        else root.Children.Add(new ScrollViewer{Content=columns,HorizontalScrollBarVisibility=ScrollBarVisibility.Auto,VerticalScrollBarVisibility=ScrollBarVisibility.Disabled});
+        var frame=new Border{Padding=new Thickness(10),Child=root};
+        frame.SetResourceReference(Border.BackgroundProperty,"PanelBgBrush");
+        window.Content=frame;window.ShowDialog();
     }
 }

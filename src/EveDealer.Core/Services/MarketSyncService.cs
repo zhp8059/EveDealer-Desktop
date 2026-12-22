@@ -30,27 +30,35 @@ public sealed class MarketSyncService
     public async Task SyncPlexAsync(CancellationToken ct)
     {
         if (StartupMarketSync.Fresh(_db.PlexQuoteTime())) return;
-        double lowest = double.PositiveInfinity;
+        double lowest = double.PositiveInfinity, highest = 0;
         int pages = 1;
         for (int page = 1; page <= pages; page++)
         {
             var response = await _esi.GetAsync("/markets/19000001/orders/",
-                new() { ["order_type"]="sell", ["type_id"]="44992", ["page"]=page.ToString() }, ct:ct);
+                new() { ["order_type"]="all", ["type_id"]="44992", ["page"]=page.ToString() }, ct:ct);
             if (page == 1) pages = response.XPages ?? throw new InvalidDataException("伊甸币分页数缺失");
             var orders = EsiClient.Deserialize<List<EsiOrderDto>>(response.Body);
             if (pages is < 1 or > 10000 || pages != response.XPages || orders.Count == 0)
-                throw new InvalidDataException("伊甸币卖单分页不完整");
+                throw new InvalidDataException("伊甸币订单分页不完整");
             foreach (var order in orders)
-                if (order.TypeId == 44992 && !order.IsBuyOrder && order.VolumeRemain > 0 && order.Price > 0)
-                    lowest = Math.Min(lowest, order.Price);
+                if (order.TypeId == 44992 && order.VolumeRemain > 0 && double.IsFinite(order.Price) && order.Price > 0)
+                {
+                    if(order.IsBuyOrder)highest=Math.Max(highest,order.Price);
+                    else lowest=Math.Min(lowest,order.Price);
+                }
         }
         if (!double.IsFinite(lowest)) throw new InvalidDataException("缺少伊甸币卖单");
         ct.ThrowIfCancellationRequested();
         using var conn = _db.OpenConnection();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "INSERT OR REPLACE INTO plex_quote VALUES(44992,$price,unixepoch())";
+        using var tx=conn.BeginTransaction();
+        cmd.Transaction=tx;
+        cmd.CommandText = "INSERT OR REPLACE INTO plex_quote VALUES(44992,$price,$ts); INSERT OR REPLACE INTO plex_bid VALUES(44992,$buy,$ts)";
         cmd.Parameters.AddWithValue("$price", lowest);
+        cmd.Parameters.AddWithValue("$buy", highest>0 ? highest : DBNull.Value);
+        cmd.Parameters.AddWithValue("$ts",DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         cmd.ExecuteNonQuery();
+        tx.Commit();
     }
 
     public async Task<int> SyncGlobalPricesAsync(CancellationToken ct = default)

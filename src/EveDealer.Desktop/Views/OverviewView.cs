@@ -93,10 +93,10 @@ public sealed class OverviewView : UserControl
             Skills.TryGetValue(skillId, out var lv) ? lv.ToString(CultureInfo.InvariantCulture) : "—";
     }
 
-    public sealed record TodoRow(string Owner, string Event, string Target, string TimeUtc);
+    public sealed record TodoRow(string Owner, string Event, string Target, string LocalTimeText);
 
     private sealed record AssetDetail(string 物品, long 数量, string 估价状态, double? 单价, double? 估值, string 位置, string 分区, long 位置ID, int 类型ID, long 物品ID);
-    private sealed record JobDetail(string 蓝图, string 活动, string 状态, int 流程, long 安装人, string 结束UTC, long 任务ID, int 蓝图类型ID);
+    private sealed record JobDetail(string 蓝图, string 活动, string 状态, int 流程, long 安装人, string 结束本机时间, long 任务ID, int 蓝图类型ID);
     private sealed record SkillDetail(string 技能, int 生效等级, int 训练等级, long 技能点, int 技能ID);
 
     private sealed class DetailPanel : DockPanel
@@ -130,9 +130,9 @@ public sealed class OverviewView : UserControl
         private static string SearchText(object row) => row switch
         {
             AssetDetail a => $"{a.物品} {a.类型ID} {a.物品ID} {a.估价状态} {a.位置} {a.分区} {a.位置ID}",
-            JobDetail j => $"{j.蓝图} {j.蓝图类型ID} {j.任务ID} {j.活动} {j.状态} {j.安装人} {j.结束UTC}",
+            JobDetail j => $"{j.蓝图} {j.蓝图类型ID} {j.任务ID} {j.活动} {j.状态} {j.安装人} {j.结束本机时间}",
             SkillDetail s => $"{s.技能} {s.技能ID} {s.生效等级} {s.训练等级} {s.技能点}",
-            TodoRow t => $"{t.Owner} {t.Event} {t.Target} {t.TimeUtc}",
+            TodoRow t => $"{t.Owner} {t.Event} {t.Target} {t.LocalTimeText}",
             _ => ""
         };
 
@@ -243,6 +243,10 @@ public sealed class OverviewView : UserControl
         ShowAccount();
     }
 
+    internal static string TodoTime(string? raw) =>
+        DateTimeOffset.TryParse(raw,System.Globalization.CultureInfo.InvariantCulture,System.Globalization.DateTimeStyles.AssumeUniversal,out var dt)
+        ?dt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"):string.IsNullOrWhiteSpace(raw)?"—":raw;
+
     public OverviewView(DesktopServices services, IHostNavigator host)
     {
         _services = services;
@@ -328,7 +332,7 @@ public sealed class OverviewView : UserControl
         // Row 5: 待办标题
         var todoTitle = new TextBlock
         {
-            Text = "选中对象查看明细 · 待办汇总所有对象，时间为 UTC",
+            Text = "选中对象查看明细 · 待办汇总所有对象，时间已换算为本机时间",
             Margin = new Thickness(2, 6, 0, 4)
         };
         Grid.SetRow(todoTitle, 5);
@@ -339,7 +343,7 @@ public sealed class OverviewView : UserControl
         _todoGrid.Columns.Add(new DataGridTextColumn { Header = "所属", Binding = new Binding(nameof(TodoRow.Owner)), Width = 148 });
         _todoGrid.Columns.Add(new DataGridTextColumn { Header = "事项", Binding = new Binding(nameof(TodoRow.Event)), Width = 160 });
         _todoGrid.Columns.Add(new DataGridTextColumn { Header = "对象", Binding = new Binding(nameof(TodoRow.Target)), Width = 260 });
-        _todoGrid.Columns.Add(new DataGridTextColumn { Header = "时间", Binding = new Binding(nameof(TodoRow.TimeUtc)), Width = 190 });
+        _todoGrid.Columns.Add(new DataGridTextColumn { Header = "时间（本机）", Binding = new Binding(nameof(TodoRow.LocalTimeText)), Width = 190 });
         foreach(var (label,grid) in new[]{("全部待办",_todoGrid),("资产",_assets),("工业任务",_jobs),("生效技能",_skills)})
         {
             var panel = new DetailPanel(grid, label);
@@ -475,7 +479,7 @@ public sealed class OverviewView : UserControl
                 var places=store.AssetPaths(assets,[],names);
                 System.Collections.IList rows=tab switch{
                     1=>assets.Select(x=>new AssetDetail(Name(x.TypeId)+x.BlueprintLabel,x.Quantity,x.IsBlueprintCopy?"不估值":prices.ContainsKey(x.TypeId)?"有价":"缺价",x.IsBlueprintCopy?null:UnitPrice(x.TypeId),x.IsBlueprintCopy?0:UnitPrice(x.TypeId)*x.Quantity,places(x.OwnerType,x.OwnerId,x.LocationId,"").Display,EveDealer.Core.Storage.CharacterStore.Hangar(x.LocationFlag),x.LocationId,x.TypeId,x.ItemId)).ToList(),
-                    2=>jobs.Select(x=>new JobDetail(Name(x.BlueprintTypeId),GetActivityName(x.ActivityId),x.Status,x.Runs,x.InstallerId,x.EndDate,x.JobId,x.BlueprintTypeId)).ToList(),
+                    2=>jobs.Select(x=>new JobDetail(Name(x.BlueprintTypeId),GetActivityName(x.ActivityId),x.Status,x.Runs,x.InstallerId,TodoTime(x.EndDate),x.JobId,x.BlueprintTypeId)).ToList(),
                     _=>skills.Select(x=>new SkillDetail(Name(x.SkillId),x.ActiveLevel,x.TrainedLevel,x.SkillPoints,x.SkillId)).ToList()
                 };
                 bool unchanged = previous != null && previous.Count == rows.Count &&
@@ -646,7 +650,7 @@ public sealed class OverviewView : UserControl
             {
                 var ownerName = owners.TryGetValue(scope, out var o) ? o.Name : scope;
                 var target = $"{GetActivityName(j.ActivityId)} #{j.JobId}";
-                var timeText = string.IsNullOrWhiteSpace(j.EndDate) ? "—" : j.EndDate;
+                var timeText = TodoTime(j.EndDate);
                 notices.Add(new TodoRow(ownerName, "待核对交付", target, timeText));
             }
             else if (status == "active")
@@ -823,7 +827,7 @@ public sealed class OverviewView : UserControl
                 {
                     var label = h.Value <= 0 ? "燃料到期" : $"燃料剩余 {h.Value:F1} 小时";
                     var target = string.IsNullOrWhiteSpace(name) ? structureId.ToString(CultureInfo.InvariantCulture) : name;
-                    notices.Add(new TodoRow(owners[corpKey].Name, label, target, fuelExpires));
+                    notices.Add(new TodoRow(owners[corpKey].Name, label, target, TodoTime(fuelExpires)));
                 }
             }
         }

@@ -232,7 +232,8 @@ public sealed class InventoryView : UserControl
         var rowPanel = new FrameworkElementFactory(typeof(StackPanel));
         rowPanel.SetValue(StackPanel.OrientationProperty, Orientation.Horizontal);
         rowPanel.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
-        rowPanel.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+        rowPanel.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Left);
+        rowPanel.SetValue(FrameworkElement.MarginProperty, new Thickness(5,0,0,0));
 
         var imgFactory = new FrameworkElementFactory(typeof(Image));
         imgFactory.SetBinding(Image.SourceProperty, new Binding(nameof(InventoryRowVm.Icon)));
