@@ -11,32 +11,53 @@ namespace EveDealer.Desktop;
 internal sealed record ReleaseUpdate(string Version, Uri Url, long Size, string Hash)
 {
     const string Repo="zhp8059/EveDealer-Desktop-Releases";
-    const string Latest="https://api.github.com/repos/"+Repo+"/releases/latest";
+    const string Feed="https://api.github.com/repos/"+Repo+"/releases";
+    internal const string Releases="https://github.com/"+Repo+"/releases";
+    internal Uri Page {get;private init;}=new(Releases);
+    internal bool ManualOnly(string current)=>IsPreview(current) || IsPreview(Version) || Url.AbsolutePath.EndsWith(".zip",StringComparison.Ordinal);
+    static bool IsPreview(string version)=>version.Contains("-preview.",StringComparison.Ordinal);
     static readonly HttpClient Web=new(new HttpClientHandler{AllowAutoRedirect=false,UseCookies=false})
         {Timeout=TimeSpan.FromMinutes(12),MaxResponseContentBufferSize=2*1024*1024};
-    static (Version Number,int Preview) Number(string version)
+    static (Version Number,int Preview)? Number(string version)
     {
-        var match=Regex.Match(version,@"^v?(\d+\.\d+\.\d+)(?:-preview\.(\d+))?\z");
-        if(!match.Success)throw new InvalidDataException("发布版本号格式不正确。");
-        return (System.Version.Parse(match.Groups[1].Value),match.Groups[2].Success?int.Parse(match.Groups[2].Value):int.MaxValue);
+        var match=Regex.Match(version,@"^v?([0-9]+\.[0-9]+\.[0-9]+)(?:-preview\.([0-9]+))?\z");
+        if(!match.Success || !System.Version.TryParse(match.Groups[1].Value,out var number))return null;
+        if(!match.Groups[2].Success)return (number,int.MaxValue);
+        return int.TryParse(match.Groups[2].Value,out int preview) && preview<int.MaxValue ? (number,preview) : null;
     }
     internal static ReleaseUpdate? Parse(string json,string current)
     {
         using var response=JsonDocument.Parse(json);
-        var release=response.RootElement;
-        var tag=release.GetProperty("tag_name").GetString()!;
-        if(release.GetProperty("draft").GetBoolean() || Number(tag).CompareTo(Number(current))<=0)return null;
+        var root=response.RootElement;
+        var newest=Number(current)??throw new InvalidDataException("当前版本号格式不正确。");
+        JsonElement release=default;
+        string tag="";
+        foreach(var entry in root.ValueKind==JsonValueKind.Array ? root.EnumerateArray().ToArray() : new[]{root})
+        {
+            if(entry.GetProperty("draft").GetBoolean())continue;
+            var candidate=entry.GetProperty("tag_name").GetString()??"";
+            if(!IsPreview(current) && (IsPreview(candidate) || entry.TryGetProperty("prerelease",out var pre) && pre.GetBoolean()))continue;
+            if(Number(candidate) is not {} number || number.CompareTo(newest)<=0)continue;
+            newest=number;
+            release=entry;
+            tag=candidate;
+        }
+        if(release.ValueKind==JsonValueKind.Undefined)return null;
         var version=tag.TrimStart('v');
-        var name=$"EveDealer-{version}-win-x64.exe";
-        var asset=release.GetProperty("assets").EnumerateArray().SingleOrDefault(x=>x.GetProperty("name").GetString()==name);
-        if(asset.ValueKind==JsonValueKind.Undefined)throw new InvalidDataException($"发布页缺少 {name}");
+        var prefix=$"EveDealer-{version}-win-x64";
+        var assets=release.GetProperty("assets");
+        JsonElement Find(string name)=>assets.EnumerateArray().SingleOrDefault(x=>x.GetProperty("name").GetString()==name);
+        var asset=Find(prefix+".exe");
+        if(asset.ValueKind==JsonValueKind.Undefined)asset=Find(prefix+".zip");
+        if(asset.ValueKind==JsonValueKind.Undefined)throw new InvalidDataException($"发布页缺少 {prefix}.exe 或 .zip");
+        var name=asset.GetProperty("name").GetString();
         var digest=asset.GetProperty("digest").GetString();
         var size=asset.GetProperty("size").GetInt64();
-        var url=$"https://github.com/{Repo}/releases/download/{tag}/{name}";
+        var url=$"{Releases}/download/{tag}/{name}";
         if(size is <=0 or >536870912 || digest==null || !Regex.IsMatch(digest,@"^sha256:[0-9a-fA-F]{64}\z") ||
            asset.GetProperty("browser_download_url").GetString()!=url)
             throw new InvalidDataException("安装包地址、长度或 SHA-256 信息无效。");
-        return new(version,new Uri(url),size,digest[7..].ToUpperInvariant());
+        return new(version,new Uri(url),size,digest[7..].ToUpperInvariant()){Page=new Uri($"{Releases}/tag/{tag}")};
     }
 
     static async Task<HttpResponseMessage> Request(Uri url,HttpCompletionOption option,CancellationToken ct)
@@ -49,8 +70,9 @@ internal sealed record ReleaseUpdate(string Version, Uri Url, long Size, string 
     {
         using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(15));
-        using var response=await Request(new Uri(Latest),HttpCompletionOption.ResponseContentRead,timeout.Token);
-        if(response.StatusCode==HttpStatusCode.NotFound)throw new InvalidOperationException("没有可访问的公开正式发布，请确认仓库和最新发布状态。");
+        var url=Feed+(IsPreview(App.VersionLabel)?"?per_page=30":"/latest");
+        using var response=await Request(new Uri(url),HttpCompletionOption.ResponseContentRead,timeout.Token);
+        if(response.StatusCode==HttpStatusCode.NotFound)throw new InvalidOperationException("没有可访问的公开发布，请确认发布渠道。");
         response.EnsureSuccessStatusCode();
         return Parse(await response.Content.ReadAsStringAsync(timeout.Token),App.VersionLabel);
     }

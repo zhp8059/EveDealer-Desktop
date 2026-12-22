@@ -51,11 +51,15 @@ internal sealed class BattleView:UserControl
     readonly Grid body=new();
     readonly CheckBox chartOptions=new(){Content="筛选与缩放",Margin=new Thickness(20,0,0,0),VerticalAlignment=VerticalAlignment.Center};
     readonly Expander timeline=new(){Padding=new Thickness(1),Visibility=Visibility.Collapsed};
+    readonly TextBlock timelineProgress=Label("");
+    Action? syncTimeline;
     void RefreshTimeline()
     {
         timeline.Visibility=plot?.Mode==0?Visibility.Visible:Visibility.Collapsed;
+        syncTimeline=null;
         timeline.Content=timeline.IsExpanded && plot?.Mode==0 ?
-            BattleTimeline.Panel(plot,VisibleSeries().Items,Seek,k=>Pick(k.SystemId,k),chartOptions) : null;
+            BattleTimeline.Panel(plot,VisibleSeries().Items,Seek,k=>Pick(k.SystemId,k),chartOptions,timelineProgress,out syncTimeline) : null;
+        timelineProgress.Visibility=syncTimeline==null?Visibility.Collapsed:Visibility.Visible;
     }
     readonly DockPanel side=new(){Width=230};
     readonly DispatcherTimer timer=new(DispatcherPriority.Background){Interval=TimeSpan.FromMilliseconds(50)};
@@ -255,10 +259,13 @@ internal sealed class BattleView:UserControl
             mapRow.MinHeight=opened?Math.Min(136,playback.ActualHeight*.54):0;
             chartRow.MinHeight=opened?Math.Min(88,playback.ActualHeight*.36):0;
         }
-        timeline.Header=new StackPanel{Orientation=Orientation.Horizontal,Children={Label("阵营时间线 · 累计损失与击杀"),chartOptions}};
+        timelineProgress.SetResourceReference(TextBlock.ForegroundProperty,"SignalBrush");
+        timelineProgress.Margin=new Thickness(16,0,0,0);
+        timelineProgress.ToolTip="当前 3D 演示时段的播放进度。金色竖线标记同一 UTC 时刻。";
+        timeline.Header=new StackPanel{Orientation=Orientation.Horizontal,Children={Label("阵营时间线 · 累计损失与击杀"),chartOptions,timelineProgress}};
         chartOptions.Click+=(_,_)=>timeline.IsExpanded=true;
         timeline.Expanded+=(_,_)=>{SizeLanes();RefreshTimeline();};
-        timeline.Collapsed+=(_,_)=>{timeline.Content=null;SizeLanes();};
+        timeline.Collapsed+=(_,_)=>{RefreshTimeline();SizeLanes();};
         timeline.IsVisibleChanged+=(_,_)=>SizeLanes();
         root.Children.Add(playback);
         Content=root;
@@ -515,6 +522,7 @@ internal sealed class BattleView:UserControl
         bool changed=series.CountAt(plot.CursorUtc)!=count;
         bool redraw=changed || (int)(slider.Value*plot.ActualWidth)!=(int)((plot.CursorUtc-scope.From)/(scope.To-scope.From)*plot.ActualWidth);
         plot.CursorUtc=cursor;
+        syncTimeline?.Invoke();
         if(redraw)plot.InvalidateVisual();
         if(changed && list.SelectedItem is EventRow picked && picked.Kill.Time>cursor)
         {

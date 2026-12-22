@@ -297,7 +297,6 @@ public partial class MainWindow : Window, IHostNavigator
             narrow = compact;
             NavColumn.Width = new GridLength(narrow ? 0 : 210);
             NavTools.Visibility = narrow ? Visibility.Visible : Visibility.Collapsed;
-            BrandVersion.FontSize = narrow ? 15 : 18;
             ShowNavigation(false);
         }
         bool shortLayout = size.Height < 720;

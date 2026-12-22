@@ -237,7 +237,7 @@ public sealed class SettingsView : UserControl
             panel.Children.Add(new WrapPanel { Children = {
                 Btn("检查更新", () => shell.UpdateAsync(false)),
                 Btn("回滚上一版", () => shell.UpdateAsync(true)),
-                new TextBlock { Text="启动自动检查 GitHub Releases · 安装前核验文件与发布者签名",
+                new TextBlock { Text=App.VersionLabel.Contains("-preview.")?"启动自动检查 GitHub Releases · 预览版需手动安装":"启动自动检查 GitHub Releases · 安装前核验文件与发布者签名",
                     VerticalAlignment=VerticalAlignment.Center,TextWrapping=TextWrapping.Wrap } } });
         }
         panel.Children.Add(SectionTitle("数据库"));

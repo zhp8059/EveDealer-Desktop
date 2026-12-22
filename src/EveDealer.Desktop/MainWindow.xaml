@@ -23,7 +23,7 @@
                     <Button x:Name="MenuButton" Content="☰  导航" Click="ToggleNavigation" ToolTip="展开或收起导航    Ctrl+B"/>
                     <Button Content="‹  返回" Margin="4,0,0,0" Click="OnNavigateBack" ToolTip="Alt+←"/>
                 </StackPanel>
-                <Image x:Name="Brand" Width="204" Height="55" Stretch="Uniform" AutomationProperties.Name="EVE Dealer">
+                <Image x:Name="Brand" Width="204" Height="55" Margin="0,0,16,0" Stretch="Uniform" AutomationProperties.Name="EVE Dealer">
                     <Image.Style>
                         <Style TargetType="Image">
                             <Setter Property="Source"><Setter.Value><CroppedBitmap Source="brand-light.png" SourceRect="177,244,988,268"/></Setter.Value></Setter>
@@ -35,8 +35,6 @@
                         </Style>
                     </Image.Style>
                 </Image>
-                <TextBlock x:Name="BrandVersion" Text="3.6" VerticalAlignment="Center" Margin="5,0,16,0"
-                           FontSize="18" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}"/>
                 <Button Content="刷新数据" ToolTip="同步行情及全部已登录角色" Style="{DynamicResource PrimaryButtonStyle}" DockPanel.Dock="Right" Margin="6,0,0,0" VerticalAlignment="Center" Click="OnRefreshData"/>
                 <Button x:Name="LoginButton" Content="登录 EVE" DockPanel.Dock="Right" Margin="6,0,0,0" VerticalAlignment="Center" Click="OnLoginEve"/>
                 <ComboBox x:Name="CharacterCombo" ToolTip="切换当前角色，联动库存、蓝图、任务、财富、人物档案与所属军团" Width="170" DockPanel.Dock="Right" Margin="8,0,0,0" VerticalAlignment="Center"/>

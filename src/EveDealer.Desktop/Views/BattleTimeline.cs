@@ -34,6 +34,9 @@ internal sealed class BattleTimeline : FrameworkElement
     }
 
     const int left=156, right=58;
+    internal static double Position(DateTimeOffset time,DateTimeOffset start,DateTimeOffset end,double width)
+        =>left+(width-left-right)*((time-start)/(end-start));
+
     readonly List<(Rect Box,Loss Kill)> hits=[];
     readonly BattlePlot graph;
     double bottom=132;
@@ -59,16 +62,42 @@ internal sealed class BattleTimeline : FrameworkElement
         };
     }
 
-    internal static FrameworkElement Panel(BattlePlot graph,Loss[] events,Action<double> seek,Action<Loss> pick,CheckBox options)
+    internal static FrameworkElement Panel(BattlePlot graph,Loss[] events,Action<double> seek,Action<Loss> pick,
+        CheckBox options,TextBlock progress,out Action sync)
     {
         var chart=new BattleTimeline(graph,seek,pick);
         var layout=new StackPanel();
+        // Move a separate visual so playback never rebuilds the event paths or hit boxes.
+        var offset=new TranslateTransform();
+        var marker=new Grid{Width=12,HorizontalAlignment=HorizontalAlignment.Left,RenderTransform=offset,IsHitTestVisible=false};
+        marker.Children.Add(new Border{Width=3.5,Background=Brushes.Black,Opacity=.65});
+        marker.Children.Add(new Border{Width=1.5,Background=Brushes.Gold});
+        marker.Children.Add(new System.Windows.Shapes.Polygon{Points=new PointCollection{new(0,0),new(12,0),new(6,9)},Fill=Brushes.Gold});
+        var scroll=new ScrollViewer{Content=new Grid{HorizontalAlignment=HorizontalAlignment.Left,Children={chart,marker}},
+            HorizontalScrollBarVisibility=ScrollBarVisibility.Auto,VerticalScrollBarVisibility=ScrollBarVisibility.Disabled};
+        void Sync()
+        {
+            var at=graph.CursorUtc;
+            var fraction=(at-graph.Scope.From)/(graph.Scope.To-graph.Scope.From);
+            var outside=at<chart.from?" · 早于选区":at>chart.to?" · 晚于选区":"";
+            progress.Text=$"3D 进度 {Math.Floor(fraction*1000)/10:0.0}%   {at.UtcDateTime:MM-dd HH:mm:ss} UTC{outside}";
+            marker.Visibility=outside.Length==0?Visibility.Visible:Visibility.Hidden;
+            if(outside.Length>0 || chart.ActualWidth<=left+right)return;
+            double x=Position(at,chart.from,chart.to,chart.ActualWidth);
+            offset.X=x-marker.Width/2;
+            double viewport=scroll.ViewportWidth;
+            if(viewport>0 && scroll.ScrollableWidth>0 &&
+                (x<scroll.HorizontalOffset+8 || x>scroll.HorizontalOffset+viewport-8))
+                scroll.ScrollToHorizontalOffset(Math.Max(0,x-viewport/2));
+        }
+        sync=Sync;
+        scroll.ScrollChanged+=(_,e)=>{if(e.ViewportWidthChange!=0 || e.ExtentWidthChange!=0)Sync();};
         var bar=new WrapPanel{Margin=new(2)};
         var mode=new ComboBox{ItemsSource=new[]{"损失","击杀","两者"},SelectedIndex=0,Width=84};
         var zoom=new ComboBox{ItemsSource=new[]{"1×","2×","4×","8×"},SelectedIndex=0,Width=68};
         const string format="yyyy-MM-dd HH:mm:ss";
-        var start=new TextBox{Width=155,Text=graph.Scope.From.UtcDateTime.ToString(format)};
-        var end=new TextBox{Width=155,Text=graph.Scope.To.UtcDateTime.ToString(format)};
+        var start=new TextBox{Width=155,Text=graph.Scope.From.UtcDateTime.ToString(format,CultureInfo.InvariantCulture)};
+        var end=new TextBox{Width=155,Text=graph.Scope.To.UtcDateTime.ToString(format,CultureInfo.InvariantCulture)};
         var minimum=new TextBox{Width=62,Text="0"};
         var apply=new Button{Content="应用"};
         var note=new TextBlock{TextWrapping=TextWrapping.Wrap};
@@ -77,7 +106,12 @@ internal sealed class BattleTimeline : FrameworkElement
         {
             bool Parse(string text,out DateTimeOffset at)=>DateTimeOffset.TryParseExact(text.Trim(),format,CultureInfo.InvariantCulture,
                 DateTimeStyles.AssumeUniversal|DateTimeStyles.AdjustToUniversal,out at);
-            if(!Parse(start.Text,out var a)||!Parse(end.Text,out var b)||b<=a || a<graph.Scope.From || b>graph.Scope.To ||
+            if(!Parse(start.Text,out var a)||!Parse(end.Text,out var b))
+            { note.Text="请输入有效的 UTC 起止时间。";return; }
+            // A slider trim can have subsecond precision absent from the input boxes.
+            if(a.ToUnixTimeSeconds()==graph.Scope.From.ToUnixTimeSeconds())a=graph.Scope.From;
+            if(b.ToUnixTimeSeconds()==graph.Scope.To.ToUnixTimeSeconds())b=graph.Scope.To;
+            if(b<=a || a<graph.Scope.From || b>graph.Scope.To ||
                 !decimal.TryParse(minimum.Text,out decimal min)|| min<0 || min>decimal.MaxValue/1000000)
             { note.Text="请输入区间内的 UTC 起止时间和非负最低估值，图表仍为上次结果。";return; }
             chart.from=a;chart.to=b;
@@ -86,6 +120,7 @@ internal sealed class BattleTimeline : FrameworkElement
             chart.Height=chart.bottom+34+chart.lanes.Length*52;
             chart.Width=Math.Max(740,layout.ActualWidth-18)*(1<<zoom.SelectedIndex);
             chart.InvalidateVisual();
+            Sync();
             note.Text=chart.lanes.Length==0?"当前条件没有匹配事件。":"累计估值 · 实线为损失，虚线为击杀（按最后一击归属）。缺价只标记事件，密集图标合并显示。点击定位。";
         }
         foreach(var box in teams){bar.Children.Add(box);box.Click+=(_,_)=>Draw();}
@@ -98,7 +133,7 @@ internal sealed class BattleTimeline : FrameworkElement
         var settings=new StackPanel{Children={bar,note}};
         settings.SetBinding(VisibilityProperty,new System.Windows.Data.Binding("IsChecked"){Source=options,Converter=new BooleanToVisibilityConverter()});
         layout.Children.Add(settings);
-        layout.Children.Add(new ScrollViewer{Content=chart,HorizontalScrollBarVisibility=ScrollBarVisibility.Auto,VerticalScrollBarVisibility=ScrollBarVisibility.Disabled});
+        layout.Children.Add(scroll);
         layout.SizeChanged+=(_,e)=>{
             if(e.WidthChanged)chart.Width=Math.Max(740,e.NewSize.Width-18)*(1<<zoom.SelectedIndex);
         };
@@ -126,7 +161,7 @@ internal sealed class BattleTimeline : FrameworkElement
                 {MaxTextWidth=width,MaxLineCount=1,Trimming=TextTrimming.CharacterEllipsis};
             dc.DrawText(label,new Point(x,y));
         }
-        double X(Loss k)=>left+w*(k.Time-from).Ticks/(to-from).Ticks;
+        double X(Loss k)=>Position(k.Time,from,to,ActualWidth);
         decimal max=Math.Max(1m,lanes.Select(l=>l.Total).DefaultIfEmpty().Max());
         var grid=new Pen(new SolidColorBrush(Color.FromRgb(48,65,79)),1);
         int rows=bottom<100?2:4;

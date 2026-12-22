@@ -15,6 +15,7 @@ public partial class MainWindow
             var release=await ReleaseUpdate.Check(_updateCheck.Token);
             if(release==null || _closing)return;
             UpdateButton.Content="新版本 "+release.Version;
+            UpdateButton.ToolTip=release.ManualOnly(App.VersionLabel)?"查看发布页并手动安装":"下载并验证发布者签名";
             UpdateButton.Visibility=Visibility.Visible;
         }
         catch(Exception ex){UpdateButton.ToolTip=ex.Message;}
@@ -40,6 +41,14 @@ public partial class MainWindow
                 {
                     var release=await ReleaseUpdate.Check(ct);
                     if(release==null){progress.Report(("已是最新版本",100));return;}
+                    if(release.ManualOnly(App.VersionLabel))
+                    {
+                        progress.Report(($"发现 v{release.Version} · 请手动安装",100));
+                        string message=$"发现 v{release.Version}（{release.Size/1048576d:N1} MiB）。此版本需手动安装。\n\n请在发布页核对 SHA-256，备份数据并退出旧版，再将程序放入原目录。保留 data 文件夹和配置文件。\n\n打开 GitHub 发布页？";
+                        if(MessageBox.Show(this,message,"发现新版本",MessageBoxButton.YesNo,MessageBoxImage.Information,MessageBoxResult.No)==MessageBoxResult.Yes)
+                            Process.Start(new ProcessStartInfo(release.Page.AbsoluteUri){UseShellExecute=true});
+                        return;
+                    }
                     if(MessageBox.Show(this,$"下载 v{release.Version}（{release.Size/1048576d:N1} MB）并验证签名？",
                         "发现新版本",MessageBoxButton.YesNo)!=MessageBoxResult.Yes)return;
                     hash=release.Hash;
