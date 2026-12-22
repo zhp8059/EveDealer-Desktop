@@ -27,7 +27,7 @@
 - 位置与战损坐标共用米制投影，旋转、平移和缩放同步。星门悬停显示目的星系，名称缺失时显示 ID。星门尽量分开摆放，其他同类重叠点会合并，偏移图标用细线指回真实投影位置。悬停查看名称和编号，滚轮放大可分辨近邻。右侧选中一条有坐标的损失，再点「聚焦选中」查看战场局部。
 - 坐标取自 [CCP SDE](https://developers.eveonline.com/docs/services/static-data/) 的 mapStars、mapPlanets、mapMoons、mapStargates 和 npcStations。主恒星未提供单独位置时以本星系原点表示，其他对象缺坐标时跳过。图中不推测玩家建筑位置。位置是静态参考，不能还原历史轨道。
 - 新导入 SDE 时写入本地位置表，已安装同版本且保留 ZIP 的用户会在检查更新时补建。缺少位置数据时可从设置重新导入完整 JSONL ZIP。离线打开历史快照使用当前本地 SDE。
-- 图标来自 [CCP Brackets 资源](https://developers.eveonline.com/blog/changes-coming-to-the-eve-online-imageset)，原文件归 CCP 所有，参见 [CCP 社区工具包说明](https://community.eveonline.com/community/content-creation/toolkit/)。本版采用 [Tranquility 3857798](https://binaries.eveonline.com/eveonline_3857798.txt) 的 resfileindex.txt，路径为 `res:/ui/texture/shared/brackets/`。19 个舰级文件保留原轮廓、透明度和阴影，应用按阵营着色。舰级由本地 SDE 分组和特定船型 ID 匹配，未识别显示问号。恒星、行星、卫星、空间站和星门分别用 sun.png、planet.png、moon.png、station.png 和 stargate.png。
+- 图标来自 [CCP Brackets 资源](https://developers.eveonline.com/blog/changes-coming-to-the-eve-online-imageset)，原文件归 CCP 所有，参见 [CCP 社区工具包说明](https://community.eveonline.com/community/content-creation/toolkit/)。本版采用 [Tranquility 3857798](https://binaries.eveonline.com/eveonline_3857798.txt) 的 resfileindex.txt，完整收录 `res:/ui/texture/shared/brackets/` 和 `res:/ui/texture/eveicon/bracket_icons/` 两目录共 268 张 PNG。复盘按阵营着色，保留原轮廓和透明度。梅特诺克斯使用昇威卫星钻探的 `auto_moon_miner_bracket_16px.png`。堡垒、工程复合体和精炼厂按型号选择尺寸，缺专用图标的建筑使用通用建筑标识。舰级由本地 SDE 分组和特定船型 ID 匹配，未识别显示问号。恒星、行星、卫星、空间站和星门分别用 sun.png、planet.png、moon.png、station.png 和 stargate.png。
 
 ## 战斗报表
 

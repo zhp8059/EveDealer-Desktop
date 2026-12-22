@@ -107,6 +107,26 @@ public sealed class CcpDataTests
     }
 
     [Fact]
+    public void BundledBracketsIncludeTheOfficialMoonDrillAndStructureSizes()
+    {
+        var files=typeof(HullMarkers).Assembly.GetManifestResourceNames().Where(x=>x.StartsWith("Brackets.")).ToArray();
+        Assert.Equal(268,files.Length);
+        foreach(var file in files) Assert.True(HullMarkers.Bracket(file[9..^4]).IsFrozen);
+        var drill=HullMarkers.For(4744,81826);
+        Assert.Equal("昇威卫星钻探",drill.Name);
+        var source=HullMarkers.Bracket("auto_moon_miner_bracket_16px");
+        var image=Assert.IsAssignableFrom<System.Windows.Media.Imaging.BitmapSource>(drill.Colors[1]);
+        var original=new byte[16*16*4];
+        var tinted=new byte[original.Length];
+        source.CopyPixels(original,64,0);
+        image.CopyPixels(tinted,64,0);
+        for(int i=3;i<original.Length;i+=4) Assert.Equal(original[i],tinted[i]);
+        Assert.NotSame(HullMarkers.For(1657,35832),HullMarkers.For(1657,35833));
+        Assert.NotSame(HullMarkers.For(1406,35835),HullMarkers.For(1406,35836));
+        Assert.NotSame(drill,HullMarkers.For(416));
+    }
+
+    [Fact]
     public void TonnageMarkersUseOfficialHullGroupsAndShareFrozenDrawings()
     {
         Assert.Same(HullMarkers.For(25).Colors[1],HullMarkers.For(324).Colors[1]);
