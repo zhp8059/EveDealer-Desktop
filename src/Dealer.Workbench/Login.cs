@@ -46,7 +46,7 @@ internal static class Login
         Func<LoginIdentity,string,Task<T>> use)
     {
         cancel.ThrowIfCancellationRequested();
-        if (!await LoginCertificatePrompt.EnsureAsync(Config, Application.Current?.MainWindow))
+        if (!await LoginCertificatePrompt.EnsureAsync(Config, Application.Current?.MainWindow,ct:cancel))
             throw new OperationCanceledException(cancel);
         cancel.ThrowIfCancellationRequested();
         var session=await SsoAuthService.AuthorizeOnceAsync(client,Callback,scopes,cancel);

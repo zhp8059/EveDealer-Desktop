@@ -33,6 +33,7 @@ public partial class MainWindow : Window, IHostNavigator
     private int _navVersion;
     private CancellationTokenSource? _activeCts;
     private CancellationTokenSource? _startupCts;
+    private volatile Task? _startupPrices;
     private (string Message,double Percent) _startupProgress;
 
     public MainWindow(DesktopServices services)
@@ -45,7 +46,7 @@ public partial class MainWindow : Window, IHostNavigator
         DarkThemeCheck.IsChecked = _services.Config.DarkTheme;
         CompactRowsCheck.IsChecked = _services.Config.CompactRows;
         RefreshCharactersDropdown();
-        Loaded += (_,_) => { RefreshDbStatus(); if(!SuppressStartupAutomation)CheckIntel(); };
+        Loaded += (_,_) => { if(!SuppressStartupAutomation)CheckIntel(); };
         UpdateRouteBadge(_services.Config.DefaultOriginRegion, _services.Config.DefaultDestinationRegion);
 
         CharacterCombo.SelectionChanged+=(_,_)=>{
@@ -56,7 +57,7 @@ public partial class MainWindow : Window, IHostNavigator
         NavigateTo("home", recordHistory: false, selectTreeItem: false, immediate: false);
         Activated += async (_, _) => await OfferPendingUpdate();
         Loaded += async (_, _) => await CheckStartupUpdate();
-        Loaded += async (_, _) => await TryRunStartupMarketSyncAsync();
+        Loaded += async (_, _) => { if (!await TryRunStartupMarketSyncAsync()) RefreshDbStatus(); };
     }
 
     internal bool SuppressStartupAutomation { get; set; }
@@ -66,21 +67,34 @@ public partial class MainWindow : Window, IHostNavigator
         if (SuppressStartupAutomation || _closing || !StartupMarketSync.ReadAutoSyncPreference(_services.Config.DataDirectory))
             return false;
         if (_activeCts != null || _startupCts != null) return false;
-        await RunWorkAsync("启动自动同步行情与工业任务", async (p, ct) =>
+        await RunWorkAsync("启动自动同步行情、角色与今日净值", async (p, ct) =>
         {
+            var app=Application.Current as App;
             await Task.Run(() => StartupMarketSync.RunStartupAsync(_services.MarketSync, _services.Sde,
                 _services.Db, _services.Config.DataDirectory, p, ct,
-                token => _services.CharacterSync.SyncIndustryAsync(_services.Extended,null,token)), ct);
+                (quotes,stage,token) => {
+                    _startupPrices=quotes;
+                    return _services.CharacterSync.SyncSignedInAsync(_services.Extended,null,quotes,stage,token);
+                },stage=>app?.RecordStage(stage)), ct);
         }, refreshSnapshots: true, startup:true);
         return true;
     }
 
-    internal async Task SyncIndustryOnStartAsync(long login,IProgress<(string Message,double Percent)> progress,CancellationToken ct)
+    private async Task LoginPricesAsync(CancellationToken ct)
     {
-        var message=await Task.Run(() => _services.CharacterSync.SyncIndustryAsync(_services.Extended,login,ct),ct);
-        if(message.Length==0)return;
-        progress.Report((message,100));
-        if(_viewCache.TryGetValue("工业项目",out var view) && view is IndustryJobsView jobs)jobs.RefreshData();
+        if (_startupPrices is { IsCanceled:false, IsFaulted:false } startup)
+        {
+            try { await startup.WaitAsync(ct); return; }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+        }
+        try
+        {
+            if (!StartupMarketSync.FreshAt(_services.Db.GetGlobalPricesUpdatedAt(),DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
+                await _services.MarketSync.SyncGlobalPricesAsync(ct);
+        }
+        catch (Exception) when (!ct.IsCancellationRequested) { /* The snapshot reports gaps in cached prices. */ }
+        try { await _services.MarketSync.SyncPlexAsync(ct); }
+        catch (Exception) when (!ct.IsCancellationRequested) { /* Keep the previous PLEX quote. */ }
     }
 
     private T GetOrCreateView<T>(string key, Func<T> factory) where T : UserControl
@@ -420,14 +434,27 @@ public partial class MainWindow : Window, IHostNavigator
     {
         return RunWorkAsync("EVE SSO 登录", async (p, ct) =>
         {
-            if(!await SettingsView.PrepareLoginAsync(_services,owner))throw new OperationCanceledException();
+            var app=Application.Current as App;
+            app?.RecordStage("login certificate begin");
+            if(!await SettingsView.PrepareLoginAsync(_services,owner,ct))throw new OperationCanceledException();
             ct.ThrowIfCancellationRequested();
+            app?.RecordStage("login certificate verified");
             p.Report(("正在打开系统浏览器等待 EVE SSO 授权...", 30));
             var rec = await _services.Sso.LoginInteractiveAsync(SettingsView.ToolbarLoginScopes(_services.Config), ct: ct);
-            p.Report(($"已登录：{rec.CharacterName} ({rec.CharacterId})", 100));
+            app?.RecordStage("login sync begin");
             RefreshCharactersDropdown(rec.CharacterId);
-            await SyncIndustryOnStartAsync(rec.CharacterId,p,ct);
-        }, refreshSnapshots:false, login:true);
+            p.Report(($"已登录 {rec.CharacterName} · 正在同步角色与今日净值", 35));
+            var result = await Task.Run(async () =>
+            {
+                var prices=LoginPricesAsync(ct);
+                var sync=_services.CharacterSync.SyncSignedInAsync(_services.Extended,rec.CharacterId,prices,p,ct);
+                await Task.WhenAll(prices,sync);
+                return await sync;
+            },ct);
+            app?.RecordStage("login sync end");
+            TaskLabel.ToolTip=result;
+            p.Report(($"已登录 {rec.CharacterName} · {result}",100));
+        }, refreshSnapshots:true, login:true);
     }
 
     private async void OnRefreshData(object sender, RoutedEventArgs e)
@@ -826,11 +853,16 @@ public partial class MainWindow : Window, IHostNavigator
         GlobalProgress.Value = 0;
 
         bool VisibleTask() => (_activeCts ?? _startupCts) == active;
+        long lastPaint=Environment.TickCount64-1000;
         var progress = new Progress<(string Message, double Percent)>(p =>
         {
             if (active.IsCancellationRequested || _closing) return;
             if (startup && _startupCts==active) _startupProgress=p;
             if (!VisibleTask()) return;
+            if (startup && !IsActive && p.Percent < 100 &&
+                (WindowState==WindowState.Minimized || Environment.TickCount64-lastPaint<1000)) return;
+            lastPaint=Environment.TickCount64;
+            if (startup && p.Percent>=100) TaskLabel.ToolTip=p.Message;
             TaskLabel.Text = p.Message;
             GlobalProgress.Value = Math.Clamp(p.Percent, 0, 100);
         });
@@ -854,7 +886,8 @@ public partial class MainWindow : Window, IHostNavigator
         }
         finally
         {
-            if(startup) _startupCts=null;
+            if (login && Application.Current is App app) app.RecordStage("login exit");
+            if(startup) { _startupCts=null; _startupPrices=null; }
             else _activeCts=null;
             CancelTaskButton.IsEnabled = _activeCts!=null || _startupCts!=null;
             if(login && _startupCts!=null)
@@ -862,8 +895,8 @@ public partial class MainWindow : Window, IHostNavigator
                 TaskLabel.Text=_startupProgress.Message;
                 GlobalProgress.Value=Math.Clamp(_startupProgress.Percent,0,100);
             }
-            if (refreshSnapshots)RefreshDbStatus();
-            RefreshCharactersDropdown(refreshIntel:refreshSnapshots && !startup);
+            if (refreshSnapshots && !login)RefreshDbStatus();
+            RefreshCharactersDropdown(refreshIntel:refreshSnapshots && !startup && !login);
             _loadedRoutes.Clear();
             if (refreshSnapshots)
             {
@@ -888,7 +921,8 @@ public partial class MainWindow : Window, IHostNavigator
                 }
             }
             if (_currentRoute is not null) _loadedRoutes.Add(_currentRoute);
-            if (_currentRoute == "home" && PageHost.Content is DashboardView d) d.RefreshStats();
+            if (_viewCache.TryGetValue("home",out var home) && home is DashboardView d &&
+                (_currentRoute=="home" || _floating.ContainsKey("home"))) d.RefreshAfterSync();
             if (_viewCache.TryGetValue("设置", out var sv) && sv is SettingsView { IsVisible:true } s) s.RefreshStats();
             if (_viewCache.TryGetValue("maintenance", out var mv) && mv is MaintenanceView { IsVisible:true } m) m.RefreshList();
         }

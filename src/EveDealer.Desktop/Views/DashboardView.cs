@@ -75,7 +75,7 @@ public sealed class DashboardView : UserControl
     // 持久化偏好与缓存数据
     private DashboardPrefs _prefs = new();
     private bool _suppressPrefEvents;
-    private IReadOnlyList<(string Date, double Value)> _trendSeries = [];
+    private IReadOnlyList<(string Date, double Value, bool Partial)> _trendSeries = [];
     private readonly List<Button> restrictedFeeds=[];
     internal void ShowIntel(bool visible)
     {
@@ -418,6 +418,7 @@ public sealed class DashboardView : UserControl
     {
         bool wasRunning=pulse.IsEnabled;
         pulse.IsEnabled=_observedWindow is { IsActive:true, WindowState:not WindowState.Minimized };
+        if (pulse.IsEnabled && _refreshInterrupted) RefreshStats();
         if(wasRunning || DateTime.UtcNow<nextFeedResume)return;
         if(PublicIntel.Testing || !pulse.IsEnabled || !IsVisible)return;
         nextFeedResume=DateTime.UtcNow.AddMinutes(2);
@@ -443,6 +444,15 @@ public sealed class DashboardView : UserControl
         }
     }
     int version;
+    internal void RefreshAfterSync()
+    {
+        if (IsLoaded && _observedWindow is { IsActive:false } or { WindowState:WindowState.Minimized })
+        {
+            _refreshInterrupted=true;
+            return;
+        }
+        RefreshStats();
+    }
     public async void RefreshStats()=>await RefreshStatsAsync();
     internal async Task RefreshStatsAsync(Func<CancellationToken,Task>? beforeOwnerLoad=null)
     {
@@ -478,7 +488,7 @@ public sealed class DashboardView : UserControl
         if (_services.Db.SdeCounts().Types == 0)
             rawTodos.Add(new TodoRow("设置与维护", "请先导入 SDE", "设置", "", "设置"));
         if (personalCount == 0)
-            rawTodos.Add(new TodoRow("角色", "登录后刷新角色数据", "可先使用离线工具", "", "overview"));
+            rawTodos.Add(new TodoRow("角色", "登录后自动同步角色和今日净值", "可先使用离线工具", "", "overview"));
         if (marketStaleOrMissing)
             rawTodos.Add(new TodoRow("设置与维护", "路线行情待刷新", "跨星域交易", "—", "routes"));
         _rawTodos=rawTodos;
@@ -650,7 +660,8 @@ public sealed class DashboardView : UserControl
             if(people.Count>0)
             {
                 var ids=people.Select(x=>x.OwnerId).ToHashSet();
-                _trendSeries=data.Trend.Where(x=>ids.Contains(x.CharacterId)).GroupBy(x=>x.DateUtc).Where(g=>g.Count()==ids.Count).OrderBy(g=>g.Key).Select(g=>(g.Key,g.Sum(x=>x.TotalWealth))).ToList();
+                _trendSeries=data.Trend.Where(x=>ids.Contains(x.CharacterId)).GroupBy(x=>x.DateUtc).Where(g=>g.Count()==ids.Count).OrderBy(g=>g.Key)
+                    .Select(g=>(g.Key,g.Sum(x=>x.TotalWealth),g.Any(x=>x.Partial))).ToList();
             }
             else _trendSeries=[];
             RedrawTrendChart();
@@ -949,7 +960,8 @@ public sealed class DashboardView : UserControl
 
         var summary = new TextBlock
         {
-            Text = $"ISK    最新 {values[^1]:N2}     最低 {lo:N2}     最高 {hi:N2}     {points.Count} 个记录日",
+            Text = $"ISK    最新 {values[^1]:N2}     最低 {lo:N2}     最高 {hi:N2}     {points.Count} 个记录日" +
+                (points.Any(p=>p.Partial) ? " · 含部分估值" : ""),
             FontSize = 12
         };
         Canvas.SetLeft(summary, 18);

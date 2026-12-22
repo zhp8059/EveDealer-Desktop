@@ -88,7 +88,14 @@ public sealed record WealthSnapshotRow(
     double AssetsValue,
     double OrdersEscrow,
     double OrdersSell,
-    double TotalWealth);
+    double TotalWealth,
+    int MissingPrices = 0,
+    bool WalletKnown = true)
+{
+    public bool Partial => MissingPrices > 0 || !WalletKnown;
+    public string Coverage => !Partial ? "已记录" :
+        string.Join(" · ", new[] { WalletKnown ? null : "不含钱包", MissingPrices > 0 ? $"缺价 {MissingPrices:N0} 条" : null }.OfType<string>());
+}
 
 public sealed record CharacterSyncSummary(
     long CharacterId,

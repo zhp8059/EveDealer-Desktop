@@ -31,7 +31,7 @@ public sealed class OverviewView : UserControl
     private readonly DataGrid _todoGrid = new();
     private readonly TextBlock _statusLabel = new() { Margin = new Thickness(2, 6, 0, 0) };
 
-    private IReadOnlyList<(string Date, double Value)> _chartPoints = [];
+    private IReadOnlyList<(string Date, double Value, bool Partial)> _chartPoints = [];
     private int _loadVersion;
     private int _detailVersion;
     private bool _bindingOwners;
@@ -466,7 +466,7 @@ public sealed class OverviewView : UserControl
                     using (var reader=cmd.ExecuteReader())
                         while(reader.Read())names[reader.GetInt32(0)]=reader.GetString(1);
                     if (tab != 1) continue;
-                    cmd.CommandText=$"SELECT type_id, COALESCE(average_price, adjusted_price, 0) FROM asset_prices WHERE type_id IN ({string.Join(',',chunk)})";
+                    cmd.CommandText=$"SELECT type_id, CASE WHEN average_price>0 THEN average_price ELSE COALESCE(adjusted_price,0) END FROM asset_prices WHERE type_id IN ({string.Join(',',chunk)})";
                     using var priceReader=cmd.ExecuteReader();
                     while (priceReader.Read())
                     {
@@ -510,7 +510,7 @@ public sealed class OverviewView : UserControl
         var snapshotKey = GetSnapshotOwnerId(row);
         var snaps = _services.Characters.GetWealthSnapshots(snapshotKey, days: 90);
         _chartPoints = snaps
-            .Select(s => (s.DateUtc, s.TotalWealth))
+            .Select(s => (s.DateUtc, s.TotalWealth, s.Partial))
             .TakeLast(90)
             .ToList();
         RedrawChart();
@@ -565,7 +565,7 @@ public sealed class OverviewView : UserControl
                     row.AssetsValue,
                     row.OrdersEscrow,
                     row.OrdersValue,
-                    row.TotalValue);
+                    row.TotalValue, row.MissingPrices, row.KnownCash || row.IsCorporation);
                 _services.Characters.UpsertWealthSnapshot(snap);
             }, ct);
             progress.Report(($"已记录 {row.Name} 今日快照", 100));
@@ -611,13 +611,13 @@ public sealed class OverviewView : UserControl
         }
 
         // 2. 读取资产、蓝图、工业任务、活跃订单与全服缓存价格
-        var allAssets = _services.Characters.GetAssets();
+        var inventory = _services.Characters.InventoryValues();
         var allBlueprints = _services.Characters.GetBlueprints();
         var allJobs = _services.Characters.GetIndustryJobs();
         var activeOrders = _services.Characters.GetCharacterOrders(activeOnly: true).Where(o=>!o.IsCorporation).ToList();
-        var priceMap = LoadMarketPriceMap(_services);
+        var plexAsk = _services.Db.PlexBook().Sell;
 
-        foreach (var a in allAssets)
+        foreach (var a in inventory)
             EnsureOwner(owners, a.OwnerType, a.OwnerId);
         foreach (var b in allBlueprints)
             EnsureOwner(owners, b.OwnerType, b.OwnerId);
@@ -674,25 +674,9 @@ public sealed class OverviewView : UserControl
             freeBlueprintCount[scope] = freeBlueprintCount.GetValueOrDefault(scope) + 1;
         }
 
-        // 6. 按 scope 汇总资产估值
-        var assetsValueByScope = new Dictionary<string, double>(StringComparer.Ordinal);
-        var plex = new Dictionary<string,long>();
-        var missingPrices = new Dictionary<string, int>();
+        var values = inventory.ToDictionary(a => (a.OwnerId,a.OwnerType));
         var jobOwners = allJobs.Select(j => NormalizeScope(j.OwnerType,j.OwnerId)).ToHashSet();
         var blueprintOwners = allBlueprints.Select(b => NormalizeScope(b.OwnerType,b.OwnerId)).ToHashSet();
-        foreach (var a in allAssets)
-        {
-            if (a.Quantity <= 0) continue;
-            var scope = NormalizeScope(a.OwnerType, a.OwnerId);
-            if (scope is null) continue;
-
-            if (a.IsBlueprintCopy) continue;
-            if (a.TypeId == 44992) plex[scope] = plex.GetValueOrDefault(scope) + a.Quantity;
-            if (priceMap.TryGetValue(a.TypeId, out var unitPrice) && double.IsFinite(unitPrice) && unitPrice > 0)
-                assetsValueByScope[scope] = assetsValueByScope.GetValueOrDefault(scope) + unitPrice * a.Quantity;
-            else
-                missingPrices[scope] = missingPrices.GetValueOrDefault(scope) + 1;
-        }
 
         // 7. 按角色汇总卖单与买单托管估值
         var sellOrdersByChar = new Dictionary<long, double>();
@@ -710,7 +694,8 @@ public sealed class OverviewView : UserControl
         var rows = new List<OverviewRow>(owners.Count);
         foreach (var (scope, meta) in owners)
         {
-            var assetsVal = assetsValueByScope.GetValueOrDefault(scope);
+            var hasInventory = values.TryGetValue((meta.OwnerId, meta.IsCorp ? "corporation" : "character"),out var assets);
+            var assetsVal = assets.Value;
             double cash = 0;
             bool knownCash = false;
             double sellVal = 0;
@@ -749,42 +734,19 @@ public sealed class OverviewView : UserControl
                 RunningJobs: runningCount.GetValueOrDefault(scope),
                 FreeBlueprints: freeBlueprintCount.GetValueOrDefault(scope),
                 Orders: meta.IsCorp ? 0 : activeOrders.Count(o => o.CharacterId == meta.OwnerId),
-                KnownAssets: Synced("assets") || assetsValueByScope.ContainsKey(scope) || missingPrices.ContainsKey(scope),
-                MissingPrices: missingPrices.GetValueOrDefault(scope),
+                KnownAssets: Synced("assets") || hasInventory,
+                MissingPrices: assets.Missing,
                 KnownJobs: Synced("jobs") || jobOwners.Contains(scope),
                 KnownBlueprints: Synced("blueprints") || blueprintOwners.Contains(scope),
                 KnownOrders: !meta.IsCorp && (Synced("orders") || sellOrdersByChar.ContainsKey(meta.OwnerId) || buyEscrowByChar.ContainsKey(meta.OwnerId)),
-                Skills: skills, AssetFailed: Synced("assets.failed") || Synced("assets.cancelled"), Plex: plex.GetValueOrDefault(scope),
-                PlexValue: priceMap.TryGetValue(44992,out var ask) ? plex.GetValueOrDefault(scope)*ask : null));
+                Skills: skills, AssetFailed: Synced("assets.failed") || Synced("assets.cancelled"), Plex: assets.Plex,
+                PlexValue: assets.Plex * plexAsk));
         }
 
         return (rows, notices);
     }
 
-    private static Dictionary<int, double> LoadMarketPriceMap(DesktopServices _services)
-    {
-        var map = new Dictionary<int, double>();
-        try
-        {
-            var cs = new SqliteConnectionStringBuilder
-            {
-                DataSource = _services.Db.DbPath,
-                Mode = SqliteOpenMode.ReadOnly
-            }.ToString();
-            using var conn = new SqliteConnection(cs);
-            conn.Open();
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT type_id, COALESCE(average_price, adjusted_price, 0) FROM asset_prices;";
-            using var r = cmd.ExecuteReader();
-            while (r.Read())
-                map[r.GetInt32(0)] = r.GetDouble(1);
-        }
-        catch
-        {
-            // 没有价格时只展示数量，并将对应记录标为缺价。
-        }
-        return map;
-    }
+
 
     private static void AppendCorpStructureFuelNotices(DesktopServices _services,
         Dictionary<string, (long OwnerId, bool IsCorp, string Name)> owners,
@@ -887,7 +849,8 @@ public sealed class OverviewView : UserControl
         var lastVal = _chartPoints[^1].Value;
         var header = new TextBlock
         {
-            Text = $"ISK    最新 {lastVal:N2}     最低 {lo:N2}     最高 {hi:N2}     {_chartPoints.Count} 个记录日",
+            Text = $"ISK    最新 {lastVal:N2}     最低 {lo:N2}     最高 {hi:N2}     {_chartPoints.Count} 个记录日" +
+                (_chartPoints.Any(p=>p.Partial) ? " · 含部分估值" : ""),
             FontSize = 12
         };
         header.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");

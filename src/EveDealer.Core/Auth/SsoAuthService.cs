@@ -33,7 +33,8 @@ public sealed class SsoAuthService(AppConfig config, DealerDb db)
         IReadOnlyList<string> scopes, CancellationToken ct)
     {
         var settings = Options(clientId, callback, scopes);
-        using var cert = TrustedCallbackCertificate(settings.RedirectUri.Host);
+        using var cert = await Task.Run(() => TrustedCallbackCertificate(settings.RedirectUri.Host),ct);
+        ct.ThrowIfCancellationRequested();
         if(cert==null)throw new InvalidDataException("HTTPS 本机回调证书不受信任。请先到「设置 → 角色授权 → 修复登录证书」完成检查，再登录。");
         using var client = new EveSsoClient(Options(clientId,callback,scopes,cert));
         try

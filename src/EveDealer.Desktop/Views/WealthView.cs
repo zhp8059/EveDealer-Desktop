@@ -131,8 +131,8 @@ public sealed class WealthView : UserControl
         string GroupName,
         string CategoryName, long Quantity, double UnitPrice, double Value);
 
-    public sealed record SnapshotViewRow(string SnapshotDate, double TotalValue, double Inventory,
-        double? Production, double Orders, double Cash, double? Plex, double? Blueprint);
+    public sealed record SnapshotViewRow(string SnapshotDate, double TotalValue, double? Inventory,
+        double? Production, double Orders, double? Cash, double? Plex, double? Blueprint, string Coverage = "已记录");
 
     public sealed record MoneyOrderSummaryRow(int TypeId, string Name, long SellQty, double SellValue,
         long BuyQty, double BuyValue, int Count);
@@ -341,7 +341,8 @@ public sealed class WealthView : UserControl
         ConfigureGrid(_historyGrid,
         [
             ("日期", nameof(SnapshotViewRow.SnapshotDate), 100, false),
-            ("总资产", nameof(SnapshotViewRow.TotalValue), 120, true),
+            ("已知净值", nameof(SnapshotViewRow.TotalValue), 152, true),
+            ("估值范围", nameof(SnapshotViewRow.Coverage), 164, false),
             ("库存", nameof(SnapshotViewRow.Inventory), 110, true),
             ("生产", nameof(SnapshotViewRow.Production), 110, true),
             ("订单", nameof(SnapshotViewRow.Orders), 110, true),
@@ -906,7 +907,12 @@ public sealed class WealthView : UserControl
         foreach (var s in snaps)
         {
             var key = $"{charId}:{s.DateUtc}";
-            if (_prefs.SnapshotBreakdowns.TryGetValue(key, out var bd) &&
+            if (s.Partial)
+            {
+                viewRows.Add(new SnapshotViewRow(s.DateUtc, s.TotalWealth, s.MissingPrices>0 && s.AssetsValue==0 ? null : s.AssetsValue, null,
+                    s.OrdersSell, s.WalletKnown ? s.Wallet : null, null, null, s.Coverage));
+            }
+            else if (_prefs.SnapshotBreakdowns.TryGetValue(key, out var bd) &&
                 Math.Abs(bd.Total-s.TotalWealth)<0.005 && Math.Abs(bd.Cash-s.Wallet)<0.005 &&
                 Math.Abs(bd.Orders-s.OrdersSell)<0.005)
             {
@@ -951,7 +957,8 @@ public sealed class WealthView : UserControl
 
         _historySnapshots = viewRows;
         _historyGrid.ItemsSource = viewRows;
-        _historyInfoText.Text = $"共 {viewRows.Count} 天 · 未记录分类时，库存列显示资产合计。";
+        _historyInfoText.Text = $"共 {viewRows.Count} 天 · " + (snaps.Any(s=>s.Partial)
+            ? "部分日期仅计已知净值，请留意估值范围。" : "未记录分类时，库存列显示资产合计。");
         DrawHistoryChart();
     }
 
@@ -1037,7 +1044,7 @@ public sealed class WealthView : UserControl
                 Width = 6,
                 Height = 6,
                 Fill = lineBrush,
-                ToolTip = $"{labels[i]}：{FormatIsk(values[i])}"
+                ToolTip = $"{labels[i]} · {FormatIsk(values[i])} · {_historySnapshots[i].Coverage}"
             };
             Canvas.SetLeft(dot, pt.X - 3);
             Canvas.SetTop(dot, pt.Y - 3);
@@ -1640,7 +1647,7 @@ public sealed class WealthView : UserControl
                 _ => gp.Avg
             };
             if (!unit.HasValue || unit.Value <= 0)
-                unit = gp.Avg ?? gp.Adj ?? 0.0;
+                unit = gp.Avg>0 ? gp.Avg : gp.Adj>0 ? gp.Adj : 0.0;
             result[tid] = unit.Value;
         }
         return result;

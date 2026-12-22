@@ -37,8 +37,10 @@ public class LoginCertificateTests
         Assert.Throws<ArgumentException>(() => LoginCertificate.InstallAfterConfirmation("example.com"));
     }
 
-    [Fact]
-    public async Task CallbackWorksWithLocalTrustOnlyAndPersistedKey()
+    [Theory]
+    [InlineData("localhost")]
+    [InlineData("127.0.0.1")]
+    public async Task CallbackWorksWithLocalTrustOnlyAndPersistedKey(string host)
     {
         X509Certificate2? server = null;
         string? name = null;
@@ -52,7 +54,7 @@ public class LoginCertificateTests
             });
             Assert.NotNull(server);
             using var leaf = X509CertificateLoader.LoadCertificate(server.RawData);
-            await using var listener = new EveSsoCallbackListener(new Uri("https://localhost:0/sso/callback/"), server);
+            await using var listener = new EveSsoCallbackListener(new Uri($"https://{host}:0/sso/callback/"), server);
             listener.Start();
             var callback = listener.WaitForCallbackAsync("test-state", TimeSpan.FromSeconds(10));
             using var handler = new SocketsHttpHandler { UseProxy = false };
@@ -62,7 +64,7 @@ public class LoginCertificateTests
                 RevocationMode = X509RevocationMode.NoCheck, DisableCertificateDownloads = true
             };
             using var http = new HttpClient(handler);
-            using var response = await http.GetAsync($"https://localhost:{listener.BoundPort}/sso/callback/?code=test&state=test-state");
+            using var response = await http.GetAsync($"https://{host}:{listener.BoundPort}/sso/callback/?code=test&state=test-state");
             response.EnsureSuccessStatusCode();
             Assert.Equal("test", (await callback).Code);
         }

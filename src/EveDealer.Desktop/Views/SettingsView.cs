@@ -179,7 +179,7 @@ public sealed class SettingsView : UserControl
     private readonly ComboBox _productPriceSourceBox = new() { Width = 145, Margin = new Thickness(0, 0, 12, 0) };
     private readonly TextBox _salesTaxBox = new() { Width = 70, Margin = new Thickness(0, 0, 12, 0) };
     private readonly TextBox _brokerFeeBox = new() { Width = 70, Margin = new Thickness(0, 0, 12, 0) };
-    private readonly CheckBox _autoSyncCheck = new() { Content = "启动检查 SDE 并同步吉他、伊甸币和工业任务", VerticalAlignment = VerticalAlignment.Center };
+    private readonly CheckBox _autoSyncCheck = new() { Content = "启动检查 SDE，同步吉他、伊甸币、所有已登录角色及今日净值", VerticalAlignment = VerticalAlignment.Center };
     private readonly TextBlock _marketInfo = new() { Margin = new Thickness(0, 6, 0, 12), TextWrapping = TextWrapping.Wrap };
 
     // Tab 3: 工业与发明
@@ -706,7 +706,7 @@ public sealed class SettingsView : UserControl
         var s = _services.Db.GetStats(_services.LastDbCheck);
         var sb = new StringBuilder();
         sb.AppendLine($"数据库状态：{s.QuickCheck}");
-        sb.AppendLine($"启动检查 SDE 并同步吉他、伊甸币和工业任务：{(_prefs.AutoSyncOnStartup ? "已开启" : "已关闭")}");
+        sb.AppendLine($"启动检查 SDE，同步行情、已登录角色及今日净值：{(_prefs.AutoSyncOnStartup ? "已开启" : "已关闭")}");
         sb.AppendLine($"全服参考价：{s.GlobalPricesCount:N0} 条   |   历史记录：{s.MarketHistoryCount:N0} 条");
         sb.AppendLine();
         sb.AppendLine("各枢纽订单同步状态：");
@@ -1065,8 +1065,9 @@ public sealed class SettingsView : UserControl
 
     private static string PreferencesPath(AppConfig config) => Path.Combine(config.DataDirectory, "settings-prefs.json");
 
-    internal static async Task<bool> PrepareLoginAsync(DesktopServices services,Window? owner)
-        =>PrepareLogin(services,owner) && await Dealer.LoginCertificatePrompt.EnsureAsync(services.Config,owner);
+    internal static async Task<bool> PrepareLoginAsync(DesktopServices services,Window? owner,CancellationToken ct)
+        => !ct.IsCancellationRequested && PrepareLogin(services,owner) &&
+           await Dealer.LoginCertificatePrompt.EnsureAsync(services.Config,owner,ct:ct);
 
     static bool PrepareLogin(DesktopServices services,Window? owner)
     {
@@ -1081,8 +1082,13 @@ public sealed class SettingsView : UserControl
         void Toggle()=>fields.Visibility=custom.IsChecked==true?Visibility.Visible:Visibility.Collapsed;
         custom.Click+=(_,_)=>Toggle();Toggle();
         var info=new TextBlock{TextWrapping=TextWrapping.Wrap,Margin=new(0,6,0,6)};
-        void Hint()=>info.Text=((ChoiceItem)tier.SelectedItem).Code is "all" or "personal_plus"?
-            "包含 ESI 行星管理权限。程序仅用于读取殖民地、设施、连接和路线。":"请按需选择。军团数据还需游戏内对应角色权限。";
+        void Hint()
+        {
+            var choice=((ChoiceItem)tier.SelectedItem).Code;
+            info.Text=(GetScopesForTier(choice).Contains("esi-wallet.read_character_wallet.v1")
+                ? "今日净值将包含个人钱包。" : "今日已知净值不含钱包。需要计入现金时请选择含个人 ISK 钱包的档位。") +
+                (choice is "all" or "personal_plus" ? "包含 ESI 行星管理权限，程序仅读取。" : "军团数据还需游戏内对应角色权限。");
+        }
         tier.SelectionChanged+=(_,_)=>Hint();Hint();
         var ok=new Button{Content="前往 EVE 授权",IsDefault=true};
         var dlg=new Window{Owner=owner,Title="首次登录 · 选择授权范围",Width=530,SizeToContent=SizeToContent.Height,

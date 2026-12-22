@@ -44,16 +44,21 @@ public partial class App : Application
     }
 
     // Do not collect exception messages, arguments, paths or credentials.
-    void RecordFailure(Exception error,string stage)
+    readonly object eventGate = new();
+    internal void RecordStage(string stage, Exception? error=null)
     {
         try
         {
             if(Services==null)return;
-            var dir=Directory.CreateDirectory(Path.Combine(Services.Config.DataDirectory,"logs"));
-            var file=Path.Combine(dir.FullName,"runtime-events.log");
-            if(File.Exists(file) && new FileInfo(file).Length>65536)File.Move(file,file+".previous",true);
             var page=Dispatcher.CheckAccess() && MainWindow is MainWindow main?main.PageHost.Content?.GetType().Name:"worker";
-            File.AppendAllText(file,$"{DateTimeOffset.UtcNow:O} {VersionLabel} CLR={Environment.Version} {stage} {page} {error.GetType().FullName} 0x{error.HResult:X8}{Environment.NewLine}");
+            var detail=error==null ? "" : $" {error.GetType().FullName} 0x{error.HResult:X8}";
+            lock(eventGate)
+            {
+                var dir=Directory.CreateDirectory(Path.Combine(Services.Config.DataDirectory,"logs"));
+                var file=Path.Combine(dir.FullName,"runtime-events.log");
+                if(File.Exists(file) && new FileInfo(file).Length>65536)File.Move(file,file+".previous",true);
+                File.AppendAllText(file,$"{DateTimeOffset.UtcNow:O} {VersionLabel} CLR={Environment.Version} pid={Environment.ProcessId} {stage} {page}{detail}{Environment.NewLine}");
+            }
         }
         catch(Exception) { /* Keep the original failure. */ }
     }
@@ -61,11 +66,11 @@ public partial class App : Application
     protected override void OnStartup(StartupEventArgs e)
     {
         AppDomain.CurrentDomain.UnhandledException+=(_,args)=>{
-            if(args.ExceptionObject is Exception ex)RecordFailure(ex,"unhandled");
+            if(args.ExceptionObject is Exception ex)RecordStage("unhandled",ex);
         };
         DispatcherUnhandledException += (_, args) =>
         {
-            RecordFailure(args.Exception,"dispatcher");
+            RecordStage("dispatcher",args.Exception);
             if (e.Args.Contains("--verify-all-views"))
             {
                 Console.Error.WriteLine(args.Exception);

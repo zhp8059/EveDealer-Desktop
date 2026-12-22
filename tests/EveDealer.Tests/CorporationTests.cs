@@ -9,6 +9,8 @@ namespace EveDealer.Tests;
 
 public sealed class CorporationTests
 {
+    static readonly string WithWallet = string.Join(' ',AppConfig.CharacterScopes) + " esi-wallet.read_character_wallet.v1";
+
     [Fact]
     public void BestQuotesIgnoreEmptyOrdersAndKeepMissingSidesUnknown()
     {
@@ -160,7 +162,7 @@ public sealed class CorporationTests
         {
             using var db=new DealerDb(Path.Combine(dir.FullName,"dealer.db"));
             var store=new CharacterStore(db);
-            db.SaveToken(new(102,"P102","esi-wallet.read_character_wallet.v1",TokenProtector.Protect("refresh"),
+            db.SaveToken(new(102,"P102",WithWallet,TokenProtector.Protect("refresh"),
                 TokenProtector.Protect("pilot-102"),DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds(),false));
             using var esi=new Pages{Mixed=true,Wallet="0"};
             db.ReplaceGlobalPrices([new(34,50000000,50000000)]);
@@ -214,7 +216,7 @@ public sealed class CorporationTests
         {
             using var db=new DealerDb(Path.Combine(dir.FullName,"dealer.db"));
             var store=new CharacterStore(db);
-            db.SaveToken(new(102,"P102","esi-assets.read_assets.v1 esi-wallet.read_character_wallet.v1",TokenProtector.Protect("refresh"),
+            db.SaveToken(new(102,"P102",WithWallet,TokenProtector.Protect("refresh"),
                 TokenProtector.Protect("pilot-102"),DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds(),false));
             using var esi=new Pages{Wallet="0",SmallStacks=true,Plex=true};
             var service=new CharacterSyncService(esi,new SsoAuthService(new AppConfig(),db),db,store);
@@ -332,7 +334,7 @@ public sealed class CorporationTests
             db.ReplaceGlobalPrices([new(34,4,4)]);
             for(int id=1;id<=24;id++)
             {
-                db.SaveToken(new(id,"Test"+id,"esi-assets.read_assets.v1 esi-wallet.read_character_wallet.v1",
+                db.SaveToken(new(id,"Test"+id,WithWallet,
                     TokenProtector.Protect("refresh"),TokenProtector.Protect($"pilot-{id}"),
                     DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds(),id==2));
                 store.ReplaceAssets(id,"character",[new(id,"character",id,34,55,"station","Hangar",99,false,false)]);
@@ -508,9 +510,10 @@ public sealed class CorporationTests
 
     private sealed class Pages : IEsiClient
     {
-        public bool Many,Recover,Mixed,History;
+        public bool Many,Recover,Mixed,History,Unpriced;
         public string? Indices;
         public CancellationTokenSource? Stop;
+        public TaskCompletionSource? WalletRequested;
         public bool FailSecond {get;set;}
         public CancellationTokenSource? CancelSecond {get;set;}
         public bool SmallStacks {get;set;}
@@ -528,7 +531,8 @@ public sealed class CorporationTests
             =>throw new NotSupportedException();
         public Task<EsiResponse> GetAsync(string path,Dictionary<string,string>? query=null,string? bearerToken=null,int maxRetries=2,CancellationToken ct=default)
         {
-            Paths.Add(path);
+            lock(Paths) Paths.Add(path);
+            if(path.EndsWith("/wallet/")) WalletRequested?.TrySetResult();
             if(path=="/industry/systems/" && Indices!=null)
                 return Task.FromResult(new EsiResponse(System.Net.HttpStatusCode.OK,Indices,1,null,null,null,null));
             if(Many && path.StartsWith("/characters/"))
@@ -602,10 +606,136 @@ public sealed class CorporationTests
                 "/corporations/9001/industry/jobs/"=>$"[{{\"job_id\":{page},\"installer_id\":102,\"activity_id\":1,\"status\":\"active\"}}]",
                 _=>"[]"
             };
+            if(Unpriced && path=="/characters/102/assets/")
+                body=body[..^1]+""",{"item_id":4,"type_id":35,"location_id":55,"quantity":7}]""";
             if(Mixed && path=="/characters/102/assets/")
                 body=body.Replace("\"quantity\":3","\"quantity\":1").Replace("\"type_id\":99","\"type_id\":34");
             return Task.FromResult(new EsiResponse(System.Net.HttpStatusCode.OK,body,path.StartsWith("/corporations/9001/") && body.StartsWith("[{") ? 2 : 1,null,null,null,null));
         }
+    }
+
+    [Fact]
+    public async Task LoginThenStartupRepricesKnownInventoryWithoutLosingCompleteDays()
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var db=new DealerDb(Path.Combine(dir.FullName,"dealer.db"));
+            var store=new CharacterStore(db);
+            using var esi=new Pages { Many=true,Recover=true,Wallet="0",Unpriced=true };
+            var auth=new SsoAuthService(new AppConfig(),db);
+            var service=new CharacterSyncService(esi,auth,db,store);
+            var extended=new ExtendedServices(esi,auth,new ExtendedStore(db),store);
+            for(int id=1;id<=25;id++)
+                db.SaveToken(new(id,$"P{id}",id==2 ? string.Join(' ',AppConfig.CharacterScopes) : WithWallet,
+                    TokenProtector.Protect("refresh"),TokenProtector.Protect($"pilot-{id}"),
+                    DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds(),id==25));
+            var progress=new Progress<(string,double)>();
+            var quotes=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            esi.WalletRequested=new(TaskCreationOptions.RunContinuationsAsynchronously);
+            var login=service.SyncSignedInAsync(extended,1,quotes.Task,progress,default);
+            await esi.WalletRequested.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Empty(store.GetWealthSnapshots());
+            db.ReplaceGlobalPrices([new(34,4,4)]);
+            quotes.SetResult();
+            Assert.Contains("缺价 1 条",await login);
+            var partial=Assert.Single(store.GetWealthSnapshots());
+            Assert.True(partial.Partial);
+            Assert.Equal(20,partial.TotalWealth);
+            Assert.True(partial.WalletKnown);
+            Assert.Single(esi.Paths,x=>x.EndsWith("/industry/jobs/"));
+            esi.Paths.Clear();
+            db.ReplaceGlobalPrices([new(34,4,4),new(35,3,3)]);
+            esi.Wallet="10.25";
+            esi.Hub=true;
+            var stages=new System.Collections.Concurrent.ConcurrentBag<string>();
+            Task Start() => StartupMarketSync.RunStartupAsync(new(esi,db),new(db,esi),db,dir.FullName,progress,default,
+                (ready,stage,ct)=>service.SyncSignedInAsync(extended,null,ready,stage,ct),stages.Add);
+            await Start();
+            Assert.Equal(10,stages.Count);
+            Assert.Contains("startup 角色与净值 end",stages);
+            Assert.Contains("startup SDE failed",stages);
+            Assert.DoesNotContain(stages,line=>line.Contains("P1") || line.Contains("pilot-"));
+            Assert.Equal(8,esi.Paths.Count(x=>x=="/markets/10000002/orders/"));
+            Assert.Equal(24,store.GetWealthSnapshots().Count);
+            var full=Assert.Single(store.GetWealthSnapshots(1));
+            Assert.Equal(51.25,full.TotalWealth);
+            Assert.False(full.Partial);
+            var noWallet=Assert.Single(store.GetWealthSnapshots(2));
+            Assert.False(noWallet.WalletKnown);
+            Assert.Equal(41,noWallet.TotalWealth);
+            Assert.DoesNotContain("/characters/2/wallet/",esi.Paths);
+            Assert.DoesNotContain("/characters/25/",esi.Paths);
+            Assert.Equal(24,esi.Paths.Count(x=>x.EndsWith("/industry/jobs/")));
+            db.ReplaceGlobalPrices([new(34,5,5)]);
+            esi.Paths.Clear();
+            await Start();
+            Assert.DoesNotContain("/markets/10000002/orders/",esi.Paths);
+            Assert.Equal(24,esi.Paths.Count(x=>x.EndsWith("/assets/")));
+            Assert.Equal(full,Assert.Single(store.GetWealthSnapshots(1)));
+            using var stop=new CancellationTokenSource();
+            esi.WalletRequested=new(TaskCreationOptions.RunContinuationsAsynchronously);
+            var pending=service.SyncSignedInAsync(extended,1,new TaskCompletionSource().Task,progress,stop.Token);
+            await esi.WalletRequested.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            stop.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(()=>pending.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(full,Assert.Single(store.GetWealthSnapshots(1)));
+            Assert.Equal("ok",db.QuickCheck());
+        }
+        finally {dir.Delete(true);}
+    }
+
+    [Fact]
+    public void OverviewAndDailyPriceTheSameInventoryPerOwner()
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var db=new DealerDb(Path.Combine(dir.FullName,"dealer.db"));
+            var store=new CharacterStore(db);
+            db.ReplaceGlobalPrices([new(34,4,0),new(44992,90,90),new(29668,70,70)]);
+            store.ReplaceAssets(7,"character",[
+                new(7,"character",1,34,55,"station","Hangar",3,false,false),
+                new(7,"character",2,34,55,"station","Hangar",10,false,false),
+                new(7,"character",3,44992,55,"station","Hangar",9,false,false),
+                new(7,"character",4,29668,55,"station","Hangar",250,false,false)]);
+            store.ReplaceBlueprints(7,"character",[new(7,"character",2,34,55,"Hangar",-2,0,0,5)]);
+            store.ReplaceAssets(7,"corporation",[new(7,"corporation",2,34,55,"station","Hangar",5,false,false)]);
+            var totals=store.InventoryValues();
+            var pilot=Assert.Single(store.InventoryValues(7));
+            Assert.Equal(pilot,Assert.Single(totals,x=>x.OwnerType=="character"));
+            Assert.Equal(12,pilot.Value);
+            Assert.Equal(1,pilot.Missing);
+            Assert.Equal(9,pilot.Plex);
+            Assert.Equal(20,Assert.Single(totals,x=>x.OwnerType=="corporation").Value);
+        }
+        finally {dir.Delete(true);}
+    }
+
+    [Fact]
+    public void WealthSchemaUpgradeKeepsOldValuesAndRejectsPartialAutomaticOverwrite()
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var db=new DealerDb(Path.Combine(dir.FullName,"dealer.db"));
+            using(var conn=db.OpenConnection())
+            using(var cmd=conn.CreateCommand())
+            {
+                cmd.CommandText="""
+                    CREATE TABLE wealth_snapshots(character_id INTEGER,date_utc TEXT,wallet REAL,assets_value REAL,
+                    orders_escrow REAL,orders_sell REAL,total_wealth REAL,PRIMARY KEY(character_id,date_utc));
+                    INSERT INTO wealth_snapshots VALUES(1,date('now'),0,5,1,2,7);
+                    """;
+                cmd.ExecuteNonQuery();
+            }
+            var store=new CharacterStore(db);
+            var old=Assert.Single(store.GetWealthSnapshots());
+            Assert.False(old.Partial);
+            Assert.False(store.UpsertWealthSnapshot(old with {MissingPrices=1},automatic:true));
+            Assert.Equal(old,Assert.Single(new CharacterStore(db).GetWealthSnapshots()));
+        }
+        finally {dir.Delete(true);}
     }
 
     [Fact]
@@ -639,7 +769,7 @@ public sealed class CorporationTests
         {
             using var db=new DealerDb(Path.Combine(dir.FullName,"dealer.db"));
             var store=new CharacterStore(db);
-            db.SaveToken(new(102,"P102","esi-wallet.read_character_wallet.v1",TokenProtector.Protect("refresh"),
+            db.SaveToken(new(102,"P102",WithWallet,TokenProtector.Protect("refresh"),
                 TokenProtector.Protect("pilot-102"),DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds(),false));
             using var esi=new Pages();
             var service=new CharacterSyncService(esi,new SsoAuthService(new AppConfig(),db),db,store);

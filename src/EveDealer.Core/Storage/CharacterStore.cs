@@ -126,6 +126,8 @@ public sealed partial class CharacterStore
                 orders_escrow REAL    NOT NULL,
                 orders_sell   REAL    NOT NULL,
                 total_wealth  REAL    NOT NULL,
+                missing_prices INTEGER NOT NULL DEFAULT 0,
+                wallet_known INTEGER NOT NULL DEFAULT 1,
                 PRIMARY KEY (character_id, date_utc)
             );
 
@@ -136,6 +138,18 @@ public sealed partial class CharacterStore
             );
             """;
         cmd.ExecuteNonQuery();
+        cmd.CommandText = "SELECT count(*) FROM pragma_table_info('wealth_snapshots') WHERE name='missing_prices'";
+        if (Convert.ToInt32(cmd.ExecuteScalar()) == 0)
+        {
+            using var tx = conn.BeginTransaction();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                ALTER TABLE wealth_snapshots ADD COLUMN missing_prices INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE wealth_snapshots ADD COLUMN wallet_known INTEGER NOT NULL DEFAULT 1;
+                """;
+            cmd.ExecuteNonQuery();
+            tx.Commit();
+        }
     }
 
     public void UpsertCharacter(CharacterProfileRecord rec, bool walletSynced = false)
@@ -667,19 +681,55 @@ public sealed partial class CharacterStore
         return list;
     }
 
-    public void UpsertWealthSnapshot(WealthSnapshotRow snap)
+    public readonly record struct InventoryValue(long OwnerId, string OwnerType, double Value, int Missing, long Plex);
+
+    public List<InventoryValue> InventoryValues(long? characterId = null)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        // Aggregate in SQLite. Joining the UNION in asset_prices would materialize the full market for each pilot.
+        var filter = characterId.HasValue ? "AND a.owner_type='character' AND a.owner_id=$id" : "";
+        cmd.CommandText = $"""
+            WITH inventory AS (
+                SELECT a.owner_id, a.owner_type, a.type_id, a.quantity AS qty,
+                       a.is_blueprint_copy OR COALESCE(b.quantity=-2 OR b.runs>=0,0) AS copy,
+                       CASE WHEN a.type_id=44992 THEN p.price
+                            WHEN m.average_price>0 THEN m.average_price ELSE m.adjusted_price END AS unit
+                FROM assets a LEFT JOIN blueprints b USING(owner_id,owner_type,item_id,type_id)
+                LEFT JOIN market_prices m ON m.type_id=a.type_id
+                LEFT JOIN plex_quote p ON p.type_id=a.type_id
+                WHERE a.quantity>0 AND a.type_id<>29668 {filter}
+            )
+            SELECT owner_id, owner_type,
+                   total(unit*qty) FILTER (WHERE NOT copy AND unit>0 AND unit<=1.7976931348623157e308),
+                   count(*) FILTER (WHERE NOT copy AND (unit IS NULL OR unit<=0 OR unit>1.7976931348623157e308)),
+                   coalesce(sum(qty) FILTER (WHERE type_id=44992 AND NOT copy),0)
+            FROM inventory GROUP BY owner_id,owner_type
+            """;
+        if (characterId.HasValue) cmd.Parameters.AddWithValue("$id",characterId.Value);
+        using var row = cmd.ExecuteReader();
+        var result = new List<InventoryValue>();
+        while (row.Read()) result.Add(new(row.GetInt64(0),row.GetString(1),row.GetDouble(2),row.GetInt32(3),row.GetInt64(4)));
+        return result;
+    }
+
+    public bool UpsertWealthSnapshot(WealthSnapshotRow snap, bool automatic = false)
     {
         using var conn = _db.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            INSERT INTO wealth_snapshots (character_id, date_utc, wallet, assets_value, orders_escrow, orders_sell, total_wealth)
-            VALUES ($cid, $d, $w, $a, $e, $s, $t)
+            INSERT INTO wealth_snapshots (character_id, date_utc, wallet, assets_value, orders_escrow, orders_sell, total_wealth, missing_prices, wallet_known)
+            VALUES ($cid, $d, $w, $a, $e, $s, $t, $missing, $known)
             ON CONFLICT(character_id, date_utc) DO UPDATE SET
                 wallet = excluded.wallet,
                 assets_value = excluded.assets_value,
                 orders_escrow = excluded.orders_escrow,
                 orders_sell = excluded.orders_sell,
-                total_wealth = excluded.total_wealth;
+                total_wealth = excluded.total_wealth,
+                missing_prices = excluded.missing_prices,
+                wallet_known = excluded.wallet_known
+            WHERE NOT $automatic OR (excluded.wallet_known>=wallet_known AND
+                (missing_prices>0 OR excluded.missing_prices=0 OR wallet_known=0));
             """;
         cmd.Parameters.AddWithValue("$cid", snap.CharacterId);
         cmd.Parameters.AddWithValue("$d", snap.DateUtc);
@@ -688,14 +738,17 @@ public sealed partial class CharacterStore
         cmd.Parameters.AddWithValue("$e", snap.OrdersEscrow);
         cmd.Parameters.AddWithValue("$s", snap.OrdersSell);
         cmd.Parameters.AddWithValue("$t", snap.TotalWealth);
-        cmd.ExecuteNonQuery();
+        cmd.Parameters.AddWithValue("$missing", snap.MissingPrices);
+        cmd.Parameters.AddWithValue("$known", snap.WalletKnown);
+        cmd.Parameters.AddWithValue("$automatic", automatic);
+        return cmd.ExecuteNonQuery() > 0;
     }
 
     public IReadOnlyList<WealthSnapshotRow> GetWealthSnapshots(long? characterId = null, int days = 30)
     {
         using var conn = _db.OpenConnection();
         using var cmd = conn.CreateCommand();
-        var sql = "SELECT character_id, date_utc, wallet, assets_value, orders_escrow, orders_sell, total_wealth FROM wealth_snapshots WHERE 1=1";
+        var sql = "SELECT character_id, date_utc, wallet, assets_value, orders_escrow, orders_sell, total_wealth, missing_prices, wallet_known FROM wealth_snapshots WHERE 1=1";
         if (characterId.HasValue) { sql += " AND character_id = $cid"; cmd.Parameters.AddWithValue("$cid", characterId.Value); }
         if (days > 0) { sql += " AND date_utc >= date('now', $off)"; cmd.Parameters.AddWithValue("$off", $"-{days} days"); }
         sql += " ORDER BY date_utc ASC;";
@@ -703,7 +756,7 @@ public sealed partial class CharacterStore
         using var r = cmd.ExecuteReader();
         var list = new List<WealthSnapshotRow>();
         while (r.Read())
-            list.Add(new WealthSnapshotRow(r.GetInt64(0), r.GetString(1), r.GetDouble(2), r.GetDouble(3), r.GetDouble(4), r.GetDouble(5), r.GetDouble(6)));
+            list.Add(new WealthSnapshotRow(r.GetInt64(0), r.GetString(1), r.GetDouble(2), r.GetDouble(3), r.GetDouble(4), r.GetDouble(5), r.GetDouble(6), r.GetInt32(7), r.GetBoolean(8)));
         return list;
     }
 

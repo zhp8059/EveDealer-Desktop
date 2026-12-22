@@ -25,29 +25,46 @@ public sealed class CharacterSyncService
         _chars = chars;
     }
 
-    public async Task<(int Done,int Total)> SyncPilotsAsync(List<string> notes,
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<long,SemaphoreSlim> _pilotLocks = new();
+
+    public Task<(int Done,int Total)> SyncPilotsAsync(List<string> notes,
         IProgress<(string Message,double Percent)> progress,CancellationToken ct)
+        => SyncGroupAsync(_db.ListPilots(), notes, progress, null, ct);
+
+    public async Task<string> SyncSignedInAsync(ExtendedServices extended, long? login, Task pricesReady,
+        IProgress<(string Message,double Percent)> progress, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        var pilots=_db.ListPilots();
-        int done=0;
-        for(int i=0;i<pilots.Count;i++)
+        var pilots = _db.ListPilots(signedInOnly:true).Where(p => login == null || p.CharacterId == login).ToList();
+        if (pilots.Count == 0) return "";
+        var notes = new List<string>();
+        var (done,total) = await SyncGroupAsync(pilots, notes, progress, pricesReady, ct);
+        var jobs = await SyncIndustryAsync(extended,login,ct,corporateOnly:true);
+        var message = $"角色同步 {done}/{total} · 今日净值" + (notes.Count == 0 ? "已更新" : $" · {notes.Count} 项提示 · {notes[0]}");
+        return jobs.Length == 0 ? message : message + " · " + jobs;
+    }
+
+    async Task<(int Done,int Total)> SyncGroupAsync(List<(long CharacterId,string CharacterName,string Scopes)> pilots,
+        List<string> notes, IProgress<(string Message,double Percent)> progress, Task? pricesReady, CancellationToken ct)
+    {
+        int done=0, started=0;
+        var options = new ParallelOptions { MaxDegreeOfParallelism = pricesReady == null ? 1 : 2, CancellationToken = ct };
+        await Parallel.ForEachAsync(pilots,options,async (pilot,token) =>
         {
-            ct.ThrowIfCancellationRequested();
-            var pilot=pilots[i];
-            progress.Report(($"{i+1}/{pilots.Count} · {pilot.CharacterName}",10+90d*i/pilots.Count));
+            int i=Interlocked.Increment(ref started);
+            progress.Report(($"{i}/{pilots.Count} · {pilot.CharacterName}",10+90d*(i-1)/pilots.Count));
             try
             {
-                var summary=await SyncCharacterAsync(pilot.CharacterId,ct:ct);
-                done++;
+                var summary=await SyncCharacterAsync(pilot.CharacterId,ct:token,pricesReady:pricesReady);
+                Interlocked.Increment(ref done);
                 var notice=summary.SnapshotNotice??summary.Warnings.FirstOrDefault();
-                if(notice!=null)notes.Add($"{pilot.CharacterName} · {notice}");
+                if(notice!=null)lock(notes) notes.Add($"{pilot.CharacterName} · {notice}");
             }
-            catch(Exception ex) when(!ct.IsCancellationRequested)
+            catch(Exception ex) when(!token.IsCancellationRequested)
             {
-                notes.Add($"{pilot.CharacterName} · 刷新失败（{ex.GetType().Name}）");
+                lock(notes) notes.Add($"{pilot.CharacterName} · 刷新失败（{ex.GetType().Name}）");
             }
-        }
+        });
         ct.ThrowIfCancellationRequested();
         return (done,pilots.Count);
     }
@@ -55,15 +72,24 @@ public sealed class CharacterSyncService
     public async Task<CharacterSyncSummary> SyncCharacterAsync(
         long characterId,
         IProgress<(string Message, double Percent)>? progress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default, Task? pricesReady = null)
+    {
+        var gate = _pilotLocks.GetOrAdd(characterId, _ => new SemaphoreSlim(1,1));
+        await gate.WaitAsync(ct);
+        try { return await SyncOneAsync(characterId, progress, ct, pricesReady); }
+        finally { gate.Release(); }
+    }
+
+    private async Task<CharacterSyncSummary> SyncOneAsync(long characterId,
+        IProgress<(string Message,double Percent)>? progress, CancellationToken ct, Task? pricesReady)
     {
         AuthTokenRecord tokenRec;
         string accessToken;
         try
         {
+            accessToken = await _sso.GetValidAccessTokenAsync(characterId, ct);
             tokenRec = _db.GetToken(characterId)
                 ?? throw new InvalidOperationException($"角色 {characterId} 尚未登录。");
-            accessToken = await _sso.GetValidAccessTokenAsync(characterId, ct);
         }
         catch
         {
@@ -74,7 +100,7 @@ public sealed class CharacterSyncService
         bool assetsFinished=false;
         try
         {
-            return await SyncWithTokenAsync(characterId, tokenRec, accessToken, progress, ct, ()=>assetsFinished=true);
+            return await SyncWithTokenAsync(characterId, tokenRec, accessToken, progress, ct, ()=>assetsFinished=true, pricesReady);
         }
         catch (Exception) when(ct.IsCancellationRequested && !assetsFinished)
         {
@@ -85,14 +111,14 @@ public sealed class CharacterSyncService
 
     sealed record Affiliation(long character_id,long corporation_id);
 
-    public async Task<string> SyncIndustryAsync(ExtendedServices extended, long? login, CancellationToken ct)
+    public async Task<string> SyncIndustryAsync(ExtendedServices extended, long? login, CancellationToken ct, bool corporateOnly=false)
     {
         ct.ThrowIfCancellationRequested();
         var pilots = _db.ListPilots(signedInOnly:true).Where(p => login == null || login == p.CharacterId).ToArray();
         var stamps = _chars.SnapshotTimes();
         bool Cached(long id,string module) => login == null && StartupMarketSync.Fresh(stamps.GetValueOrDefault((id,module)));
         long[] WithScope(string scope) => pilots.Where(p => p.Scopes.Split(' ').Contains(scope)).Select(p => p.CharacterId).ToArray();
-        var personal = WithScope("esi-industry.read_character_jobs.v1");
+        var personal = corporateOnly ? [] : WithScope("esi-industry.read_character_jobs.v1");
         var corporate = WithScope("esi-industry.read_corporation_jobs.v1");
         if (personal.Length + corporate.Length == 0) return "";
         int updated = 0, companies = 0, failures = 0, cached = 0;
@@ -144,7 +170,7 @@ public sealed class CharacterSyncService
             Interlocked.Increment(ref failures);
         });
         ct.ThrowIfCancellationRequested();
-        return $"工业任务已更新 {updated} 个角色、{companies} 个军团" +
+        return (corporateOnly ? $"军团任务更新 {companies} 个" : $"工业任务已更新 {updated} 个角色、{companies} 个军团") +
             (cached > 0 ? $" · 复用 {cached} 项缓存" : "") +
             (failures > 0 ? $" · {failures} 项未更新，保留历史，请核对军职与授权或稍后重试" : "");
     }
@@ -165,8 +191,9 @@ public sealed class CharacterSyncService
     }
 
     private async Task<CharacterSyncSummary> SyncWithTokenAsync(long characterId, AuthTokenRecord tokenRec,
-        string accessToken, IProgress<(string Message,double Percent)>? progress, CancellationToken ct, Action assetsDone)
+        string accessToken, IProgress<(string Message,double Percent)>? progress, CancellationToken ct, Action assetsDone, Task? pricesReady)
     {
+        var scopes = tokenRec.Scopes.Split(' ').ToHashSet(StringComparer.Ordinal);
         var warnings = new List<string>();
         // 1. 角色公开信息与军团名
         progress?.Report(($"正在同步角色资料 ({tokenRec.CharacterName})...", 10));
@@ -197,6 +224,7 @@ public sealed class CharacterSyncService
         // 2. 位置与职位
         long sysId = prior?.SolarSystemId??0, staId = prior?.StationId??0;
         var rolesJson = prior?.CorporationId==corpId?prior.RolesJson:"[]";
+        if (scopes.Contains("esi-location.read_location.v1"))
         try
         {
             var locResp = await _esi.GetAsync($"/characters/{characterId}/location/", bearerToken: accessToken, ct: ct);
@@ -206,6 +234,7 @@ public sealed class CharacterSyncService
         }
         catch (Exception ex) when(!ct.IsCancellationRequested) { warnings.Add($"位置：{ex.Message}"); }
 
+        if (scopes.Contains("esi-characters.read_corporation_roles.v1"))
         try
         {
             var rResp = await _esi.GetAsync($"/characters/{characterId}/roles/", bearerToken: accessToken, ct: ct);
@@ -216,6 +245,7 @@ public sealed class CharacterSyncService
         // 3. 技能
         progress?.Report(("正在同步角色技能...", 25));
         var skills = new List<CharacterSkillRow>();
+        if (scopes.Contains("esi-skills.read_skills.v1"))
         try
         {
             var sResp = await _esi.GetAsync($"/characters/{characterId}/skills/", bearerToken: accessToken, ct: ct);
@@ -230,6 +260,7 @@ public sealed class CharacterSyncService
         progress?.Report(("正在同步个人资产...", 45));
         bool assetsSynced = false, ordersSynced = false, walletSynced = false;
         var assets = new List<AssetRow>();
+        if (scopes.Contains("esi-assets.read_assets.v1"))
         try
         {
             assets = await ReadAssetsAsync(_esi,characterId,false,accessToken,ct);
@@ -243,27 +274,35 @@ public sealed class CharacterSyncService
         // 5. 个人蓝图（支持多页）
         progress?.Report(("正在同步个人蓝图...", 65));
         var blueprints = new List<BlueprintInstanceRow>();
+        bool blueprintsSynced=false;
+        if (scopes.Contains("esi-characters.read_blueprints.v1"))
         try
         {
             blueprints = await ReadBlueprintsAsync(_esi,characterId,false,accessToken,ct);
             _chars.ReplaceBlueprints(characterId, "character", blueprints);
+            blueprintsSynced=true;
         }
         catch (Exception ex) when(!ct.IsCancellationRequested) { warnings.Add($"蓝图：{ex.Message}"); }
 
         // 6. 个人工业任务
         progress?.Report(("正在同步工业任务...", 78));
         int jobs = 0;
+        if (scopes.Contains("esi-industry.read_character_jobs.v1"))
         try { jobs=await SyncJobsAsync(characterId,accessToken,ct); }
         catch (Exception ex) when(!ct.IsCancellationRequested) { warnings.Add($"工业任务：{ex.Message}"); }
 
         // 7. 个人市场挂单（活跃 + 历史）
         progress?.Report(("正在同步个人市场挂单...", 88));
         var activeOrders = new List<CharacterOrderRow>();
+        if (scopes.Contains("esi-markets.read_character_orders.v1"))
         try
         {
             var oResp = await _esi.GetAsync($"/characters/{characterId}/orders/", bearerToken: accessToken, ct: ct);
             foreach (var o in EsiClient.Deserialize<List<EsiOrderDto>>(oResp.Body))
                 activeOrders.Add(NormalizeOrder(characterId, o, true));
+            if(activeOrders.Any(o=>o.OrderId<=0 || o.TypeId<=0 || o.VolumeRemain<0 || o.Price<=0 || !double.IsFinite(o.Price)) ||
+               activeOrders.DistinctBy(o=>o.OrderId).Count()!=activeOrders.Count)
+                throw new InvalidDataException("当前订单存在无效或重复记录");
             _chars.ReplaceCharacterOrders(characterId, true, activeOrders);
             ordersSynced = true;
 
@@ -276,9 +315,10 @@ public sealed class CharacterSyncService
         }
         catch (Exception ex) when(!ct.IsCancellationRequested) { warnings.Add($"个人挂单：{ex.Message}"); }
 
-        // 8. 钱包余额（可选，若 scope 未含 wallet 则静默忽略）
+        // 8. 未授权钱包时只记已知部分，接口失败则保留旧快照。
         double wallet = prior?.WalletBalance??0;
-        if (tokenRec.Scopes.Split(' ').Contains("esi-wallet.read_character_wallet.v1"))
+        bool walletGranted=scopes.Contains("esi-wallet.read_character_wallet.v1");
+        if (walletGranted)
         {
             try
             {
@@ -295,55 +335,42 @@ public sealed class CharacterSyncService
             characterId, tokenRec.CharacterName, corpId, corpName, allyId,
             wallet, rolesJson, sysId, staId, DateTimeOffset.UtcNow.ToUnixTimeSeconds()), walletSynced);
 
-        assets=_chars.GetAssets(characterId,"character").ToList();
-        activeOrders=_chars.GetCharacterOrders(characterId,true).Where(o=>!o.IsCorporation).ToList();
-        // Never replace a same-day snapshot with stale modules or zero-filled estimates.
-        var assetsVal = assetsSynced ? EstimateAssetsValue(assets) : null;
         string? snapshotNotice = null;
-        if (walletSynced && ordersSynced && assetsVal.HasValue)
+        var missing = new List<string>();
+        if (walletGranted && !walletSynced) missing.Add("钱包");
+        if (!ordersSynced) missing.Add("当前订单");
+        if (!assetsSynced) missing.Add("资产");
+        if (!blueprintsSynced) missing.Add("蓝图");
+        if (missing.Count == 0)
         {
-            var sellVal = activeOrders.Where(o => !o.IsBuyOrder).Sum(o => o.Price * o.VolumeRemain);
-            var escrowVal = activeOrders.Where(o => o.IsBuyOrder).Sum(o => o.Price * o.VolumeRemain);
-            _chars.UpsertWealthSnapshot(new WealthSnapshotRow(
-                characterId, DateTime.UtcNow.ToString("yyyy-MM-dd"), wallet, assetsVal.Value,
-                escrowVal, sellVal, wallet + assetsVal.Value + sellVal));
+            // Quotes may still be downloading on first launch. Never wait for all Jita pages or the SDE import.
+            if (pricesReady != null) await pricesReady.WaitAsync(ct);
+            ct.ThrowIfCancellationRequested();
+            var (_,_,value,gaps,_) = _chars.InventoryValues(characterId).SingleOrDefault();
+            if (gaps > 0 && value == 0 && _db.GetGlobalPricesUpdatedAt()==null) missing.Add("全部资产物价");
+            else
+            {
+                var personal = activeOrders.Where(o=>!o.IsCorporation);
+                var sell = personal.Where(o=>!o.IsBuyOrder).Sum(o=>o.Price*o.VolumeRemain);
+                var escrow = personal.Where(o=>o.IsBuyOrder).Sum(o=>o.Price*o.VolumeRemain);
+                var cash = walletSynced ? wallet : 0;
+                var snap = new WealthSnapshotRow(characterId,DateTime.UtcNow.ToString("yyyy-MM-dd"),
+                    cash,value,escrow,sell,cash+value+sell,gaps,walletSynced);
+                ct.ThrowIfCancellationRequested();
+                if (!_chars.UpsertWealthSnapshot(snap,automatic:true))
+                    snapshotNotice = $"保留今日覆盖更全的快照，本次{snap.Coverage}";
+                else if (snap.Partial) snapshotNotice = $"已更新今日已知净值 · {snap.Coverage}";
+            }
         }
-        else
-        {
-            var missing = new List<string>();
-            if (!walletSynced) missing.Add("钱包");
-            if (!ordersSynced) missing.Add("当前订单");
-            if (!assetsSynced) missing.Add("资产");
-            else if (!assetsVal.HasValue) missing.Add("部分物价");
-            snapshotNotice = $"未更新今日净值快照，缺少{string.Join("、", missing)}。";
-        }
-        await ResolvePlacesAsync(_esi,_chars,characterId,false,accessToken,ct);
+        if (missing.Count > 0) snapshotNotice = $"未更新今日净值快照，缺少{string.Join("、",missing)}。";
+        if (assetsSynced)
+            await ResolvePlacesAsync(_esi,_chars,characterId,false,accessToken,ct,assets,
+                blueprintsSynced ? blueprints : null, scopes.Contains("esi-universe.read_structures.v1"));
 
         progress?.Report(($"角色 {tokenRec.CharacterName} 同步完成", 100));
         return new CharacterSyncSummary(
             characterId, tokenRec.CharacterName,
-            assets.Count, blueprints.Count, jobs, activeOrders.Count, skills.Count, wallet, warnings, snapshotNotice);
-    }
-
-    private double? EstimateAssetsValue(IReadOnlyList<AssetRow> assets)
-    {
-        if (assets.Count == 0) return 0;
-        using var conn = _db.OpenConnection();
-        var priceMap = new Dictionary<int, double>();
-        using (var cmd = conn.CreateCommand())
-        {
-            cmd.CommandText = "SELECT type_id, COALESCE(average_price, adjusted_price, 0) FROM asset_prices;";
-            using var r = cmd.ExecuteReader();
-            while (r.Read()) priceMap[r.GetInt32(0)] = r.GetDouble(1);
-        }
-        double total = 0;
-        foreach (var a in assets)
-        {
-            if (a.IsBlueprintCopy || a.Quantity <= 0) continue;
-            if (!priceMap.TryGetValue(a.TypeId, out var unit) || !double.IsFinite(unit) || unit <= 0) return null;
-            total += unit * a.Quantity;
-        }
-        return total;
+            assets.Count(a=>a.TypeId!=29668), blueprints.Count, jobs, activeOrders.Count(o=>!o.IsCorporation), skills.Count, wallet, warnings, snapshotNotice);
     }
 
     internal static async Task<List<T>> ReadPagesAsync<T>(IEsiClient esi,string path,string token,CancellationToken ct,bool completed=false,bool requirePages=false)
@@ -469,13 +496,15 @@ public sealed class CharacterSyncService
         [JsonPropertyName("duration")] public int Duration { get; set; }
         [JsonPropertyName("state")] public string? State { get; set; }
     }
-    internal static async Task ResolvePlacesAsync(IEsiClient esi, CharacterStore store,long owner,bool corp,string token,CancellationToken ct)
+    internal static async Task ResolvePlacesAsync(IEsiClient esi, CharacterStore store,long owner,bool corp,string token,CancellationToken ct,
+        IReadOnlyList<AssetRow>? assets=null, IReadOnlyList<BlueprintInstanceRow>? blueprints=null, bool readStructures=true)
     {
         var kind = corp ? "corporation" : "character";
-        var assets = store.GetAssets(owner,kind);
+        assets ??= store.GetAssets(owner,kind);
+        blueprints ??= store.GetBlueprints(owner,kind);
         var parents = assets.Select(a=>a.ItemId).ToHashSet();
         var jobs = store.GetIndustryJobs(owner,kind);
-        var ids = assets.Select(a=>a.LocationId).Concat(store.GetBlueprints(owner,kind).Select(b=>b.LocationId))
+        var ids = assets.Select(a=>a.LocationId).Concat(blueprints.Select(b=>b.LocationId))
             .Concat(jobs.Select(j=>j.FacilityId)).Concat(jobs.Select(j=>j.StationId)).Where(id=>id>0).Distinct().ToArray();
         var existing = store.GetUniverseNames(ids);
         var found = new List<(long,string,string)>();
@@ -501,7 +530,7 @@ public sealed class CharacterSyncService
             }
             catch (Exception) when (!ct.IsCancellationRequested) { }
         }
-        foreach (var id in roots.Where(id=>id>=1_000_000_000_000))
+        foreach (var id in roots.Where(id=>readStructures && id>=1_000_000_000_000))
         {
             ct.ThrowIfCancellationRequested();
             try
