@@ -1,25 +1,27 @@
-# EVE Dealer 桌面更新与回滚
+# EVE Dealer 更新与回滚
 
-## 发布者操作
+## 从发布包运行
 
-本版使用单文件 win-x64 程序，更新器入口也编译在同一文件中。安装时启动独立进程。无需另发脚本、额外的安装器或私钥。
+1. 先备份旧程序、配置文件和 data 目录，退出旧程序。
+2. 下载本版 win-x64.zip 和 SHA256SUMS 校验文件。用 PowerShell 的 Get-FileHash 命令计算压缩包的 SHA-256，核对结果。
+3. 解压至可写目录。要沿用本地数据，仅替换原目录中的 EveDealer.Desktop.exe，保留 data 与配置。
+4. preview.67 至 preview.69 只会提示前往发布页，preview.66 及更早版本请直接手动下载。首次切换到 preview.70 后，新版单文件程序才可在确认后自行更新。回滚只还原程序，不回退数据库。
 
-1. 从发布提交构建自包含单文件。更新目标的程序集版本和 GitHub 标签需一致，例如程序集 3.6.0 对应标签 v3.6.0。支持可选 v 前缀和数字预览后缀，例如 v3.6.0-preview.65。
-2. 对最终的 EXE 使用受 Windows 信任的代码签名证书和时间戳签名。用 SignTool verify /pa 检查成品。签名之后再计算 SHA-256。初次分发的程序与后续更新都要签名且使用同一张证书。更换证书时需先手工安装新签名版本。
-3. 在 [指定的公开仓库](https://github.com/zhp8059/EveDealer-Desktop-Releases) 发布最新版。给 Release 附上名为 EveDealer-3.6.0-win-x64.exe 的已签名文件，按实际版本替换 3.6.0。ZIP 可以另外附上供手动安装。自动更新只取单文件 EXE，上限 512 MiB。
-4. 检查 [GitHub 最新发布接口](https://api.github.com/repos/zhp8059/EveDealer-Desktop-Releases/releases/latest) 中 tag_name、assets 的 name、size、digest 和 browser_download_url。digest 须为 sha256 加冒号及 64 位十六进制。正式版只读取 latest 选中的正式发布。从 preview.67 起，预览版使用 [最近 30 条发布](https://api.github.com/repos/zhp8059/EveDealer-Desktop-Releases/releases?per_page=30)，跳过草稿和不支持的标签，按数字版本选择更新，同一版本号下正式版高于预览版。
-5. 先在独立可写目录用两个正式签名版本做一次升级及回滚。核对版本号、启动、数据保留和备份可读性。个人数据、签名私钥和本地配置均不进入安装包。
+## 自动检查
 
-## 预览版更新
+- Windows 单文件版启动后检查[发布仓库](https://github.com/zhp8059/EveDealer-Desktop-Releases/releases)。预览版从最近 30 条记录中选取版本号最高的新版本，跳过草稿和无效标签。正式版只看 latest 正式发布。检查请求不携带 EVE 授权信息。
+- 有可用版本时，主窗口回到前台且没有同步任务后，询问是否下载并重启。选择“否”不下载，稍后可点击「新版本」或在设置页检查更新。离线或检测失败时继续使用当前版本。源码开发环境只引导打开发布页，不替换开发工具或运行时。
+- 下载时可以取消。只接受指定仓库的 HTTPS 附件及 GitHub 内容域名的 HTTPS 重定向。程序验证附件长度和 GitHub 发布元数据中的 SHA-256。若下载的是 ZIP，只接受根目录中唯一的 EveDealer.Desktop.exe。随后验证程序标识、内嵌版本和待安装程序的摘要。
+- preview.70 起，更新和回滚不要求 Authenticode 正式签名。更新信任发布仓库的控制权及 HTTPS 连接。与文件同源的摘要能检查传输完整性，无法在发布账号被接管时独立核验发布者。Windows 仍可能对未签名程序给出提示。
 
-将预览版标记为 GitHub Pre-release，附上与标签版本一致的 EveDealer-3.6.0-preview.67-win-x64.zip 和 SHA-256 校验文件。预览版仅自动检测，点击新版本提示并确认后打开对应的 GitHub 发布页。ZIP 不会交给安装器。正式版之间使用签名 EXE 的验签规则保持不变。
+## 替换与恢复
 
-preview.66 及更早的客户端只查正式版，首次升级需从[发布列表](https://github.com/zhp8059/EveDealer-Desktop-Releases/releases)手动下载。校验压缩包后解压到新目录，先备份数据并退出原程序，保留旧 EXE 副本，仅将新 EXE 放入原目录，不替换 data 和配置文件。
+确认更新前请保存工作。程序在同一目录暂存，原进程退出后再替换。保留上一版可执行文件及对应的 .sha256 文件。若新程序不能启动或启动后 5 秒内以错误码退出，安装器尝试恢复备份。可查看程序目录下的 .update-error.txt，或从设置页选择「回滚上一版」。程序不会用发布附件覆盖配置与用户数据库。数据库迁移后的兼容性请通过独立备份保障。
 
-## 正式版用户操作
+## 发布规范
 
-常规启动只检查一次更新，失败不阻塞使用。也可在设置的「数据与缓存」页点击「检查更新」。检查和下载访问 GitHub 公共服务，不带 EVE 令牌。下载时显示进度，可以取消。文件长度、SHA-256、内嵌产品版本和 [Windows Authenticode](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.security/get-authenticodesignature) 校验通过后，程序会询问是否退出并安装。
+源代码和开发文档在[源码仓库](https://github.com/zhp8059/EveDealer-Desktop)。[发布仓库](https://github.com/zhp8059/EveDealer-Desktop-Releases)只接收运行包、校验文件和更新说明。
 
-请先保存工作并关闭其他运行中的副本。安装目录须允许当前用户写入。更新器等待原进程退出后复核文件，使用同目录原子替换，保留一份 .previous.exe 及其 .sha256 文件。下次成功替换会更新这一份备份。新版本启动失败或启动后五秒内异常退出时尝试自动恢复，另可在设置中点击「回滚上一版」。回滚会再次验证摘要和签名，仅回滚程序文件。数据变更不会随程序一起回滚，升级前可在设置里备份数据库。
-
-下载未完成、摘要不一致、未签名、签名不受信任或不属于同一证书时均拒绝安装。首次使用未签名预览包的用户须手工换成发布者签名版本，才能启用覆盖安装。系统缺少 Windows PowerShell 或不可运行签名检查时也会停止安装。若替换阶段出错，程序目录中的 .update-error.txt 可协助定位。
+1. 发布标签与程序集版本一致。例如 v3.6.0-preview.70 的附件名为 EveDealer-3.6.0-preview.70-win-x64.zip。也可提供同前缀的 .exe，客户端优先选择 .exe。单个附件和解压后的程序均不得超过 512 MiB。
+2. 预览版标为 Pre-release。检查 Release 的 tag_name、附件名称、大小、digest 和下载地址，核对本地构建哈希，并以旧版本号验证可检测更新。
+3. 不发布源码包、用户数据、开发目录、授权信息或私钥。

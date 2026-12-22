@@ -1,4 +1,4 @@
-using System.Text.Json;
+using EveDealer.Core.Networking;
 using System.Windows;
 using System.Windows.Controls;
 using EveDealer.Desktop.Views;
@@ -10,43 +10,76 @@ public partial class MainWindow
     internal bool IntelVisible {get;private set;}
     CancellationTokenSource? _membership;
     internal static bool Restricted(string key)=>key is "萨沙入侵" or "势力战争" or "叛乱" or "战场复盘" or "主权" or "工业系数";
-    // CCP universe/ids: Chaos arbiter and Fraternity. must match on the same active pilot.
+    // Both IDs must belong to the same signed-in pilot, independent of the current selection.
     internal static bool IntelMember(long corp,long alliance)=>corp==98598862 && alliance==99003581;
+    internal sealed record Affiliation(long character_id,long corporation_id,long alliance_id=0);
+    long[] _intelPilots=[];
+    long? _verifiedPilot;
 
-    async void CheckIntel()
+    internal static async Task<long?> FindIntelMember(long[] pilots,Func<long[],Task<Affiliation[]>> lookup,
+        Func<long,Task<bool>> signedIn,CancellationToken ct)
     {
+        foreach(var batch in pilots.Chunk(1000))
+        {
+            ct.ThrowIfCancellationRequested();
+            var affiliations=await lookup(batch);
+            foreach(var member in affiliations)
+            {
+                ct.ThrowIfCancellationRequested();
+                if(!IntelMember(member.corporation_id,member.alliance_id) || !batch.Contains(member.character_id))continue;
+                try
+                {
+                    if(await signedIn(member.character_id))return member.character_id;
+                }
+                catch(Exception) when(!ct.IsCancellationRequested){ /* Another eligible pilot may still be signed in. */ }
+            }
+        }
+        return null;
+    }
+
+    async void CheckIntel(bool force=false)
+    {
+        if(_closing || SuppressStartupAutomation)return;
+        long[] pilots;
+        try { pilots=_services.Db.ListPilots(signedInOnly:true).Select(p=>p.CharacterId).ToArray(); }
+        catch(Microsoft.Data.Sqlite.SqliteException){pilots=[];}
+        if(!force && pilots.SequenceEqual(_intelPilots))return;
+        _intelPilots=pilots;
         _membership?.Cancel();
-        var id=ActiveCharacterId;
-        if(_closing)return;
-        if(_verifiedPilot!=id || !id.HasValue)ShowIntel(false);
-        if(!id.HasValue || _services.Db.GetToken(id) is not {NeedsRelogin:false}){ShowIntel(false);return;}
+        _membership=null;
+        if(pilots.Length==0){ShowIntel(false);return;}
+        if(_verifiedPilot is long previous && !pilots.Contains(previous))ShowIntel(false);
         using var check=new CancellationTokenSource(TimeSpan.FromSeconds(30));
         _membership=check;
-        bool allowed=false;
+        long? verified=null;
         try
         {
-            await _services.Sso.GetValidAccessTokenAsync(id.Value,check.Token);
-            var response=await _services.Esi.GetAsync($"/characters/{id.Value}/",ct:check.Token);
-            using var data=JsonDocument.Parse(response.Body);
-            allowed=data.RootElement.TryGetProperty("alliance_id",out var a) &&
-                IntelMember(data.RootElement.GetProperty("corporation_id").GetInt64(),a.GetInt64());
+            verified=await FindIntelMember(pilots,async batch=>
+            {
+                var response=await _services.Esi.PostAsync("/characters/affiliation/",batch,ct:check.Token);
+                return EsiClient.Deserialize<Affiliation[]>(response.Body);
+            },async id=>
+            {
+                await _services.Sso.GetValidAccessTokenAsync(id,check.Token);
+                return _services.Db.GetToken(id) is { NeedsRelogin:false };
+            },check.Token);
         }
-        catch(Exception){allowed=false;}
+        catch(Exception){verified=null;}
         finally
         {
             if(_membership==check)
             {
                 _membership=null;
-                if(!_closing && id==ActiveCharacterId)ShowIntel(allowed);
+                _verifiedPilot=check.IsCancellationRequested?null:verified;
+                if(!_closing)ShowIntel(_verifiedPilot.HasValue);
             }
         }
     }
 
-    long? _verifiedPilot;
     void ShowIntel(bool allowed)
     {
         IntelVisible=allowed;
-        _verifiedPilot=allowed?ActiveCharacterId:null;
+        if(!allowed)_verifiedPilot=null;
         foreach(var top in NavTree.Items.OfType<TreeViewItem>())
             foreach(var item in top.Items.OfType<TreeViewItem>())
                 if(item.Tag is string key && Restricted(key))

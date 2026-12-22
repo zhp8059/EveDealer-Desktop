@@ -1,4 +1,5 @@
 using System.IO;
+using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text.Json;
 using EveDealer.Core.Services;
@@ -11,6 +12,41 @@ namespace EveDealer.Desktop.Tests;
 public class UpdateTests
 {
     [Fact]
+    public async Task UpdateChecksZipBeforeStagingOnlyTheDesktopExecutable()
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        var bytes="package"u8.ToArray();
+        async Task Stage(bool broken,params string[] names)
+        {
+            using var file=new MemoryStream();
+            using(var zip=new ZipArchive(file,ZipArchiveMode.Create,true))
+                foreach(var name in names)
+                {
+                    using var entry=zip.CreateEntry(name).Open();
+                    entry.Write(bytes);
+                }
+            var release=new ReleaseUpdate("3.6.1",new Uri("https://github.com/asset.zip"),file.Length,
+                broken?"bad":Convert.ToHexString(SHA256.HashData(file.ToArray())));
+            var path=Path.Combine(dir.FullName,Guid.NewGuid()+".exe");
+            file.Position=0;
+            var hash=await release.StagePackage(file,path,new Progress<(string,double)>(),default);
+            Assert.Equal(bytes,File.ReadAllBytes(path));
+            Assert.Equal(Installer.Digest(path),hash);
+        }
+        try
+        {
+            const string name="EveDealer.Desktop.exe";
+            await Stage(false,name);
+            await Assert.ThrowsAsync<InvalidDataException>(()=>Stage(true,name));
+            await Assert.ThrowsAsync<InvalidDataException>(()=>Stage(false,"nested/"+name));
+            await Assert.ThrowsAsync<InvalidDataException>(()=>Stage(false,name,"data/example"));
+            await Assert.ThrowsAsync<InvalidDataException>(()=>Stage(false));
+            Assert.Empty(dir.GetFiles("*.zip"));
+        }
+        finally{dir.Delete(true);}
+    }
+
+    [Fact]
     public void ReleasesCheckSourceDigestAndVersion()
     {
         const string name="EveDealer-3.6.0-win-x64.exe";
@@ -19,14 +55,14 @@ public class UpdateTests
         string json=JsonSerializer.Serialize(new{tag_name="v3.6.0",draft=false,assets=new[]{new{name,digest,size=5,browser_download_url=url}}});
         Assert.Equal("3.6.0",ReleaseUpdate.Parse(json,"v3.6.0-preview.65")!.Version);
         Assert.Null(ReleaseUpdate.Parse(json,"v3.6.0"));
-        Assert.False(ReleaseUpdate.Parse(json,"v3.5.0")!.ManualOnly("v3.5.0"));
-        Assert.True(ReleaseUpdate.Parse(json,"v3.6.0-preview.65")!.ManualOnly("v3.6.0-preview.65"));
+        Assert.False(ReleaseUpdate.Parse(json,"v3.5.0")!.IsArchive);
+        Assert.False(ReleaseUpdate.Parse(json,"v3.6.0-preview.65")!.IsArchive);
         Assert.Throws<InvalidDataException>(()=>ReleaseUpdate.Parse(json.Replace("github.com","example.org"),"v3.5.0"));
         Assert.Throws<InvalidDataException>(()=>ReleaseUpdate.Parse(json.Replace(digest,""),"v3.5.0"));
     }
 
     [Fact]
-    public void PreviewFeedChoosesNewerManualZipWithoutOfferingItToStable()
+    public void PreviewFeedChoosesNewerZipWithoutOfferingItToStable()
     {
         object Release(string version,bool draft=false,bool prerelease=true)
         {
@@ -38,18 +74,18 @@ public class UpdateTests
         var found=ReleaseUpdate.Parse(json,"v3.6.0-preview.8")!;
         Assert.Equal("3.6.0-preview.67",found.Version);
         Assert.Equal(ReleaseUpdate.Releases+"/tag/v3.6.0-preview.67",found.Page.AbsoluteUri);
-        Assert.True(found.ManualOnly("3.6.0-preview.8"));
+        Assert.True(found.IsArchive);
         Assert.Null(ReleaseUpdate.Parse(json,"3.6.0-preview.67"));
         Assert.Null(ReleaseUpdate.Parse(json,"3.5.0"));
         Assert.Null(ReleaseUpdate.Parse("[]","3.6.0-preview.67"));
         Assert.Throws<InvalidDataException>(()=>ReleaseUpdate.Parse(json.Replace("github.com","example.org"),"3.6.0-preview.8"));
         var stable=JsonSerializer.Serialize(new[]{Release("3.6.0",false,false),Release("3.6.0-preview.68")});
-        Assert.True(ReleaseUpdate.Parse(stable,"3.5.0")!.ManualOnly("3.5.0"));
+        Assert.True(ReleaseUpdate.Parse(stable,"3.5.0")!.IsArchive);
         Assert.Equal("3.6.0",ReleaseUpdate.Parse(stable,"3.6.0-preview.67")!.Version);
     }
 
     [Fact]
-    public async Task DamagedCancelledAndUnsignedPackagesCannotInstall()
+    public async Task DamagedCancelledAndMismatchedPackagesCannotInstall()
     {
         byte[] bytes="sample"u8.ToArray();
         var update=new ReleaseUpdate("3.6.1",new Uri("https://github.com"),bytes.Length,Convert.ToHexString(SHA256.HashData(bytes)));
@@ -64,11 +100,13 @@ public class UpdateTests
         {
             var original=Path.Combine(dir.FullName,"unsigned.exe");
             File.WriteAllBytes(original,bytes);
-            Assert.Throws<InvalidDataException>(()=>Installer.Verify(original,original,update.Hash));
+            Assert.Throws<InvalidDataException>(()=>Installer.Verify(original,update.Hash));
             Assert.Equal(bytes,File.ReadAllBytes(original));
-            var signed=Path.Combine(Environment.SystemDirectory,"WindowsPowerShell","v1.0","powershell.exe");
-            Installer.Verify(signed,signed,Installer.Digest(signed));
-            Assert.Throws<InvalidDataException>(()=>Installer.Verify(signed,original,update.Hash));
+            var app=typeof(Installer).Assembly.Location;
+            Installer.Verify(app,Installer.Digest(app),App.VersionLabel.TrimStart('v'));
+            Assert.Throws<InvalidDataException>(()=>Installer.Verify(app,Installer.Digest(app),"1.0.0"));
+            Assert.Throws<InvalidDataException>(()=>Installer.Verify(app,update.Hash));
+            Assert.False(Installer.SingleFile);
         }
         finally{dir.Delete(true);}
     }
@@ -93,6 +131,35 @@ public class UpdateTests
             Assert.Equal("initial",File.ReadAllText(path));
         }
         finally {dir.Delete(true);}
+    }
+
+    [Fact]
+    public async Task IntelFollowsAnyValidLoginAndStopsAtTheFirstValidMember()
+    {
+        var pilots=Enumerable.Range(1,24).Select(i=>(long)i).ToArray();
+        int calls=0;
+        var validated=new List<long>();
+        Task<MainWindow.Affiliation[]> Lookup(long[] batch)
+        {
+            calls++;
+            return Task.FromResult<MainWindow.Affiliation[]>([
+                new(88,98598862,99003581), new(1,98598862),new(2,1,99003581),
+                new(3,98598862,99003581),new(24,98598862,99003581),new(4,98598862,99003581)]);
+        }
+        Task<bool> Login(long id)
+        {
+            validated.Add(id);
+            if(id==3)throw new InvalidDataException("expired");
+            return Task.FromResult(id==24);
+        }
+        Assert.Equal(24L,await MainWindow.FindIntelMember(pilots,Lookup,Login,default));
+        Assert.Equal(1,calls);
+        Assert.Equal(new long[]{3,24},validated);
+        Assert.Null(await MainWindow.FindIntelMember(pilots[..23],Lookup,Login,default));
+        Assert.Null(await MainWindow.FindIntelMember([],Lookup,Login,default));
+        Assert.Equal(2,calls);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(()=>MainWindow.FindIntelMember(pilots,Lookup,Login,new CancellationToken(true)));
+        Assert.Equal(2,calls);
     }
 
     [Fact]

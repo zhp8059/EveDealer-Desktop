@@ -1,4 +1,4 @@
-using System.Diagnostics;
+using System.IO.Compression;
 using System.IO;
 using System.Net;
 using System.Net.Http;
@@ -14,7 +14,7 @@ internal sealed record ReleaseUpdate(string Version, Uri Url, long Size, string 
     const string Feed="https://api.github.com/repos/"+Repo+"/releases";
     internal const string Releases="https://github.com/"+Repo+"/releases";
     internal Uri Page {get;private init;}=new(Releases);
-    internal bool ManualOnly(string current)=>IsPreview(current) || IsPreview(Version) || Url.AbsolutePath.EndsWith(".zip",StringComparison.Ordinal);
+    internal bool IsArchive=>Url.AbsolutePath.EndsWith(".zip",StringComparison.Ordinal);
     static bool IsPreview(string version)=>version.Contains("-preview.",StringComparison.Ordinal);
     static readonly HttpClient Web=new(new HttpClientHandler{AllowAutoRedirect=false,UseCookies=false})
         {Timeout=TimeSpan.FromMinutes(12),MaxResponseContentBufferSize=2*1024*1024};
@@ -77,7 +77,7 @@ internal sealed record ReleaseUpdate(string Version, Uri Url, long Size, string 
         return Parse(await response.Content.ReadAsStringAsync(timeout.Token),App.VersionLabel);
     }
 
-    internal async Task Download(string path,IProgress<(string,double)> progress,CancellationToken ct)
+    internal async Task<string> Download(string path,IProgress<(string,double)> progress,CancellationToken ct)
     {
         var uri=Url;
         for(int i=0;i<4;i++)
@@ -93,11 +93,40 @@ internal sealed record ReleaseUpdate(string Version, Uri Url, long Size, string 
             }
             response.EnsureSuccessStatusCode();
             await using var input=await response.Content.ReadAsStreamAsync(ct);
-            await using var output=new FileStream(path,FileMode.CreateNew,FileAccess.Write,FileShare.None,81920,true);
-            await CopyChecked(input,output,progress,ct);
-            return;
+            return await StagePackage(input,path,progress,ct);
         }
         throw new InvalidDataException("下载重定向次数过多。");
+    }
+
+    internal async Task<string> StagePackage(Stream input,string path,IProgress<(string,double)> progress,CancellationToken ct)
+    {
+        await using var output=new FileStream(path,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None,81920,true);
+        if(!IsArchive)
+        {
+            await CopyChecked(input,output,progress,ct);
+            return Hash;
+        }
+
+        await using var archive=new FileStream(path+".zip",FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None,81920,
+            FileOptions.Asynchronous|FileOptions.DeleteOnClose);
+        await CopyChecked(input,archive,progress,ct);
+        archive.Position=0;
+        using var zip=new ZipArchive(archive,ZipArchiveMode.Read,true);
+        if(zip.Entries.Count!=1 || zip.Entries[0].FullName!="EveDealer.Desktop.exe" ||
+           zip.Entries[0].Length is <=0 or >536870912)
+            throw new InvalidDataException("更新包必须仅包含一个 EveDealer.Desktop.exe。");
+        var entry=zip.Entries[0];
+        await using var exe=entry.Open();
+        var buffer=new byte[81920];
+        int read;
+        while((read=await exe.ReadAsync(buffer,ct))>0)
+        {
+            if(output.Length+read>entry.Length)throw new InvalidDataException("程序超出声明长度。");
+            await output.WriteAsync(buffer.AsMemory(0,read),ct);
+        }
+        if(output.Length!=entry.Length)throw new InvalidDataException("程序长度不符。");
+        output.Position=0;
+        return Convert.ToHexString(await SHA256.HashDataAsync(output,ct));
     }
 
     internal async Task CopyChecked(Stream input,Stream output,IProgress<(string,double)> progress,CancellationToken ct)

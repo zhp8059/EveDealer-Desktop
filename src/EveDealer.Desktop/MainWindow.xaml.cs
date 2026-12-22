@@ -52,6 +52,7 @@ public partial class MainWindow : Window, IHostNavigator
         _isInitializing = false;
         SelectNavByTag("home");
         NavigateTo("home", recordHistory: false, selectTreeItem: false, immediate: false);
+        Activated += async (_, _) => await OfferPendingUpdate();
         Loaded += async (_, _) => await CheckStartupUpdate();
         Loaded += async (_, _) => await TryRunStartupMarketSyncAsync();
     }
@@ -209,7 +210,7 @@ public partial class MainWindow : Window, IHostNavigator
     private bool _bindingCharacters;
     public long? ActiveCharacterId => (CharacterCombo.SelectedItem as Pilot)?.Id;
 
-    internal void RefreshCharactersDropdown(long? preferred=null)
+    internal void RefreshCharactersDropdown(long? preferred=null,bool refreshIntel=false)
     {
         var old=ActiveCharacterId;
         var pilots=_services.Db.ListPilots().Select(t=>new Pilot(t.CharacterId,$"{t.CharacterName} ({t.CharacterId})")).ToList();
@@ -221,14 +222,13 @@ public partial class MainWindow : Window, IHostNavigator
             CharacterCombo.SelectedItem=pilots.Find(x=>x.Id==(preferred??old))??pilots[0];
         }
         finally{_bindingCharacters=false;}
-        if(!_isInitializing && old!=ActiveCharacterId) CharacterChanged();
-        else if(_isInitializing)ShowIntel(false);
-        else if(preferred.HasValue || ActiveCharacterId==null)CheckIntel();
+        if(_isInitializing){ShowIntel(false);return;}
+        CheckIntel(refreshIntel || preferred.HasValue);
+        if(old!=ActiveCharacterId)CharacterChanged();
     }
 
     private void CharacterChanged()
     {
-        CheckIntel();
         foreach (var (route, view) in _viewCache.ToArray())
         {
             Action? select = view switch
@@ -879,8 +879,8 @@ public partial class MainWindow : Window, IHostNavigator
             _activeCts.Dispose();
             _activeCts = null;
             CancelTaskButton.IsEnabled = false;
-            if (refreshSnapshots){RefreshDbStatus();CheckIntel();}
-            RefreshCharactersDropdown();
+            if (refreshSnapshots)RefreshDbStatus();
+            RefreshCharactersDropdown(refreshIntel:refreshSnapshots);
             _loadedRoutes.Clear();
             if (refreshSnapshots)
             {
@@ -909,6 +909,7 @@ public partial class MainWindow : Window, IHostNavigator
             if (_viewCache.TryGetValue("设置", out var sv) && sv is SettingsView { IsVisible:true } s) s.RefreshStats();
             if (_viewCache.TryGetValue("maintenance", out var mv) && mv is MaintenanceView { IsVisible:true } m) m.RefreshList();
         }
+        if (_pendingUpdate != null) await OfferPendingUpdate();
     }
 
     private void OnCancelTask(object sender, RoutedEventArgs e) => _activeCts?.Cancel();

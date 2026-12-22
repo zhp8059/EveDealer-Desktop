@@ -7,33 +7,24 @@ namespace EveDealer.Desktop;
 internal static class Installer
 {
     internal static readonly string Current=Environment.ProcessPath!;
+    // A single-file app has no assembly path. Never try to replace dotnet.exe or a development apphost.
+#pragma warning disable IL3000
+    internal static bool SingleFile=>string.IsNullOrEmpty(typeof(Installer).Assembly.Location);
+#pragma warning restore IL3000
     internal static string Backup=>Current+".previous.exe";
     internal static string Digest(string path)
     {
         using var file=File.OpenRead(path);
         return Convert.ToHexString(SHA256.HashData(file));
     }
-    internal static void Verify(string installed,string staged,string expected)
+    internal static void Verify(string staged,string expected,string? version=null)
     {
-        using var currentFile=File.OpenRead(installed);
         using var package=File.OpenRead(staged);
         if(Convert.ToHexString(SHA256.HashData(package))!=expected)throw new InvalidDataException("安装文件已变更。");
-        // Windows validates the chain and Authenticode signature. No paths or remote data are inserted into the command.
-        var info=new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe"))
-        {
-            UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=Environment.SystemDirectory,
-            ArgumentList={"-NoLogo","-NonInteractive","-NoProfile","-Command",
-                "$ErrorActionPreference='Stop'; $a=Get-AuthenticodeSignature -LiteralPath $env:EVE_INSTALLED; "+
-                "$b=Get-AuthenticodeSignature -LiteralPath $env:EVE_PACKAGE; "+
-                "if($a.Status -ne 'Valid' -or $b.Status -ne 'Valid' -or !$a.SignerCertificate -or !$b.SignerCertificate){exit 2}; "+
-                "if(!$a.SignerCertificate.Equals($b.SignerCertificate)){exit 3};exit 0"}
-        };
-        info.Environment["EVE_INSTALLED"]=installed;
-        info.Environment["EVE_PACKAGE"]=staged;
-        info.Environment["PSModulePath"]=Path.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\Modules");
-        using var verifier=Process.Start(info)??throw new IOException("无法启动 Windows 签名验证。");
-        if(!verifier.WaitForExit(45000)){verifier.Kill();throw new TimeoutException("验签超时。");}
-        if(verifier.ExitCode!=0)throw new InvalidDataException("验签未通过。当前程序与安装包必须持有同一受信任的发布者证书。");
+        var info=FileVersionInfo.GetVersionInfo(staged);
+        if(info.ProductName!="EveDealer.Desktop" || string.IsNullOrWhiteSpace(info.ProductVersion) ||
+            (version!=null && info.ProductVersion.Split('+')[0]!=version))
+            throw new InvalidDataException("程序标识或版本与发布信息不符。");
     }
     internal static string Stage(string current,Guid ticket)=>current+"."+ticket.ToString("N")+".install.exe";
     internal static async Task Start(Guid ticket,string hash,CancellationToken ct)
@@ -41,7 +32,7 @@ internal static class Installer
         var stage=Stage(Current,ticket);
         using var ready=new EventWaitHandle(false,EventResetMode.ManualReset,"Local\\EveDealer-"+ticket.ToString("N"));
         using var locked=File.OpenRead(stage);
-        await Task.Run(()=>Verify(Current,stage,hash),ct);
+        await Task.Run(()=>Verify(stage,hash),ct);
         ct.ThrowIfCancellationRequested();
         using var installer=Process.Start(new ProcessStartInfo(stage){UseShellExecute=false,CreateNoWindow=true,
             WorkingDirectory=Path.GetDirectoryName(Current)!,ArgumentList={"--apply-update",Environment.ProcessId.ToString(),ticket.ToString("N"),hash}})
@@ -86,12 +77,12 @@ internal static class Installer
             try
             {
                 File.Copy(Current,temp);
-                Verify(path,temp,args[3]);
-                if(File.Exists(backup))Verify(path,backup,File.ReadAllText(backup+".sha256"));
+                Verify(temp,args[3]);
+                if(File.Exists(backup))Verify(backup,File.ReadAllText(backup+".sha256"));
                 ReplaceAndStart(path,temp,()=>
                 {
                     using var locked=File.OpenRead(path);
-                    Verify(backup,path,args[3]);
+                    Verify(path,args[3]);
                     using var app=Process.Start(new ProcessStartInfo(path){UseShellExecute=false,WorkingDirectory=directory,
                         ArgumentList={"--updated",args[2]}})??throw new IOException("启动失败");
                     if(app.WaitForExit(5000) && app.ExitCode!=0)throw new IOException("新版本启动失败");

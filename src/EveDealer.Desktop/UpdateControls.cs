@@ -7,21 +7,34 @@ namespace EveDealer.Desktop;
 public partial class MainWindow
 {
     private readonly CancellationTokenSource _updateCheck=new();
+    private ReleaseUpdate? _pendingUpdate;
+
     private async Task CheckStartupUpdate()
     {
         if(SuppressStartupAutomation || _closing)return;
         try
         {
             var release=await ReleaseUpdate.Check(_updateCheck.Token);
-            if(release==null || _closing)return;
+            if(release==null || _closing || _updateCheck.IsCancellationRequested)return;
             UpdateButton.Content="新版本 "+release.Version;
-            UpdateButton.ToolTip=release.ManualOnly(App.VersionLabel)?"查看发布页并手动安装":"下载并验证发布者签名";
+            UpdateButton.ToolTip="查看并安装 GitHub 发布的新版本";
             UpdateButton.Visibility=Visibility.Visible;
+            _pendingUpdate=release;
+            await OfferPendingUpdate();
         }
+        catch(OperationCanceledException) when(_updateCheck.IsCancellationRequested){}
         catch(Exception ex){UpdateButton.ToolTip=ex.Message;}
     }
+
+    private async Task OfferPendingUpdate()
+    {
+        if(_pendingUpdate is not {} release || _closing || !IsActive || WindowState==WindowState.Minimized || _activeCts!=null)return;
+        _pendingUpdate=null;
+        await UpdateAsync(false,release);
+    }
+
     private async void OnCheckUpdate(object sender,RoutedEventArgs e)=>await UpdateAsync(false);
-    internal async Task UpdateAsync(bool rollback)
+    internal async Task UpdateAsync(bool rollback,ReleaseUpdate? detected=null)
     {
         var ticket=Guid.NewGuid();
         string stage=Installer.Stage(Installer.Current,ticket);
@@ -30,39 +43,44 @@ public partial class MainWindow
         {
             await RunTaskAsync(rollback?"回滚":"检查更新",async (progress,ct)=>
             {
+                _pendingUpdate=null;
+                _updateCheck.Cancel();
                 string hash;
+                string? version=null;
                 if(rollback)
                 {
+                    if(!Installer.SingleFile)throw new InvalidOperationException("只有单文件运行包支持回滚。");
                     if(!File.Exists(Installer.Backup))throw new IOException("当前目录没有上一版备份。");
+                    if(MessageBox.Show(this,"保存工作后退出并回滚到上一版？本地数据将保留。","回滚上一版",
+                        MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)!=MessageBoxResult.Yes)
+                    {progress.Report(("已取消回滚",0));return;}
                     hash=(await File.ReadAllTextAsync(Installer.Backup+".sha256",ct)).Trim();
                     await Task.Run(()=>File.Copy(Installer.Backup,stage),ct);
                 }
                 else
                 {
-                    var release=await ReleaseUpdate.Check(ct);
+                    var release=detected??await ReleaseUpdate.Check(ct);
                     if(release==null){progress.Report(("已是最新版本",100));return;}
-                    if(release.ManualOnly(App.VersionLabel))
+                    ct.ThrowIfCancellationRequested();
+                    if(_closing)return;
+                    var prompt=$"当前 {App.VersionLabel}，发现 v{release.Version}（{release.Size/1048576d:N1} MiB）。\n\n"+
+                        (Installer.SingleFile
+                            ? "是否从 GitHub 下载并更新？\n\n校验 SHA-256 和程序版本后将自动退出并重启。保留上一版程序和本地数据，请先保存工作。"
+                            : "当前从开发目录运行。是否打开 GitHub 发布页下载单文件运行包？");
+                    if(MessageBox.Show(this,prompt,"发现新版本",MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)!=MessageBoxResult.Yes)
+                    {progress.Report(("暂不更新",0));return;}
+                    if(!Installer.SingleFile)
                     {
-                        progress.Report(($"发现 v{release.Version} · 请手动安装",100));
-                        string message=$"发现 v{release.Version}（{release.Size/1048576d:N1} MiB）。此版本需手动安装。\n\n请在发布页核对 SHA-256，备份数据并退出旧版，再将程序放入原目录。保留 data 文件夹和配置文件。\n\n打开 GitHub 发布页？";
-                        if(MessageBox.Show(this,message,"发现新版本",MessageBoxButton.YesNo,MessageBoxImage.Information,MessageBoxResult.No)==MessageBoxResult.Yes)
-                            Process.Start(new ProcessStartInfo(release.Page.AbsoluteUri){UseShellExecute=true});
+                        Process.Start(new ProcessStartInfo(release.Page.AbsoluteUri){UseShellExecute=true});
                         return;
                     }
-                    if(MessageBox.Show(this,$"下载 v{release.Version}（{release.Size/1048576d:N1} MB）并验证签名？",
-                        "发现新版本",MessageBoxButton.YesNo)!=MessageBoxResult.Yes)return;
-                    hash=release.Hash;
-                    await Task.Run(()=>release.Download(stage,progress,ct),ct);
-                    var version=FileVersionInfo.GetVersionInfo(stage).ProductVersion?.Split('+')[0];
-                    if(version!=release.Version)throw new InvalidDataException("程序版本与发布标签不符。");
+                    version=release.Version;
+                    hash=await Task.Run(()=>release.Download(stage,progress,ct),ct);
                 }
-                progress.Report(("正在校验 SHA-256 与发布者签名…",100));
-                await Task.Run(()=>Installer.Verify(Installer.Current,stage,hash),ct);
+                progress.Report(("正在校验程序版本与 SHA-256…",100));
+                await Task.Run(()=>Installer.Verify(stage,hash,version),ct);
                 ct.ThrowIfCancellationRequested();
-                string action=rollback?"回滚到上一版":"安装新版本";
-                if(MessageBox.Show(this,$"验证通过。现在退出并{action}？请先保存工作。更新将保留上一个可执行文件和本地数据。",action,
-                    MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)!=MessageBoxResult.Yes)
-                { progress.Report(("已取消安装",100));return; }
+                if(_closing)return;
                 await Installer.Start(ticket,hash,ct);
                 restart=true;
             });

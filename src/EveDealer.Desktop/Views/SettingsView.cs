@@ -237,7 +237,7 @@ public sealed class SettingsView : UserControl
             panel.Children.Add(new WrapPanel { Children = {
                 Btn("检查更新", () => shell.UpdateAsync(false)),
                 Btn("回滚上一版", () => shell.UpdateAsync(true)),
-                new TextBlock { Text=App.VersionLabel.Contains("-preview.")?"启动自动检查 GitHub Releases · 预览版需手动安装":"启动自动检查 GitHub Releases · 安装前核验文件与发布者签名",
+                new TextBlock { Text="启动检查 GitHub Releases · 确认后下载、校验 SHA-256 并重启",
                     VerticalAlignment=VerticalAlignment.Center,TextWrapping=TextWrapping.Wrap } } });
         }
         panel.Children.Add(SectionTitle("数据库"));
@@ -937,6 +937,7 @@ public sealed class SettingsView : UserControl
             return;
 
         _services.Db.DeleteToken(row.CharacterId);
+        if(_host is MainWindow shell)shell.RefreshCharactersDropdown();
         _cacheInfo.Text = $"已移除角色 {row.CharacterName}";
         RefreshStats();
     }

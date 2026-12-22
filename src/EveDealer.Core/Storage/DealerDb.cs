@@ -1233,11 +1233,12 @@ public sealed class DealerDb : IDisposable
         return path.Select(id => sysMap.TryGetValue(id, out var h) ? h : new StargateHop(id, 0, id.ToString(), 0)).ToList();
     }
 
-    public List<(long CharacterId,string CharacterName,string Scopes)> ListPilots()
+    public List<(long CharacterId,string CharacterName,string Scopes)> ListPilots(bool signedInOnly=false)
     {
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT character_id,character_name,scopes FROM auth_tokens ORDER BY character_id";
+        cmd.CommandText = "SELECT character_id,character_name,scopes FROM auth_tokens " +
+            (signedInOnly ? "WHERE needs_relogin=0 " : "") + "ORDER BY character_id";
         using var r = cmd.ExecuteReader();
         var pilots = new List<(long,string,string)>();
         while (r.Read()) pilots.Add((r.GetInt64(0),r.GetString(1),r.GetString(2)));
