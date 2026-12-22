@@ -42,7 +42,19 @@ public sealed class CcpDataTests
         Assert.NotSame(HullMarkers.For(26).Colors[1],HullMarkers.For(27).Colors[1]);
         Assert.Equal("未分类",HullMarkers.For(0).Name);
         Assert.NotSame(HullMarkers.For(25).Colors[1],HullMarkers.For(25).Colors[2]);
-        Assert.All(HullMarkers.For(485).Colors,icon=>Assert.True(icon.IsFrozen));
+        Assert.All(HullMarkers.For(485).Colors,icon=>Assert.True(icon?.IsFrozen));
+        Assert.Same(HullMarkers.For(1283),HullMarkers.For(25,32880));
+        Assert.NotSame(HullMarkers.For(420,89240),HullMarkers.For(420));
+        foreach(string kind in new[]{"sun","moon","planet","station"})
+            Assert.True(HullMarkers.Bracket(kind).IsFrozen);
+        var original=HullMarkers.Bracket("frigate_32");
+        var blue=Assert.IsAssignableFrom<System.Windows.Media.Imaging.BitmapSource>(HullMarkers.For(25).Colors[1]);
+        var pixels=new byte[32*32*4];
+        var tinted=new byte[pixels.Length];
+        original.CopyPixels(pixels,128,0);
+        blue.CopyPixels(tinted,128,0);
+        Assert.NotEqual(pixels,tinted);
+        for(int i=3;i<pixels.Length;i+=4)Assert.Equal(pixels[i],tinted[i]);
     }
 
     [Fact]

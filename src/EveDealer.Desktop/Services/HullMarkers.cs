@@ -1,57 +1,70 @@
-using System.Windows;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 
 namespace EveDealer.Desktop.Services;
 
-// Reuse one vector marker per hull class. Never infer hull size from a localized ship name.
+// CCP Brackets, Tranquility build 3857798. Keep the original alpha and shadow for every side.
 internal static class HullMarkers
 {
-    internal static readonly Brush[] Palette=[Brushes.LightSlateGray,Brushes.DeepSkyBlue,Brushes.Tomato,Brushes.MediumSpringGreen,Brushes.Violet,Brushes.Orange];
-    internal sealed record Marker(string Name,ImageSource[] Colors);
-    static Marker Symbol(string name,string path)
+    internal static readonly SolidColorBrush[] Palette=[Brushes.LightSlateGray,Brushes.DeepSkyBlue,Brushes.Tomato,Brushes.MediumSpringGreen,Brushes.Violet,Brushes.Orange];
+    internal sealed record Marker(string Name,ImageSource?[] Colors);
+
+    internal static BitmapSource Bracket(string file)
     {
-        var shape=Geometry.Parse(path);
-        shape.Freeze();
+        using var stream=typeof(HullMarkers).Assembly.GetManifestResourceStream($"Brackets.{file}.png")
+            ??throw new System.IO.InvalidDataException($"缺少内置图标 {file}");
+        var frame=BitmapFrame.Create(stream,BitmapCreateOptions.PreservePixelFormat,BitmapCacheOption.OnLoad);
+        var image=new FormatConvertedBitmap(frame,PixelFormats.Bgra32,null,0);
+        image.Freeze();
+        return image;
+    }
+
+    static Marker Symbol(string name,string file)
+    {
+        var source=Bracket(file+"_32");
+        var stride=source.PixelWidth*4;
+        var pixels=new byte[stride*source.PixelHeight];
         var variants=new ImageSource[Palette.Length];
         for(int i=0;i<Palette.Length;i++)
         {
-            var drawing=new DrawingGroup();
-            using(var dc=drawing.Open())
+            source.CopyPixels(pixels,stride,0);
+            var tint=Palette[i].Color;
+            for(int p=0;p<pixels.Length;p+=4)
             {
-                dc.DrawRectangle(Brushes.Transparent,null,new Rect(0,0,20,20));
-                dc.DrawGeometry(Palette[i],null,shape);
+                pixels[p]=(byte)(pixels[p]*tint.B/255);
+                pixels[p+1]=(byte)(pixels[p+1]*tint.G/255);
+                pixels[p+2]=(byte)(pixels[p+2]*tint.R/255);
             }
-            var result=new DrawingImage(drawing);
+            var result=BitmapSource.Create(source.PixelWidth,source.PixelHeight,96,96,PixelFormats.Bgra32,null,pixels,stride);
             result.Freeze();
             variants[i]=result;
         }
         return new(name,variants);
     }
-    static readonly Marker Frigate=Symbol("护卫舰","M2,14 L10,5 18,14 10,10 Z");
-    static readonly Marker Destroyer=Symbol("驱逐舰","M2,12 L10,3 18,12 10,8 Z M4,17 L10,11 16,17 10,15 Z");
-    static readonly Marker Cruiser=Symbol("巡洋舰","M2,11 L10,3 18,11 10,8 Z M4,12 H16 V16 H4 Z");
-    static readonly Marker Battlecruiser=Symbol("战列巡洋舰","M2,9 L10,2 18,9 10,7 Z M3,10 H17 V13 H3 Z M5,15 H15 V18 H5 Z");
-    static readonly Marker Battleship=Symbol("战列舰","M2,6 L10,2 18,6 V14 L10,18 2,14 Z M6,8 V12 L10,14 14,12 V8 L10,6 Z");
-    static readonly Marker Dread=Symbol("无畏舰","M1,6 L7,3 V17 L1,14 Z M9,1 H11 V19 H9 Z M13,3 L19,6 V14 L13,17 Z");
-    static readonly Marker Carrier=Symbol("航空母舰","M1,4 H5 V16 H1 Z M7,6 L13,3 V17 L7,14 Z M15,4 H19 V16 H15 Z");
-    static readonly Marker Super=Symbol("超级航母","M1,3 H5 V17 H1 Z M7,4 L10,1 13,4 V16 L10,19 7,16 Z M15,3 H19 V17 H15 Z");
-    static readonly Marker Titan=Symbol("泰坦","M1,6 L10,1 19,6 V14 L10,19 1,14 Z M4,7 V13 H7 V7 Z M13,7 V13 H16 V7 Z");
-    static readonly Marker Support=Symbol("战力辅助舰","M7,2 H13 V7 H18 V13 H13 V18 H7 V13 H2 V7 H7 Z");
-    static readonly Marker Hauler=Symbol("工业运输舰","M2,5 H18 V15 H2 Z M5,8 V12 H15 V8 Z");
-    static readonly Marker Freighter=Symbol("大型工业舰","M1,4 H19 V16 H1 Z M4,7 V13 H7 V7 Z M9,7 V13 H11 V7 Z M13,7 V13 H16 V7 Z");
-    static readonly Marker Mining=Symbol("采矿舰","M2,3 H6 V10 L10,14 14,10 V3 H18 V12 L10,19 2,12 Z");
-    static readonly Marker Small=Symbol("轻型舰艇","M3,10 L10,5 17,10 10,15 Z M7,10 L10,12 13,10 10,8 Z");
-    static readonly Marker Pod=Symbol("太空舱","M10,3 A5,7 0 1 0 10,17 A5,7 0 1 0 10,3 Z");
-    static readonly Marker Unknown=Symbol("未分类","M2,4 L4,2 18,16 16,18 Z M16,2 L18,4 4,18 2,16 Z");
-    internal static Marker For(int id)=>id switch
+
+    static readonly Marker Frigate=Symbol("护卫舰","frigate"),Destroyer=Symbol("驱逐舰","destroyer"),
+        Cruiser=Symbol("巡洋舰","cruiser"),Battlecruiser=Symbol("战列巡洋舰","battlecruiser"),
+        Battleship=Symbol("战列舰","battleship"),Dread=Symbol("无畏舰","dreadnought"),
+        Carrier=Symbol("航空母舰","carrier"),Super=Symbol("超级航母","supercarrier"),
+        Titan=Symbol("泰坦","titan"),Support=Symbol("战力辅助舰","forceauxiliary"),
+        Hauler=Symbol("工业运输舰","industrial"),Freighter=Symbol("货舰","freighter"),
+        Command=Symbol("工业指挥舰","industrialcommand"),Mining=Symbol("采矿驳船","miningbarge"),
+        Miner=Symbol("采矿护卫舰","miningfrigate"),MinerDestroyer=Symbol("采矿驱逐舰","miningdestroyer"),
+        Pod=Symbol("太空舱","capsule"),Shuttle=Symbol("穿梭机","shuttle"),Rookie=Symbol("轻型护卫舰","rookie"),
+        Unknown=new("未分类",new ImageSource?[Palette.Length]);
+
+    internal static Marker For(int group,int type=0)=>group switch
     {
-        25 or 324 or 830 or 831 or 834 or 893 or 1283 or 1527=>Frigate,
+        25 when type is 32880 or 89648=>Miner,
+        420 when type is 89240 or 89647 or 91174=>MinerDestroyer,
+        1283=>Miner,
+        25 or 324 or 830 or 831 or 834 or 893 or 1527=>Frigate,
         420 or 541 or 1305 or 1534=>Destroyer,
-        26 or 358 or 832 or 833 or 894 or 906 or 963 or 1972=>Cruiser,
-        419 or 540 or 1201=>Battlecruiser,
+        26 or 358 or 832 or 833 or 894 or 906 or 963 or 1972 or 5087=>Cruiser,
+        419 or 540 or 1201 or 4902=>Battlecruiser,
         27 or 381 or 898 or 900=>Battleship,
         485 or 4594=>Dread,547 or 5120=>Carrier,659=>Super,30=>Titan,1538=>Support,
-        28 or 380 or 1202=>Hauler,513 or 883 or 902 or 941=>Freighter,463 or 543=>Mining,
-        29=>Pod,31 or 237 or 5087=>Small,_=>Unknown
+        28 or 380 or 1202=>Hauler,513 or 902=>Freighter,883 or 941=>Command,463 or 543=>Mining,
+        29=>Pod,31 or 1022=>Shuttle,237=>Rookie,_=>Unknown
     };
 }

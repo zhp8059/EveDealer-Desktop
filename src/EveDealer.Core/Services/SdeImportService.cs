@@ -62,8 +62,10 @@ public sealed partial class SdeImportService
                     bool noNames=check.ExecuteScalar() is null;
                     check.CommandText = "SELECT 1 FROM sde_compression LIMIT 1";
                     bool noCompression=check.ExecuteScalar() is null;
-                    if (noNames || noCompression)
-                        await Task.Run(() =>
+                    check.CommandText = "SELECT 1 FROM sde_landmarks LIMIT 1";
+                    bool noLandmarks=check.ExecuteScalar() is null;
+                    if (noNames || noCompression || noLandmarks)
+                        await Task.Run(async () =>
                         {
                             using var zip = ZipFile.OpenRead(zipPath);
                             if (ReadBuildFromZip(zip) is string build && build != latestBuild) return;
@@ -71,6 +73,7 @@ public sealed partial class SdeImportService
                             using var tx = conn.BeginTransaction();
                             if(names!=null)WriteStations(tx, names, ct);
                             if(noCompression)WriteCompression(zip,tx,ct);
+                            if(noLandmarks)await WriteLandmarks(zip,tx,ct);
                             tx.Commit();
                         }, ct);
                 }
@@ -122,7 +125,7 @@ public sealed partial class SdeImportService
         IProgress<(string Message, double Percent)>? progress = null,
         CancellationToken ct = default)
     {
-        return Task.Run(() =>
+        return Task.Run(async () =>
         {
             if (!File.Exists(zipPath))
                 throw new FileNotFoundException("未找到 SDE ZIP 文件", zipPath);
@@ -165,6 +168,7 @@ public sealed partial class SdeImportService
             DealerDb.WriteSdeData(tx,build, groups, types, systems, gates, categories,
                 atlasJson);
             WriteStations(tx, stations, ct);
+            await WriteLandmarks(zip,tx,ct);
             WriteCompression(zip,tx,ct);
             ct.ThrowIfCancellationRequested();
             if (_industry is not null && (bpActs.Count > 0 || typeMats.Count > 0))

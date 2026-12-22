@@ -14,6 +14,14 @@
 - 「适配 20 秒」把当前时段压缩到约 20 秒播放。也可选每秒推进 1、10 或 60 分钟。点击曲线或拖动游标定位，用「上一条」「下一条」跳到有损失的时刻。「设为起点」「设为终点」缩小范围，「完整区间」还原当前时段。
 - 3D 用不同颜色区分势力，直接显示无方框的吨位图标。列表、报表和多星系小图使用舰船图标。勾选「XYZ 网格」显示 XY 平面和三轴刻度。三轴均为每格 10 km，远处按整格抽稀并注明绘线间隔。默认以损失点范围的中心为原点，「聚焦选中」将所选点置于原点，适合查看相距很远的局部战斗。
 
+## 位置参照与图标
+
+- 「战场参照」按当前战损点范围取景，显示视野内的恒星、行星、卫星和 NPC 空间站。「星系全景」按这些天体和战损的整体范围取景。「仅战损」隐藏参照物。切换不改变游标或统计结果。
+- 位置与战损坐标共用米制投影，旋转、平移和缩放同步。重叠时同类合并，不同类图标可用细线指回坐标。悬停查看名称和编号，滚轮放大可分辨近邻。右侧选中一条有坐标的损失，再点「聚焦选中」查看战场局部。
+- 坐标取自 [CCP SDE](https://developers.eveonline.com/docs/services/static-data/) 的 mapStars、mapPlanets、mapMoons 和 npcStations。主恒星未提供单独位置时以本星系原点表示，其他对象缺坐标时跳过。图中不推测玩家建筑位置。位置是静态参考，不能还原历史轨道。
+- 新导入 SDE 时写入本地位置表，已安装同版本且保留 ZIP 的用户会在检查更新时补建。缺少位置数据时可从设置重新导入完整 JSONL ZIP。离线打开历史快照使用当前本地 SDE。
+- 图标来自 [CCP Brackets 资源](https://developers.eveonline.com/blog/changes-coming-to-the-eve-online-imageset)，原文件归 CCP 所有，参见 [CCP 社区工具包说明](https://community.eveonline.com/community/content-creation/toolkit/)。本版采用 [Tranquility 3857798](https://binaries.eveonline.com/eveonline_3857798.txt) 的 resfileindex.txt，路径为 `res:/ui/texture/shared/brackets/`。19 个舰级文件保留原轮廓、透明度和阴影，应用按阵营着色。舰级由本地 SDE 分组和特定船型 ID 匹配，未识别显示问号。恒星、行星、卫星和空间站分别用 sun.png、planet.png、moon.png 和 station.png。
+
 ## 战斗报表
 
 统计当前视图、所选星系与筛选条件内截至游标的记录。打开报表会暂停播放。报表内搜索只筛选表格行。

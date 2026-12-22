@@ -19,6 +19,9 @@ internal sealed class BattleView:UserControl
     readonly Button reports=new(){Content="战斗报表",IsEnabled=false,ToolTip="按当前星系、筛选和游标统计伤害、人员和编成"};
     readonly CheckBox plane=new(){Content="XYZ 网格",IsChecked=true,VerticalAlignment=VerticalAlignment.Center,
         ToolTip="XY 参考面和 XYZ 三轴每格 10 km，远景抽稀绘线。聚焦后以选中损失点为原点。"};
+    readonly ComboBox scenery=new(){Width=108,Visibility=Visibility.Collapsed,
+        ItemsSource=new[]{"战场参照","星系全景","仅战损"},SelectedIndex=0,
+        ToolTip="战场参照保留局部比例。星系全景显示恒星、行星、卫星与 NPC 空间站。悬停查看名称，滚轮缩放。"};
     readonly ComboBox heat=new(){ItemsSource=new[]{"损失数量","损失估值"},SelectedIndex=0,Width=100,Visibility=Visibility.Collapsed};
     readonly ComboBox faction=new(){Width=108,Visibility=Visibility.Collapsed,ToolTip="按受损方筛选"};
     readonly ComboBox saved=new(){Width=220,DisplayMemberPath="Label"};
@@ -128,6 +131,9 @@ internal sealed class BattleView:UserControl
             ActionButton("势力划分",(_,_)=>EditSides(false)),ActionButton("改派本条",(_,_)=>EditSides(true))}};
         plane.Click+=(_,_)=>{if(plot!=null){plot.ShowPlane=plane.IsChecked==true;plot.Redraw();}};
         options.Children.Add(plane);
+        options.Children.Add(scenery);
+        System.Windows.Automation.AutomationProperties.SetName(scenery,"3D 位置参照");
+        scenery.SelectionChanged+=(_,_)=>{plot?.Reset();Filter();};
         options.Children.Add(heat);
         options.Children.Add(faction);
         heat.SelectionChanged+=(_,_)=>{if(plot!=null){plot.HeatValue=heat.SelectedIndex==1;plot.Redraw();}};
@@ -300,6 +306,7 @@ internal sealed class BattleView:UserControl
             sides.Check(snapshot.Id);
             var assets=await Task.Run(()=>BattleAssets.Ships(services,snapshot,path,import,token),token);
             var map=await Task.Run(()=>new StarmapIndex(atlas.Map),token);
+            var landmarks=await Task.Run(()=>snapshot.Scope.Systems.ToDictionary(id=>id,services.Sde.Landmarks),token);
             if(snapshot.Scope.Systems.Any(i=>!map.SystemsById.ContainsKey(i)))throw new InvalidDataException("当前 SDE 缺少该星系。");
             token.ThrowIfCancellationRequested();
             if(import)
@@ -315,7 +322,7 @@ internal sealed class BattleView:UserControl
             if(!IsLoaded)return;
             Pause();
             data=snapshot;ships=assets.Names;
-            var graph=new BattlePlot{Sides=sides,Scope=snapshot.Scope,Description=Description,Pick=Pick,Seek=Seek,HeatValue=heat.SelectedIndex==1};
+            var graph=new BattlePlot{Landmarks=landmarks,Sides=sides,Scope=snapshot.Scope,Description=Description,Pick=Pick,Seek=Seek,HeatValue=heat.SelectedIndex==1};
             foreach(int id in snapshot.Scope.Systems)
             {
                 graph.Stars[id]=map.SystemsById[id];
@@ -385,6 +392,8 @@ internal sealed class BattleView:UserControl
         focus.IsEnabled=plot.Mode==0;
         string key=filter.Text.Trim();
         segment.Visibility=plot.Mode==0 && segment.Items.Count>1?Visibility.Visible:Visibility.Collapsed;
+        plot.Scenery=scenery.SelectedIndex;
+        scenery.Visibility=plot.Mode==0?Visibility.Visible:Visibility.Collapsed;
         plane.Visibility=plot.Mode==0?Visibility.Visible:Visibility.Collapsed;
         heat.Visibility=plot.Mode==2?Visibility.Visible:Visibility.Collapsed;
         faction.Visibility=Visibility.Visible;

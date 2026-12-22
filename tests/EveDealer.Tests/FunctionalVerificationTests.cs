@@ -191,6 +191,12 @@ public sealed class FunctionalVerificationTests
             var sw = System.Diagnostics.Stopwatch.StartNew();
             var res = await sde.ImportFromZipAsync(sdeZip!);
             sw.Stop();
+            var marks=sde.Landmarks(30000142);
+            Assert.Equal(new BattlePoint(0,0,0),Assert.Single(marks,m=>m.Kind=="sun").Position);
+            Assert.Contains(marks,m=>m.Id==40009077 && m.Kind=="planet" && m.Position.X==-35639949630);
+            Assert.Contains(marks,m=>m.Id==40009081 && m.Kind=="moon" && m.Position.Y==21725629043);
+            Assert.Contains(marks,m=>m.Id==60003760 && m.Kind=="station" && m.Position.Z==436489052160 && m.Label.Contains("吉他"));
+            Assert.Empty(sde.Landmarks(-1));
             var station=new CharacterStore(db).GetUniverseNames([60003760])[60003760];
             Assert.Contains("吉他",station);
             Assert.Contains("卫星 4",station);

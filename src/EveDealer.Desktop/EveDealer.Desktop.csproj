@@ -16,6 +16,7 @@
 
   <ItemGroup>
     <EmbeddedResource Include="ccp-atlas.json.gz" LogicalName="ccp-atlas.json.gz" />
+    <EmbeddedResource Include="Brackets/*.png" LogicalName="Brackets.%(Filename)%(Extension)" />
     <Resource Include="app.ico" />
     <Resource Include="brand-light.png" />
     <Resource Include="brand-dark.png" />
