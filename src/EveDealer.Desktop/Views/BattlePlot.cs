@@ -160,23 +160,23 @@ internal sealed class BattlePlot : FrameworkElement
 
     void Plane(DrawingContext dc,Point origin,Vector x,Vector y,Vector z,double unit,Rect box)
     {
-        double determinant=Vector.CrossProduct(x,y);
+        double determinant=Vector.CrossProduct(x,z);
         double metres=GridMetres(unit,determinant);
         double spacing=unit*metres;
         var a=x*spacing;
-        var b=y*spacing;
+        var b=z*spacing;
         var cross=Vector.CrossProduct(a,b);
         var centre=new Point(box.Width/2,box.Height/2);
         if(Math.Abs(determinant)>.025)
         {
             var ix=Math.Round(Vector.CrossProduct(centre-origin,b)/cross);
-            var iy=Math.Round(Vector.CrossProduct(a,centre-origin)/cross);
-            var pivotOnPlane=origin+a*ix+b*iy;
+            var iz=Math.Round(Vector.CrossProduct(a,centre-origin)/cross);
+            var pivotOnPlane=origin+a*ix+b*iz;
             int range=(int)Math.Clamp(Math.Ceiling((box.Width+box.Height)*Math.Max(a.Length,b.Length)/Math.Abs(cross)),2,200);
             // Limit distant endpoints at extreme zoom so WPF can clip them reliably.
             double span=Math.Max(box.Width,box.Height)*2;
             var dx=x*(span/Math.Max(.001,x.Length));
-            var dy=y*(span/Math.Max(.001,y.Length));
+            var dz=z*(span/Math.Max(.001,z.Length));
             var grid=new StreamGeometry();
             using(var lines=grid.Open())
             for(int i=-range;i<=range;i++)
@@ -184,9 +184,9 @@ internal sealed class BattlePlot : FrameworkElement
                 var p=pivotOnPlane+b*i;
                 var q=pivotOnPlane+a*i;
                 p+=x*(Vector.Multiply(centre-p,x)/x.LengthSquared);
-                q+=y*(Vector.Multiply(centre-q,y)/y.LengthSquared);
-                if(iy+i!=0 && (centre-p).Length<span){lines.BeginFigure(p-dx,false,false);lines.LineTo(p+dx,true,false);}
-                if(ix+i!=0 && (centre-q).Length<span){lines.BeginFigure(q-dy,false,false);lines.LineTo(q+dy,true,false);}
+                q+=z*(Vector.Multiply(centre-q,z)/z.LengthSquared);
+                if(iz+i!=0 && (centre-p).Length<span){lines.BeginFigure(p-dx,false,false);lines.LineTo(p+dx,true,false);}
+                if(ix+i!=0 && (centre-q).Length<span){lines.BeginFigure(q-dz,false,false);lines.LineTo(q+dz,true,false);}
             }
             grid.Freeze();
             dc.DrawGeometry(null,gridLine,grid);
@@ -215,7 +215,7 @@ internal sealed class BattlePlot : FrameworkElement
         }
         Axis(x,gridX,"X");Axis(y,gridY,"Y");Axis(z,gridZ,"Z");
         var distance=metres>=1e10?$"{metres/149597870700d:N3} AU":metres>=1000?$"{metres/1000:N0} km":$"{metres:N0} m";
-        var caption=$"XYZ · {distance}/格";
+        var caption=$"XZ · {distance}/格";
         Label(dc,caption,Math.Max(6,box.Width-230),5,Brushes.LightSteelBlue,224);
     }
 

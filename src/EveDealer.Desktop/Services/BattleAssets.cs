@@ -30,7 +30,77 @@ internal static class BattleAssets
         }
     }
 
-    internal static async Task<(Dictionary<int,string> Names,Dictionary<int,ImageSource> Icons,Dictionary<int,int> Groups,Dictionary<long,ImageSource> Logos)> Ships(
+    internal sealed record Organization(long Id,bool Alliance,string Key,int Count,string Text)
+    {
+        public ImageSource? Logo {get;set;}
+        public string Initial=>Logo!=null?"":Alliance?"盟":"团";
+    }
+
+    internal static Organization[] Organizations(BattleSnapshot snapshot)=>snapshot.Kills
+        .SelectMany(k=>k.Attackers.Append(k.Victim)).Where(p=>p.Alliance>0 || p.Corporation>0)
+        .GroupBy(p=>(Id:p.Alliance>0?p.Alliance:p.Corporation,Alliance:p.Alliance>0))
+        .Select(group=>{
+            var count=group.Where(p=>p.Character>0).DistinctBy(p=>p.Character).Count();
+            var id=group.Key.Id;
+            return new Organization(id,group.Key.Alliance,group.First().Org,count,$"({count}) {snapshot.Names.GetValueOrDefault(id,"#"+id)}");
+        }).OrderByDescending(o=>o.Count).ThenBy(o=>o.Key).ToArray();
+
+    static BitmapImage Decode(byte[] bytes)
+    {
+        using var stream=new MemoryStream(bytes);
+        var image=new BitmapImage();
+        image.BeginInit();image.CacheOption=BitmapCacheOption.OnLoad;image.DecodePixelWidth=64;
+        image.StreamSource=stream;image.EndInit();image.Freeze();
+        return image;
+    }
+
+    static async Task<BitmapImage?> ReadImage(string path,long id,string kind,bool online,CancellationToken token)
+    {
+        bool ship=kind=="types";
+        string file=Path.Combine(path,(ship?id:-id)+".img");
+        static bool Recoverable(Exception e)=>e is IOException or InvalidDataException or UnauthorizedAccessException or
+            HttpRequestException or OperationCanceledException or NotSupportedException or FormatException or ArgumentException or
+            System.Runtime.InteropServices.COMException;
+        try
+        {
+            if(File.Exists(file))
+            {
+                if(File.GetAttributes(file).HasFlag(FileAttributes.ReparsePoint))return null;
+                if(new FileInfo(file).Length is >0 and <=256*1024)
+                    return Decode(await File.ReadAllBytesAsync(file,token));
+            }
+        }
+        catch(Exception e) when(!token.IsCancellationRequested && Recoverable(e)){}
+        if(!online)return null;
+        BitmapImage? result=null;
+        try
+        {
+            using var request=new HttpRequestMessage(HttpMethod.Get,$"https://images.evetech.net/{kind}/{id}/{(ship?"render":"logo")}?size=64");
+            request.Headers.UserAgent.ParseAdd("EveDealer/3.6.0");
+            using var response=await Images.SendAsync(request,token);
+            response.EnsureSuccessStatusCode();
+            var bytes=await response.Content.ReadAsByteArrayAsync(token);
+            result=Decode(bytes);
+            // Only replace a damaged cache entry once the new image has decoded.
+            string temp=file+"."+Guid.NewGuid().ToString("N")+".tmp";
+            try
+            {
+                await File.WriteAllBytesAsync(temp,bytes,token);
+                File.Move(temp,file,true);
+            }
+            finally {File.Delete(temp);}
+        }
+        catch(Exception e) when(!token.IsCancellationRequested && Recoverable(e)){}
+        return result;
+    }
+
+    internal static Task LoadLogos(Organization[] entries,string path,bool online,CancellationToken ct)=>
+        Parallel.ForEachAsync(entries,new ParallelOptions{CancellationToken=ct,MaxDegreeOfParallelism=2},async (org,token)=>
+        {
+            org.Logo??=await ReadImage(path,org.Id,org.Alliance?"alliances":"corporations",online,token);
+        });
+
+    internal static async Task<(Dictionary<int,string> Names,Dictionary<int,ImageSource> Icons,Dictionary<int,int> Groups,Organization[] Organizations)> Ships(
         DesktopServices services,BattleSnapshot snapshot,string path,bool online,CancellationToken ct)
     {
         var types=snapshot.Kills.Select(k=>k.Victim.Ship).Concat(snapshot.Kills.SelectMany(k=>k.Attackers).Select(a=>a.Ship))
@@ -38,40 +108,12 @@ internal static class BattleAssets
         var groups=new Dictionary<int,int>();
         var names=services.IndustryStore.ShipNames(types,groups);
         var images=new Dictionary<int,ImageSource>();
-        var logos=new Dictionary<long,ImageSource>();
-        var organizations=snapshot.Kills.SelectMany(k=>k.Attackers.Append(k.Victim))
-            .Select(p=>(Id:p.Alliance>0?p.Alliance:p.Corporation,Kind:p.Alliance>0?"alliances":"corporations"))
-            .Where(o=>o.Id>0).DistinctBy(o=>o.Id).Take(32);
-        var work=types.Take(256).Select(id=>(Id:(long)id,Kind:"types")).Concat(organizations);
-        await Parallel.ForEachAsync(work,new ParallelOptions{CancellationToken=ct,MaxDegreeOfParallelism=2},async (entry,token)=>{
-            var (id,kind)=entry;
-            bool ship=kind=="types";
-            string file=Path.Combine(path,(ship?id:-id)+".img");
-            BitmapImage? bmp=null;
-            try
-            {
-                bool local=File.Exists(file);
-                if(local || online)
-                {
-                    if(local && (new FileInfo(file).Length>256*1024 || File.GetAttributes(file).HasFlag(FileAttributes.ReparsePoint)))throw new InvalidDataException();
-                    var bytes=local?await File.ReadAllBytesAsync(file,token):
-                        await Images.GetByteArrayAsync($"https://images.evetech.net/{kind}/{id}/{(ship?"render":"logo")}?size=64",token);
-                    using var stream=new MemoryStream(bytes);
-                    var image=new BitmapImage();
-                    image.BeginInit();image.CacheOption=BitmapCacheOption.OnLoad;image.DecodePixelWidth=64;
-                    image.StreamSource=stream;image.EndInit();image.Freeze();bmp=image;
-                    if(!local)await File.WriteAllBytesAsync(file,bytes,token);
-                }
-            }
-            catch(Exception ex) when(!token.IsCancellationRequested && ex is IOException or InvalidDataException or
-                HttpRequestException or OperationCanceledException or NotSupportedException or FormatException or ArgumentException){}
-            if(ship)
-            {
-                bmp??=services.GetIconImage((int)id);
-                if(bmp!=null)lock(images)images[(int)id]=bmp;
-            }
-            else if(bmp!=null)lock(logos)logos[id]=bmp;
+        var organizations=Organizations(snapshot);
+        await LoadLogos(online?organizations.Take(32).ToArray():organizations,path,online,ct);
+        await Parallel.ForEachAsync(types.Take(256),new ParallelOptions{CancellationToken=ct,MaxDegreeOfParallelism=2},async (id,token)=>{
+            var bmp=await ReadImage(path,id,"types",online,token)??services.GetIconImage(id);
+            if(bmp!=null)lock(images)images[id]=bmp;
         });
-        return (names,images,groups,logos);
+        return (names,images,groups,organizations);
     }
 }

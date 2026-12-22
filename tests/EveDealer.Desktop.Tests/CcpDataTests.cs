@@ -64,6 +64,38 @@ public sealed class CcpDataTests
     }
 
     [Fact]
+    public async Task FactionLogosRankDistinctPilotsAndReadOldSnapshotsOffline()
+    {
+        var at=DateTimeOffset.UtcNow;
+        var corp=new Pilot(42,1000044,0,1,0);
+        var pilots=Enumerable.Range(1,35).Select(i=>new Pilot(i,i,i,1,0)).ToArray();
+        var a=new Pilot(100,1,99003581,1,0);
+        var loss=new Loss(1,"",at,1,1,corp,null,[..pilots,a,a,a with{Character=101}]);
+        var snapshot=new BattleSnapshot(1,Guid.NewGuid(),new([1],at,at.AddHours(1)),"sample",[loss],0,[],[]);
+        var rows=BattleAssets.Organizations(snapshot);
+        Assert.Equal(37,rows.Length);
+        Assert.Equal((99003581L,2,"盟"),(rows[0].Id,rows[0].Count,rows[0].Initial));
+        var corporation=Assert.Single(rows,r=>!r.Alliance);
+        Assert.Equal("团",corporation.Initial);
+        var root=Directory.CreateTempSubdirectory();
+        try
+        {
+            var image=typeof(Views.BattleView).Assembly;
+            using var stream=image.GetManifestResourceStream("Brackets.stargate.png");
+            Assert.NotNull(stream);
+            using(var file=File.Create(Path.Combine(root.FullName,"-99003581.img")))stream.CopyTo(file);
+            File.WriteAllText(Path.Combine(root.FullName,"-1000044.img"),"bad image");
+            await BattleAssets.LoadLogos(rows,root.FullName,false,default);
+            Assert.True(rows[0].Logo?.IsFrozen);
+            Assert.Empty(rows[0].Initial);
+            Assert.Null(corporation.Logo);
+            Assert.Equal(2,root.GetFiles().Length);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(()=>BattleAssets.LoadLogos(rows,root.FullName,true,new CancellationToken(true)));
+        }
+        finally{root.Delete(true);}
+    }
+
+    [Fact]
     public void AxisGridUsesDynamicMetricStepsAtAllScales()
     {
         Assert.Equal(1,Views.BattlePlot.GridMetres(100,1));

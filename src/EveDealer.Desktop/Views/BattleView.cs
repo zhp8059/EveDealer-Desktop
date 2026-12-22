@@ -8,6 +8,7 @@ using System.Windows.Threading;
 using EveDealer.Core.Services;
 using EveDealer.Desktop.Services;
 using MaoshaPort.Starmap;
+using OrgRow=EveDealer.Desktop.Services.BattleAssets.Organization;
 
 namespace EveDealer.Desktop.Views;
 
@@ -17,8 +18,8 @@ internal sealed class BattleView:UserControl
     readonly string folder;
     readonly TextBox reportLink=new(){Width=348,ToolTip="粘贴 https://br.evetools.org/br/… 的公开链接"};
     readonly Button reports=new(){Content="战斗报表",IsEnabled=false,ToolTip="按当前星系、筛选和游标统计伤害、人员和编成"};
-    readonly CheckBox plane=new(){Content="XYZ 网格",IsChecked=true,VerticalAlignment=VerticalAlignment.Center,
-        ToolTip="XY 参考面与 XYZ 三轴使用同一动态间距，右上角显示实际格距。聚焦后以选中损失点为原点。"};
+    readonly CheckBox plane=new(){Content="XZ 网格",IsChecked=true,VerticalAlignment=VerticalAlignment.Center,
+        ToolTip="XZ 参考面与 XYZ 三轴使用同一动态间距，右上角显示实际格距。聚焦后以选中损失点为原点。"};
     readonly ComboBox scenery=new(){Width=108,Visibility=Visibility.Collapsed,
         ItemsSource=new[]{"战场参照","星系全景","仅战损"},SelectedIndex=0,
         ToolTip="战场参照保留局部比例。星系全景显示恒星、行星、卫星、星门与 NPC 空间站。悬停查看名称，滚轮缩放。"};
@@ -85,8 +86,7 @@ internal sealed class BattleView:UserControl
 
     record StarRow(int Id,string Label);
     record EventRow(Loss Kill,string Text,ImageSource? 图标);
-    record OrgRow(string Key,string Text,ImageSource? Logo,int Count);
-    Dictionary<long,ImageSource> logos=[];
+    OrgRow[] organizations=[];
     BattleSnapshot? data;
     BattlePlot? plot;
     Dictionary<int,string> ships=[];
@@ -318,7 +318,7 @@ internal sealed class BattleView:UserControl
             RemoveFiles(row.Path);
             if(data!=null && Current==row.Path)
             {
-                Pause();body.Children.Clear();body.Children.Add(hint);plot=null;RefreshTimeline();data=null;ships.Clear();logos.Clear();totals.Clear();
+                Pause();body.Children.Clear();body.Children.Add(hint);plot=null;RefreshTimeline();data=null;ships.Clear();organizations=[];totals.Clear();
                 list.ItemsSource=null;focus.ItemsSource=null;details.Text=summary.Text="";legend.Children.Clear();stamp.Text=coverage.Text="";coverage.ToolTip=null;panel.IsExpanded=true;reports.IsEnabled=false;
             }
             status.Text="已清理所选快照";Refresh();
@@ -406,7 +406,7 @@ internal sealed class BattleView:UserControl
             }
             if(!IsLoaded)return;
             Pause();
-            data=snapshot;ships=assets.Names;logos=assets.Logos;
+            data=snapshot;ships=assets.Names;organizations=assets.Organizations;
             var graph=new BattlePlot{Landmarks=landmarks,Sides=sides,Scope=snapshot.Scope,Description=Description,Pick=Pick,Seek=Seek,HeatValue=heat.SelectedIndex==1};
             foreach(int id in snapshot.Scope.Systems)
             {
@@ -642,13 +642,7 @@ internal sealed class BattleView:UserControl
         else
         {
             var losses=data.Kills.GroupBy(k=>k.Victim.Org).ToDictionary(g=>g.Key,g=>g.Count());
-            var rows=data.Kills.SelectMany(k=>k.Attackers.Append(k.Victim)).Where(p=>p.Org!="")
-                .GroupBy(p=>p.Org).Select(g=>{
-                    var p=g.First();
-                    long id=p.Alliance>0?p.Alliance:p.Corporation;
-                    int count=g.Where(x=>x.Character>0).DistinctBy(x=>x.Character).Count();
-                    return new OrgRow(p.Org,$"({count}) {PilotName(id)}",logos.GetValueOrDefault(id),count);
-                }).OrderByDescending(o=>o.Count).ThenBy(o=>o.Key).ToArray();
+            var rows=organizations;
             var row=new FrameworkElementFactory(typeof(DockPanel));
             void Arrow(int delta)
             {
@@ -676,7 +670,15 @@ internal sealed class BattleView:UserControl
             plate.SetValue(Border.BackgroundProperty,Brushes.LightGray);
             plate.SetValue(Border.CornerRadiusProperty,new CornerRadius(3));
             plate.SetValue(MarginProperty,new Thickness(3,2,3,2));
-            plate.AppendChild(icon);
+            var badge=new FrameworkElementFactory(typeof(Grid));
+            var fallback=new FrameworkElementFactory(typeof(TextBlock));
+            fallback.SetBinding(TextBlock.TextProperty,new System.Windows.Data.Binding("Initial"));
+            fallback.SetValue(TextBlock.ForegroundProperty,Brushes.DarkSlateGray);
+            fallback.SetValue(VerticalAlignmentProperty,VerticalAlignment.Center);
+            fallback.SetValue(HorizontalAlignmentProperty,HorizontalAlignment.Center);
+            badge.AppendChild(fallback);
+            badge.AppendChild(icon);
+            plate.AppendChild(badge);
             row.AppendChild(plate);
             var text=new FrameworkElementFactory(typeof(TextBlock));
             text.SetBinding(TextBlock.TextProperty,new System.Windows.Data.Binding("Text"));
@@ -723,6 +725,42 @@ internal sealed class BattleView:UserControl
                 if(selected!=null)groups[next.Side(selected.Key)].SelectedItem=selected;
             }
             Reload(rows.FirstOrDefault());
+            var pending=new Queue<OrgRow>(rows.Where(o=>o.Logo==null));
+            if(pending.Count>0)
+            {
+                var directory=Current;
+                var stop=new CancellationTokenSource();
+                window.Closed+=(_,_)=>{stop.Cancel();stop.Dispose();};
+                var repair=new Button{Margin=new Thickness(2),ToolTip="从 CCP 图像服务补取缺失的联盟和军团图标，保存到本次快照。每次最多 32 个。"};
+                void Caption()
+                {
+                    repair.IsEnabled=pending.Count>0;
+                    repair.Content=pending.Count==0?"图标已补齐":$"补齐图标（缺 {pending.Count}）";
+                }
+                Caption();
+                repair.Click+=async (_,_)=>{
+                    repair.IsEnabled=false;
+                    var batch=pending.Take(32).ToArray();
+                    var token=stop.Token;
+                    repair.Content="读取图标…";
+                    try
+                    {
+                        await BattleAssets.LoadLogos(batch,directory,true,token);
+                        if(token.IsCancellationRequested)return;
+                        foreach(var org in batch)
+                        {
+                            pending.Dequeue();
+                            if(org.Logo==null)pending.Enqueue(org);
+                        }
+                        foreach(var box in groups)box.Items.Refresh();
+                        Caption();
+                        if(batch.Any(o=>o.Logo==null))repair.Content=$"重试图标（缺 {pending.Count}）";
+                    }
+                    catch(OperationCanceledException) when(token.IsCancellationRequested){}
+                    catch(Exception e){Caption();repair.ToolTip=e.Message;}
+                };
+                tools.Children.Add(repair);
+            }
             var help=Label("联盟优先，未加入联盟的按军团归类。括号内为参战人数。左右移动后点击保存，单条改派优先。");
             DockPanel.SetDock(help,Dock.Top);root.Children.Add(help);
         }
