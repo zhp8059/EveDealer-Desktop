@@ -18,7 +18,7 @@ internal sealed class BattleView:UserControl
     readonly string folder;
     readonly TextBox reportLink=new(){Width=348,ToolTip="粘贴 https://br.evetools.org/br/… 的公开链接"};
     readonly Button reports=new(){Content="战斗报表",IsEnabled=false,ToolTip="按当前星系、筛选和游标统计伤害、人员和编成"};
-    readonly CheckBox plane=new(){Content="XZ 网格",IsChecked=false,VerticalAlignment=VerticalAlignment.Center,
+    readonly CheckBox plane=new(){Content="XZ 网格",IsChecked=BattlePlot.DefaultShowPlane,VerticalAlignment=VerticalAlignment.Center,
         ToolTip="XZ 参考面与 XYZ 三轴使用同一动态间距，右上角显示实际格距。聚焦后以选中损失点为原点。"};
     readonly WrapPanel battlefields=new();
     readonly ComboBox battlefield=new(){Width=192,ToolTip=$"按 {BattleClusters.RangeKm:N0} km 连通范围划分，切换取景保留星系统计与时间游标"};

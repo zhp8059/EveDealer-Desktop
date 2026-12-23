@@ -100,6 +100,7 @@ public sealed class DashboardRefreshTests
             Sides=new(1,Guid.NewGuid(),[],[],[],[]),Scope=new([1],time.AddHours(-48),time),
             FocusId=1,CursorUtc=time,Pick=(_,_)=>{},Description=_=>"",Seek=_=>{}
         };
+        Assert.True(plot.ShowPlane);
         plot.Stars[1]=new(){Id=1};
         plot.Groups[603]=25;
         plot.Landmarks[1]=[new(123,"planet","吉他 IV",new(48000,2,3))];
@@ -144,6 +145,24 @@ public sealed class DashboardRefreshTests
         var names=Field<List<Rect>>(plot,"labels");
         Assert.Equal(4,names.Count);
         foreach(var name in names)Assert.Single(names,other=>name.IntersectsWith(other));
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var services=new DesktopServices(dir.FullName);
+            var view=new BattleView(services);
+            var toggle=Field<CheckBox>(view,"plane");
+            Assert.True(toggle.IsChecked);
+            typeof(BattleView).GetField("plot",BindingFlags.Instance|BindingFlags.NonPublic)!.SetValue(view,plot);
+            foreach(bool enabled in new[]{false,true})
+            {
+                toggle.IsChecked=enabled;
+                toggle.RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent));
+                Assert.Equal(enabled,plot.ShowPlane);
+                plot.Arrange(new Rect(0,0,800,600));
+                Assert.Equal(4,names.Count);
+            }
+        }
+        finally {dir.Delete(true);}
         return Task.CompletedTask;
     });
 

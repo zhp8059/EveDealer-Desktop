@@ -19,7 +19,8 @@ internal sealed class BattlePlot : FrameworkElement
     static readonly Typeface font=new("Microsoft YaHei UI");
     internal readonly Dictionary<int,ImageSource> Images=[];
     internal readonly Dictionary<int,int> Groups=[];
-    internal bool ShowPlane;
+    internal const bool DefaultShowPlane=true;
+    internal bool ShowPlane=DefaultShowPlane;
     internal int Scenery;
     internal Dictionary<int,BattleLandmark[]> Landmarks=[];
     sealed class Reference(BattleLandmark mark,Point anchor,Point centre)
