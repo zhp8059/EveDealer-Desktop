@@ -35,7 +35,7 @@
                         </Style>
                     </Image.Style>
                 </Image>
-                <Button Content="刷新数据" ToolTip="同步行情及全部已登录角色" Style="{DynamicResource PrimaryButtonStyle}" DockPanel.Dock="Right" Margin="6,0,0,0" VerticalAlignment="Center" Click="OnRefreshData"/>
+                <Button x:Name="RefreshDataButton" Content="刷新数据" ToolTip="同步行情及全部已登录角色" Style="{DynamicResource PrimaryButtonStyle}" DockPanel.Dock="Right" Margin="6,0,0,0" VerticalAlignment="Center" Click="OnRefreshData"/>
                 <Button x:Name="LoginButton" Content="登录 EVE" DockPanel.Dock="Right" Margin="6,0,0,0" VerticalAlignment="Center" Click="OnLoginEve"/>
                 <ComboBox x:Name="CharacterCombo" ToolTip="切换当前角色，联动库存、蓝图、任务、财富、人物档案与所属军团" Width="170" DockPanel.Dock="Right" Margin="8,0,0,0" VerticalAlignment="Center"/>
                 <Button Content="搜索" DockPanel.Dock="Right" Margin="6,0,0,0" VerticalAlignment="Center" Click="OnGlobalSearchClick"/>
@@ -159,11 +159,18 @@
             </Border>
         </Grid>
 
-        <Border x:Name="TaskBar" Grid.Row="2" Background="{DynamicResource AppBgBrush}" Padding="10,4">
+        <Border x:Name="TaskBar" Grid.Row="2" Background="{DynamicResource AppBgBrush}" Padding="10,1">
             <DockPanel VerticalAlignment="Center">
-                <TextBlock x:Name="TaskLabel" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" Text="就绪" FontWeight="Bold" VerticalAlignment="Center" DockPanel.Dock="Left" Margin="0,0,10,0"/>
-                <Button x:Name="CancelTaskButton" Content="取消同步" DockPanel.Dock="Right" Padding="10,2" IsEnabled="False" Click="OnCancelTask" Margin="10,0,0,0"/>
-                <ProgressBar x:Name="GlobalProgress" Height="4" VerticalAlignment="Center" Minimum="0" Maximum="100" Value="0"/>
+                <Button x:Name="CancelTaskButton" Content="取消当前" ToolTip="只取消当前选中的任务" DockPanel.Dock="Right" Padding="10,2" IsEnabled="False" Click="OnCancelTask" Margin="10,0,0,0"/>
+                <ComboBox x:Name="TaskSelector" IsSynchronizedWithCurrentItem="False" DockPanel.Dock="Left" Width="162" Margin="0,0,10,0" Visibility="Collapsed" AutomationProperties.Name="选择同步任务" ToolTip="切换查看进度或取消所选任务" SelectionChanged="OnTaskSelected"/>
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="2*"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock x:Name="TaskLabel" TextTrimming="CharacterEllipsis" Text="就绪" FontWeight="Bold" VerticalAlignment="Center" HorizontalAlignment="Left" Margin="0,0,10,0"/>
+                    <ProgressBar x:Name="GlobalProgress" Grid.Column="1" Height="4" VerticalAlignment="Center" Minimum="0" Maximum="100" Value="0"/>
+                </Grid>
             </DockPanel>
         </Border>
 

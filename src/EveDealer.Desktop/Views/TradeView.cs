@@ -115,10 +115,10 @@ public sealed class TradeView : UserControl
         r0.Children.Add(_listingRadio);
         r0.Children.Add(_originCombo);
         var btnSwap = new Button { Content = "⇄", Width = 34, Margin = new Thickness(4, 0, 4, 0) };
-        btnSwap.Click += (_, _) =>
+        btnSwap.Click += async (_, _) =>
         {
             (_originCombo.SelectedItem, _destCombo.SelectedItem) = (_destCombo.SelectedItem, _originCombo.SelectedItem);
-            RunScan();
+            await RunScanAsync();
         };
         r0.Children.Add(btnSwap);
         r0.Children.Add(_destCombo);
@@ -138,7 +138,7 @@ public sealed class TradeView : UserControl
         slip.Children.Add(Lbl("  单侧滑点 % "));
         slip.Children.Add(_slipBox);
         r1.Children.Add(slip);
-        _queryBox.KeyDown += (_, e) => { if (e.Key == System.Windows.Input.Key.Enter) RunScan(); };
+        _queryBox.KeyDown += async (_, e) => { if (e.Key == System.Windows.Input.Key.Enter) await RunScanAsync(); };
         Grid.SetRow(r1, 1);
         layout.Children.Add(r1);
 
@@ -164,7 +164,7 @@ public sealed class TradeView : UserControl
         r3.Children.Add(_staleCheck);
         var btnScan = new Button { Content = "扫描", Margin = new Thickness(10, 0, 0, 0) };
         btnScan.SetResourceReference(FrameworkElement.StyleProperty, "PrimaryButtonStyle");
-        btnScan.Click += (_, _) => RunScan();
+        btnScan.Click += async (_, _) => await RunScanAsync();
         r0.Children.Add(btnScan);
         Grid.SetRow(r3, 3);
         layout.Children.Add(r3);
@@ -298,15 +298,20 @@ public sealed class TradeView : UserControl
         _services.Config.DefaultDestinationRegion = dest.RegionId;
         _host.UpdateRouteBadge(origin.RegionId, dest.RegionId);
 
-        await _host.RunTaskAsync($"同步路线 {origin.ShortName} → {dest.ShortName}", async (p, ct) =>
+        var completed = false;
+        await _host.RunReadAsync($"同步路线 {origin.ShortName} → {dest.ShortName}", async (p, ct) =>
         {
-            var p1 = new Progress<(string Message, double Percent)>(x => p.Report((x.Message, x.Percent * 0.5)));
-            var p2 = new Progress<(string Message, double Percent)>(x => p.Report((x.Message, 50 + x.Percent * 0.5)));
-            var r1 = await _services.MarketSync.SyncHubOrdersAsync(origin.RegionId, 6, null, p1, ct);
-            var r2 = await _services.MarketSync.SyncHubOrdersAsync(dest.RegionId, 6, null, p2, ct);
-            p.Report(($"路线同步完成：{origin.ShortName} {r1.StationOrderCount:N0} 单，{dest.ShortName} {r2.StationOrderCount:N0} 单", 100));
-        });
-        RunScan();
+            double first=0, second=0;
+            var p1 = new Progress<(string Message, double Percent)>(x => { first=x.Percent; p.Report((x.Message,(first+second)/2)); });
+            var p2 = new Progress<(string Message, double Percent)>(x => { second=x.Percent; p.Report((x.Message,(first+second)/2)); });
+            var results = await Task.Run(() => Task.WhenAll(
+                _services.MarketSync.SyncHubOrdersAsync(origin.RegionId, 3, null, p1, ct),
+                _services.MarketSync.SyncHubOrdersAsync(dest.RegionId, 3, null, p2, ct)), ct);
+            ct.ThrowIfCancellationRequested();
+            completed = true;
+            p.Report(($"路线同步完成：{origin.ShortName} {results[0].StationOrderCount:N0} 单，{dest.ShortName} {results[1].StationOrderCount:N0} 单", 100));
+        }, resourceKey: $"route:{origin.RegionId}:{dest.RegionId}");
+        if (completed && ReferenceEquals(_originCombo.SelectedItem, origin) && ReferenceEquals(_destCombo.SelectedItem, dest)) await RunScanAsync();
     }
 
     private TradeParams ReadParams() => new()
@@ -331,13 +336,20 @@ public sealed class TradeView : UserControl
         AllowStale = _staleCheck.IsChecked == true
     };
 
-    private void RunScan()
+    private CancellationTokenSource? _scan;
+    private async Task RunScanAsync()
     {
         if (_originCombo.SelectedItem is not HubInfo origin || _destCombo.SelectedItem is not HubInfo dest) return;
+        _scan?.Cancel();
+        using var scan = _scan = new CancellationTokenSource();
         try
         {
             _host.UpdateRouteBadge(origin.RegionId, dest.RegionId);
-            var res = _services.Trade.Scan(origin.RegionId, dest.RegionId, ReadParams(), _queryBox.Text);
+            var parameters = ReadParams();
+            var query = _queryBox.Text;
+            _infoText.Text = "正在扫描本地盘口…";
+            var res = await Task.Run(() => _services.Trade.Scan(origin.RegionId, dest.RegionId, parameters, query, scan.Token), scan.Token);
+            if (scan.IsCancellationRequested || !ReferenceEquals(_originCombo.SelectedItem, origin) || !ReferenceEquals(_destCombo.SelectedItem, dest)) return;
             _allRows = ApplyWatchNotes(dest.RegionId, res.Opportunities);
             _lastManifest = [];
             _pageIndex = 0;
@@ -346,8 +358,9 @@ public sealed class TradeView : UserControl
         }
         catch (Exception ex)
         {
-            _infoText.Text = ex.Message;
+            if (!scan.IsCancellationRequested) _infoText.Text = ex.Message;
         }
+        finally { if (_scan == scan) _scan = null; }
     }
 
     private void RenderPage()
@@ -555,7 +568,7 @@ public sealed class TradeView : UserControl
         if (target == 0) _watchMap.Remove(key);
         else _watchMap[key] = target;
         SaveWatchMap();
-        RunScan();
+        _ = RunScanAsync();
     }
 
     private void ShowDepthAndBacktestDialog()
@@ -669,12 +682,12 @@ public sealed class TradeView : UserControl
                 Filter = "SQLite 行情缓存|*.db;*.sqlite;*.sqlite3"
             };
             return picker.ShowDialog(owner) == true ? picker.FileName : null;
-        });
+        }, _host);
         dialog.Owner = Window.GetWindow(this);
-        dialog.ShowDialog();
+        dialog.Show();
     }
 
-    internal static Window CreateRegionalHistoryWindow(DesktopServices services, int typeId, string name, Func<Window,string?> pickFile)
+    internal static Window CreateRegionalHistoryWindow(DesktopServices services, int typeId, string name, Func<Window,string?> pickFile, IHostNavigator? host = null)
     {
         var win = new Window
         {
@@ -796,8 +809,19 @@ public sealed class TradeView : UserControl
             string? outcome = null;
             try
             {
-                var result = await services.MarketSync.SyncRegionalHistoriesAsync(typeId, text => status.Text = text, timeout.Token);
-                outcome = $"五枢纽检查完成：共 {result.Requested} · 更新 {result.Updated} · 复用有效缓存 {result.Skipped}";
+                IProgress<string> progress = new Progress<string>(text => { if (pending == timeout) status.Text = text; });
+                async Task Sync(CancellationToken ct)
+                {
+                    using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
+                    var result = await Task.Run(() => services.MarketSync.SyncRegionalHistoriesAsync(typeId, progress.Report, linked.Token), linked.Token);
+                    outcome = $"五枢纽检查完成：共 {result.Requested} · 更新 {result.Updated} · 复用有效缓存 {result.Skipped}";
+                }
+                if (host == null) await Sync(timeout.Token);
+                else
+                {
+                    await host.RunReadAsync($"补齐 {name} 五枢纽历史", (_, ct) => Sync(ct), resourceKey: $"regional-history:{typeId}");
+                    outcome ??= "补齐未完成，已完成的记录已保存。";
+                }
             }
             catch (OperationCanceledException) { outcome = "补齐已取消或超时；已完成的记录已保存。"; }
             catch (Exception ex) { outcome = "补齐中断；已完成的记录已保存。" + ex.Message; }
@@ -999,12 +1023,12 @@ public sealed class TradeView : UserControl
             MessageBox.Show("请先在表格中选中一项商品。", "提示");
             return;
         }
-        await _host.RunTaskAsync($"更新 {opp.Name} 历史", async (p, ct) =>
+        await _host.RunReadAsync($"更新 {opp.Name} 历史", async (p, ct) =>
         {
             p.Report(($"正在拉取 {dest.ShortName} 历史成交...", 40));
-            var rows = await _services.MarketSync.SyncHistoryAsync(dest.RegionId, opp.TypeId, ct);
+            var rows = await Task.Run(() => _services.MarketSync.SyncHistoryAsync(dest.RegionId, opp.TypeId, ct), ct);
             p.Report(($"已更新 {rows.Count} 天历史", 100));
-        });
+        }, resourceKey: $"history:{dest.RegionId}:{opp.TypeId}");
         UpdateInlineDetail();
     }
 

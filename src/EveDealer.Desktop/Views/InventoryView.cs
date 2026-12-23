@@ -685,7 +685,7 @@ public sealed class InventoryView : UserControl
             {
                 var result=await Task.Run(()=>_services.CharacterSync.SyncCorporationAssetsAsync(scope.OwnerId,ct),ct);
                 progress.Report((result,100));
-            }, refreshSnapshots:true);
+            }, refreshSnapshots:true, resourceKey: $"corp-assets:{scope.OwnerId}");
             return;
         }
         var targetCharacterId = ResolveRefreshCharacterId();
@@ -706,7 +706,7 @@ public sealed class InventoryView : UserControl
                     ? $"同步完成：{summary.CharacterName}（资产 {summary.AssetsCount} 条）"
                     : $"同步完成（含 {summary.Warnings.Count} 项警告）：{string.Join("；", summary.Warnings.Take(3))}";
                 progress.Report((summary.SnapshotNotice == null ? msg : $"{msg} · {summary.SnapshotNotice}", 100));
-            }, refreshSnapshots: true);
+            }, refreshSnapshots: true, resourceKey: $"character:{cid}");
         }
         finally
         {

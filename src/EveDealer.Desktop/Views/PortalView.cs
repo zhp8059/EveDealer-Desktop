@@ -158,8 +158,8 @@ internal sealed partial class PortalView : UserControl
         FindStar.Click += (_,_) => Search();
         Query.KeyDown += (_,e) => { if(e.Key == Key.Enter) Search(); };
         ResetMap.Click += (_,_) => { Camera.RenderTransform = Transform.Identity; ClearSelection(); Draw([]); Results.Visibility = Visibility.Collapsed; status.Text = ""; };
-        RefreshMap.Click += async (_,_) => await Request("重读 SDE",async ct=>ApplyAtlas(await api.Atlas(true).WaitAsync(ct)));
-        Plan.Click += async (_,_) => await Request("计算路线", Calculate);
+        RefreshMap.Click += async (_,_) => await Request(RefreshMap, "重读 SDE",async ct=>ApplyAtlas(await api.Atlas(true).WaitAsync(ct)));
+        Plan.Click += async (_,_) => await Request(Plan, "计算路线", Calculate);
         foreach(var option in new[]{Spatial,Flat,Security,Region})
             option.Checked += (_,_) => Rebuild();
         foreach(var option in new[]{War,Raid})
@@ -168,7 +168,7 @@ internal sealed partial class PortalView : UserControl
             {
                 if (option.IsChecked != true) { Rebuild(); return; }
                 bool ok = false;
-                await Request("加载战况图层", async ct =>
+                await Request(option, option == War ? "加载势力战争图层" : "加载萨沙入侵图层", async ct =>
                 {
                     if(option == War) warData = await api.FetchSystemsAsync().WaitAsync(ct);
                     else raidData = await api.Overlay().WaitAsync(ct);
@@ -264,14 +264,19 @@ internal sealed partial class PortalView : UserControl
         RangeText.Text += $" · 范围内 {count} 个星系（仅距离）";
     }
 
-    private Task Request(string title, Func<CancellationToken,Task> action) =>
-        host.RunTaskAsync(title, async (p,ct) =>
+    private async Task Request(Control trigger, string title, Func<CancellationToken,Task> action)
+    {
+        trigger.IsEnabled = false;
+        try
         {
-            Controls.IsEnabled = Inspector.IsEnabled = false;
-            try { await action(ct); p.Report((title + "完成",100)); }
-            catch (HttpRequestException) { throw new InvalidDataException("无法连接公开服务，请检查网络。"); }
-            finally { Controls.IsEnabled = Inspector.IsEnabled = true; }
-        });
+            await host.RunReadAsync(title, async (p,ct) =>
+            {
+                try { await action(ct); p.Report((title + "完成",100)); }
+                catch (HttpRequestException) { throw new InvalidDataException("无法连接公开服务，请检查网络。"); }
+            }, resourceKey: $"portal:{route}:{title}");
+        }
+        finally { trigger.IsEnabled = true; }
+    }
 
     private void Search()
     {
@@ -306,12 +311,14 @@ internal sealed partial class PortalView : UserControl
         {
             var prefer=(string)((ComboBoxItem)Prefer.SelectedItem).Tag;
             var gates=await Task.Run(()=>LocalNavigation.Gates(index,from,to,via,avoid,prefer,ct),ct);
+            if (index != map) return;
             ShowPath(gates,$"本地星门路线 · {gates.Count-1} 跳");
             return;
         }
         if(Drive.SelectedValue is not JumpShip ship)throw new InvalidDataException("请先选择船型和燃料。");
         var query=new JumpRouteQuery {From=from,To=to,Waypoints=via,Avoid=avoid,Ship=ship.TypeId,Jdc=Jdc.SelectedIndex,Jfc=Jfc.SelectedIndex};
         var path=await Task.Run(()=>LocalNavigation.Jump(index,ship,query,ct),ct);
+        if (index != map) return;
         var ids = StarmapAnalyzer.GetJumpRouteSystemIds(path);
         if(ids.Count == 0 || ids.Any(id => !map!.SystemsById.ContainsKey(id))) throw new InvalidDataException("跳跃路线不可用，请刷新星图。");
         Camera.RenderTransform = Transform.Identity;

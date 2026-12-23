@@ -92,6 +92,25 @@ public sealed record BattleSnapshot(int Version,Guid Id,BattleScope Scope,string
         finally{File.Delete(next);}
     }
 
+    // Version 1 writes Scope before Kills. Listing snapshots never materializes the loss arrays.
+    public static BattleScope ReadScope(string path)
+    {
+        if(File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint))throw new InvalidDataException("不读取重定向的战报文件。");
+        using var file=File.OpenRead(path);
+        using var zip=new GZipStream(file,CompressionMode.Decompress);
+        Span<byte> header=stackalloc byte[4096];
+        int length=zip.ReadAtLeast(header,header.Length,throwOnEndOfStream:false);
+        var json=new Utf8JsonReader(header[..length],isFinalBlock:false,state:default);
+        while(json.Read())
+        {
+            if(json.CurrentDepth!=1 || json.TokenType!=JsonTokenType.PropertyName || !json.ValueTextEquals("Scope"u8))continue;
+            if(!json.Read() || JsonSerializer.Deserialize<BattleScope>(ref json) is not {} scope)break;
+            scope.Check();
+            return scope;
+        }
+        throw new InvalidDataException("快照缺少战斗时间或星系。");
+    }
+
     public static T Read<T>(string path,CancellationToken ct=default) where T:class
     {
         ct.ThrowIfCancellationRequested();
@@ -114,7 +133,7 @@ public sealed class BattleImport(IEsiClient esi)
         item.ValueKind==JsonValueKind.Object && item.TryGetProperty(key,out var result)?result:default;
     private static long Number(JsonElement item,string key) =>
         long.TryParse(Field(item,key).ToString(),out var n) && n>0?n:0;
-    private static DateTimeOffset? Time(JsonElement item)
+    internal static DateTimeOffset? Time(JsonElement item)
     {
         var text=Field(item,"killmail_time").ToString();
         return DateTimeOffset.TryParse(text,CultureInfo.InvariantCulture,DateTimeStyles.AssumeUniversal |
@@ -195,7 +214,7 @@ public sealed class BattleImport(IEsiClient esi)
         if(report!=null)
         {
             scope=report.Scope;
-            source="EVE Tools 战报 "+report.Id;
+            source=report.Site+" 战报 "+report.Id;
             issues.UnionWith(report.Issues);
             failed=report.Rejected;
             foreach(var row in report.Records)Add(new(row.Id,row.Hash,row.System,row.Time,row.Price));

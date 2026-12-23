@@ -261,24 +261,18 @@ public sealed class ItemsView : UserControl
             refresh.IsEnabled=false;
             try
             {
-                await host.RunTaskAsync("刷新物品价格",(progress,ct)=>Task.Run(async ()=>{
+                await host.RunReadAsync("刷新物品价格",(progress,ct)=>Task.Run(async ()=>{
                     progress.Report(("更新全服均价与调整价…",5));
-                    int count=await _services.MarketSync.SyncGlobalPricesAsync(ct);
+                    var prices=_services.MarketSync.SyncGlobalPricesAsync(ct);
                     if(id==44992)
-                    {
-                        progress.Report(("更新伊甸币全球市场…",60));
-                        await _services.MarketSync.SyncPlexAsync(ct,force:true);
-                    }
+                        await Task.WhenAll(prices,_services.MarketSync.SyncPlexAsync(ct,force:true));
                     else if(id is >0)
-                    {
-                        foreach(var region in new[]{JitaRegionId,AmarrRegionId})
-                        {
-                            progress.Report((region==JitaRegionId?"更新吉他单品报价…":"更新艾玛单品报价…",region==JitaRegionId?50:75));
-                            await _services.MarketSync.SyncHubOrdersAsync(region,2,ct:ct,typeId:id);
-                        }
-                    }
+                        await Task.WhenAll(prices,
+                            _services.MarketSync.SyncHubOrdersAsync(JitaRegionId,2,ct:ct,typeId:id),
+                            _services.MarketSync.SyncHubOrdersAsync(AmarrRegionId,2,ct:ct,typeId:id));
+                    int count=await prices;
                     progress.Report(($"物价已更新 · 全服 {count:N0} 项"+(id==null?"":$" · 物品 #{id}"),100));
-                },ct));
+                },ct), resourceKey: $"item-price:{id}");
             }
             finally
             {

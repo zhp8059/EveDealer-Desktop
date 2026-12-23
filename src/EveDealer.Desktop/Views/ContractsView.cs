@@ -1211,21 +1211,21 @@ public sealed class ContractsView : UserControl
 
         try
         {
-            await _host.RunTaskAsync($"刷新公开合同：{regionName}", async (progress, ct) =>
+            await _host.RunReadAsync($"刷新公开合同：{regionName}", async (progress, ct) =>
             {
                 progress.Report(($"正在刷新 {regionName} 的公开合同列表（大星域可能需数十秒）...", 5));
-                syncedTotal = await _services.Extended.SyncPublicContractsAsync(regionId, DefaultSyncMaxPages, progress, ct);
+                syncedTotal = await Task.Run(() => _services.Extended.SyncPublicContractsAsync(regionId, DefaultSyncMaxPages, progress, ct), ct);
                 _lastListedAt[regionId] = DateTimeOffset.UtcNow;
                 failedSet.Clear();
                 emptySet.Clear();
                 _analysisCache.Clear();
                 _manualDetailOverrides.Clear();
 
-                var pendingIds = GetPendingCandidateIds(regionId, DefaultScanBatch, failedSet, emptySet);
+                var pendingIds = await Task.Run(() => GetPendingCandidateIds(regionId, DefaultScanBatch, failedSet, emptySet), ct);
                 (scannedCount, okCount, errCount, pendingRemaining) =
                     await ScanContractBatchAsync(regionId, pendingIds, failedSet, emptySet, progress, ct);
                 completed = true;
-            });
+            }, resourceKey: $"contracts:{regionId}");
         }
         finally
         {
@@ -1247,13 +1247,6 @@ public sealed class ContractsView : UserControl
         var failedSet = GetFailedSet(regionId);
         var emptySet = GetScannedEmptySet(regionId);
 
-        var pendingIds = GetPendingCandidateIds(regionId, DefaultScanBatch, failedSet, emptySet);
-        if (pendingIds.Count == 0)
-        {
-            _statusText.Text = $"{regionName} 当前没有未处理的候选蓝图合同。";
-            return;
-        }
-
         SetBusy(true);
         var scannedCount = 0;
         var okCount = 0;
@@ -1263,12 +1256,18 @@ public sealed class ContractsView : UserControl
 
         try
         {
-            await _host.RunTaskAsync($"继续扫描合同：{regionName}", async (progress, ct) =>
+            await _host.RunReadAsync($"继续扫描合同：{regionName}", async (progress, ct) =>
             {
+                var pendingIds = await Task.Run(() => GetPendingCandidateIds(regionId, DefaultScanBatch, failedSet, emptySet), ct);
+                if (pendingIds.Count == 0)
+                {
+                    progress.Report(($"{regionName} 当前没有未处理的候选蓝图合同。", 100));
+                    return;
+                }
                 (scannedCount, okCount, errCount, pendingRemaining) =
                     await ScanContractBatchAsync(regionId, pendingIds, failedSet, emptySet, progress, ct);
                 completed = true;
-            });
+            }, resourceKey: $"contracts:{regionId}");
         }
         finally
         {
@@ -1296,37 +1295,43 @@ public sealed class ContractsView : UserControl
         var errors = 0;
         var bpc = 0;
 
-        for (var i = 0; i < total; i++)
+        foreach (var batch in ids.Chunk(3))
         {
             ct.ThrowIfCancellationRequested();
-            var cid = ids[i];
-            try
+            var results = await Task.WhenAll(batch.Select(cid => Task.Run(async () =>
             {
-                var body = await _services.Extended.FetchContractItemsAsync(cid, ct);
-                failedSet.Remove(cid);
-                var items = ParseContractItems(body);
-                if (items.Count == 0)
-                    emptySet.Add(cid);
-                else if (items.Any(it => it.IsBlueprintCopy))
-                    bpc++;
-                ok++;
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch
-            {
-                failedSet.Add(cid);
-                errors++;
-            }
+                try
+                {
+                    var items = ParseContractItems(await _services.Extended.FetchContractItemsAsync(cid, ct));
+                    return (cid, failed:false, empty:items.Count==0, copy:items.Any(it=>it.IsBlueprintCopy));
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException && !ct.IsCancellationRequested)
+                {
+                    return (cid, failed:true, empty:false, copy:false);
+                }
+            }, ct)));
 
-            done++;
-            var pct = total > 0 ? 10.0 + 90.0 * done / total : 100.0;
-            progress.Report(($"扫描合同物品 {done}/{total}（成功 {ok}，失败 {errors}，含蓝图 {bpc}）", pct));
+            // Keep view-owned sets on the dispatcher, even while other screens refresh.
+            foreach (var result in results)
+            {
+                if (result.failed)
+                {
+                    failedSet.Add(result.cid);
+                    errors++;
+                }
+                else
+                {
+                    failedSet.Remove(result.cid);
+                    if (result.empty) emptySet.Add(result.cid);
+                    if (result.copy) bpc++;
+                    ok++;
+                }
+            }
+            done+=batch.Length;
+            progress.Report(($"扫描合同物品 {done}/{total}（成功 {ok}，失败 {errors}，含蓝图 {bpc}）", 10.0 + 90.0 * done / total));
         }
 
-        var remaining = GetPendingCandidateIds(regionId, int.MaxValue, failedSet, emptySet).Count;
+        var remaining = await Task.Run(() => GetPendingCandidateIds(regionId, int.MaxValue, failedSet, emptySet).Count, ct);
         return (done, ok, errors, remaining);
     }
 
@@ -1349,17 +1354,17 @@ public sealed class ContractsView : UserControl
         SetBusy(true);
         try
         {
-            await _host.RunTaskAsync($"拉取合同物品 #{cid}", async (progress, ct) =>
+            await _host.RunReadAsync($"拉取合同物品 #{cid}", async (progress, ct) =>
             {
                 progress.Report(($"正在拉取合同 #{cid} 物品明细...", 30));
-                fetchedJson = await _services.Extended.FetchContractItemsAsync(cid, ct);
+                fetchedJson = await Task.Run(() => _services.Extended.FetchContractItemsAsync(cid, ct), ct);
                 failedSet.Remove(cid);
                 var parsed = ParseContractItems(fetchedJson);
                 if (parsed.Count == 0) emptySet.Add(cid);
                 else emptySet.Remove(cid);
                 InvalidateCacheForContract(cid);
                 progress.Report(($"已获取合同 #{cid} 物品明细（{parsed.Count} 行）", 100));
-            });
+            }, resourceKey: $"contracts:{regionId}");
         }
         finally
         {

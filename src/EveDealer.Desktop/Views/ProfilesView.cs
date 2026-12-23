@@ -969,23 +969,26 @@ public sealed class ProfilesView : UserControl
         SetBusy(true);
         try
         {
-            await _host.RunTaskAsync($"正在读取 {charName} 的 ESI 技能", async (progress, ct) =>
+            await _host.RunReadAsync($"正在读取 {charName} 的 ESI 技能", async (progress, ct) =>
             {
                 progress.Report(($"正在拉取 {charName} 的 ESI 技能...", 30));
-                var accessToken = await _services.Sso.GetValidAccessTokenAsync(cid, ct);
-                var resp = await _services.Esi.GetAsync($"/characters/{cid}/skills/", bearerToken: accessToken, ct: ct);
-                var dto = EsiClient.Deserialize<EsiSkillsResponseDto>(resp.Body);
-
-                var rows = new List<CharacterSkillRow>();
-                var levels = new Dictionary<int, double>();
-                foreach (var sk in dto.Skills ?? [])
+                var levels = await Task.Run(async () =>
                 {
-                    rows.Add(new CharacterSkillRow(cid, sk.SkillId, sk.ActiveSkillLevel, sk.TrainedSkillLevel, sk.SkillpointsInSkill));
-                    levels[sk.SkillId] = Math.Clamp(sk.ActiveSkillLevel, 0.0, 5.0);
-                }
-
-                _services.Characters.ReplaceSkills(cid, rows);
-                progress.Report(($"已读取 {charName} 的 ESI 技能（共 {rows.Count} 项）", 100));
+                    var accessToken = await _services.Sso.GetValidAccessTokenAsync(cid, ct);
+                    var resp = await _services.Esi.GetAsync($"/characters/{cid}/skills/", bearerToken: accessToken, ct: ct);
+                    var dto = EsiClient.Deserialize<EsiSkillsResponseDto>(resp.Body);
+                    var rows = new List<CharacterSkillRow>();
+                    var result = new Dictionary<int, double>();
+                    foreach (var sk in dto.Skills ?? throw new System.IO.InvalidDataException("角色技能列表缺失。"))
+                    {
+                        rows.Add(new CharacterSkillRow(cid, sk.SkillId, sk.ActiveSkillLevel, sk.TrainedSkillLevel, sk.SkillpointsInSkill));
+                        result[sk.SkillId] = Math.Clamp(sk.ActiveSkillLevel, 0.0, 5.0);
+                    }
+                    ct.ThrowIfCancellationRequested();
+                    _services.Characters.ReplaceSkills(cid, rows);
+                    return result;
+                }, ct);
+                progress.Report(($"已读取 {charName} 的 ESI 技能（共 {levels.Count} 项）", 100));
 
                 if (_characterId == cid)
                 {
@@ -997,7 +1000,7 @@ public sealed class ProfilesView : UserControl
                     UpdateBrokerPreview();
                     SetStatus($"已读取 {charName} 的 ESI 技能。");
                 }
-            });
+            }, resourceKey: $"character:{cid}");
         }
         catch (Exception ex)
         {

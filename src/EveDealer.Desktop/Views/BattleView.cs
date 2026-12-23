@@ -16,7 +16,7 @@ internal sealed class BattleView:UserControl
 {
     readonly DesktopServices services;
     readonly string folder;
-    readonly TextBox reportLink=new(){Width=348,ToolTip="粘贴 https://br.evetools.org/br/… 的公开链接"};
+    readonly TextBox reportLink=new(){Width=348,ToolTip="支持 br.evetools.org/br/…、br.scers.cn/s/…、warbeacon.net/br/report/…"};
     readonly Button reports=new(){Content="战斗报表",IsEnabled=false,ToolTip="按当前星系、筛选和游标统计伤害、人员和编成"};
     readonly CheckBox plane=new(){Content="XZ 网格",IsChecked=BattlePlot.DefaultShowPlane,VerticalAlignment=VerticalAlignment.Center,
         ToolTip="XZ 参考面与 XYZ 三轴使用同一动态间距，右上角显示实际格距。聚焦后以选中损失点为原点。"};
@@ -29,7 +29,7 @@ internal sealed class BattleView:UserControl
         ToolTip="战场参照保留局部比例，距离相对战场中心或聚焦位置。星系全景显示恒星、行星、卫星、星门与 NPC 空间站。悬停查看名称，滚轮缩放。"};
     readonly ComboBox heat=new(){ItemsSource=new[]{"损失数量","损失估值"},SelectedIndex=0,Width=100,Visibility=Visibility.Collapsed};
     readonly ComboBox faction=new(){Width=108,Visibility=Visibility.Collapsed,ToolTip="按受损方筛选"};
-    readonly ComboBox saved=new(){Width=220,DisplayMemberPath="Label"};
+    readonly ComboBox saved=new(){Width=372,DisplayMemberPath="Label"};
     readonly ComboBox source=new(){ItemsSource=new[]{"本地 KB 文件","ESI 战争 ID","启用 zKillboard"},SelectedIndex=0,Width=146};
     readonly TextBox war=new(){Width=90,Visibility=Visibility.Collapsed};
     readonly TextBox systems=new(){Width=165,Text="吉他",ToolTip="中英文全名或 ID，逗号分隔，最多 16 个"};
@@ -124,14 +124,16 @@ internal sealed class BattleView:UserControl
         list.SetResourceReference(ForegroundProperty,"TextPrimaryBrush");
         var head=new WrapPanel{Children={new TextBlock{Text="战场复盘  ",FontSize=19,FontWeight=FontWeights.Bold},saved,
             ActionButton("离线打开",async (_,_)=>await Run(false)),ActionButton("删除快照",(_,_)=>Delete()),cancel}};
+        System.Windows.Automation.AutomationProperties.SetName(saved,"离线战报，战斗时间、星系与文件大小");
+        saved.SelectionChanged+=(_,_)=>saved.ToolTip=(saved.SelectedItem as FileRow)?.Label;
         head.Children.Add(reports);
         reports.Click+=async (_,_)=>await OpenReports();
         Dock(head);
-        System.Windows.Automation.AutomationProperties.SetName(reportLink,"EVE Tools 公开战报链接");
+        System.Windows.Automation.AutomationProperties.SetName(reportLink,"EVE Tools、SCERS 或 WarBeacon 公开战报链接");
         System.Windows.Automation.AutomationProperties.SetName(slider,"UTC 时间轴");
         var links=new WrapPanel{Margin=new Thickness(0,3,0,3),Children={
             Label("战报链接"),reportLink,ActionButton("从链接导入",async (_,_)=>await RunCore(true,reportLink.Text)),
-            Label("仅点击后向 br.evetools.org 发送战报编号，网站可见 IP。")}};
+            Label("EVE Tools / SCERS / WarBeacon · 导入时对应站点可见公开编号和 IP。")}};
         void Range(int days)
         {
             var to=DateTime.UtcNow;
@@ -331,26 +333,62 @@ internal sealed class BattleView:UserControl
         };
         Unloaded+=(_,_)=>{
             if(host!=null){host.Deactivated-=Backgrounded;host.Activated-=Foregrounded;}
-            host=null;Pause();searchDelay.Stop();running?.Cancel();
+            host=null;Pause();searchDelay.Stop();running?.Cancel();Interlocked.Increment(ref listVersion);
         };
     }
 
     void Backgrounded(object? sender,EventArgs e){Pause();progressBar.IsIndeterminate=false;}
     void Foregrounded(object? sender,EventArgs e)=>progressBar.IsIndeterminate=running!=null;
     void Pause(){timer.Stop();elapsed.Stop();play.Content="播放";}
-    void Refresh()
+    int listVersion;
+    internal static string OfflineLabel(BattleScope scope,Func<int,string> name,long bytes)
     {
+        var start=scope.From.UtcDateTime;
+        var end=scope.To.UtcDateTime;
+        var until=end.ToString(start.Date==end.Date?"HH:mm":"yyyy-MM-dd HH:mm",CultureInfo.InvariantCulture);
+        var size=bytes>=1048576?$"{bytes/1048576d:N2} MB":$"{bytes/1024d:N1} KB";
+        return $"{start:yyyy-MM-dd HH:mm}–{until} UTC · {string.Join("、",scope.Systems.Select(name))} · {size}";
+    }
+
+    FileRow[] LocalReports(int version)
+    {
+        if(!Directory.Exists(folder))return [];
+        var names=new Dictionary<int,string>();
+        string Name(int id)=>names.TryGetValue(id,out var value)?value:names[id]=services.Characters.GetSystemName(id);
+        var reports=new List<(DateTimeOffset Date,FileRow Row)>();
+        foreach(var path in Directory.EnumerateDirectories(folder))
+        {
+            if(version!=Volatile.Read(ref listVersion))return [];
+            if(!Guid.TryParseExact(Path.GetFileName(path),"N",out _))continue;
+            try
+            {
+                var file=Path.Combine(path,"loss.gz");
+                if(File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint) || !File.Exists(file))continue;
+                var scope=BattleSnapshot.ReadScope(file);
+                long bytes=new DirectoryInfo(path).EnumerateFiles().Where(f=>f.Name is "loss.gz" or "sides.gz" || f.Extension==".img").Sum(f=>f.Length);
+                reports.Add((scope.From,new(OfflineLabel(scope,Name,bytes),path)));
+            }
+            catch(Exception e) when(e is IOException or UnauthorizedAccessException or InvalidDataException or
+                System.Text.Json.JsonException or ArgumentException)
+            {
+                reports.Add((DateTimeOffset.MinValue,new($"快照信息不可用 · {Path.GetFileName(path)[..6]}",path)));
+            }
+        }
+        return reports.OrderByDescending(x=>x.Date).Select(x=>x.Row).ToArray();
+    }
+
+    async void Refresh()
+    {
+        int version=Interlocked.Increment(ref listVersion);
         try
         {
-            var items=Directory.Exists(folder)?Directory.EnumerateDirectories(folder)
-                .Where(p=>Guid.TryParseExact(Path.GetFileName(p),"N",out _) && !File.GetAttributes(p).HasFlag(FileAttributes.ReparsePoint) && File.Exists(Path.Combine(p,"loss.gz")))
-                .OrderByDescending(p=>File.GetLastWriteTimeUtc(Path.Combine(p,"loss.gz")))
-                .Select(p=>new FileRow($"{File.GetLastWriteTime(Path.Combine(p,"loss.gz")):MM-dd HH:mm} · {Path.GetFileName(p)[..6]} · {Directory.EnumerateFiles(p).Sum(f=>new FileInfo(f).Length)/1024d:N0} KB",p)).ToArray():[];
+            var items=await Task.Run(()=>LocalReports(version));
+            if(version!=listVersion)return;
             saved.ItemsSource=items;
-            saved.SelectedIndex=data==null?0:Array.FindIndex(items,i=>i.Path==Current);
-            if(items.Length==0)status.Text="暂无本地快照。仅显示受害舰船的损失点，无法还原航迹。";
+            saved.SelectedIndex=data==null?(items.Length>0?0:-1):Array.FindIndex(items,i=>i.Path==Current);
+            if(items.Length==0 && running==null)status.Text="暂无本地快照。仅显示受害舰船的损失点，无法还原航迹。";
         }
-        catch(Exception e){status.Text=e.Message;}
+        catch(Exception e){if(version==listVersion)status.Text=e.Message;}
     }
 
     static void RemoveFiles(string path)
@@ -405,8 +443,8 @@ internal sealed class BattleView:UserControl
             {
                 if(link!=null)
                 {
-                    status.Text="读取 EVE Tools 公开战报…";
-                    report=await Task.Run(()=>EveToolsReport.Fetch(link,token),token);
+                    status.Text="读取公开战报…";
+                    report=await Task.Run(()=>EveToolsReport.Fetch(link,token,progress,data),token);
                     if(report.Scope.Systems.Any(id=>!atlas.Map.Systems.Any(s=>s.Id==id)))
                         throw new InvalidDataException("战报星系在本地星图中不存在，请先更新 SDE。");
                 }

@@ -745,11 +745,11 @@ public sealed class ResearchView : UserControl
     private async Task RefreshDecryptorPricesAsync()
     {
         var hub = _invHubCombo.SelectedItem as HubInfo ?? AppConfig.Hubs.Values.First();
-        await _host.RunTaskAsync($"刷新 {hub.ShortName} 盘口（解码器市价）", async (p, ct) =>
+        await _host.RunReadAsync($"刷新 {hub.ShortName} 盘口（解码器市价）", async (p, ct) =>
         {
-            var res = await _services.MarketSync.SyncHubOrdersAsync(hub.RegionId, 6, null, p, ct);
+            var res = await Task.Run(() => _services.MarketSync.SyncHubOrdersAsync(hub.RegionId, 6, null, p, ct), ct);
             p.Report(($"{hub.ShortName} 盘口已更新：{res.StationOrderCount:N0} 条", 100));
-        });
+        }, resourceKey: $"hub:{hub.RegionId}");
         RunInventionSimulation();
     }
 

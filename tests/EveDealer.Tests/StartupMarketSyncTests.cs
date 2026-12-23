@@ -27,12 +27,17 @@ public sealed class StartupMarketSyncTests
     }
 
     [Fact]
-    public async Task Startup_sync_runs_prices_then_distinct_configured_hubs_and_reports_totals()
+    public async Task Startup_sync_overlaps_prices_and_distinct_configured_hubs_and_reports_totals()
     {
         var calls=new List<string>();var progress=new List<(string Message,double Percent)>();
+        var started=new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
         var outcome=await StartupMarketSync.RunAsync(
-            ct=>{calls.Add("prices");return Task.FromResult(5000);},
-            (region,reporter,ct)=>{calls.Add($"hub:{region}");return Task.FromResult(new HubSyncResult(region,region.ToString(),2,2,30,100,12));},
+            ct=>{calls.Add("prices");return started.Task.WaitAsync(TimeSpan.FromSeconds(3),ct);},
+            (region,reporter,ct)=>{
+                calls.Add($"hub:{region}");
+                if(calls.Count==3)started.SetResult(5000);
+                return Task.FromResult(new HubSyncResult(region,region.ToString(),2,2,30,100,12));
+            },
             10000002,10000043,(message,percent)=>progress.Add((message,percent)),default);
         Assert.Equal(["prices","hub:10000002","hub:10000043"],calls);
         Assert.Equal(new StartupMarketSyncOutcome(5000,2,4,60),outcome);

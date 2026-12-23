@@ -10,6 +10,17 @@ namespace EveDealer.Desktop.Tests;
 public sealed class CcpDataTests
 {
     [Fact]
+    public void OfflineBattleLabelUsesBattleUtcAndSystemNames()
+    {
+        var start=new DateTimeOffset(2026,12,24,7,45,0,TimeSpan.FromHours(8));
+        var label=Views.BattleView.OfflineLabel(new([1,2],start,start.AddHours(1)),id=>id==1?"6L78-1":"C-N4OD",204800);
+        Assert.Contains("2026-12-23 23:45–2026-12-24 00:45 UTC",label);
+        Assert.Contains("6L78-1、C-N4OD",label);
+        Assert.Contains("200",label);
+        Assert.EndsWith(" KB",label);
+    }
+
+    [Fact]
     public void CampaignProgressSeparatesLevelFiveFromLocalProgress()
     {
         var label=Views.CombatView.CampaignProgress("腐蚀",0,12,49.25);

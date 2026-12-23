@@ -20,6 +20,27 @@ public sealed class MarketSyncService
 {
     private readonly IEsiClient _esi;
     private readonly DealerDb _db;
+    private readonly SharedRefresh<int,bool> plex=new();
+    private readonly SharedRefresh<int,int> prices=new();
+    private readonly SharedRefresh<(int Region,int? Type,int? Pages),HubSyncResult> hubs=new(
+        (a,b)=>a.Region==b.Region && (a.Type==null || b.Type==null));
+    private readonly SharedRefresh<(int Region,int Type),IReadOnlyList<MarketHistoryRow>> histories=new();
+    private static readonly SemaphoreSlim writer=new(1,1);
+
+    private static async Task SaveAsync(Action commit,CancellationToken ct)
+    {
+        // Never hold the cross-process lease while waiting for ESI or another data source.
+        await writer.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await Task.Run(()=>{
+                using var lease=MarketWriterLease.Acquire();
+                ct.ThrowIfCancellationRequested();
+                commit();
+            },ct).ConfigureAwait(false);
+        }
+        finally { writer.Release(); }
+    }
 
     public MarketSyncService(IEsiClient esi, DealerDb db)
     {
@@ -30,6 +51,11 @@ public sealed class MarketSyncService
     public async Task SyncPlexAsync(CancellationToken ct,bool force=false)
     {
         if (!force && StartupMarketSync.Fresh(_db.PlexQuoteTime())) return;
+        await plex.RunAsync(44992,()=>FetchPlexAsync(ct),ct);
+    }
+
+    private async Task<bool> FetchPlexAsync(CancellationToken ct)
+    {
         double lowest = double.PositiveInfinity, highest = 0;
         int pages = 1;
         for (int page = 1; page <= pages; page++)
@@ -48,7 +74,12 @@ public sealed class MarketSyncService
                 }
         }
         if (!double.IsFinite(lowest)) throw new InvalidDataException("缺少伊甸币卖单");
-        ct.ThrowIfCancellationRequested();
+        await SaveAsync(()=>SavePlex(lowest,highest),ct);
+        return true;
+    }
+
+    private void SavePlex(double lowest,double highest)
+    {
         using var conn = _db.OpenConnection();
         using var cmd = conn.CreateCommand();
         using var tx=conn.BeginTransaction();
@@ -61,9 +92,11 @@ public sealed class MarketSyncService
         tx.Commit();
     }
 
-    public async Task<int> SyncGlobalPricesAsync(CancellationToken ct = default)
+    public Task<int> SyncGlobalPricesAsync(CancellationToken ct = default)
+        =>prices.RunAsync(0,()=>FetchGlobalPricesAsync(ct),ct);
+
+    private async Task<int> FetchGlobalPricesAsync(CancellationToken ct)
     {
-        using var lease = MarketWriterLease.Acquire();
         var resp = await _esi.GetAsync("/markets/prices/", ct: ct);
         var dto = EsiClient.Deserialize<List<EsiPriceDto>>(resp.Body);
         var rows = dto.Where(p => p.TypeId > 0)
@@ -73,24 +106,25 @@ public sealed class MarketSyncService
         if (rows.Count < 1000)
             throw new InvalidDataException($"全服均价条数异常偏少：{rows.Count}");
 
-        ct.ThrowIfCancellationRequested();
-        _db.ReplaceGlobalPrices(rows);
+        await SaveAsync(()=>_db.ReplaceGlobalPrices(rows),ct);
         return rows.Count;
     }
 
-    public async Task<HubSyncResult> SyncHubOrdersAsync(
+    public Task<HubSyncResult> SyncHubOrdersAsync(
         int regionId,
         int maxConcurrency = 6,
         int? pageLimit = null,
         IProgress<(string Message, double Percent)>? progress = null,
         CancellationToken ct = default,
         int? typeId = null)
+        =>hubs.RunAsync((regionId,typeId,pageLimit),()=>FetchHubAsync(regionId,maxConcurrency,pageLimit,progress,ct,typeId),ct);
+
+    private async Task<HubSyncResult> FetchHubAsync(int regionId,int maxConcurrency,int? pageLimit,
+        IProgress<(string Message, double Percent)>? progress,CancellationToken ct,int? typeId)
     {
         if(typeId is <=0 || typeId!=null && pageLimit!=null)throw new ArgumentException("单品刷新需要有效的物品 ID 和完整分页。");
         if (!AppConfig.Hubs.TryGetValue(regionId, out var hub))
             throw new ArgumentException($"未知贸易中心星域：{regionId}", nameof(regionId));
-        using var lease = MarketWriterLease.Acquire();
-
         var sw = Stopwatch.StartNew();
         var stationRows = new Dictionary<long, HubOrderRow>();
         var seenPageOrders = new HashSet<long>();
@@ -201,17 +235,14 @@ public sealed class MarketSyncService
 
         ct.ThrowIfCancellationRequested();
         progress?.Report(($"保存 {hub.ShortName} {stationRows.Count:N0} 条订单", 95));
-        _db.ReplaceHubOrders(regionId, fetched, stationRows.Values, typeId, ct);
+        await SaveAsync(()=>_db.ReplaceHubOrders(regionId, fetched, stationRows.Values, typeId, ct),ct);
         progress?.Report(($"{hub.ShortName} 订单已保存", 100));
         sw.Stop();
         return new HubSyncResult(regionId, hub.Name, serverPages, fetched, stationRows.Count, rawOrderCount, sw.ElapsedMilliseconds);
     }
 
-    public async Task<IReadOnlyList<MarketHistoryRow>> SyncHistoryAsync(int regionId, int typeId, CancellationToken ct = default)
-    {
-        using var lease = MarketWriterLease.Acquire();
-        return await FetchHistoryAsync(regionId, typeId, ct);
-    }
+    public Task<IReadOnlyList<MarketHistoryRow>> SyncHistoryAsync(int regionId, int typeId, CancellationToken ct = default)
+        =>histories.RunAsync((regionId,typeId),()=>FetchHistoryAsync(regionId,typeId,ct),ct);
 
     private async Task<IReadOnlyList<MarketHistoryRow>> FetchHistoryAsync(int regionId, int typeId, CancellationToken ct)
     {
@@ -225,16 +256,16 @@ public sealed class MarketSyncService
         var now = DateTimeOffset.UtcNow;
         var nextUtcDay = new DateTimeOffset(now.UtcDateTime.Date.AddDays(1), TimeSpan.Zero);
         var expires = resp.Expires.HasValue && resp.Expires.Value > nextUtcDay ? resp.Expires.Value : nextUtcDay;
-        _db.UpsertMarketHistory(regionId, typeId, rows, now.ToUnixTimeSeconds(), expires.ToUnixTimeSeconds());
+        await SaveAsync(()=>_db.UpsertMarketHistory(regionId, typeId, rows, now.ToUnixTimeSeconds(), expires.ToUnixTimeSeconds()),ct);
         return rows;
     }
 
     public async Task<RegionalHistoryRefreshResult> SyncRegionalHistoriesAsync(int typeId, Action<string>? progress = null, CancellationToken ct = default)
     {
-        using var lease = MarketWriterLease.Acquire();
         var hubs = AppConfig.Hubs.Values.ToList();
         var states = new TradeEngine(_db).CompareRegionalHistory(typeId, 7);
-        int updated = 0, skipped = 0, index = 0;
+        var pending=new List<int>();
+        int skipped = 0, index = 0;
         foreach (var hub in hubs)
         {
             ct.ThrowIfCancellationRequested();
@@ -245,10 +276,10 @@ public sealed class MarketSyncService
                 skipped++;
                 continue;
             }
-            await FetchHistoryAsync(hub.RegionId, typeId, ct);
-            updated++;
+            pending.Add(hub.RegionId);
         }
-        return new(hubs.Count, updated, skipped);
+        await Task.WhenAll(pending.Select(region=>SyncHistoryAsync(region,typeId,ct)));
+        return new(hubs.Count, pending.Count, skipped);
     }
 
     private sealed class EsiPriceDto

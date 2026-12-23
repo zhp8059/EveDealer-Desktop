@@ -919,7 +919,7 @@ public sealed class CorporationTests
             var store=new CharacterStore(db);
             foreach(var id in new[]{101,102})
                 store.UpsertCharacter(new(id,"P"+id,9001,"C",0,0,"[]",0,0,1));
-            db.SaveToken(new(102,"P102","publicData",TokenProtector.Protect("refresh"),
+            db.SaveToken(new(102,"P102",string.Join(" ",CorporationRead.All.Select(item=>item.Scope)),TokenProtector.Protect("refresh"),
                 TokenProtector.Protect("pilot-102"),DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds(),false));
             store.ReplaceAssets(102,"character",[new(102,"character",1,34,55,"station","Hangar",8,false,false)]);
             using var esi=new Pages();
@@ -928,6 +928,8 @@ public sealed class CorporationTests
             for(int i=0;i<2;i++)
                 Assert.Empty((await svc.SyncCorpDirectorDataAsync(102,9001)).Warnings);
             var inventory=new CharacterSyncService(esi,new SsoAuthService(new AppConfig(),db),db,store);
+            var director=db.GetToken(102)!;
+            db.SaveToken(director with {Scopes="publicData"});
             await Assert.ThrowsAsync<InvalidOperationException>(()=>inventory.SyncCorporationAssetsAsync(null,default));
             db.SaveToken(db.GetToken(102)! with {Scopes="esi-assets.read_corporation_assets.v1"});
             esi.Paths.Clear();
@@ -939,6 +941,7 @@ public sealed class CorporationTests
             Assert.Single(store.ListCharacters(102));
             var before=store.SnapshotTimes();
             Assert.True(before[(9001,"corp.assets")]>0);
+            db.SaveToken(director);
             esi.FailSecond=true;
             Assert.Equal(3,(await svc.SyncCorpDirectorDataAsync(102,9001)).Warnings.Count);
             Assert.Equal(before[(9001,"corp.assets")],store.SnapshotTimes()[(9001,"corp.assets")]);

@@ -326,17 +326,19 @@ public sealed class PriceCompareView : UserControl
 
     private async Task RefreshGlobalPricesAsync()
     {
-        await _host.RunTaskAsync("刷新全服物价", async (progress, ct) =>
+        await _host.RunReadAsync("刷新全服物价", async (progress, ct) =>
         {
             progress.Report(("正在从 ESI 拉取全服参考价 /markets/prices/ …", 30));
-            var count = await _services.MarketSync.SyncGlobalPricesAsync(ct);
+            var count = await Task.Run(() => _services.MarketSync.SyncGlobalPricesAsync(ct), ct);
             progress.Report(($"全服参考价已刷新：{count:N0} 条", 100));
-        });
+        }, resourceKey: "global-prices");
         await QueryOrderbookAsync();
     }
 
+    private int _historyRequest;
     private async Task QueryHistoryAsync()
     {
+        var request = ++_historyRequest;
         var target = ResolveSelectedOrQueriedItem();
         if (target is null)
         {
@@ -348,12 +350,13 @@ public sealed class PriceCompareView : UserControl
         var hubName = AppConfig.Hubs.TryGetValue(regionId, out var h) ? h.ShortName : $"星域 {regionId}";
         _hintText.Text = $"正在拉取 {target.DisplayName} 的近 30 天历史…";
 
-        await _host.RunTaskAsync($"近 30 天历史：{target.DisplayName}", async (progress, ct) =>
+        await _host.RunReadAsync($"近 30 天历史：{target.DisplayName}", async (progress, ct) =>
         {
             progress.Report(($"正在从 ESI 拉取 {hubName} 历史成交…", 35));
-            var rows = await _services.MarketSync.SyncHistoryAsync(regionId, target.TypeId, ct);
+            var rows = await Task.Run(() => _services.MarketSync.SyncHistoryAsync(regionId, target.TypeId, ct), ct);
             progress.Report(($"历史成交拉取完成：{rows.Count} 天", 100));
 
+            if (request != _historyRequest || ResolveSelectedOrQueriedItem()?.TypeId != target.TypeId) return;
             var recent30 = rows.OrderByDescending(r => r.Date).Take(30).ToList();
             var summaries = TradeEngine.SummarizeHistory(rows);
             var sum30 = summaries.FirstOrDefault(s => s.Days == 30);
@@ -368,7 +371,7 @@ public sealed class PriceCompareView : UserControl
             var msg = $"{target.DisplayName}（{target.TypeId}）{hubName} 近 30 天：{recent30.Count} 天有记录 · 30 天加权均价 {avgText} ISK · 日均量 {dailyText}";
             _hintText.Text = msg;
             _historySummary.Text = $"近 30 天历史：{msg}";
-        });
+        }, resourceKey: $"history:{regionId}:{target.TypeId}");
     }
 
     private ItemCatalogRow? ResolveSelectedOrQueriedItem()

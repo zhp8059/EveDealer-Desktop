@@ -1603,20 +1603,17 @@ public sealed class AppraisalView : UserControl
         _refreshPricesBtn.IsEnabled = false;
         try
         {
-            await _host.RunTaskAsync("刷新盘口并估价", async (progress, ct) =>
+            await _host.RunReadAsync("刷新盘口并估价", async (progress, ct) =>
             {
-                progress.Report(("正在刷新全服均价...", 15));
-                await _services.MarketSync.SyncGlobalPricesAsync(ct);
-
-                if (AppConfig.Hubs.ContainsKey(regionId))
+                progress.Report(("正在刷新全服均价与盘口...", 5));
+                await Task.Run(async () =>
                 {
-                    await _services.MarketSync.SyncHubOrdersAsync(
-                        regionId,
-                        progress: new Progress<(string Message, double Percent)>(p =>
-                            progress.Report((p.Message, 15 + p.Percent * 0.85))),
-                        ct: ct);
-                }
-            });
+                    var prices = _services.MarketSync.SyncGlobalPricesAsync(ct);
+                    if (AppConfig.Hubs.ContainsKey(regionId))
+                        await Task.WhenAll(prices, _services.MarketSync.SyncHubOrdersAsync(regionId, progress: progress, ct: ct));
+                    else await prices;
+                }, ct);
+            }, resourceKey: $"appraisal:{regionId}");
 
             RunAppraisal();
         }

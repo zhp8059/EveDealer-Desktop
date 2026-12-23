@@ -32,7 +32,7 @@ public sealed class SettingsView : UserControl
         "  本版本基于 MIT 许可的 eve-industry-calculator 内核重构，许可证见 LICENSE / NOTICE.md。\n\n" +
         "隐私\n" +
         "  登录使用 EVE 官方 SSO（PKCE，公开客户端）；令牌经 Windows DPAPI 加密保存在本机 data/ 目录，\n" +
-        "不会提供给第三方。仅在战场复盘中手动选择 zKillboard 并点击导入，才向该站发送星系 ID、年月与页码。\n从链接导入会将战报编号发送至 br.evetools.org。启动时向 GitHub 查询公开更新，点击下载后获取安装程序。以上网站可见 IP。资产、钱包和备份等本地文件可能包含隐私，请勿分享整个数据目录。";
+        "不会提供给第三方。仅在战场复盘中手动选择 zKillboard 并点击导入，才向该站发送星系 ID、年月与页码。\n从链接导入只向对应战报站点（br.evetools.org、scit.scers.cn 或 warbeacon.net）发送战报编号，WarBeacon 还会按公开击毁编号查询详情。启动时向 GitHub 查询公开更新，点击下载后获取安装程序。以上网站可见 IP。资产、钱包和备份等本地文件可能包含隐私，请勿分享整个数据目录。";
 
     private static readonly string[] ExtendedCorpScopes =
     [
@@ -264,12 +264,12 @@ public sealed class SettingsView : UserControl
         var priceBtns = new WrapPanel { Margin = new Thickness(0, 2, 0, 12) };
         priceBtns.Children.Add(Btn("刷新物价（基础范围）", async () =>
         {
-            await _host.RunTaskAsync("刷新物价（基础范围）", async (p, ct) =>
+            await _host.RunReadAsync("刷新物价（基础范围）", async (p, ct) =>
             {
                 p.Report(("拉取 /markets/prices/ ...", 25));
-                var cnt = await _services.MarketSync.SyncGlobalPricesAsync(ct);
+                var cnt = await Task.Run(() => _services.MarketSync.SyncGlobalPricesAsync(ct), ct);
                 p.Report(($"物价已刷新：{cnt:N0} 条", 100));
-            });
+            }, resourceKey: "global-prices");
             RefreshStats();
         }));
         panel.Children.Add(priceBtns);
@@ -591,7 +591,7 @@ public sealed class SettingsView : UserControl
 
         try
         {
-            await _host.RunTaskAsync(force ? "强制重新导入 SDE" : "检查并更新 SDE", async (p, hostCt) =>
+            await _host.RunReadAsync(force ? "强制重新导入 SDE" : "检查并更新 SDE", async (p, hostCt) =>
             {
                 using var linked = CancellationTokenSource.CreateLinkedTokenSource(hostCt, localCts.Token);
                 var progress = new Progress<(string Message, double Percent)>(update =>
@@ -627,7 +627,7 @@ public sealed class SettingsView : UserControl
                     await _services.Sde.DownloadAndImportLatestAsync(cache, progress, linked.Token);
                 }
                 _services.Portal.InvalidateAtlas();
-            });
+            }, resourceKey: "sde");
         }
         finally
         {
@@ -730,7 +730,7 @@ public sealed class SettingsView : UserControl
 
     private async Task PrefetchIconsAsync()
     {
-        await _host.RunTaskAsync("预取常用物品图标", async (p, ct) =>
+        await _host.RunReadAsync("预取常用物品图标", async (p, ct) =>
         {
             if (!_services.Icons.IsLoaded)
             {
@@ -749,7 +749,7 @@ public sealed class SettingsView : UserControl
                 }
             }, ct);
             p.Report(($"图标索引已就绪（共 {_services.Icons.IndexedCount:N0} 项，预热命中 {loaded} 项）。", 100));
-        });
+        }, resourceKey: "icons");
         RefreshStats();
     }
 
@@ -861,14 +861,14 @@ public sealed class SettingsView : UserControl
             _cacheInfo.Text = "请先在上表选中一个角色";
             return;
         }
-        await _host.RunTaskAsync($"刷新角色 {row.CharacterName} 数据", async (p, ct) =>
+        await _host.RunReadAsync($"刷新角色 {row.CharacterName} 数据", async (p, ct) =>
         {
             p.Report(("正在校验令牌并刷新角色公开信息...", 35));
             var token = await _services.Sso.GetValidAccessTokenAsync(row.CharacterId, ct);
             var resp = await _services.Esi.GetAsync($"/characters/{row.CharacterId}/", bearerToken: token, ct: ct);
             p.Report(($"角色 {row.CharacterName} 数据已刷新（HTTP {(int)resp.StatusCode}）", 100));
             Dispatcher.Invoke(() => _cacheInfo.Text = $"角色 {row.CharacterName} 令牌与基本信息已刷新。");
-        });
+        }, resourceKey: $"profile:{row.CharacterId}");
         RefreshStats();
     }
 
@@ -879,7 +879,7 @@ public sealed class SettingsView : UserControl
             _cacheInfo.Text = "请先在上表选中一个角色";
             return;
         }
-        await _host.RunTaskAsync("职位检查", async (p, ct) =>
+        await _host.RunReadAsync("职位检查", async (p, ct) =>
         {
             p.Report(("正在读取军团职位...", 40));
             var token = await _services.Sso.GetValidAccessTokenAsync(row.CharacterId, ct);
@@ -887,7 +887,7 @@ public sealed class SettingsView : UserControl
             var preview = resp.Body.Length > 220 ? resp.Body[..220] + "…" : resp.Body;
             Dispatcher.Invoke(() => _cacheInfo.Text = $"职位检查（角色 {row.CharacterId}）：{preview}");
             p.Report(("职位检查完成", 100));
-        });
+        }, resourceKey: $"roles:{row.CharacterId}");
     }
 
     private async Task CharSkillsAsync()
@@ -897,7 +897,7 @@ public sealed class SettingsView : UserControl
             _cacheInfo.Text = "请先在上表选中一个角色";
             return;
         }
-        await _host.RunTaskAsync("读取角色技能", async (p, ct) =>
+        await _host.RunReadAsync("读取角色技能", async (p, ct) =>
         {
             p.Report(("正在读取技能信息...", 40));
             var token = await _services.Sso.GetValidAccessTokenAsync(row.CharacterId, ct);
@@ -909,7 +909,7 @@ public sealed class SettingsView : UserControl
                 : 0;
             Dispatcher.Invoke(() => _cacheInfo.Text = $"技能（角色 {row.CharacterId}）：总技能点 {totalSp:N0} SP，已学技能 {skillCount} 项");
             p.Report(("技能读取完成", 100));
-        });
+        }, resourceKey: $"skills:{row.CharacterId}");
     }
 
     private void CharRemove()
@@ -956,7 +956,7 @@ public sealed class SettingsView : UserControl
     private async Task RefreshCostIndicesAsync()
     {
         _cacheInfo.Text = "正在刷新系统成本指数...";
-        await _host.RunTaskAsync("刷新系统成本指数", async (p, ct) =>
+        await _host.RunReadAsync("刷新系统成本指数", async (p, ct) =>
         {
             p.Report(("正在拉取 /industry/systems/ ...", 35));
             int count;
@@ -964,7 +964,7 @@ public sealed class SettingsView : UserControl
             catch { _cacheInfo.Text="未完成更新，保留上次工业系数。"; throw; }
             _cacheInfo.Text=$"已更新 {count:N0} 个星系的工业系数与每日趋势。";
             p.Report(($"系统成本指数已刷新：{count:N0} 个星系", 100));
-        });
+        }, resourceKey: "cost-indices");
     }
 
     private async void ShowSelfTest()

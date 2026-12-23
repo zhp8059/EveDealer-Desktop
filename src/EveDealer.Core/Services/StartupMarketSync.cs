@@ -76,21 +76,17 @@ public static class StartupMarketSync
             lock (done) done[index] = weights[index];
         }
 
-        // Prices and hub orders share MarketWriterLease. Overlap the other independent requests.
+        // Only the database commits need a writer lease. Hub pages can overlap price lookup.
         var plex = Run(0, _ => market.SyncPlexAsync(ct));
         var prices = Run(1, async _ => {
             if (!Fresh(db.GetGlobalPricesUpdatedAt())) await market.SyncGlobalPricesAsync(ct);
         });
         var quotes = Task.WhenAll(plex,prices);
-        async Task Hub()
-        {
-            await prices;
-            await Run(2, async stage => {
-                if (!Fresh(db.GetHubStamps().GetValueOrDefault(10000002)))
-                    await market.SyncHubOrdersAsync(10000002, 5, null, stage, ct);
-            });
-        }
-        var writers = Task.WhenAll(quotes, Hub(),
+        var hub = Run(2, async stage => {
+            if (!Fresh(db.GetHubStamps().GetValueOrDefault(10000002)))
+                await market.SyncHubOrdersAsync(10000002, 5, null, stage, ct);
+        });
+        var writers = Task.WhenAll(quotes, hub,
             Run(3, async stage => { if (syncPilots != null) pilots = await syncPilots(quotes,stage,ct); }));
         var data = Run(4, stage => sde.CheckOnStartupAsync(Path.Combine(directory,"sde"), stage, writers, ct));
         await Task.WhenAll(writers, data);
@@ -120,21 +116,32 @@ public static class StartupMarketSync
             throw new ArgumentException("自动同步的起终点必须是已知贸易中心。");
         var hubs=new[] { originRegion,destinationRegion }.Distinct().ToArray();
         progress?.Invoke("启动自动同步：全服参考价…",5);
-        int prices=await syncPrices(ct);
         ct.ThrowIfCancellationRequested();
-        int pages=0,orders=0,index=0;
-        foreach(int region in hubs)
+        var fractions=new double[hubs.Length];
+        async Task<HubSyncResult> Hub(int index)
         {
             ct.ThrowIfCancellationRequested();
+            int region=hubs[index];
             var hub=AppConfig.Hubs[region];
-            index++;
-            double start=5+90.0*(index-1)/hubs.Length, span=90.0/hubs.Length;
-            progress?.Invoke($"启动自动同步：{hub.ShortName} 空间站订单…",start);
-            var reporter=new Progress<(string Message,double Percent)>(p=>progress?.Invoke(p.Message,start+span*p.Percent/100.0));
+            var reporter=new StageProgress((message,percent)=>
+            {
+                lock(fractions)
+                {
+                    fractions[index]=Math.Clamp(percent,0,100);
+                    progress?.Invoke(message,5+fractions.Average()*.9);
+                }
+            });
+            reporter.Report(($"启动自动同步：{hub.ShortName} 空间站订单…",0));
             var result=await syncHub(region,reporter,ct);
-            pages+=result.FetchedPages;orders+=result.StationOrderCount;
-            progress?.Invoke($"启动自动同步：{hub.ShortName} 完成 {result.StationOrderCount:N0} 单 / {result.FetchedPages} 页",start+span);
+            reporter.Report(($"启动自动同步：{hub.ShortName} 完成 {result.StationOrderCount:N0} 单 / {result.FetchedPages} 页",100));
+            return result;
         }
+        var global=syncPrices(ct);
+        var results=Task.WhenAll(Enumerable.Range(0,hubs.Length).Select(Hub));
+        await Task.WhenAll(global,results);
+        ct.ThrowIfCancellationRequested();
+        int prices=await global;
+        int pages=(await results).Sum(r=>r.FetchedPages),orders=(await results).Sum(r=>r.StationOrderCount);
         progress?.Invoke($"启动行情同步完成：参考价 {prices:N0} 条，{hubs.Length} 个枢纽共 {orders:N0} 单。",100);
         return new(prices,hubs.Length,pages,orders);
     }

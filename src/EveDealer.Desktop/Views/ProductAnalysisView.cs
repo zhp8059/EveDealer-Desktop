@@ -289,12 +289,13 @@ public sealed class ProductAnalysisView : UserControl
         }
         if (_srcRegionCombo.SelectedItem is not HubInfo hub) return;
 
-        await _host.RunTaskAsync($"查询 30 天历史：{row.Name}", async (p, ct) =>
+        await _host.RunReadAsync($"查询 30 天历史：{row.Name}", async (p, ct) =>
         {
             p.Report(($"正在从 ESI 拉取 {hub.ShortName} 历史成交...", 35));
-            var rows = await _services.MarketSync.SyncHistoryAsync(hub.RegionId, row.TypeId, ct);
+            var rows = await Task.Run(() => _services.MarketSync.SyncHistoryAsync(hub.RegionId, row.TypeId, ct), ct);
             p.Report(($"历史拉取完成：{rows.Count} 天", 100));
 
+            if (!ReferenceEquals(_grid.SelectedItem, row) || !ReferenceEquals(_srcRegionCombo.SelectedItem, hub)) return;
             var summaries = TradeEngine.SummarizeHistory(rows);
             var sb = new StringBuilder(_detailText.Text);
             sb.AppendLine();
@@ -306,7 +307,7 @@ public sealed class ProductAnalysisView : UserControl
                 sb.AppendLine($"  {day.Date}  均价 {day.Average:N2}  最高 {day.Highest:N2}  最低 {day.Lowest:N2}  量 {day.Volume:N0}");
 
             _detailText.Text = sb.ToString();
-        });
+        }, resourceKey: $"history:{hub.RegionId}:{row.TypeId}");
     }
 
     private void RebuildColumns()
@@ -376,22 +377,22 @@ public sealed class ProductAnalysisView : UserControl
     private async Task RefreshBookAndCalculateAsync()
     {
         if (_srcRegionCombo.SelectedItem is not HubInfo src) return;
-        await _host.RunTaskAsync($"刷新 {src.ShortName} 盘口", async (p, ct) =>
+        await _host.RunReadAsync($"刷新 {src.ShortName} 盘口", async (p, ct) =>
         {
-            var res = await _services.MarketSync.SyncHubOrdersAsync(src.RegionId, 6, null, p, ct);
+            var res = await Task.Run(() => _services.MarketSync.SyncHubOrdersAsync(src.RegionId, 6, null, p, ct), ct);
             p.Report(($"{src.ShortName} 盘口已更新：{res.StationOrderCount:N0} 条", 100));
-        });
+        }, resourceKey: $"hub:{src.RegionId}");
         await CalculateAsync();
     }
 
     private async Task RefreshRefAndCalculateAsync()
     {
-        await _host.RunTaskAsync("刷新参考价", async (p, ct) =>
+        await _host.RunReadAsync("刷新参考价", async (p, ct) =>
         {
             p.Report(("拉取全服参考价 /markets/prices/ ...", 25));
-            var cnt = await _services.MarketSync.SyncGlobalPricesAsync(ct);
+            var cnt = await Task.Run(() => _services.MarketSync.SyncGlobalPricesAsync(ct), ct);
             p.Report(($"参考价已刷新：{cnt:N0} 条", 100));
-        });
+        }, resourceKey: "global-prices");
         await CalculateAsync();
     }
 

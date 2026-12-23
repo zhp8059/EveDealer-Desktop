@@ -1311,25 +1311,28 @@ public sealed class WealthView : UserControl
             CharacterSyncSummary? syncSummary = null;
             var warnings = new List<string>();
 
-            await _host.RunTaskAsync("刷新资产、当前订单与物价", async (progress, ct) =>
+            await _host.RunReadAsync("刷新资产、当前订单与物价", async (progress, ct) =>
             {
-                try
+                progress.Report(("正在更新全服物价与个人资产...", 15));
+                async Task<string?> Quote(string label, Func<Task> refresh)
                 {
-                    progress.Report(("正在更新全服物价缓存...", 15));
-                    await _services.MarketSync.SyncGlobalPricesAsync(ct);
-                }
-                catch (Exception ex) when (!ct.IsCancellationRequested)
-                {
-                    warnings.Add($"物价更新：{ex.Message}");
+                    try { await refresh(); return null; }
+                    catch (Exception ex) when (!ct.IsCancellationRequested) { return $"{label}：{ex.Message}"; }
                 }
 
-                try { await _services.MarketSync.SyncPlexAsync(ct); }
-                catch (Exception ex) when (!ct.IsCancellationRequested) { warnings.Add($"伊甸币报价：{ex.Message}"); }
-
-                syncSummary = await _services.CharacterSync.SyncCharacterAsync(cid.Value, progress, ct);
+                syncSummary = await Task.Run(async () =>
+                {
+                    var prices = Task.WhenAll(
+                        Quote("物价更新", () => _services.MarketSync.SyncGlobalPricesAsync(ct)),
+                        Quote("伊甸币报价", () => _services.MarketSync.SyncPlexAsync(ct)));
+                    var pilot = _services.CharacterSync.SyncCharacterAsync(cid.Value, progress, ct, pricesReady: prices);
+                    await Task.WhenAll(prices, pilot);
+                    warnings.AddRange((await prices).OfType<string>());
+                    return await pilot;
+                }, ct);
                 if (syncSummary.Warnings.Count > 0)
                     warnings.AddRange(syncSummary.Warnings);
-            }, refreshSnapshots: true);
+            }, refreshSnapshots: true, resourceKey: $"character:{cid.Value}");
 
             if(SelectedCharacterId()!=cid)return;
             LoadLocal();
@@ -1373,10 +1376,10 @@ public sealed class WealthView : UserControl
         try
         {
             CharacterSyncSummary? summary=null;
-            await _host.RunTaskAsync("刷新订单历史", async (progress, ct) =>
+            await _host.RunReadAsync("刷新订单历史", async (progress, ct) =>
             {
-                summary=await _services.CharacterSync.SyncCharacterAsync(cid.Value, progress, ct);
-            }, refreshSnapshots: true);
+                summary=await Task.Run(() => _services.CharacterSync.SyncCharacterAsync(cid.Value, progress, ct), ct);
+            }, refreshSnapshots: true, resourceKey: $"character:{cid.Value}");
 
             if(SelectedCharacterId()!=cid)return;
             if(summary==null || summary.Warnings.Any(w=>w.StartsWith("个人挂单",StringComparison.Ordinal)))

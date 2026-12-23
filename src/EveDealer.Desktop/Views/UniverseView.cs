@@ -16,6 +16,7 @@ namespace EveDealer.Desktop.Views;
 internal sealed class UniverseView : UserControl
 {
     readonly DesktopServices services;
+    readonly IHostNavigator? host;
     readonly bool sovereignty;
     readonly DataGrid table = new() { IsReadOnly=true,AutoGenerateColumns=false,CanUserAddRows=false,
         EnableRowVirtualization=true,SelectionMode=DataGridSelectionMode.Single };
@@ -48,9 +49,10 @@ internal sealed class UniverseView : UserControl
         public string Eve=>When.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss");
     }
 
-    public UniverseView(DesktopServices services,bool sovereignty)
+    public UniverseView(DesktopServices services,bool sovereignty,IHostNavigator? host=null)
     {
         this.services=services;
+        this.host=host;
         this.sovereignty=sovereignty;
         var root=new DockPanel{Margin=new Thickness(12)};
         void Top(UIElement item){DockPanel.SetDock(item,Dock.Top);root.Children.Add(item);}
@@ -262,7 +264,18 @@ internal sealed class UniverseView : UserControl
                 {
                     try
                     {
-                        await Task.Run(()=>services.Industry.SyncCostIndicesAsync());
+                        if(host==null) await Task.Run(()=>services.Industry.SyncCostIndicesAsync());
+                        else
+                        {
+                            bool updated=false;
+                            await host.RunReadAsync("刷新系统成本指数", async (progress,ct)=>
+                            {
+                                var count=await Task.Run(()=>services.Industry.SyncCostIndicesAsync(ct),ct);
+                                updated=true;
+                                progress.Report(($"已更新 {count:N0} 个星系",100));
+                            }, resourceKey:"cost-indices");
+                            if(!updated)warning="更新未完成，显示缓存 · ";
+                        }
                         data=await Task.Run(()=>services.IndustryStore.CostSamples());
                     }
                     catch(Exception ex) when(data.Count>0) { warning="更新失败，显示缓存 · "+PublicIntel.DisplayError(ex)+" · "; }
@@ -281,8 +294,11 @@ internal sealed class UniverseView : UserControl
     async Task Claims(bool refresh)
     {
         var history=new IntelHistory(services.Db);
-        var campaigns=await PublicIntel.Read<Campaign[]>("sovereignty/campaigns",diskOnly:!refresh);
-        var source=await PublicIntel.Read<PublicIntel.Map>("sovereignty/systems",diskOnly:!refresh);
+        var campaignsTask=PublicIntel.Read<Campaign[]>("sovereignty/campaigns",diskOnly:!refresh);
+        var mapTask=PublicIntel.Read<PublicIntel.Map>("sovereignty/systems",diskOnly:!refresh);
+        await Task.WhenAll(campaignsTask,mapTask);
+        var campaigns=await campaignsTask;
+        var source=await mapTask;
         if(source.solar_systems.Length<1000)throw new InvalidDataException("主权快照不完整");
         var states=new Dictionary<long,long>();
         foreach(var s in source.solar_systems)

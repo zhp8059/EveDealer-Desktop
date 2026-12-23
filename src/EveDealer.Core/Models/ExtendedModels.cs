@@ -88,4 +88,7 @@ public sealed record CorpDirectorSyncResult(
     int JobsCount,
     int WalletDivisionsCount,
     int MiningExtractionsCount,
-    IReadOnlyList<string> Warnings);
+    IReadOnlyList<string> Warnings)
+{
+    public int Updated { get; init; }
+}

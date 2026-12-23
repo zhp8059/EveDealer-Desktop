@@ -151,16 +151,79 @@ public class BattleTests
     const string BrId="0123456789abcdef01234567";
     const string BrUrl="https://br.evetools.org/br/"+BrId;
 
-    sealed class ReportHandler(string body):HttpMessageHandler
+    sealed class ReportHandler(string body,string endpoint="https://br.evetools.org/newapi/br/composition/"+BrId,string? detail=null):HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct)
         {
             Assert.Equal(HttpMethod.Get,request.Method);
-            Assert.Equal("https://br.evetools.org/newapi/br/composition/"+BrId,request.RequestUri!.AbsoluteUri);
+            bool data=detail!=null && request.RequestUri!.AbsoluteUri=="https://warbeacon.net/api/killmail/1";
+            if(!data)Assert.Equal(endpoint,request.RequestUri!.AbsoluteUri);
             Assert.Null(request.Headers.Authorization);
             Assert.False(request.Headers.Contains("Cookie"));
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK){Content=new StringContent(body)});
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK){Content=new StringContent(data?detail!:body)});
         }
+    }
+
+    [Fact]
+    public async Task ScersUsesSavedTeamsOffsetTimeAndInclusiveEnd()
+    {
+        const string id="6a24ac31d289f314";
+        var at=Start.ToOffset(TimeSpan.FromHours(8));
+        var json=JsonSerializer.Serialize(new{hash=id,team_ids=new[]{"A","B"},org_team_map=new Dictionary<string,string>{{"22","B"}},
+            report=new{systems=new[]{new{system_id=1,start_time=at,end_time=at}},kill_count=1,
+                teams=new[]{new{members=new[]{new{org_id=22}}}},
+                killmails=new[]{new{killmail_id=1,killmail_hash=Hash,solar_system_id=1,killmail_time=at,zkb_value=42.5m}}}});
+        var url="https://br.scers.cn/s/"+id;
+        var handler=new ReportHandler(json,"https://scit.scers.cn:45161/api/public/battle_reports/share/"+id+"?lang=zh");
+        var report=await EveToolsReport.Fetch(url,handler,default);
+        Assert.Equal(2,report.Teams[22]);
+        Assert.Equal(TimeSpan.Zero,report.Scope.From.Offset);
+        using var esi=new Official();
+        var data=await new BattleImport(esi).Import(report.Scope,null,0,null,null,default,report:report);
+        Assert.Equal(42.5m,Assert.Single(data.Kills).Value);
+        Assert.StartsWith("SCERS",data.Source);
+        string file=Path.GetTempFileName();
+        try
+        {
+            BattleSnapshot.Write(file,data with{Names=new(){{1,new string('x',6000)}}});
+            var scope=BattleSnapshot.ReadScope(file);
+            Assert.Equal(Start,scope.From);
+            Assert.True(scope.Includes(1,Start));
+            Assert.Equal(1,Assert.Single(scope.Systems));
+        }
+        finally {File.Delete(file);}
+        Assert.Throws<ArgumentException>(()=>EveToolsReport.IdFromLink(url+"?redirect=1"));
+        Assert.Throws<ArgumentException>(()=>EveToolsReport.IdFromLink(url.Replace(".cn/",".cn.other/")));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task WarBeaconOnlyUsesMatchingPublicKillmailDetails(bool match)
+    {
+        const string uuid="5bf0c81b-43e5-47f2-9008-62c1cee3a92f";
+        var json=JsonSerializer.Serialize(new{success=true,data=new{uuid,
+            locations=new[]{new{id=1,startTime=Start,endTime=Start.AddHours(1)}},
+            killmails=new[]{new{killmail_id=1,solar_system_id=1,killmail_time=Start,total_value=145}},
+            teams=new[]{new{alliance_456=2}}}});
+        var mail=JsonSerializer.Serialize(new{success=true,data=Row(match?1:2,Start)});
+        var handler=new ReportHandler(json,"https://warbeacon.net/api/br/report/"+uuid,mail);
+        var url="https://warbeacon.net/br/report/"+uuid;
+        var report=await EveToolsReport.Fetch(url,handler,default);
+        Assert.Equal(1,report.Teams[456]);
+        Assert.Equal(match?0:1,report.Rejected);
+        if(match)
+        {
+            using var esi=new Official();
+            var data=await new BattleImport(esi).Import(report.Scope,null,0,null,null,default,report:report);
+            Assert.Equal(145m,Assert.Single(data.Kills).Value);
+            Assert.StartsWith("WarBeacon",data.Source);
+            var cached=await EveToolsReport.Fetch(url,new ReportHandler(json,"https://warbeacon.net/api/br/report/"+uuid),default,cache:data);
+            Assert.Equal(Hash,Assert.Single(cached.Records).Hash);
+        }
+        else Assert.Empty(report.Records);
+        Assert.Throws<ArgumentException>(()=>EveToolsReport.IdFromLink(url+"/edit"));
+        Assert.Throws<ArgumentException>(()=>EveToolsReport.IdFromLink(url.Replace("https:","http:")));
     }
 
     [Theory]

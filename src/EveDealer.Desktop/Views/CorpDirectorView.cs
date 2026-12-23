@@ -6,6 +6,7 @@ using System.Windows.Controls;
 using System.Windows.Data;
 using EveDealer.Core.Models;
 using EveDealer.Core.Networking;
+using CorporationRead = EveDealer.Core.Services.CorporationRead;
 using EveDealer.Desktop.Services;
 using Microsoft.Data.Sqlite;
 
@@ -590,7 +591,7 @@ public sealed class CorpDirectorView : UserControl
     private void BuildCorpOptions()
     {
         var chars = _services.Characters.ListCharacters();
-        var tokensById = _services.Db.ListPilots()
+        var tokensById = _services.Db.ListPilots(signedInOnly:true)
             .ToDictionary(t => t.CharacterId, t => t);
 
         var grouped = new Dictionary<long, (string CorpName, List<ViewerOption> Viewers)>();
@@ -609,7 +610,9 @@ public sealed class CorpDirectorView : UserControl
                 : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             var displayName = string.IsNullOrWhiteSpace(ch.Name) ? ch.CharacterId.ToString(CultureInfo.InvariantCulture) : ch.Name;
-            entry.Viewers.Add(new ViewerOption(ch.CharacterId, displayName, scopes));
+            var hint = tok.CharacterId <= 0 ? "未登录" : scopes.Contains("esi-characters.read_corporation_roles.v1")
+                ? CorporationRead.RoleHint(ch.RolesJson) : "";
+            entry.Viewers.Add(new ViewerOption(ch.CharacterId, displayName, scopes, hint));
         }
 
         _corpOptions = grouped
@@ -669,7 +672,8 @@ public sealed class CorpDirectorView : UserControl
             ViewerOption? chosen = null;
             if (preferredViewerId.HasValue)
                 chosen = entry.Viewers.FirstOrDefault(v => v.CharacterId == preferredViewerId.Value);
-            chosen ??= entry.Viewers.FirstOrDefault();
+            chosen ??= entry.Viewers.OrderByDescending(v => CorporationRead.All.Count(r => v.Scopes.Contains(r.Scope)))
+                .ThenByDescending(v => v.RoleHint == "总监").FirstOrDefault();
             if (chosen is not null)
                 _viewerCombo.SelectedItem = chosen;
         }
@@ -693,6 +697,7 @@ public sealed class CorpDirectorView : UserControl
         {
             _viewerCharacterId = v.CharacterId;
             _viewerScopes = v.Scopes;
+            _viewerCombo.ToolTip = v + "\n职位来自上次同步，以军团当前权限为准。";
         }
         else
         {
@@ -724,7 +729,7 @@ public sealed class CorpDirectorView : UserControl
         }
         else if (haveMining && haveWallet)
         {
-            _extraStateText.Text = "当前读取角色已具备月矿和军团钱包扩展 scope，可在对应页刷新。";
+            _extraStateText.Text = "月矿和钱包已授权。月矿需要空间站管理员，钱包需要会计或初级会计。";
         }
         else
         {
@@ -1258,36 +1263,39 @@ public sealed class CorpDirectorView : UserControl
             return;
         }
 
-        var confirm = MessageBox.Show(
-            "将读取军团工业项目、蓝图、库存、建筑、钱包与月矿（需要对应的军团职位/scope）。\n库存较大时可能需要一些时间。是否继续？",
-            "刷新军团数据",
-            MessageBoxButton.YesNo,
-            MessageBoxImage.Question);
-        if (confirm != MessageBoxResult.Yes)
-            return;
-
+        var reader = (_viewerCombo.SelectedItem as ViewerOption)?.Name;
         var corpId = _corpId.Value;
         var charId = _viewerCharacterId.Value;
         CorpDirectorSyncResult? syncResult = null;
 
-        SetBusy(true);
+        _refreshCorpButton.IsEnabled = false;
         try
         {
             await _host.RunReadAsync("正在刷新军团数据…", async (progress, ct) =>
             {
                 syncResult = await Task.Run(() => _services.Extended.SyncCorpDirectorDataAsync(charId, corpId, progress, ct), ct);
-            }, refreshSnapshots: true);
+            }, refreshSnapshots: true, resourceKey: $"corp:{corpId}");
 
-            if(syncResult!=null)await ReadDivisionNames(corpId,charId);
+            if (syncResult is { Updated: > 0 }) await ReadDivisionNames(corpId,charId);
             if (syncResult is { Warnings.Count: > 0 })
             {
-                var summary = string.Join("；", syncResult.Warnings);
-                MessageBox.Show(summary, "部分军团数据刷新失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+                var summary = $"{reader} 已更新 {syncResult.Updated}/{CorporationRead.All.Count} 项。未更新项保留上次数据。\n\n"
+                    + string.Join("\n", syncResult.Warnings);
+                MessageBox.Show(summary, "军团数据刷新结果", MessageBoxButton.OK, MessageBoxImage.Information);
             }
         }
         finally
         {
-            SetBusy(false);
+            _refreshCorpButton.IsEnabled = true;
+        }
+    }
+
+    private static async Task ReadSection(CorporationRead item, Func<Task> read)
+    {
+        try { await read(); }
+        catch (EsiHttpException ex) when ((int)ex.StatusCode is 401 or 403)
+        {
+            throw new InvalidOperationException(item.Failure(ex));
         }
     }
 
@@ -1308,36 +1316,19 @@ public sealed class CorpDirectorView : UserControl
             return;
         }
 
-        var confirm = MessageBox.Show(
-            "将读取提取周期、观察者及每个观察者的开采明细，请求数量取决于观察者数量。是否继续？",
-            "刷新军团月矿",
-            MessageBoxButton.YesNo,
-            MessageBoxImage.Question);
-        if (confirm != MessageBoxResult.Yes)
-            return;
-
         var corpId = _corpId.Value;
         var charId = _viewerCharacterId.Value;
         var errorCount = 0;
 
-        SetBusy(true);
+        _miningRefreshButton.IsEnabled = false;
         try
         {
-            await _host.RunReadAsync("正在刷新军团月矿…", async (progress, ct) =>
+            await _host.RunReadAsync("正在刷新军团月矿…", (progress, ct) => ReadSection(CorporationRead.Mining, async () =>
             {
                 var token = await _services.Sso.GetValidAccessTokenAsync(charId, ct);
 
                 progress.Report(("正在读取月矿提取周期...", 20));
-                var extResp = await _services.Esi.GetAsync($"/corporation/{corpId}/mining/extractions/", bearerToken: token, ct: ct);
-                var extDtos = EsiClient.Deserialize<List<EsiExtractionDto>>(extResp.Body);
-                var dbRows = extDtos.Select(m => new CorpMiningExtractionRow(
-                    corpId,
-                    m.StructureId,
-                    m.MoonId,
-                    m.ExtractionStartTime ?? "",
-                    m.ChunkArrivalTime ?? "",
-                    m.NaturalDecayTime ?? "")).ToList();
-                await Task.Run(() => _services.ExtendedStore.ReplaceCorpMiningExtractions(corpId, dbRows), ct);
+                var extDtos = await _services.Extended.SyncExtractionsAsync(corpId, token, ct);
 
                 var chunkSizes = new Dictionary<(long, string), double>();
                 foreach (var m in extDtos)
@@ -1352,26 +1343,26 @@ public sealed class CorpDirectorView : UserControl
 
                 var ledger = new Dictionary<long, List<EsiMiningLedgerDto>>();
                 var errors = new Dictionary<long, string>();
-                for (var i = 0; i < observers.Count; i++)
+                int done = 0;
+                await Parallel.ForEachAsync(observers, new ParallelOptions { CancellationToken = ct, MaxDegreeOfParallelism = 2 }, async (obs, tokenCt) =>
                 {
-                    ct.ThrowIfCancellationRequested();
-                    var obs = observers[i];
-                    var pct = 45 + (50.0 * (i + 1) / Math.Max(1, observers.Count));
-                    progress.Report(($"正在读取观察者 {obs.ObserverId} 明细 ({i + 1}/{observers.Count})...", pct));
                     try
                     {
                         var lResp = await _services.Esi.GetAsync(
                             $"/corporation/{corpId}/mining/observers/{obs.ObserverId}/",
                             bearerToken: token,
-                            ct: ct);
-                        ledger[obs.ObserverId] = EsiClient.Deserialize<List<EsiMiningLedgerDto>>(lResp.Body);
+                            ct: tokenCt);
+                        var rows = EsiClient.Deserialize<List<EsiMiningLedgerDto>>(lResp.Body);
+                        lock (ledger) ledger[obs.ObserverId] = rows;
                     }
-                    catch (EsiHttpException ex) when ((int)ex.StatusCode is 420 or 429) { throw; }
-                    catch (Exception ex) when (!ct.IsCancellationRequested)
+                    catch (EsiHttpException ex) when ((int)ex.StatusCode is 401 or 403 or 420 or 429) { throw; }
+                    catch (Exception ex) when (!tokenCt.IsCancellationRequested)
                     {
-                        errors[obs.ObserverId] = ex.Message;
+                        lock (errors) errors[obs.ObserverId] = ex.Message;
                     }
-                }
+                    var count = Interlocked.Increment(ref done);
+                    progress.Report(($"读取观察者明细 {count}/{observers.Count}", 45 + 50.0 * count / observers.Count));
+                });
 
                 ct.ThrowIfCancellationRequested();
                 _miningCache[corpId] = new MiningSessionCache(
@@ -1383,7 +1374,7 @@ public sealed class CorpDirectorView : UserControl
 
                 errorCount = errors.Count;
                 progress.Report(($"月矿已刷新：{extDtos.Count} 个提取周期、{observers.Count} 个观察者。", 100));
-            });
+            }), resourceKey: $"corp-mining:{corpId}");
 
             LoadMining();
             if (errorCount > 0)
@@ -1397,7 +1388,7 @@ public sealed class CorpDirectorView : UserControl
         }
         finally
         {
-            SetBusy(false);
+            _miningRefreshButton.IsEnabled = true;
         }
     }
 
@@ -1423,26 +1414,22 @@ public sealed class CorpDirectorView : UserControl
         var division = Math.Clamp((_walletDivisionCombo.SelectedItem as DivisionOption)?.Division ?? 1, 1, 7);
         bool completed = false;
 
-        SetBusy(true);
+        _walletRefreshButton.IsEnabled = false;
         try
         {
-            await _host.RunReadAsync("正在刷新军团钱包…", async (progress, ct) =>
+            await _host.RunReadAsync("正在刷新军团钱包…", (progress, ct) => ReadSection(CorporationRead.Wallet, async () =>
             {
                 var token = await _services.Sso.GetValidAccessTokenAsync(charId, ct);
 
                 progress.Report(("正在读取军团钱包余额...", 25));
-                var balResp = await _services.Esi.GetAsync($"/corporations/{corpId}/wallets/", bearerToken: token, ct: ct);
-                var balDtos = EsiClient.Deserialize<List<EsiWalletBalanceDto>>(balResp.Body);
-                await Task.Run(() => _services.ExtendedStore.ReplaceCorpWalletBalances(corpId,
-                    balDtos.Select(b => new CorpWalletBalanceRow(corpId, b.Division, b.Balance)).ToList()), ct);
-
-                progress.Report(($"正在读取分区 {division} 日志...", 55));
-                var jResp = await _services.Esi.GetAsync($"/corporations/{corpId}/wallets/{division}/journal/", bearerToken: token, ct: ct);
-                var journal = EsiClient.Deserialize<List<EsiWalletJournalDto>>(jResp.Body);
-
-                progress.Report(($"正在读取分区 {division} 交易...", 80));
-                var tResp = await _services.Esi.GetAsync($"/corporations/{corpId}/wallets/{division}/transactions/", bearerToken: token, ct: ct);
-                var transactions = EsiClient.Deserialize<List<EsiWalletTransactionDto>>(tResp.Body);
+                await _services.Extended.SyncWalletAsync(corpId, token, ct);
+                progress.Report(($"正在读取分区 {division} 日志和交易...", 55));
+                var path = $"/corporations/{corpId}/wallets/{division}/";
+                var responses = await Task.WhenAll(
+                    _services.Esi.GetAsync(path + "journal/", bearerToken: token, ct: ct),
+                    _services.Esi.GetAsync(path + "transactions/", bearerToken: token, ct: ct));
+                var journal = EsiClient.Deserialize<List<EsiWalletJournalDto>>(responses[0].Body);
+                var transactions = EsiClient.Deserialize<List<EsiWalletTransactionDto>>(responses[1].Body);
 
                 ct.ThrowIfCancellationRequested();
                 _walletCache[(corpId, division)] = new WalletDivisionCache(
@@ -1452,14 +1439,14 @@ public sealed class CorpDirectorView : UserControl
 
                 completed = true;
                 progress.Report(($"军团钱包已刷新：分区 {division}，{journal.Count} 条日志、{transactions.Count} 条交易。", 100));
-            });
+            }), resourceKey: $"corp-wallet:{corpId}:{division}");
 
             LoadWallet();
             if (completed) await ReadDivisionNames(corpId,charId);
         }
         finally
         {
-            SetBusy(false);
+            _walletRefreshButton.IsEnabled = true;
         }
     }
 
@@ -1474,13 +1461,6 @@ public sealed class CorpDirectorView : UserControl
         {
             _copyFeedbackText.Text = $"复制失败：{ex.Message}";
         }
-    }
-
-    private void SetBusy(bool busy)
-    {
-        _refreshCorpButton.IsEnabled = !busy;
-        _miningRefreshButton.IsEnabled = !busy;
-        _walletRefreshButton.IsEnabled = !busy;
     }
 
     // ------------------------------------------------------------------
@@ -1856,9 +1836,9 @@ public sealed class CorpDirectorView : UserControl
     // 内部模型 / 下拉项 / ESI DTO
     // ------------------------------------------------------------------
 
-    private sealed record ViewerOption(long CharacterId, string Name, HashSet<string> Scopes)
+    private sealed record ViewerOption(long CharacterId, string Name, HashSet<string> Scopes, string RoleHint)
     {
-        public override string ToString() => Name;
+        public override string ToString() => RoleHint.Length > 0 ? $"{Name} · {RoleHint}" : Name;
     }
 
     private sealed record CorpOption(long CorporationId, string Name, List<ViewerOption> Viewers)
@@ -1966,16 +1946,6 @@ public sealed class CorpDirectorView : UserControl
         List<EsiWalletJournalDto> Journal,
         List<EsiWalletTransactionDto> Transactions);
 
-    private sealed class EsiExtractionDto
-    {
-        [JsonPropertyName("structure_id")] public long StructureId { get; set; }
-        [JsonPropertyName("moon_id")] public long MoonId { get; set; }
-        [JsonPropertyName("extraction_start_time")] public string? ExtractionStartTime { get; set; }
-        [JsonPropertyName("chunk_arrival_time")] public string? ChunkArrivalTime { get; set; }
-        [JsonPropertyName("natural_decay_time")] public string? NaturalDecayTime { get; set; }
-        [JsonPropertyName("chunk_size")] public double? ChunkSize { get; set; }
-    }
-
     private sealed class EsiObserverDto
     {
         [JsonPropertyName("observer_id")] public long ObserverId { get; set; }
@@ -1988,12 +1958,6 @@ public sealed class CorpDirectorView : UserControl
         [JsonPropertyName("character_id")] public long CharacterId { get; set; }
         [JsonPropertyName("type_id")] public int TypeId { get; set; }
         [JsonPropertyName("quantity")] public long Quantity { get; set; }
-    }
-
-    private sealed class EsiWalletBalanceDto
-    {
-        [JsonPropertyName("division")] public int Division { get; set; }
-        [JsonPropertyName("balance")] public double Balance { get; set; }
     }
 
     private sealed class EsiWalletJournalDto

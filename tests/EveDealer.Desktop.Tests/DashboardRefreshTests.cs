@@ -92,6 +92,74 @@ public sealed class DashboardRefreshTests
     });
 
     [Fact]
+    public Task IndependentReadsBypassBusyKeysAndCanBeCancelledIndividually() => RunOnSta(async () =>
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var services=new DesktopServices(dir.FullName);
+            var window=new MainWindow(services){SuppressStartupAutomation=true};
+            var release=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var started=new Dictionary<string,CancellationToken>();
+            Task Read(string title,string key)=>window.RunReadAsync(title,(p,ct)=>{
+                started.Add(title,ct);
+                p.Report((title+" 40%",40));
+                return release.Task.WaitAsync(ct);
+            },resourceKey:key);
+            var first=Read("库存","corp:1");
+            var same=Read("总监","corp:1");
+            var other=Read("合同","contracts");
+            var third=Read("月矿","corp:2");
+            var waiting=Read("物价","prices");
+            try
+            {
+                await Dispatcher.Yield(DispatcherPriority.DataBind);
+                Assert.Equal(3,started.Count);
+                Assert.False(started.ContainsKey("总监"));
+                Assert.False(started.ContainsKey("物价"));
+                Assert.Equal("排队中 · 物价",window.TaskLabel.Text);
+                Assert.Equal(Visibility.Visible,window.TaskSelector.Visibility);
+
+                // The toolbar must join the same queue. Cancel before its real network work starts.
+                window.RefreshDataButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert.False(window.RefreshDataButton.IsEnabled);
+                Assert.Equal("排队中 · 刷新数据",window.TaskLabel.Text);
+                window.CancelTaskButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                await WaitUntil(()=>window.RefreshDataButton.IsEnabled,"toolbar cancellation");
+
+                window.TaskSelector.SelectedIndex=0;
+                Assert.Equal("库存 40%",window.TaskLabel.Text);
+                window.CancelTaskButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                await first.WaitAsync(TimeSpan.FromSeconds(5));
+                await WaitUntil(()=>started.ContainsKey("总监"),"resource handoff");
+                Assert.True(started["库存"].IsCancellationRequested);
+                Assert.False(started["合同"].IsCancellationRequested);
+                Assert.False(started.ContainsKey("物价"));
+
+                var login=window.RunWorkAsync("登录",(_,ct)=>release.Task.WaitAsync(ct),false,login:true);
+                bool duplicate=false;
+                await window.RunWorkAsync("重复登录",(_,_)=>{duplicate=true;return Task.CompletedTask;},false,login:true);
+                Assert.False(duplicate);
+                Assert.False(window.LoginButton.IsEnabled);
+                window.CancelTaskButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                await login.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(window.LoginButton.IsEnabled);
+                Assert.Equal("排队中 · 物价",window.TaskLabel.Text);
+            }
+            finally
+            {
+                release.TrySetResult();
+                await Task.WhenAll(first,same,other,third,waiting).WaitAsync(TimeSpan.FromSeconds(5));
+                window.Close();
+            }
+            Assert.True(started.ContainsKey("物价"));
+            Assert.Empty(window.TaskSelector.Items);
+            Assert.False(window.CancelTaskButton.IsEnabled);
+        }
+        finally {dir.Delete(true);}
+    });
+
+    [Fact]
     public Task ReplayCameraDrawsTheMapSeparatelyFromTheTimeline() => RunOnSta(() =>
     {
         var time=DateTimeOffset.UtcNow;

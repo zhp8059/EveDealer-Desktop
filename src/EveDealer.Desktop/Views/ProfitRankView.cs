@@ -220,16 +220,16 @@ public sealed class ProfitRankView : UserControl
             IReadOnlyList<ProfitRankRow> rows = [];
             if (doRefresh)
             {
-                await _host.RunTaskAsync($"利润排行：刷新 {hub.ShortName} 盘口并扫描", async (progress, ct) =>
+                await _host.RunReadAsync($"利润排行：刷新 {hub.ShortName} 盘口并扫描", async (progress, ct) =>
                 {
                     var p1 = new Progress<(string Message, double Percent)>(x => progress.Report((x.Message, x.Percent * 0.7)));
-                    await _services.MarketSync.SyncHubOrdersAsync(hub.RegionId, 6, null, p1, ct);
+                    await Task.Run(() => _services.MarketSync.SyncHubOrdersAsync(hub.RegionId, 6, null, p1, ct), ct);
                     progress.Report(("正在计算制造利润排行…", 80));
                     rows = await Task.Run(
                         () => _services.Industry.ComputeProfitRanking(query, me, te, salesTax, brokerFee, hub.RegionId, limit, ct),
                         ct);
                     progress.Report(($"利润排行扫描完成：{rows.Count} 个产品", 100));
-                });
+                }, resourceKey: $"hub:{hub.RegionId}");
             }
             else
             {

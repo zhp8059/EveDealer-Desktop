@@ -727,7 +727,7 @@ public sealed class IndustryJobsView : UserControl
                     ? $"同步完成：{summary.CharacterName}（工业项目 {summary.JobsCount} 条）"
                     : $"同步完成（含 {summary.Warnings.Count} 项警告）：{string.Join("；", summary.Warnings.Take(3))}";
                 progress.Report((summary.SnapshotNotice == null ? msg : $"{msg} · {summary.SnapshotNotice}", 100));
-            }, refreshSnapshots: true);
+            }, refreshSnapshots: true, resourceKey: $"character:{cid}");
         }
         finally
         {

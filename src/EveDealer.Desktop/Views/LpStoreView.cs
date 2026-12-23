@@ -782,13 +782,13 @@ public sealed class LpStoreView : UserControl
         try
         {
             bool succeeded = false;
-            await _host.RunTaskAsync("正在读取 LP 商店报价...", async (progress, ct) =>
+            await _host.RunReadAsync("正在读取 LP 商店报价...", async (progress, ct) =>
             {
                 progress.Report(("正在从 ESI 获取 LP 商店报价...", 30));
-                var syncedCount = await _services.Extended.SyncLpOffersAsync(cid, ct);
+                var syncedCount = await Task.Run(() => _services.Extended.SyncLpOffersAsync(cid, ct), ct);
                 progress.Report(($"已同步 {syncedCount} 条 LP 报价", 100));
                 succeeded = true;
-            });
+            }, resourceKey: $"lp:{cid}");
 
             if (succeeded)
             {

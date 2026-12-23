@@ -63,16 +63,22 @@ public sealed class EsiClient : IEsiClient
         "ESI 正在维护（503），本次请求未完成。请在维护结束后重试，程序将暂停请求 30 秒。");
     private static readonly JsonSerializerOptions JsonOpts = new() { PropertyNameCaseInsensitive = true };
 
-    public EsiClient(string userAgent)
+    const int ConcurrentRequests=8;
+    readonly SemaphoreSlim slots=new(ConcurrentRequests,ConcurrentRequests);
+    readonly Dictionary<string,long> paused=new();
+    long errorReset;
+
+    public EsiClient(string userAgent) : this(userAgent,new SocketsHttpHandler
     {
-        var handler = new SocketsHttpHandler
-        {
-            AllowAutoRedirect = false,
-            UseCookies = false,
-            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
-            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
-            MaxConnectionsPerServer = 12
-        };
+        AllowAutoRedirect = false,
+        UseCookies = false,
+        AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
+        PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+        MaxConnectionsPerServer = 12
+    }) { }
+
+    internal EsiClient(string userAgent,HttpMessageHandler handler)
+    {
         _http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(30) };
         _http.DefaultRequestHeaders.UserAgent.ParseAdd(userAgent);
         _http.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
@@ -80,129 +86,89 @@ public sealed class EsiClient : IEsiClient
 
     public HttpClient RawHttpClient => _http;
 
-    public async Task<EsiResponse> GetAsync(
-        string path,
-        Dictionary<string, string>? query = null,
-        string? bearerToken = null,
-        int maxRetries = 2,
-        CancellationToken ct = default)
-    {
-        var url = BuildUrl(path, query);
-        Exception? lastError = null;
+    public Task<EsiResponse> GetAsync(string path,Dictionary<string,string>? query=null,
+        string? bearerToken=null,int maxRetries=2,CancellationToken ct=default)
+        => SendAsync(path,query,null,bearerToken,maxRetries,ct);
 
-        for (var attempt = 0; attempt <= maxRetries; attempt++)
+    public async Task<EsiResponse> PostAsync(string path,object payload,Dictionary<string,string>? query=null,
+        string? bearerToken=null,int maxRetries=2,CancellationToken ct=default)
+        => await SendAsync(path,query,JsonSerializer.Serialize(payload),bearerToken,maxRetries,ct);
+
+    async Task EnterAsync(string path,CancellationToken ct)
+    {
+        while(true)
         {
             ct.ThrowIfCancellationRequested();
-            try
+            await slots.WaitAsync(ct).ConfigureAwait(false);
+            var now=Environment.TickCount64;
+            if(now<Interlocked.Read(ref maintenanceUntil))
             {
-                if (Environment.TickCount64 < Interlocked.Read(ref maintenanceUntil)) throw Maintenance();
-                using var req = new HttpRequestMessage(HttpMethod.Get, url);
-                if (!string.IsNullOrWhiteSpace(bearerToken))
-                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
-
-                using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseContentRead, ct);
-                var body = await resp.Content.ReadAsStringAsync(ct);
-
-                CheckMaintenance(resp.StatusCode,body);
-                var xPages = TryGetIntHeader(resp, "X-Pages");
-                var remain = TryGetIntHeader(resp, "X-Esi-Error-Limit-Remain");
-                var reset = TryGetIntHeader(resp, "X-Esi-Error-Limit-Reset");
-                var expires = resp.Content.Headers.Expires;
-                var etag = resp.Headers.ETag?.Tag;
-
-                if (remain.HasValue && remain.Value < 15)
-                {
-                    var waitSec = Math.Clamp(reset ?? 5, 1, 30);
-                    await Task.Delay(TimeSpan.FromSeconds(waitSec), ct);
-                }
-
-                if (resp.IsSuccessStatusCode)
-                    return new EsiResponse(resp.StatusCode, body, xPages, remain, reset, expires, etag);
-
-                var code = (int)resp.StatusCode;
-                if ((code == 420 || code == 429 || code >= 500) && attempt < maxRetries)
-                {
-                    var backoffMs = (int)(800 * Math.Pow(2, attempt)) + Random.Shared.Next(100, 400);
-                    var retry = resp.Headers.RetryAfter;
-                    var wait = retry?.Delta ?? (retry?.Date - DateTimeOffset.UtcNow);
-                    if (wait > TimeSpan.FromMinutes(5))
-                        throw new EsiHttpException(resp.StatusCode, "ESI 请求过于频繁，请稍后重试。");
-                    await Task.Delay(Math.Max(backoffMs, (int)(wait?.TotalMilliseconds ?? 0)), ct);
-                    continue;
-                }
-
-                throw new EsiHttpException(resp.StatusCode, $"ESI GET {path} HTTP {code}: {Truncate(body, 200)}", body);
+                slots.Release();
+                throw Maintenance();
             }
-            catch (EsiHttpException) { throw; }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch (Exception ex) when (attempt < maxRetries)
-            {
-                lastError = ex;
-                var backoffMs = (int)(800 * Math.Pow(2, attempt)) + Random.Shared.Next(100, 400);
-                await Task.Delay(backoffMs, ct);
-            }
+            long delay;
+            lock(paused)delay=Math.Max(errorReset,paused.GetValueOrDefault(path))-now;
+            if(delay<=0)return;
+            slots.Release();
+            if(delay>300000)throw new EsiHttpException(HttpStatusCode.TooManyRequests,"ESI 请求过于频繁，请稍后重试。");
+            await Task.Delay((int)delay,ct).ConfigureAwait(false);
         }
-
-        throw new HttpRequestException($"ESI GET {path} failed after retries.", lastError);
     }
 
-    public async Task<EsiResponse> PostAsync(
-        string path,
-        object payload,
-        Dictionary<string, string>? query = null,
-        string? bearerToken = null,
-        int maxRetries = 2,
-        CancellationToken ct = default)
+    // A low legacy error budget applies across routes. A 429 only pauses requests for this path, including other pages.
+    void ObserveLimits(string path,int code,int? remain,int? reset,TimeSpan? retry)
     {
-        var url = BuildUrl(path, query);
-        var json = JsonSerializer.Serialize(payload);
-        Exception? lastError = null;
-
-        for (var attempt = 0; attempt <= maxRetries; attempt++)
+        if(code is not (420 or 429) && remain is not <15)return;
+        long now=Environment.TickCount64;
+        long retryMs=(long)Math.Clamp(retry?.TotalMilliseconds??0,0,TimeSpan.FromDays(1).TotalMilliseconds);
+        lock(paused)
         {
-            ct.ThrowIfCancellationRequested();
-            try
+            if(code==420 || remain<15)
+                errorReset=Math.Max(errorReset,now+Math.Max(code==420?retryMs:0,1000L*Math.Clamp(reset??(code==420?60:5),1,300)));
+            if(code==429)
             {
-                if (Environment.TickCount64 < Interlocked.Read(ref maintenanceUntil)) throw Maintenance();
-                using var req = new HttpRequestMessage(HttpMethod.Post, url)
-                {
-                    Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json")
-                };
-                if (!string.IsNullOrWhiteSpace(bearerToken))
-                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
-
-                using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseContentRead, ct);
-                var body = await resp.Content.ReadAsStringAsync(ct);
-
-                CheckMaintenance(resp.StatusCode,body);
-                var xPages = TryGetIntHeader(resp, "X-Pages");
-                var remain = TryGetIntHeader(resp, "X-Esi-Error-Limit-Remain");
-                var reset = TryGetIntHeader(resp, "X-Esi-Error-Limit-Reset");
-                var expires = resp.Content.Headers.Expires;
-                var etag = resp.Headers.ETag?.Tag;
-
-                if (resp.IsSuccessStatusCode)
-                    return new EsiResponse(resp.StatusCode, body, xPages, remain, reset, expires, etag);
-
-                var code = (int)resp.StatusCode;
-                if ((code == 420 || code == 429 || code >= 500) && attempt < maxRetries)
-                {
-                    await Task.Delay((int)(800 * Math.Pow(2, attempt)) + Random.Shared.Next(100, 400), ct);
-                    continue;
-                }
-
-                throw new EsiHttpException(resp.StatusCode, $"ESI POST {path} HTTP {code}: {Truncate(body, 200)}", body);
-            }
-            catch (EsiHttpException) { throw; }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch (Exception ex) when (attempt < maxRetries)
-            {
-                lastError = ex;
-                await Task.Delay((int)(800 * Math.Pow(2, attempt)) + Random.Shared.Next(100, 400), ct);
+                foreach(var old in paused.Where(p=>p.Value<=now).Select(p=>p.Key).ToArray())paused.Remove(old);
+                paused[path]=Math.Max(paused.GetValueOrDefault(path),now+Math.Max(1000,retryMs));
             }
         }
+    }
 
-        throw new HttpRequestException($"ESI POST {path} failed after retries.", lastError);
+    async Task<EsiResponse> SendAsync(string path,Dictionary<string,string>? query,string? json,
+        string? bearerToken,int maxRetries,CancellationToken ct)
+    {
+        var url=BuildUrl(path,query);
+        path=path.Trim('/');
+        var method=json==null?HttpMethod.Get:HttpMethod.Post;
+        for(int attempt=0;;attempt++)
+        {
+            TimeSpan? retry=null;
+            await EnterAsync(path,ct).ConfigureAwait(false);
+            try
+            {
+                using var req=new HttpRequestMessage(method,url);
+                if(json!=null)req.Content=new StringContent(json,System.Text.Encoding.UTF8,"application/json");
+                if(!string.IsNullOrWhiteSpace(bearerToken))
+                    req.Headers.Authorization=new AuthenticationHeaderValue("Bearer",bearerToken);
+                using var resp=await _http.SendAsync(req,HttpCompletionOption.ResponseContentRead,ct).ConfigureAwait(false);
+                var body=await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                CheckMaintenance(resp.StatusCode,body);
+                var code=(int)resp.StatusCode;
+                var remain=TryGetIntHeader(resp,"X-Esi-Error-Limit-Remain");
+                var reset=TryGetIntHeader(resp,"X-Esi-Error-Limit-Reset");
+                retry=resp.Headers.RetryAfter?.Delta??(resp.Headers.RetryAfter?.Date-DateTimeOffset.UtcNow);
+                ObserveLimits(path,code,remain,reset,retry);
+                if(resp.IsSuccessStatusCode)
+                    return new(resp.StatusCode,body,TryGetIntHeader(resp,"X-Pages"),remain,reset,resp.Content.Headers.Expires,resp.Headers.ETag?.Tag);
+                if(attempt>=maxRetries || code is not (420 or 429 or >=500))
+                    throw new EsiHttpException(resp.StatusCode,$"ESI {method} /{path} HTTP {code}: {Truncate(body,200)}",body);
+                if(retry>TimeSpan.FromMinutes(5))
+                    throw new EsiHttpException(resp.StatusCode,"ESI 请求过于频繁，请稍后重试。");
+            }
+            catch(Exception e) when(attempt<maxRetries && !ct.IsCancellationRequested && e is HttpRequestException or IOException or OperationCanceledException) { }
+            finally { slots.Release(); }
+            int backoff=(800<<Math.Min(attempt,6))+Random.Shared.Next(100,400);
+            await Task.Delay(Math.Max(backoff,(int)(retry?.TotalMilliseconds??0)),ct).ConfigureAwait(false);
+        }
     }
 
     public static T Deserialize<T>(string json) =>

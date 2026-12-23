@@ -438,46 +438,34 @@ public sealed class MacroView : UserControl
                     ? "刷新参考价并计算宏观经济"
                     : "计算宏观经济报告";
 
-            await _host.RunTaskAsync(taskTitle, async (progress, ct) =>
+            await _host.RunReadAsync(taskTitle, async (progress, ct) =>
             {
                 if (refreshPrices)
                 {
                     progress.Report(("正在刷新全服参考价…", 10));
-                    await _services.MarketSync.SyncGlobalPricesAsync(ct);
+                    await Task.Run(() => _services.MarketSync.SyncGlobalPricesAsync(ct), ct);
                 }
 
                 if (refreshSamples)
                 {
                     var sampleIds = GetAllSampleTypeIds();
-                    progress.Report(("正在通过统一写租约同步整枢纽公开盘口，保持 hub_orders 与 hub_sync 一致…", 10));
-                    await _services.MarketSync.SyncHubOrdersAsync(MacroRegionId, 6, null, progress, ct);
+                    progress.Report(("正在同步吉他公开盘口…", 10));
+                    await Task.Run(() => _services.MarketSync.SyncHubOrdersAsync(MacroRegionId, 6, null, progress, ct), ct);
 
-                    for (var i = 0; i < sampleIds.Length; i++)
+                    int done=0;
+                    await Parallel.ForEachAsync(sampleIds, new ParallelOptions { MaxDegreeOfParallelism=2, CancellationToken=ct }, async (tid,token) =>
                     {
-                        ct.ThrowIfCancellationRequested();
-                        var tid = sampleIds[i];
-                        var pct = 35.0 + 45.0 * (i + 1) / Math.Max(1, sampleIds.Length);
-                        progress.Report(($"刷新样本历史 {i + 1}/{sampleIds.Length}（type_id={tid}）…", pct));
-
-                        try
-                        {
-                            await _services.MarketSync.SyncHistoryAsync(MacroRegionId, tid, ct);
-                        }
-                        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                        {
-                            throw;
-                        }
-                        catch
-                        {
-                            // 单样本历史失败不中断整体计算
-                        }
-                    }
+                        try { await _services.MarketSync.SyncHistoryAsync(MacroRegionId, tid, token); }
+                        catch (Exception) when (!token.IsCancellationRequested) { /* 单样本失败仍使用本地历史。 */ }
+                        int count=Interlocked.Increment(ref done);
+                        progress.Report(($"刷新样本历史 {count}/{sampleIds.Length}（type_id={tid}）…", 35.0 + 45.0 * count / sampleIds.Length));
+                    });
                 }
 
                 progress.Report(("正在计算采购价格指数与制造市场环境…", 88));
                 report = await Task.Run(() => ComputeMacroReport(MacroRegionId), ct);
                 progress.Report(("宏观经济报告已更新。", 100));
-            });
+            }, resourceKey: refreshPrices ? "global-prices" : $"macro:{MacroRegionId}");
 
             if (report is not null)
             {

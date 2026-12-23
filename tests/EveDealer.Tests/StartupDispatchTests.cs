@@ -15,7 +15,7 @@ public sealed class StartupDispatchTests
     {
         public readonly TaskCompletionSource Filled = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int People,Companies,Peak,Active;
-        public bool MissingPages,Limited;
+        public bool MissingPages,Limited,DenyRoles;
         public int DirectorCalls;
         public HttpClient RawHttpClient => throw new NotSupportedException();
         public void Dispose(){}
@@ -44,6 +44,7 @@ public sealed class StartupDispatchTests
                 if(bearerToken=="director")
                 {
                     Interlocked.Increment(ref DirectorCalls);
+                    if(DenyRoles)throw new EsiHttpException(HttpStatusCode.Forbidden,"untrusted-raw-url","""{"error":"Character does not have required role(s)"}""");
                     if(path.EndsWith("/structures/"))await Filled.Task.WaitAsync(TimeSpan.FromSeconds(3),ct);
                     if(path.EndsWith("/assets/"))Filled.TrySetResult();
                     if(Limited && path.Contains("/structures/"))throw new EsiHttpException(HttpStatusCode.TooManyRequests,"limit");
@@ -90,6 +91,29 @@ public sealed class StartupDispatchTests
     }
 
     [Fact]
+    public async Task IndependentCorporationInventoriesOverlap()
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var db=new DealerDb(Path.Combine(dir.FullName,"test.db"));
+            var chars=new CharacterStore(db);
+            foreach(int id in new[]{1,2,3})
+            {
+                chars.UpsertCharacter(new(id,"P"+id,9000+id,"C",0,0,"[]",0,0,1));
+                db.SaveToken(new(id,"P"+id,CorporationRead.Assets.Scope,TokenProtector.Protect("test"),
+                    TokenProtector.Protect("director"),DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds(),false));
+            }
+            using var esi=new Fixture();
+            var service=new CharacterSyncService(esi,new SsoAuthService(new AppConfig(),db),db,chars);
+            Assert.Contains("3 个军团",await service.SyncCorporationAssetsAsync(null,default));
+            Assert.Equal(3,esi.DirectorCalls);
+            Assert.Equal(2,esi.Peak);
+        }
+        finally {dir.Delete(true);}
+    }
+
+    [Fact]
     public async Task DirectorReadsTwoAtATimeAndStopsAtRateLimitOrCancellation()
     {
         var dir=Directory.CreateTempSubdirectory();
@@ -98,7 +122,7 @@ public sealed class StartupDispatchTests
             using var db=new DealerDb(Path.Combine(dir.FullName,"test.db"));
             var chars=new CharacterStore(db);
             chars.UpsertCharacter(new(2,"P2",999,"C",0,0,"[]",0,0,1));
-            db.SaveToken(new(2,"P2","publicData",TokenProtector.Protect("test"),TokenProtector.Protect("director"),
+            db.SaveToken(new(2,"P2",string.Join(" ",CorporationRead.All.Select(item=>item.Scope)),TokenProtector.Protect("test"),TokenProtector.Protect("director"),
                 DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds(),false));
             using var esi=new Fixture();
             var ext=new ExtendedServices(esi,new SsoAuthService(new AppConfig(),db),new ExtendedStore(db),chars);
@@ -108,6 +132,24 @@ public sealed class StartupDispatchTests
             esi.Peak=0;
             await Task.WhenAll(ext.SyncJobsAsync(999,"director",default),ext.SyncJobsAsync(999,"director",default));
             Assert.Equal(1,esi.Peak);
+            esi.DenyRoles=true;
+            chars.ReplaceAssets(999,"corporation",[new(999,"corporation",1,34,55,"station","CorpSAG1",8,false,false)]);
+            var denied=await ext.SyncCorpDirectorDataAsync(2,999);
+            Assert.Equal(0,denied.Updated);
+            Assert.Equal(5,denied.Warnings.Count);
+            Assert.Contains(denied.Warnings,w=>w.Contains("总监") && w.Contains("库存") && w.Contains("蓝图"));
+            Assert.DoesNotContain(denied.Warnings,w=>w.Contains("untrusted") || w.Contains("403"));
+            Assert.Equal(8,Assert.Single(chars.GetAssets(999,"corporation")).Quantity);
+            Assert.Equal("总监",CorporationRead.RoleHint("""{"roles":["Director"]}"""));
+            esi.DenyRoles=false;
+            esi.DirectorCalls=0;
+            var original=db.GetToken(2)!;
+            db.SaveToken(original with {Scopes=CorporationRead.Wallet.Scope});
+            var partial=await ext.SyncCorpDirectorDataAsync(2,999);
+            Assert.Equal(1,partial.Updated);
+            Assert.Single(partial.Warnings);
+            Assert.Equal(1,esi.DirectorCalls);
+            db.SaveToken(original);
             esi.Limited=true;
             esi.DirectorCalls=0;
             await Assert.ThrowsAsync<EsiHttpException>(()=>ext.SyncCorpDirectorDataAsync(2,999));

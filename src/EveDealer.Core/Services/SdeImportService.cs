@@ -15,6 +15,7 @@ public sealed partial class SdeImportService
     private readonly IEsiClient _esi;
     private readonly IndustryStore? _industry;
     private readonly ExtendedStore? _extended;
+    private readonly SharedRefresh<(bool Local,string Path,string? Build),SdeImportResult> imports=new((_,_)=>true);
 
     public SdeImportService(DealerDb db, IEsiClient esi, IndustryStore? industry = null, ExtendedStore? extended = null)
     {
@@ -61,7 +62,11 @@ public sealed partial class SdeImportService
         IProgress<(string Message, double Percent)>? progress = null,
         CancellationToken ct = default) => DownloadAndImportLatestAsync(cacheDir,progress,ct,null);
 
-    private async Task<SdeImportResult> DownloadAndImportLatestAsync(string cacheDir,
+    private Task<SdeImportResult> DownloadAndImportLatestAsync(string cacheDir,
+        IProgress<(string Message, double Percent)>? progress, CancellationToken ct, Task? otherWriters)
+        =>imports.RunAsync((false,Path.GetFullPath(cacheDir),null),()=>DownloadLatestAsync(cacheDir,progress,ct,otherWriters),ct);
+
+    private async Task<SdeImportResult> DownloadLatestAsync(string cacheDir,
         IProgress<(string Message, double Percent)>? progress, CancellationToken ct, Task? otherWriters)
     {
         Directory.CreateDirectory(cacheDir);
@@ -93,7 +98,7 @@ public sealed partial class SdeImportService
                     bool noNpcs=check.ExecuteScalar() is null;
                     if (noNames || noNpcs || noCompression || noLandmarks || noGates)
                     {
-                        if (otherWriters != null) await otherWriters;
+                        if (otherWriters != null) await otherWriters.WaitAsync(ct);
                         await Task.Run(async () =>
                         {
                             using var zip = ZipFile.OpenRead(zipPath);
@@ -155,8 +160,8 @@ public sealed partial class SdeImportService
         }
 
         // Download while ESI is busy, but don't hold the long SDE write transaction over other saves.
-        if (otherWriters != null) await otherWriters;
-        try { return await ImportFromZipAsync(zipPath, latestBuild, progress, ct); }
+        if (otherWriters != null) await otherWriters.WaitAsync(ct);
+        try { return await ImportCoreAsync(zipPath, latestBuild, progress, ct); }
         catch(Exception ex) when (ex is InvalidDataException or JsonException)
         {
             // Keep an invalid download for diagnosis without blocking the next version check.
@@ -170,6 +175,10 @@ public sealed partial class SdeImportService
         string? explicitBuild = null,
         IProgress<(string Message, double Percent)>? progress = null,
         CancellationToken ct = default)
+        =>imports.RunAsync((true,Path.GetFullPath(zipPath),explicitBuild),()=>ImportCoreAsync(zipPath,explicitBuild,progress,ct),ct);
+
+    private Task<SdeImportResult> ImportCoreAsync(string zipPath,string? explicitBuild,
+        IProgress<(string Message,double Percent)>? progress,CancellationToken ct)
     {
         return Task.Run(async () =>
         {

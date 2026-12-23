@@ -9,6 +9,20 @@ namespace EveDealer.Core.Storage;
 public sealed partial class CharacterStore
 {
     private readonly DealerDb _db;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<(long Owner,string Module),SemaphoreSlim> _readLocks=new();
+
+    internal HashSet<string> GrantedScopes(long characterId)=>
+        (_db.ListPilots(signedInOnly:true).FirstOrDefault(p=>p.CharacterId==characterId).Scopes??"")
+            .Split(' ',StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.Ordinal);
+
+    // Different screens can request the same snapshot. Serialize its fetch and commit, not unrelated modules.
+    internal async Task<T> RefreshAsync<T>(long owner,string module,Func<Task<T>> read,CancellationToken ct)
+    {
+        var gate=_readLocks.GetOrAdd((owner,module),static _=>new SemaphoreSlim(1,1));
+        await gate.WaitAsync(ct).ConfigureAwait(false);
+        try {return await read().ConfigureAwait(false);}
+        finally {gate.Release();}
+    }
 
     public CharacterStore(DealerDb db)
     {

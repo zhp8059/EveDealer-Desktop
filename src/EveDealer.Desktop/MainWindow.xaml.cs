@@ -15,7 +15,7 @@ public interface IHostNavigator
 {
     long? ActiveCharacterId { get; }
     Task RunTaskAsync(string title, Func<IProgress<(string Message, double Percent)>, CancellationToken, Task> work, bool refreshSnapshots = false);
-    Task RunReadAsync(string title, Func<IProgress<(string Message, double Percent)>, CancellationToken, Task> work, bool refreshSnapshots = false)
+    Task RunReadAsync(string title, Func<IProgress<(string Message, double Percent)>, CancellationToken, Task> work, bool refreshSnapshots = false, string? resourceKey = null)
         => RunTaskAsync(title, work, refreshSnapshots);
     void NavigateTo(string routeKey);
     void PlanBlueprint(int typeId,string label,int me,int te);
@@ -33,15 +33,25 @@ public partial class MainWindow : Window, IHostNavigator
     private string? _currentRoute;
     private bool _isInitializing = true;
     private int _navVersion;
-    private CancellationTokenSource? _activeCts;
-    private CancellationTokenSource? _startupCts;
     private volatile Task? _startupPrices;
-    private (string Message,double Percent) _startupProgress;
+    private readonly System.Collections.ObjectModel.ObservableCollection<Operation> _operations = new();
+    private sealed class Operation(string title, CancellationTokenSource cancel, bool startup, bool login, string? key)
+    {
+        public readonly CancellationTokenSource Cancel = cancel;
+        public readonly bool Startup = startup, Login = login, Exclusive = !startup && !login && key == null;
+        public readonly string? Key = key;
+        public readonly TaskCompletionSource? Ready = key == null ? null : new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public (string Message, double Percent) Progress = (title, 0);
+        public string? Detail;
+        public string Title { get; } = title;
+        public override string ToString() => Title;
+    }
 
     public MainWindow(DesktopServices services)
     {
         _services = services;
         InitializeComponent();
+        TaskSelector.ItemsSource = _operations;
         SizeChanged += (_, args) => FitWindow(args.NewSize);
 
         if (services.RestoreStatus is string status) TaskLabel.Text = status;
@@ -68,7 +78,7 @@ public partial class MainWindow : Window, IHostNavigator
     {
         if (SuppressStartupAutomation || _closing || !StartupMarketSync.ReadAutoSyncPreference(_services.Config.DataDirectory))
             return false;
-        if (_activeCts != null || _startupCts != null) return false;
+        if (_operations.Any(op => op.Startup || op.Exclusive)) return false;
         await RunWorkAsync("启动自动同步行情、角色与今日净值", async (p, ct) =>
         {
             var app=Application.Current as App;
@@ -118,8 +128,7 @@ public partial class MainWindow : Window, IHostNavigator
         _closing = true;
         _updateCheck.Cancel();
         _membership?.Cancel();
-        _activeCts?.Cancel();
-        _startupCts?.Cancel();
+        foreach (var op in _operations.ToArray()) op.Cancel.Cancel();
         foreach (var window in _floating.Values.ToArray()) window.Close();
         base.OnClosed(e);
     }
@@ -294,6 +303,7 @@ public partial class MainWindow : Window, IHostNavigator
         Grid.SetRow(TaskBar, shortWindow ? 3 : 2);
         TaskBar.HorizontalAlignment = shortWindow ? HorizontalAlignment.Left : HorizontalAlignment.Stretch;
         TaskBar.Width = shortWindow ? 380 : double.NaN;
+        TaskSelector.Width = shortWindow ? 115 : 162;
         TaskLabel.MaxWidth = shortWindow ? 210 : double.PositiveInfinity;
         StatusBar.Margin = new Thickness(shortWindow ? 380 : 0, 0, 0, 0);
     }
@@ -456,32 +466,37 @@ public partial class MainWindow : Window, IHostNavigator
                 return await sync;
             },ct);
             app?.RecordStage("login sync end");
-            TaskLabel.ToolTip=result;
+            SetTaskDetail(ct,result);
             p.Report(($"已登录 {rec.CharacterName} · {result}",100));
         }, refreshSnapshots:true, login:true);
     }
 
     private async void OnRefreshData(object sender, RoutedEventArgs e)
     {
-        await RunTaskAsync("刷新数据", async (p, ct) =>
+        if (!RefreshDataButton.IsEnabled) return;
+        RefreshDataButton.IsEnabled = false;
+        try { await RunReadAsync("刷新数据", RefreshAllAsync, refreshSnapshots:true); }
+        finally { RefreshDataButton.IsEnabled = true; }
+    }
+
+    private async Task RefreshAllAsync(IProgress<(string Message, double Percent)> p, CancellationToken ct)
+    {
+        var report=await Task.Run(async () =>
         {
-            var report=await Task.Run(async () =>
-            {
-                var notes=new List<string>();
-                p.Report(("正在刷新全服均价…",1));
-                try { await _services.MarketSync.SyncGlobalPricesAsync(ct); }
-                catch(Exception) when(!ct.IsCancellationRequested){notes.Add("全服均价未更新");}
-                ct.ThrowIfCancellationRequested();
-                try { await _services.MarketSync.SyncPlexAsync(ct); }
-                catch(Exception) when(!ct.IsCancellationRequested){notes.Add("伊甸币报价未更新");}
-                var (done,total)=await _services.CharacterSync.SyncPilotsAsync(notes,p,ct);
-                var message=$"刷新结束 · 已处理 {done}/{total} 个角色";
-                if(notes.Count>0) message+=$" · {notes.Count} 项提示 · {notes[0]}";
-                return (message,notes);
-            },ct);
-            TaskLabel.ToolTip=string.Join(Environment.NewLine,report.notes);
-            p.Report((report.message,100));
-        }, refreshSnapshots: true);
+            var notes=new List<string>();
+            p.Report(("正在刷新全服均价…",1));
+            try { await _services.MarketSync.SyncGlobalPricesAsync(ct); }
+            catch(Exception) when(!ct.IsCancellationRequested){notes.Add("全服均价未更新");}
+            ct.ThrowIfCancellationRequested();
+            try { await _services.MarketSync.SyncPlexAsync(ct); }
+            catch(Exception) when(!ct.IsCancellationRequested){notes.Add("伊甸币报价未更新");}
+            var (done,total)=await _services.CharacterSync.SyncPilotsAsync(notes,p,ct);
+            var message=$"刷新结束 · 已处理 {done}/{total} 个角色";
+            if(notes.Count>0) message+=$" · {notes.Count} 项提示 · {notes[0]}";
+            return (message,notes);
+        },ct);
+        SetTaskDetail(ct,string.Join(Environment.NewLine,report.notes));
+        p.Report((report.message,100));
     }
 
     private void OnOpenSyncDetails(object sender, RoutedEventArgs e)
@@ -839,104 +854,156 @@ public partial class MainWindow : Window, IHostNavigator
     public Task RunTaskAsync(string title, Func<IProgress<(string Message, double Percent)>, CancellationToken, Task> work, bool refreshSnapshots = false)
         => RunWorkAsync(title,work,refreshSnapshots);
 
-    // One foreground ESI read can overlap startup. Updates, restores and imports stay exclusive.
-    public Task RunReadAsync(string title, Func<IProgress<(string Message, double Percent)>, CancellationToken, Task> work, bool refreshSnapshots = false)
-        => RunWorkAsync(title, work, refreshSnapshots, parallelRead:true);
+    public Task RunReadAsync(string title, Func<IProgress<(string Message, double Percent)>, CancellationToken, Task> work, bool refreshSnapshots = false, string? resourceKey = null)
+        => RunWorkAsync(title, work, refreshSnapshots, resourceKey:resourceKey ?? title);
 
-    internal async Task RunWorkAsync(string title, Func<IProgress<(string Message, double Percent)>, CancellationToken, Task> work,
-        bool refreshSnapshots, bool startup=false, bool login=false, bool parallelRead=false)
+    // Dispatcher-owned queue. Waiting for a busy resource never holds a read slot.
+    private void StartReads()
     {
         if (_closing) return;
-        if (_activeCts != null || _startupCts != null && !login && !parallelRead)
+        int slots = 3 - _operations.Count(op => op.Ready?.Task.IsCompletedSuccessfully == true);
+        foreach (var op in _operations)
         {
-            MessageBox.Show("当前已有后台任务正在运行，请等待完成或先取消。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+            if (slots == 0) break;
+            if (op.Ready == null || op.Ready.Task.IsCompleted || op.Cancel.IsCancellationRequested) continue;
+            if (_operations.Any(other => other.Key == op.Key && other.Ready?.Task.IsCompletedSuccessfully == true)) continue;
+            op.Progress = (op.Title, 0);
+            op.Ready.SetResult();
+            slots--;
+        }
+    }
+
+    private void OnTaskSelected(object sender, SelectionChangedEventArgs e)
+    {
+        if (TaskSelector.SelectedItem is Operation op) ShowTask(op);
+    }
+
+    private void ShowTask(Operation op)
+    {
+        TaskLabel.Text = op.Progress.Message;
+        TaskLabel.ToolTip = string.IsNullOrEmpty(op.Detail) ? op.Progress.Message : op.Detail;
+        GlobalProgress.Value = Math.Clamp(op.Progress.Percent, 0, 100);
+        CancelTaskButton.IsEnabled = !op.Cancel.IsCancellationRequested;
+    }
+
+    private void SetTaskDetail(CancellationToken ct, string detail)
+    {
+        if (_operations.FirstOrDefault(op => op.Cancel.Token == ct) is {} current) current.Detail = detail;
+    }
+
+    internal async Task RunWorkAsync(string title, Func<IProgress<(string Message, double Percent)>, CancellationToken, Task> work,
+        bool refreshSnapshots, bool startup=false, bool login=false, string? resourceKey=null)
+    {
+        if (_closing) return;
+        if (login && _operations.FirstOrDefault(op => op.Login) is {} existing)
+        {
+            TaskSelector.SelectedItem = existing;
             return;
         }
-
         using var active = new CancellationTokenSource();
-        if(startup) { _startupCts=active; _startupProgress=(title,0); }
-        else _activeCts=active;
-        CancelTaskButton.IsEnabled = true;
-        TaskLabel.ToolTip = null;
-        TaskLabel.Text = title;
-        GlobalProgress.Value = 0;
+        var operation = new Operation(title, active, startup, login, resourceKey);
+        if ((operation.Exclusive && _operations.Count != 0) || _operations.Any(op => op.Exclusive))
+        {
+            MessageBox.Show("维护或更新需要独占运行，请等待当前任务完成或先取消。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        _operations.Add(operation);
+        if (login) LoginButton.IsEnabled = false;
+        StartReads();
+        if (operation.Ready?.Task.IsCompleted == false) operation.Progress = ("排队中 · " + title, 0);
+        TaskSelector.Visibility = _operations.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+        TaskSelector.SelectedItem = operation;
 
-        bool VisibleTask() => (_activeCts ?? _startupCts) == active;
+        bool VisibleTask() => TaskSelector.SelectedItem == operation;
         long lastPaint=Environment.TickCount64-1000;
         var progress = new Progress<(string Message, double Percent)>(p =>
         {
             if (active.IsCancellationRequested || _closing) return;
-            if (startup && _startupCts==active) _startupProgress=p;
+            operation.Progress = p;
             if (!VisibleTask()) return;
             if (!IsActive && p.Percent is >0 and <100 && !login &&
                 (WindowState==WindowState.Minimized || Environment.TickCount64-lastPaint<1000)) return;
             lastPaint=Environment.TickCount64;
-            if (startup && p.Percent>=100) TaskLabel.ToolTip=p.Message;
-            TaskLabel.Text = p.Message;
-            GlobalProgress.Value = Math.Clamp(p.Percent, 0, 100);
+            ShowTask(operation);
         });
 
+        bool started = false;
         try
         {
+            if (operation.Ready != null) await operation.Ready.Task.WaitAsync(active.Token);
+            active.Token.ThrowIfCancellationRequested();
+            started = true;
+            if (VisibleTask()) ShowTask(operation);
             await work(progress, active.Token);
             await Dispatcher.Yield(DispatcherPriority.DataBind);
             active.Token.ThrowIfCancellationRequested();
-            if (VisibleTask() && GlobalProgress.Value < 100) GlobalProgress.Value = 100;
+            if (VisibleTask()) GlobalProgress.Value = 100;
         }
         catch (OperationCanceledException)
         {
-            if(VisibleTask()){TaskLabel.Text = "已取消";GlobalProgress.Value = 0;}
+            if (VisibleTask()) { TaskLabel.Text = "已取消"; TaskLabel.ToolTip = null; GlobalProgress.Value = 0; }
         }
         catch (Exception ex)
         {
             var message = PublicIntel.DisplayError(ex);
-            if(VisibleTask()) TaskLabel.Text = $"失败：{message}";
-            MessageBox.Show(message, title, MessageBoxButton.OK, MessageBoxImage.Warning);
+            if (VisibleTask()) { TaskLabel.Text = $"失败：{message}"; TaskLabel.ToolTip = message; }
+            if (!_closing) MessageBox.Show(message, title, MessageBoxButton.OK, MessageBoxImage.Warning);
         }
         finally
         {
             if (login && Application.Current is App app) app.RecordStage("login exit");
-            if(startup) { _startupCts=null; _startupPrices=null; }
-            else _activeCts=null;
-            CancelTaskButton.IsEnabled = _activeCts!=null || _startupCts!=null;
-            if(_startupCts!=null)
-            {
-                TaskLabel.Text=_startupProgress.Message;
-                GlobalProgress.Value=Math.Clamp(_startupProgress.Percent,0,100);
-            }
-            if (refreshSnapshots && !login)RefreshDbStatus();
-            RefreshCharactersDropdown(refreshIntel:refreshSnapshots && !startup && !login);
-            _loadedRoutes.Clear();
-            if (refreshSnapshots)
-            {
-                foreach (var (route, view) in _viewCache.ToArray())
-                {
-                    if (route != _currentRoute && !_floating.ContainsKey(route)) continue;
-                    switch (view)
-                    {
-                        case ContractsView contracts: contracts.RefreshData(); break;
-                        case OverviewView overview: overview.RefreshData(); break;
-                        case InventoryView inventory: inventory.RefreshData(); break;
-                        case IndustryJobsView jobs: jobs.RefreshData(); break;
-                        case AssetsLocationView locations: locations.RefreshData(); break;
-                        case HoldingsView holdings: holdings.RefreshData(); break;
-                        case BlueprintLibraryView library: library.RefreshData(); break;
-                        case PlannerView planner: planner.RefreshData(); break;
-                        case WealthView wealth: wealth.RefreshData(); break;
-                        case CorpDirectorView corp: corp.RefreshData(); break;
-                        default: continue;
-                    }
-                    _loadedRoutes.Add(route);
-                }
-            }
-            if (_currentRoute is not null) _loadedRoutes.Add(_currentRoute);
-            if (_viewCache.TryGetValue("home",out var home) && home is DashboardView d &&
-                (_currentRoute=="home" || _floating.ContainsKey("home"))) d.RefreshAfterSync();
-            if (_viewCache.TryGetValue("设置", out var sv) && sv is SettingsView { IsVisible:true } s) s.RefreshStats();
-            if (_viewCache.TryGetValue("maintenance", out var mv) && mv is MaintenanceView { IsVisible:true } m) m.RefreshList();
+            if (login) LoginButton.IsEnabled = true;
+            if (startup) _startupPrices = null;
+            _operations.Remove(operation);
+            StartReads();
+            TaskSelector.Visibility = _operations.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+            if (TaskSelector.SelectedItem == null) TaskSelector.SelectedItem = _operations.LastOrDefault();
+            if (_operations.Count == 0) CancelTaskButton.IsEnabled = false;
+            if (started && !_closing) RefreshAfterTask(refreshSnapshots, startup, login);
         }
         if (_pendingUpdate != null) await OfferPendingUpdate();
     }
 
-    private void OnCancelTask(object sender, RoutedEventArgs e) => (_activeCts ?? _startupCts)?.Cancel();
+    private void OnCancelTask(object sender, RoutedEventArgs e)
+    {
+        if (TaskSelector.SelectedItem is not Operation op) return;
+        CancelTaskButton.IsEnabled = false;
+        op.Progress = ("正在取消 · " + op.Title, op.Progress.Percent);
+        TaskLabel.Text = op.Progress.Message;
+        op.Cancel.Cancel();
+    }
+
+    private void RefreshAfterTask(bool refreshSnapshots, bool startup, bool login)
+    {
+        if (refreshSnapshots && !login)RefreshDbStatus();
+        RefreshCharactersDropdown(refreshIntel:refreshSnapshots && !startup && !login);
+        _loadedRoutes.Clear();
+        if (refreshSnapshots)
+        {
+            foreach (var (route, view) in _viewCache.ToArray())
+            {
+                if (route != _currentRoute && !_floating.ContainsKey(route)) continue;
+                switch (view)
+                {
+                    case ContractsView contracts: contracts.RefreshData(); break;
+                    case OverviewView overview: overview.RefreshData(); break;
+                    case InventoryView inventory: inventory.RefreshData(); break;
+                    case IndustryJobsView jobs: jobs.RefreshData(); break;
+                    case AssetsLocationView locations: locations.RefreshData(); break;
+                    case HoldingsView holdings: holdings.RefreshData(); break;
+                    case BlueprintLibraryView library: library.RefreshData(); break;
+                    case PlannerView planner: planner.RefreshData(); break;
+                    case WealthView wealth: wealth.RefreshData(); break;
+                    case CorpDirectorView corp: corp.RefreshData(); break;
+                    default: continue;
+                }
+                _loadedRoutes.Add(route);
+            }
+        }
+        if (_currentRoute is not null) _loadedRoutes.Add(_currentRoute);
+        if (_viewCache.TryGetValue("home",out var home) && home is DashboardView d &&
+            (_currentRoute=="home" || _floating.ContainsKey("home"))) d.RefreshAfterSync();
+        if (_viewCache.TryGetValue("设置", out var sv) && sv is SettingsView { IsVisible:true } s) s.RefreshStats();
+        if (_viewCache.TryGetValue("maintenance", out var mv) && mv is MaintenanceView { IsVisible:true } m) m.RefreshList();
+    }
 }
