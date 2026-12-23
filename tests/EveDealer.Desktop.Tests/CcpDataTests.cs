@@ -140,7 +140,6 @@ public sealed class CcpDataTests
         Assert.Equal("未分类",HullMarkers.For(0).Name);
         Assert.All(HullMarkers.For(4744,81826).Colors,icon=>Assert.True(icon?.IsFrozen));
         Assert.Same(HullMarkers.For(4744,81826),HullMarkers.For(0,81826));
-        Assert.Equal(new double[]{.1,.25,.5,.75,1,1.5,2,4},Views.BattleView.Rates);
         Assert.NotSame(HullMarkers.For(25).Colors[1],HullMarkers.For(25).Colors[2]);
         Assert.All(HullMarkers.For(485).Colors,icon=>Assert.True(icon?.IsFrozen));
         Assert.Same(HullMarkers.For(1283),HullMarkers.For(25,32880));

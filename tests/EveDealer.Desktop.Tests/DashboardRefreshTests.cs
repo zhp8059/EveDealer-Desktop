@@ -167,6 +167,53 @@ public sealed class DashboardRefreshTests
     });
 
     [Fact]
+    public Task ReplaySpeedButtonsUseRealSecondsAndSwitchAtTheCursor() => RunOnSta(() =>
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var services=new DesktopServices(dir.FullName);
+            var view=new BattleView(services);
+            var end=DateTimeOffset.UtcNow;
+            var plot=new BattlePlot
+            {
+                Sides=new(1,Guid.NewGuid(),[],[],[],[]),Scope=new([1],end.AddHours(-1),end),
+                FocusId=1,CursorUtc=end,Pick=(_,_)=>{},Description=_=>"",Seek=_=>{}
+            };
+            plot.Set([]);
+            typeof(BattleView).GetField("plot",BindingFlags.Instance|BindingFlags.NonPublic)!.SetValue(view,plot);
+            var buttons=Field<WrapPanel>(view,"speeds").Children.Cast<RadioButton>().ToArray();
+            Assert.Equal(new[]{"1X","10X","60X","120X","240X"},buttons.Select(b=>b.Content.ToString()));
+            Assert.Same(buttons[0],Assert.Single(buttons,b=>b.IsChecked==true));
+            var play=Field<Button>(view,"play");
+            var slider=Field<Slider>(view,"slider");
+            var elapsed=Field<System.Diagnostics.Stopwatch>(view,"elapsed");
+            var timer=Field<DispatcherTimer>(view,"timer");
+            slider.Value=.25;
+            play.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            int[] rates=[1,10,60,120,240];
+            for(int i=0;i<rates.Length;i++)
+            {
+                Assert.True(timer.IsEnabled);
+                Assert.Same(buttons[i],Assert.Single(buttons,b=>b.IsChecked==true));
+                // Freeze the clock between timer ticks to check the exact advance on a switch.
+                Thread.Sleep(3);
+                elapsed.Stop();
+                var expected=slider.Value+elapsed.Elapsed.TotalSeconds*rates[i]/3600;
+                if(i+1<rates.Length)buttons[i+1].IsChecked=true;
+                else play.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert.Equal(expected,slider.Value,10);
+            }
+            double paused=slider.Value;
+            buttons[0].IsChecked=true;
+            Assert.False(timer.IsEnabled);
+            Assert.Equal(paused,slider.Value);
+        }
+        finally {dir.Delete(true);}
+        return Task.CompletedTask;
+    });
+
+    [Fact]
     public void ToolbarRequestsWalletOnlyAfterOptIn()
     {
         var dir = Directory.CreateTempSubdirectory();

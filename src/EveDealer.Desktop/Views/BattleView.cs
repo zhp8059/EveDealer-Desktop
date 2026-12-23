@@ -44,9 +44,7 @@ internal sealed class BattleView:UserControl
     readonly ComboBox mode=new(){Width=114,ItemsSource=new[]{"单星系 3D","多星系汇总","星图热度"},SelectedIndex=0};
     readonly ComboBox segment=new(){Width=200,DisplayMemberPath="Label",Visibility=Visibility.Collapsed,
         ToolTip="3D 每段最长 48 小时（UTC）。多星系汇总和星图热度可查看全部日期。"};
-    internal static readonly double[] Rates=[.1,.25,.5,.75,1,1.5,2,4];
-    readonly ComboBox multiplier=new(){Width=80,ItemsSource=Rates.Select(v=>v.ToString("0.##",CultureInfo.InvariantCulture)+"×").ToArray(),SelectedIndex=4,ToolTip="基于左侧时间比例调整播放倍速"};
-    readonly ComboBox speed=new(){Width=108,ItemsSource=new[]{"适配 20 秒","1 分钟/秒","10 分钟/秒","60 分钟/秒","实时 1×","10×"},SelectedIndex=0};
+    readonly WrapPanel speeds=new(){HorizontalAlignment=HorizontalAlignment.Center};
     readonly TextBox filter=new(){Width=124,ToolTip="按舰船、船型、受害者、军团或联盟筛选"};
     readonly TextBlock stamp=new(){VerticalAlignment=VerticalAlignment.Center,MinWidth=160};
     readonly Slider slider=new(){Minimum=0,Maximum=1,IsMoveToPointEnabled=true,VerticalAlignment=VerticalAlignment.Center};
@@ -195,9 +193,25 @@ internal sealed class BattleView:UserControl
         Dock(battlefields);
         var stats=new WrapPanel{Children={summary,legend}};
         Dock(stats);
-        System.Windows.Automation.AutomationProperties.SetName(multiplier,"播放倍速");
-        var bar=new DockPanel{Margin=new Thickness(0,5,0,0),Children={new WrapPanel{Children={play,speed,multiplier,stamp}},slider}};
-        DockPanel.SetDock(bar.Children[0],System.Windows.Controls.Dock.Top);
+        int rate=1;
+        System.Windows.Automation.AutomationProperties.SetName(speeds,"播放倍速");
+        foreach(int choice in new[]{1,10,60,120,240})
+        {
+            var button=new RadioButton{Content=$"{choice}X",IsChecked=choice==rate,
+                ToolTip=$"每秒推进 {choice} 秒",Margin=new Thickness(2,0,2,0)};
+            button.SetResourceReference(StyleProperty,"ResultMode");
+            button.Checked+=(_,_)=>
+            {
+                // Account for the time since the last timer tick at the previous speed.
+                if(timer.IsEnabled)Advance();
+                rate=choice;
+                if(timer.IsEnabled)StartPlayback();
+            };
+            speeds.Children.Add(button);
+        }
+        DockPanel.SetDock(stamp,System.Windows.Controls.Dock.Right);
+        var bar=new DockPanel{Margin=new Thickness(0,5,0,0),Children={play,stamp,slider}};
+        Dock(speeds,System.Windows.Controls.Dock.Bottom);
         Dock(bar,System.Windows.Controls.Dock.Bottom);
         var trim=new WrapPanel{Children={
             ActionButton("聚焦选中",(_,_)=>{if(list.SelectedItem is EventRow row){Pick(row.Kill.SystemId,row.Kill);plot?.FocusLoss();}}),
@@ -207,7 +221,7 @@ internal sealed class BattleView:UserControl
         Dock(trim,System.Windows.Controls.Dock.Bottom);
         play.Click+=(_,_)=>{
             if(plot==null)return;
-            if(timer.IsEnabled){Pause();return;}
+            if(timer.IsEnabled){Advance();Pause();return;}
             if(slider.Value>=1)slider.Value=0;
             StartPlayback();
         };
@@ -215,20 +229,20 @@ internal sealed class BattleView:UserControl
         {
             if(plot==null)return;
             double seconds=(plot.Scope.To-plot.Scope.From).TotalSeconds;
-            double pixelTime=seconds/PlaybackRate(seconds)/Math.Max(1,plot.ActualWidth);
+            double pixelTime=seconds/rate/Math.Max(1,plot.ActualWidth);
             timer.Interval=TimeSpan.FromSeconds(Math.Clamp(pixelTime,VisibleSeries().Items.Length>=2000 ? .08 : .05,.25));
             origin=slider.Value;elapsed.Restart();timer.Start();play.Content="暂停";
         }
-        speed.SelectionChanged+=(_,_)=>{if(timer.IsEnabled)StartPlayback();};
-        multiplier.SelectionChanged+=(_,_)=>{if(timer.IsEnabled)StartPlayback();};
-        double PlaybackRate(double duration)=>Rates[Math.Max(0,multiplier.SelectedIndex)]*(speed.SelectedIndex switch{1=>60,2=>600,3=>3600,4=>1,5=>10,_=>duration/20});
-        timer.Tick+=(_,_)=>{
+        void Advance()
+        {
             if(plot==null){Pause();return;}
             double duration=(plot.Scope.To-plot.Scope.From).TotalSeconds;
-            double rate=PlaybackRate(duration);
-            updating=true;slider.Value=Math.Min(1,origin+elapsed.Elapsed.TotalSeconds*rate/duration);updating=false;
+            updating=true;
+            try {slider.Value=Math.Min(1,origin+elapsed.Elapsed.TotalSeconds*rate/duration);}
+            finally {updating=false;}
             if(slider.Value>=1)Pause();
-        };
+        }
+        timer.Tick+=(_,_)=>Advance();
         slider.ValueChanged+=(_,_)=>{if(!updating)Pause();Tick();};
         System.Windows.Automation.AutomationProperties.SetName(segment,"3D 演示时段（UTC，每段最多 48 小时）");
         mode.SelectionChanged+=(_,_)=>{
