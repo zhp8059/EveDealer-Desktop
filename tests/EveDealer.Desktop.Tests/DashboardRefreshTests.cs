@@ -145,6 +145,11 @@ public sealed class DashboardRefreshTests
                 await login.WaitAsync(TimeSpan.FromSeconds(5));
                 Assert.True(window.LoginButton.IsEnabled);
                 Assert.Equal("排队中 · 物价",window.TaskLabel.Text);
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                var dashboard=Assert.IsType<DashboardView>(window.PageHost.Content);
+                Assert.Equal(0,dashboard.OwnerLoadCount);
+                Assert.Equal(0,dashboard.MarketScanCount);
+                Assert.False(dashboard.HasRendered);
             }
             finally
             {

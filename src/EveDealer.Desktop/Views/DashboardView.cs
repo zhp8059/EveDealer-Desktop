@@ -446,7 +446,7 @@ public sealed class DashboardView : UserControl
     int version;
     internal void RefreshAfterSync()
     {
-        if (IsLoaded && _observedWindow is { IsActive:false } or { WindowState:WindowState.Minimized })
+        if (!IsLoaded || _observedWindow is { IsActive:false } or { WindowState:WindowState.Minimized })
         {
             _refreshInterrupted=true;
             return;

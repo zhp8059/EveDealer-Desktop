@@ -622,7 +622,7 @@ public partial class MainWindow : Window, IHostNavigator
                 var dash = GetOrCreateView("home", () => new DashboardView(_services, this));
                 PageHost.Content = dash;
                 StatusText.Text = "功能模块：综合驾驶舱";
-                Schedule(dash.RefreshStats);
+                Schedule(dash.RefreshAfterSync);
                 break;
             case "物品":
                 var items = GetOrCreateView("物品", () => new ItemsView(_services, this));
@@ -809,7 +809,7 @@ public partial class MainWindow : Window, IHostNavigator
         {
             Dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
             {
-                if (_navVersion != version) return;
+                if (_closing || _navVersion != version) return;
                 deferredRefresh();
             });
         }
