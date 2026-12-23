@@ -19,7 +19,7 @@ internal sealed class BattlePlot : FrameworkElement
     static readonly Typeface font=new("Microsoft YaHei UI");
     internal readonly Dictionary<int,ImageSource> Images=[];
     internal readonly Dictionary<int,int> Groups=[];
-    internal bool ShowPlane=true;
+    internal bool ShowPlane;
     internal int Scenery;
     internal Dictionary<int,BattleLandmark[]> Landmarks=[];
     sealed class Reference(BattleLandmark mark,Point anchor,Point centre)
@@ -27,6 +27,8 @@ internal sealed class BattlePlot : FrameworkElement
         internal readonly BattleLandmark Mark=mark;
         internal readonly Point Origin=anchor,Display=centre;
         internal int Count=1;
+        internal Rect Tag=Rect.Empty;
+        internal bool IconOnRight;
     }
     readonly List<Reference> references=[];
     static readonly Vector[] offsets=[new(),new(0,-25),new(25,0),new(0,25),new(-25,0),new(25,-25),new(-25,25),new(-25,-25),new(25,25)];
@@ -192,7 +194,7 @@ internal sealed class BattlePlot : FrameworkElement
                 ToolTip=hit.Kill!=null?Description!(hit.Kill):hit.Id!=0?nodeHints.GetValueOrDefault(hit.Id):null;
                 if(ToolTip==null && Mode==0)
                     foreach(var item in references)
-                        if((item.Display-at).LengthSquared<=121)
+                        if(item.Tag.Contains(at) || (item.Display-at).LengthSquared<=121)
                         {
                             var mark=item.Mark;
                             ToolTip=$"{mark.Label}  #{mark.Id}"+(item.Count>1?$"\n此处有 {item.Count} 个{symbols[mark.Kind].Label}，滚轮放大可分开查看":"");
@@ -289,8 +291,14 @@ internal sealed class BattlePlot : FrameworkElement
     {
         int field=ClusterOf(Selected);
         if(Cluster>=0 && field>=0 && field!=Cluster)ChooseCluster?.Invoke(field);
-        if(Mode!=0 || !bounds.TryGetValue(FocusId,out var extent) ||
+        if(Mode!=0 ||
            Systems[FocusId].Items.FirstOrDefault(k=>k.Id==Selected)?.Position is not {} p)return;
+        FocusPosition(p);
+    }
+
+    internal void FocusPosition(BattlePoint p)
+    {
+        if(!bounds.TryGetValue(FocusId,out var extent))return;
         pivot=p;
         pan=default;
         var fit=Math.Max(1,Math.Min(ActualWidth,ActualHeight-58)-70)/2/extent.Radius;
@@ -530,7 +538,7 @@ internal sealed class BattlePlot : FrameworkElement
                 var box=new Rect(index%cols*width,index/cols*height,width,height);
                 index++;
                 dc.PushClip(new RectangleGeometry(box));
-                dc.DrawRectangle(null,axis,box);
+                if(Mode!=0)dc.DrawRectangle(null,axis,box);
                 int n=series.CountAt(CursorUtc),located=0;
                 string? nearest=null;
                 cells.Clear();
@@ -602,7 +610,7 @@ internal sealed class BattlePlot : FrameworkElement
                     if(selected is {} atPoint)dc.DrawEllipse(null,selectedRing,atPoint,size*.7,size*.7);
                     if(Mode==0 && Scenery!=2)
                     {
-                        double Distance(BattlePoint d)=>Math.Sqrt((d.X-c.X)*(d.X-c.X)+(d.Y-c.Y)*(d.Y-c.Y)+(d.Z-c.Z)*(d.Z-c.Z));
+                        double Distance(BattlePoint d)=>Math.Sqrt(DistanceSquared(d,c));
                         string Caption(BattleLandmark mark)
                         {
                             var metres=Distance(mark.Position);
@@ -614,19 +622,23 @@ internal sealed class BattlePlot : FrameworkElement
                         {
                             var p=Project(mark.Position);
                             if(!box.Contains(p) || !symbols.ContainsKey(mark.Kind))continue;
-                            AddReference(mark,p);
+                            if(mark.Kind is "stargate" or "station")AddNamed(mark,p);
+                            else AddReference(mark,p);
                         }
-                        if(references.Count==0 && anchors.Length>0)
+                        if(anchors.Length>0)
                             nearest=Caption(anchors.MinBy(m=>Distance(m.Position))!);
                         foreach(var item in references)
                         {
-                            if(item.Display==item.Origin)continue;
-                            dc.DrawLine(axis,item.Origin,item.Display);
-                            dc.DrawEllipse(Brushes.LightSlateGray,null,item.Origin,1.6,1.6);
-                        }
-                        foreach(var item in references)
-                        {
                             var at=item.Display;
+                            if(!item.Tag.IsEmpty)
+                            {
+                                var rect=item.Tag;
+                                dc.DrawRoundedRectangle(space,gridLine,rect,3,3);
+                                Label(dc,item.Mark.Label,rect.Left+(item.IconOnRight?4:21),rect.Top+1,
+                                    item.Mark.Kind=="stargate"?Brushes.PaleTurquoise:Brushes.Wheat,rect.Width-25);
+                                dc.DrawImage(symbols[item.Mark.Kind].Image,new Rect(at.X-8,at.Y-8,16,16));
+                                continue;
+                            }
                             dc.DrawImage(symbols[item.Mark.Kind].Image,new Rect(at.X-10,at.Y-10,20,20));
                             if(labels.Count>=24)continue;
                             var name=Caption(item.Mark)+(item.Count>1?$" +{item.Count-1}":"");
@@ -649,17 +661,61 @@ internal sealed class BattlePlot : FrameworkElement
                             }
                         }
 
+                        void AddNamed(BattleLandmark mark,Point anchor)
+                        {
+                            // Keep separate callouts even at the same projection. Prefer the nearest clear row.
+                            int rows=(int)((height-76)/20);
+                            if(rows<=0)return;
+                            bool inset=Scenery==0 && areas.Length>1 && width>=480 && height>=255;
+                            double span=Math.Min(width-12,Math.Min(350,32+mark.Label.Sum(ch=>ch>127?11.5:7.1)));
+                            int first=Math.Clamp((int)((anchor.Y-44)/20),0,rows-1);
+                            Rect fallback=Rect.Empty;
+                            bool preferLeft=anchor.X<width/2;
+                            for(int step=0;step<rows*2;step++)
+                            {
+                                int row=first+(step%2==0?step/2:-(step+1)/2);
+                                if(row<0 || row>=rows)continue;
+                                double top=44+row*20;
+                                for(int side=0;side<2;side++)
+                                {
+                                    bool left=preferLeft^(side==1);
+                                    double x=Math.Clamp(anchor.X+(left?10-span:-10),6,width-span-6);
+                                    var rect=new Rect(x,top,span,18);
+                                    double margin=inset?125:ShowPlane?68:0;
+                                    if(rect.Right>width-margin && rect.Bottom>height-margin)continue;
+                                    bool occupied=false;
+                                    foreach(var label in labels)if(label.IntersectsWith(rect)){occupied=true;break;}
+                                    if(occupied)continue;
+                                    if(side==0 && fallback.IsEmpty)fallback=rect;
+                                    for(double px=x+6;px<rect.Right;px+=10)
+                                        if(NearLoss(new Point(px,top+9))){occupied=true;break;}
+                                    if(occupied)continue;
+                                    Place(rect,left);
+                                    return;
+                                }
+                            }
+                            if(!fallback.IsEmpty)Place(fallback,preferLeft);
+
+                            void Place(Rect rect,bool left)
+                            {
+                                labels.Add(rect);
+                                var icon=new Point(left?rect.Right-10:rect.Left+10,rect.Top+9);
+                                references.Add(new(mark,anchor,icon){Tag=rect,IconOnRight=left});
+                            }
+                        }
+
                         void AddReference(BattleLandmark mark,Point anchor)
                         {
-                            // Collapse only like kinds. Leader lines keep the true projected position visible.
+                            // Only the remaining celestial kinds may be grouped.
                             foreach(var other in references)
-                                if(mark.Kind!="stargate" && other.Mark.Kind==mark.Kind && (other.Origin-anchor).LengthSquared<400){other.Count++;return;}
+                                if(other.Mark.Kind==mark.Kind && (other.Origin-anchor).LengthSquared<400){other.Count++;return;}
                             foreach(var offset in offsets)
                             {
                                 var p=anchor+offset;
                                 if(p.Y<29 || p.Y>height-30 || p.X<10 || p.X>width-10 || p.Y<48 && p.X<295)continue;
                                 bool overlap=false;
                                 foreach(var other in references)if((other.Display-p).LengthSquared<400){overlap=true;break;}
+                                foreach(var label in labels)if(label.Contains(p)){overlap=true;break;}
                                 if(overlap || NearLoss(p))continue;
                                 references.Add(new(mark,anchor,p));
                                 return;
@@ -671,18 +727,8 @@ internal sealed class BattlePlot : FrameworkElement
                 {
                     if(!Landmarks.TryGetValue(id,out var marks) || marks.Length==0)
                         Text("暂无天体位置，请更新 SDE",7,23);
-                    else if(references.Count==0)
-                        Text($"最近参照 · {nearest}  |  切换星系全景查看",7,23,Brushes.LightSteelBlue,width-14);
                     else
-                    {
-                        int offset=7;
-                        foreach(var (name,icon) in symbols.Values)
-                        {
-                            dc.DrawImage(icon,new Rect(offset,23,16,16));
-                            Text(name,offset+17,23);
-                            offset+=55;
-                        }
-                    }
+                        Text($"最近参照 · {nearest}"+(references.Count==0?"  |  切换星系全景查看":""),7,23,Brushes.LightSteelBlue,width-14);
                 }
                 Text($"{Stars[id].Name.Resolve()}  {n:N0} 条 · {(series.Known[n]==0?"估值未知":series.Values[n].ToString("N0")+" ISK")}",box.X+7,box.Y+4,Brushes.White,Mode==0 && ShowPlane ? width-245 : width-10);
                 if(Mode==1)
@@ -701,10 +747,10 @@ internal sealed class BattlePlot : FrameworkElement
                 if(located==0)Text("暂无带坐标的损失",box.X+7,box.Y+height/2);
                 if(Mode==0 && unit>0)
                 {
-                    dc.DrawLine(axis,new(10,h-27),new(70,h-27));
+                    if(ShowPlane)dc.DrawLine(axis,new(10,h-27),new(70,h-27));
                     bool inset=Scenery==0 && areas.Length>1 && w>=480 && h>=255;
                     if(inset)Locator(dc,w,h);
-                    else
+                    else if(ShowPlane)
                     {
                         var centre=new Point(w-42,h-40);
                         dc.DrawLine(outlines[2],centre,centre+ax*23);
@@ -714,7 +760,7 @@ internal sealed class BattlePlot : FrameworkElement
                     var scale=60/unit;
                     var distance=scale>=1e9?$"{scale/149597870700d:N2} AU":scale>=1000?$"{scale/1000:N1} km":$"{scale:N1} m";
                     var location=Cluster>=0?$"战场 {Cluster+1}/{areas.Length}":"全景";
-                    Text($"{location} · 画面 {projected.Count}/{n} · 缺坐标 {n-located}   |   60 px ≈ {distance}",9,h-21,null,w-(inset?131:85));
+                    Text($"{location} · 画面 {projected.Count}/{n} · 缺坐标 {n-located}"+(ShowPlane?$"   |   60 px ≈ {distance}":""),9,h-21,null,w-(inset?131:ShowPlane?85:14));
                 }
                 dc.Pop();
             }

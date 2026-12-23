@@ -18,11 +18,12 @@ internal sealed class BattleView:UserControl
     readonly string folder;
     readonly TextBox reportLink=new(){Width=348,ToolTip="粘贴 https://br.evetools.org/br/… 的公开链接"};
     readonly Button reports=new(){Content="战斗报表",IsEnabled=false,ToolTip="按当前星系、筛选和游标统计伤害、人员和编成"};
-    readonly CheckBox plane=new(){Content="XZ 网格",IsChecked=true,VerticalAlignment=VerticalAlignment.Center,
+    readonly CheckBox plane=new(){Content="XZ 网格",IsChecked=false,VerticalAlignment=VerticalAlignment.Center,
         ToolTip="XZ 参考面与 XYZ 三轴使用同一动态间距，右上角显示实际格距。聚焦后以选中损失点为原点。"};
     readonly WrapPanel battlefields=new();
     readonly ComboBox battlefield=new(){Width=192,ToolTip=$"按 {BattleClusters.RangeKm:N0} km 连通范围划分，切换取景保留星系统计与时间游标"};
     readonly ComboBox minimum=new(){Width=118,ItemsSource=new[]{"全部估值","≥ 1000 万","≥ 1 亿","≥ 10 亿","≥ 100 亿"},SelectedIndex=0,ToolTip="最低损失 ISK。选择门槛后排除未知估值。"};
+    readonly ComboBox landmarksMenu=new(){Width=152,ToolTip="查看本星系全部星门和 NPC 空间站，选择后聚焦位置"};
     readonly ComboBox scenery=new(){Width=108,Visibility=Visibility.Collapsed,
         ItemsSource=new[]{"战场参照","星系全景","仅战损"},SelectedIndex=0,
         ToolTip="战场参照保留局部比例，距离相对战场中心或聚焦位置。星系全景显示恒星、行星、卫星、星门与 NPC 空间站。悬停查看名称，滚轮缩放。"};
@@ -163,6 +164,15 @@ internal sealed class BattleView:UserControl
         plane.Click+=(_,_)=>{if(plot!=null){plot.ShowPlane=plane.IsChecked==true;plot.Redraw();}};
         options.Children.Add(plane);
         options.Children.Add(scenery);
+        options.Children.Add(landmarksMenu);
+        System.Windows.Automation.AutomationProperties.SetName(landmarksMenu,"星门与空间站");
+        landmarksMenu.SelectionChanged+=(_,_)=>
+        {
+            if(plot==null || landmarksMenu.SelectedItem is not ComboBoxItem{Tag:BattleLandmark mark})return;
+            if(plot.Clusters.Length>1)battlefield.SelectedIndex=plot.Clusters.Length;
+            plot.FocusPosition(mark.Position);
+            landmarksMenu.SelectedIndex=0;
+        };
         options.Children.Add(minimum);
         minimum.SelectionChanged+=(_,_)=>Filter();
         System.Windows.Automation.AutomationProperties.SetName(minimum,"最低损失 ISK");
@@ -514,6 +524,13 @@ internal sealed class BattleView:UserControl
         segment.Visibility=plot.Mode==0 && segment.Items.Count>1?Visibility.Visible:Visibility.Collapsed;
         plot.Scenery=scenery.SelectedIndex;
         scenery.Visibility=plot.Mode==0?Visibility.Visible:Visibility.Collapsed;
+        landmarksMenu.Items.Clear();
+        landmarksMenu.Items.Add("星门与空间站");
+        if(plot.Mode==0 && plot.Scenery!=2 && plot.Landmarks.TryGetValue(star.Id,out var landmarks))
+            foreach(var mark in landmarks.Where(m=>m.Kind is "stargate" or "station"))
+                landmarksMenu.Items.Add(new ComboBoxItem{Content=mark.Label,ToolTip=$"{mark.Label}  #{mark.Id}",Tag=mark});
+        landmarksMenu.SelectedIndex=0;
+        landmarksMenu.Visibility=landmarksMenu.Items.Count>1?Visibility.Visible:Visibility.Collapsed;
         plane.Visibility=plot.Mode==0?Visibility.Visible:Visibility.Collapsed;
         heat.Visibility=plot.Mode==2?Visibility.Visible:Visibility.Collapsed;
         faction.Visibility=Visibility.Visible;

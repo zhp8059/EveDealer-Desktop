@@ -16,7 +16,7 @@ public sealed partial class SdeImportService
     {
         using var cmd=tx.Connection!.CreateCommand();
         cmd.Transaction=tx;
-        cmd.CommandText="INSERT INTO sde_landmarks(system_id,object_id,kind,planet,moon,x,y,z,destination_system_id) VALUES ($s,$id,$k,$p,$m,$x,$y,$z,$dest)";
+        cmd.CommandText="INSERT OR REPLACE INTO sde_landmarks(system_id,object_id,kind,planet,moon,x,y,z,destination_system_id) VALUES ($s,$id,$k,$p,$m,$x,$y,$z,$dest)";
         var system=cmd.Parameters.Add("$s",SqliteType.Integer);
         var id=cmd.Parameters.Add("$id",SqliteType.Integer);
         var kind=cmd.Parameters.Add("$k",SqliteType.Text);
@@ -64,7 +64,7 @@ public sealed partial class SdeImportService
             LEFT JOIN sde_station_names ON station_id=object_id
             LEFT JOIN sde_solar_systems s ON s.system_id=destination_system_id
             WHERE l.system_id=$s
-            ORDER BY CASE kind WHEN 'station' THEN 0 WHEN 'sun' THEN 1 WHEN 'stargate' THEN 2 WHEN 'planet' THEN 3 ELSE 4 END,object_id
+            ORDER BY CASE kind WHEN 'stargate' THEN 0 WHEN 'station' THEN 1 WHEN 'sun' THEN 2 WHEN 'planet' THEN 3 ELSE 4 END,object_id
             """;
         cmd.Parameters.AddWithValue("$s",systemId);
         using var reader=cmd.ExecuteReader();

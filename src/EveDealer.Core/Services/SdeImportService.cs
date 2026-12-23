@@ -81,13 +81,13 @@ public sealed partial class SdeImportService
                 {
                     using var conn = _db.OpenConnection();
                     using var check = conn.CreateCommand();
-                    check.CommandText = "SELECT 1 FROM sde_station_names LIMIT 1";
+                    check.CommandText = "SELECT 1 FROM sde_station_names WHERE EXISTS(SELECT 1 FROM sde_meta WHERE key='station_names_version' AND value='2') LIMIT 1";
                     bool noNames=check.ExecuteScalar() is null;
                     check.CommandText = "SELECT 1 FROM sde_compression LIMIT 1";
                     bool noCompression=check.ExecuteScalar() is null;
                     check.CommandText = "SELECT 1 FROM sde_landmarks LIMIT 1";
                     bool noLandmarks=check.ExecuteScalar() is null;
-                    check.CommandText = "SELECT 1 FROM sde_landmarks WHERE kind='stargate' LIMIT 1";
+                    check.CommandText = "SELECT 1 FROM sde_landmarks WHERE kind='stargate' AND destination_system_id IS NOT NULL LIMIT 1";
                     bool noGates=check.ExecuteScalar() is null;
                     check.CommandText = "SELECT 1 FROM sde_npc_names LIMIT 1";
                     bool noNpcs=check.ExecuteScalar() is null;
@@ -569,13 +569,15 @@ public sealed partial class SdeImportService
             var row = doc.RootElement;
             if (!TryGetInt(row,"_key",out var id) || !TryGetInt(row,"solarSystemID",out var system) ||
                 !stars.TryGetValue(system,out var star) || !TryGetInt(row,"ownerID",out var owner) ||
-                !owners.TryGetValue(owner,out var corp) || !TryGetInt(row,"celestialIndex",out var planet) ||
-                string.IsNullOrWhiteSpace(star) || string.IsNullOrWhiteSpace(corp) || planet<=0) continue;
+                !owners.TryGetValue(owner,out var corp) ||
+                string.IsNullOrWhiteSpace(star) || string.IsNullOrWhiteSpace(corp)) continue;
+            // A station orbiting the star directly has no celestialIndex.
+            var orbitName=TryGetInt(row,"celestialIndex",out var planet) && planet>0 ? $"{star} {planet} 号行星" : star;
             var moon = TryGetInt(row,"orbitIndex",out var orbit) && orbit>0 ? $" - 卫星 {orbit}" : "";
             var operation = "";
             if (row.TryGetProperty("useOperationName",out var use) && use.ValueKind==JsonValueKind.True &&
                 (!TryGetInt(row,"operationID",out var job) || !jobs.TryGetValue(job,out operation))) continue;
-            stations.Add(id,$"{star} {planet} 号行星{moon} - {corp}{operation}");
+            stations.Add(id,$"{orbitName}{moon} - {corp}{operation}");
         }
         return stations;
     }
@@ -634,7 +636,9 @@ public sealed partial class SdeImportService
     {
         using var cmd=tx.Connection!.CreateCommand();
         cmd.Transaction=tx;
-        cmd.CommandText="INSERT INTO sde_station_names(station_id,name) VALUES($id,$name)";
+        cmd.CommandText="INSERT OR REPLACE INTO sde_meta(key,value) VALUES('station_names_version','2')";
+        cmd.ExecuteNonQuery();
+        cmd.CommandText="INSERT OR REPLACE INTO sde_station_names(station_id,name) VALUES($id,$name)";
         var id=cmd.Parameters.Add("$id",Microsoft.Data.Sqlite.SqliteType.Integer);
         var name=cmd.Parameters.Add("$name",Microsoft.Data.Sqlite.SqliteType.Text);
         foreach (var station in names)

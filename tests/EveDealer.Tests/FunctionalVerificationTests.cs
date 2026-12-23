@@ -200,6 +200,9 @@ public sealed class FunctionalVerificationTests
             var gate=Assert.Single(sde.Landmarks(30000777),m=>m.Id==50000001);
             Assert.Equal("stargate",gate.Kind);
             Assert.Equal(new BattlePoint(390565601280,41190481920,-893183385600),gate.Position);
+            Assert.Contains("支点",Assert.Single(sde.Landmarks(30100000),m=>m.Id==60015187).Label);
+            var destinations=sde.Landmarks(30002459).Where(m=>m.Kind=="stargate").Select(m=>m.Label);
+            Assert.Equal(new[]{"星门 → O-VWPB","星门 → 04-LQM","星门 → 4VY-Y1","星门 → U-L4KS","星门 → 6YC-TU"},destinations);
             Assert.Empty(sde.Landmarks(-1));
             var station=new CharacterStore(db).GetUniverseNames([60003760])[60003760];
             Assert.Contains("吉他",station);

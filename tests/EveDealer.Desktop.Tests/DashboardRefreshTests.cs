@@ -134,6 +134,16 @@ public sealed class DashboardRefreshTests
         plot.Arrange(new Rect(0,0,800,600));
         Assert.Equal(454,hits.Count);
         Assert.Equal(time,plot.CursorUtc);
+
+        plot.Landmarks[1]=[
+            new(11,"stargate","星门 → O-VWPB",new(1,2,3)),new(12,"stargate","星门 → 4VY-Y1",new(1,2,3)),
+            new(13,"station","吉他 4 号行星 - 卫星 4 - 加达里海军组装车间",new(1,2,3)),
+            new(14,"station","吉他 4 号行星 - 卫星 6 - 三岛集团精炼厂",new(1,2,3))];
+        plot.Set([loss]);
+        plot.Arrange(new Rect(0,0,800,600));
+        var names=Field<List<Rect>>(plot,"labels");
+        Assert.Equal(4,names.Count);
+        foreach(var name in names)Assert.Single(names,other=>name.IntersectsWith(other));
         return Task.CompletedTask;
     });
 
