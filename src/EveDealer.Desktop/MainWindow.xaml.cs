@@ -484,13 +484,7 @@ public partial class MainWindow : Window, IHostNavigator
         var report=await Task.Run(async () =>
         {
             var notes=new List<string>();
-            p.Report(("正在刷新全服均价…",1));
-            try { await _services.MarketSync.SyncGlobalPricesAsync(ct); }
-            catch(Exception) when(!ct.IsCancellationRequested){notes.Add("全服均价未更新");}
-            ct.ThrowIfCancellationRequested();
-            try { await _services.MarketSync.SyncPlexAsync(ct); }
-            catch(Exception) when(!ct.IsCancellationRequested){notes.Add("伊甸币报价未更新");}
-            var (done,total)=await _services.CharacterSync.SyncPilotsAsync(notes,p,ct);
+            var (done,total)=await _services.CharacterSync.SyncPilotsAsync(notes,p,ct,_services.MarketSync);
             var message=$"刷新结束 · 已处理 {done}/{total} 个角色";
             if(notes.Count>0) message+=$" · {notes.Count} 项提示 · {notes[0]}";
             return (message,notes);

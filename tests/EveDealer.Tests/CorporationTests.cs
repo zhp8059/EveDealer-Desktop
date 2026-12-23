@@ -358,6 +358,8 @@ public sealed class CorporationTests
             var progress=new Progress<(string,double)>();
             Assert.Equal((23,24),await service.SyncPilotsAsync(notes,progress,default));
             Assert.Equal(4,notes.Count);
+            Assert.Equal(1,esi.Paths.Count(p=>p=="/corporations/9001/"));
+            Assert.Equal(23,esi.Paths.Count(p=>p.EndsWith("/wallet/")));
             foreach(var id in new long[]{2,3,4,5})
             {
                 Assert.Equal(99,store.GetAssets(id).Single().Quantity);
@@ -373,7 +375,9 @@ public sealed class CorporationTests
             esi.Stop=null;
             esi.Recover=true;
             notes.Clear();
+            esi.Paths.Clear();
             await service.SyncPilotsAsync(notes,progress,default);
+            Assert.Equal(1,esi.Paths.Count(p=>p=="/corporations/9001/"));
             Assert.Single(notes);
             Assert.Equal(23,store.GetWealthSnapshots().Count);
             Assert.Equal("ok",db.QuickCheck());
@@ -527,6 +531,7 @@ public sealed class CorporationTests
         public string? Indices;
         public CancellationTokenSource? Stop;
         public TaskCompletionSource? WalletRequested;
+        public TaskCompletionSource<EsiResponse>? Prices;
         public bool FailSecond {get;set;}
         public CancellationTokenSource? CancelSecond {get;set;}
         public bool SmallStacks {get;set;}
@@ -546,6 +551,7 @@ public sealed class CorporationTests
         public Task<EsiResponse> GetAsync(string path,Dictionary<string,string>? query=null,string? bearerToken=null,int maxRetries=2,CancellationToken ct=default)
         {
             lock(Paths) Paths.Add(path);
+            if(path=="/markets/prices/" && Prices!=null)return Prices.Task.WaitAsync(ct);
             if(path.EndsWith("/wallet/")) WalletRequested?.TrySetResult();
             if(path=="/corporations/9001/divisions/")
             {
@@ -633,6 +639,35 @@ public sealed class CorporationTests
                 body=body.Replace("\"quantity\":3","\"quantity\":1").Replace("\"type_id\":99","\"type_id\":34");
             return Task.FromResult(new EsiResponse(System.Net.HttpStatusCode.OK,body,path.StartsWith("/corporations/9001/") && body.StartsWith("[{") ? 2 : 1,null,null,null,null));
         }
+    }
+
+    [Fact]
+    public async Task ToolbarRefreshLoadsPilotsAndPlexWhileWaitingForPrices()
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var db=new DealerDb(Path.Combine(dir.FullName,"dealer.db"));
+            var store=new CharacterStore(db);
+            using var esi=new Pages { Wallet="10",Prices=new(TaskCreationOptions.RunContinuationsAsynchronously),
+                WalletRequested=new(TaskCreationOptions.RunContinuationsAsynchronously) };
+            db.SaveToken(new(102,"P102",WithWallet,TokenProtector.Protect("test"),TokenProtector.Protect("pilot-102"),
+                DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds(),false));
+            var service=new CharacterSyncService(esi,new SsoAuthService(new AppConfig(),db),db,store);
+            var notes=new List<string>();
+            using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            var refresh=service.SyncPilotsAsync(notes,new Progress<(string,double)>(),timeout.Token,new MarketSyncService(esi,db));
+            await esi.WalletRequested.Task.WaitAsync(timeout.Token);
+            Assert.Contains("/markets/19000001/orders/",esi.Paths);
+            Assert.Empty(store.GetWealthSnapshots());
+            Assert.False(refresh.IsCompleted);
+            var prices=System.Text.Json.JsonSerializer.Serialize(Enumerable.Range(1,1000).Select(type_id=>new{type_id,average_price=4,adjusted_price=4}));
+            esi.Prices.SetResult(new(System.Net.HttpStatusCode.OK,prices,1,null,null,null,null));
+            Assert.Equal((1,1),await refresh);
+            Assert.DoesNotContain("全服均价未更新",notes);
+            Assert.True(Assert.Single(store.GetWealthSnapshots()).WalletKnown);
+        }
+        finally{dir.Delete(true);}
     }
 
     [Fact]

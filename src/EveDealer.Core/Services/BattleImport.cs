@@ -14,6 +14,7 @@ public record BattlePoint(double X,double Y,double Z)
 
 public record Pilot(long Character,long Corporation,long Alliance,int Ship,long Damage,bool? FinalBlow=null,int Weapon=0,bool DamageKnown=true)
 {
+    [JsonIgnore] public (bool Alliance,long Id) OrgId => Alliance>0 ? (true,Alliance) : (false,Corporation);
     [JsonIgnore] public string Org => Alliance>0 ? $"联盟 #{Alliance}" : Corporation>0 ? $"军团 #{Corporation}" : "";
 }
 

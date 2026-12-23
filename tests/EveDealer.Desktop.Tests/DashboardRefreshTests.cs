@@ -190,6 +190,19 @@ public sealed class DashboardRefreshTests
         Assert.Same(chart,Field<object>(plot,"chartDrawing"));
         Assert.True(map.ContentBounds.Bottom<=543);
 
+        // A prefetched point must never be visible or clickable before its own timestamp.
+        plot.Set(Enumerable.Range(1,400).Select(i=>loss with{Id=i,Time=time.AddSeconds(i-401)}).ToArray());
+        foreach(var count in new[]{1,2,25,0,17,400,3})
+        {
+            plot.CursorUtc=time.AddSeconds(count-401);
+            plot.InvalidateVisual();
+            plot.Arrange(new Rect(0,0,800,600));
+            var visible=Field<List<(Point Point,int Id,EveDealer.Core.Services.Loss? Kill)>>(plot,"hits");
+            Assert.Equal(count,visible.Count);
+            Assert.All(visible,h=>Assert.True(h.Kill!.Time<=plot.CursorUtc));
+        }
+        plot.CursorUtc=time;
+
         // A single distant loss must not shrink the main battlefield to one pixel.
         var losses=Enumerable.Range(1,454).Select(i=>loss with{Id=i,Position=new(
             8e11+(i==454?1e12:i==453?40000:0),2,3)}).ToArray();

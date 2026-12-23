@@ -25,15 +25,32 @@ public sealed record BattleSides(int Version,Guid Snapshot,Dictionary<string,int
             near[b]=near.GetValueOrDefault(b)+amount;
             weight[a]=weight.GetValueOrDefault(a)+amount;
         }
+        // Reuse one display key per organisation across every participant in this report.
+        var orgs=new Dictionary<(bool Alliance,long Id),string>();
+        string Org(Pilot pilot)
+        {
+            var key=pilot.OrgId;
+            if(key.Id<=0)return "";
+            if(!orgs.TryGetValue(key,out var name))orgs[key]=name=pilot.Org;
+            return name;
+        }
+        var damage=new Dictionary<string,double>();
         foreach(var k in snapshot.Kills.OrderBy(x=>x.Id))
         {
-            var target=k.Victim.Org;
+            var target=Org(k.Victim);
             if(target=="" || k.Victim.Character<=0)continue;
-            var damage=k.Attackers.Where(a=>a.Character>0 && a.Org!="" && a.Org!=target)
-                .GroupBy(a=>a.Org).Select(g=>(g.Key,Damage:g.Sum(p=>(double)Math.Max(0,p.Damage))))
-                .OrderBy(p=>p.Key,StringComparer.Ordinal).ToArray();
-            double total=damage.Sum(x=>x.Damage);
-            var shares=damage.Select(d=>(d.Key,Share:total>0?d.Damage/total:1d/damage.Length)).Where(x=>x.Share>0).ToArray();
+            damage.Clear();
+            foreach(var pilot in k.Attackers)
+            {
+                if(pilot.Character<=0)continue;
+                var key=Org(pilot);
+                if(key=="" || key==target)continue;
+                damage[key]=damage.GetValueOrDefault(key)+Math.Max(0,pilot.Damage);
+            }
+            if(damage.Count==0)continue;
+            var sorted=damage.OrderBy(p=>p.Key,StringComparer.Ordinal).ToArray();
+            double total=sorted.Sum(x=>x.Value);
+            var shares=sorted.Select(d=>(d.Key,Share:total>0?d.Value/total:1d/sorted.Length)).Where(x=>x.Share>0).ToArray();
             foreach(var (attacker,share) in shares)
             {
                 Hostile(target,attacker,share);

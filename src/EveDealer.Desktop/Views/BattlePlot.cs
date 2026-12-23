@@ -41,7 +41,12 @@ internal sealed class BattlePlot : FrameworkElement
     (BattlePoint Centre,double Radius)[] areas=[];
     (BattlePoint Centre,double Radius) full;
     readonly List<(Point Point,int Index)> locator=[];
-    readonly List<(double Depth,int Index,Point Point)> projected=[];
+    readonly record struct Projected(double Depth,int Index,Point Point):IComparable<Projected>
+    {
+        public int CompareTo(Projected other)=>Depth!=other.Depth?Depth.CompareTo(other.Depth):Index.CompareTo(other.Index);
+    }
+    readonly List<Projected> projected=[];
+    int[] occupiedCells=[];
     static (BattlePoint Centre,double Radius) Extent(BattlePoint[] points)
     {
         var c=new BattlePoint((points.Min(p=>p.X)+points.Max(p=>p.X))/2,
@@ -126,7 +131,9 @@ internal sealed class BattlePlot : FrameworkElement
     internal long Selected;
     readonly List<(Point Point,int Id,Loss? Kill)> hits=[];
     readonly Dictionary<(int,int),Point> cells=[];
-    ImageSource?[] brackets=[];
+    (ImageSource? Icon,int Pixels,int Field)[] brackets=[];
+    (LossTimeline Series,Rect Box,Point Mid,BattlePoint Centre,double Unit,double Yaw,double Pitch,double Roll,int Cluster)? projection;
+    int projectedThrough;
     readonly Dictionary<int,Point> nodes=[];
     readonly Dictionary<int,(BattlePoint Centre,double Radius)> bounds=[];
     double yaw=0,pitch=1.05,roll,zoom=1;
@@ -369,6 +376,7 @@ internal sealed class BattlePlot : FrameworkElement
         eventLanes=chartDrawing=null;
         Total=new(filtered);
         brackets=[];
+        projection=null;
         Clusters=[];
         areas=[];
         Cluster=-1;
@@ -378,8 +386,6 @@ internal sealed class BattlePlot : FrameworkElement
         {
             var list=filtered.Where(k=>k.SystemId==id).ToArray();
             Systems[id]=new(list);
-            if(Mode==0 && id==FocusId)
-                brackets=list.Select(k=>Icon(k.Victim.Ship,Sides.Side(k))).ToArray();
             if(Mode==2)continue;
             if(Mode==1)teams[id]=list.GroupBy(Sides.Side).ToDictionary(g=>g.Key,g=>new LossTimeline(g.ToArray()));
             var points=list.Select(k=>k.Position).OfType<BattlePoint>().ToArray();
@@ -395,6 +401,8 @@ internal sealed class BattlePlot : FrameworkElement
                 foreach(var k in Clusters[i])membership.Add(k.Id,i);
             if(areas.Length>0){Cluster=0;bounds[id]=areas[0];}
         }
+        if(Mode==0 && Systems.TryGetValue(FocusId,out var visible))
+            brackets=visible.Items.Select(k=>(Icon(k.Victim.Ship,Sides.Side(k)),IconSize(k),ClusterOf(k.Id))).ToArray();
         Reset();
     }
 
@@ -426,7 +434,9 @@ internal sealed class BattlePlot : FrameworkElement
         int count=timeline.CountAt(CursorUtc);
         if(mapSize!=RenderSize)eventLanes=null;
         if(mapSize!=RenderSize || drawnCount!=count)chartDrawing=null;
-        long step=CursorUtc.ToUnixTimeSeconds()/30;
+        // Opacity stops changing 15 minutes after the last visible loss.
+        long step=Mode==0 && count>0 && (CursorUtc-timeline.Items[count-1].Time).TotalSeconds<900
+            ? CursorUtc.ToUnixTimeSeconds()/30 : long.MinValue;
         if(mapDirty || cameraPending || chartDrawing==null || Mode==0 && step!=fadeStep)
         {
             CancelCameraFrame();
@@ -565,50 +575,90 @@ internal sealed class BattlePlot : FrameworkElement
                     }
                     int size=Mode==0?16:13;
                     (int,int) Cell(Point p)=>((int)Math.Floor(p.X/size),(int)Math.Floor(p.Y/size));
+                    // Index only the current viewport. The cell stores a one-based index in hits.
+                    int columns=(int)(width/size)+1, rows=(int)(height/size)+1;
+                    bool dense=Mode==0 && (long)columns*rows<=262144;
+                    if(dense)
+                    {
+                        if(occupiedCells.Length<columns*rows)occupiedCells=new int[columns*rows];
+                        else Array.Clear(occupiedCells,0,columns*rows);
+                    }
                     bool NearLoss(Point p)
                     {
                         var (col,row)=Cell(p);
-                        for(int x=col-1;x<=col+1;x++)
-                            for(int y=row-1;y<=row+1;y++)
-                                if(cells.TryGetValue((x,y),out var point) && Math.Abs(point.X-p.X)<size-.01 && Math.Abs(point.Y-p.Y)<size-.01)return true;
+                        for(int x=Math.Max(0,col-1);x<=Math.Min(columns-1,col+1);x++)
+                            for(int y=Math.Max(0,row-1);y<=Math.Min(rows-1,row+1);y++)
+                            {
+                                Point point;
+                                if(dense)
+                                {
+                                    int hit=occupiedCells[y*columns+x];
+                                    if(hit==0)continue;
+                                    point=hits[hit-1].Point;
+                                }
+                                else if(!cells.TryGetValue((x,y),out point))continue;
+                                if(Math.Abs(point.X-p.X)<size-.01 && Math.Abs(point.Y-p.Y)<size-.01)return true;
+                            }
                         return false;
                     }
 
-                    projected.Clear();
-                    for(int step=0;step<n;step++)
+                    // Keep the per-point loop separate from the larger label layout method.
+                    DrawLosses();
+                    void DrawLosses()
                     {
-                        int i=Mode==0?step:n-1-step;
-                        var k=series.Items[i];
-                        if(k.Position is not {} pos)continue;
-                        located++;
-                        if(Cluster>=0 && ClusterOf(k.Id)!=Cluster)continue;
-                        var p=Project(pos);
-                        if(!box.Contains(p))continue;
-                        if(Mode==1 && k.Id!=Selected && !cells.TryAdd(Cell(p),p))continue;
-                        double z=(pos.X-c.X)*depth.X+(pos.Y-c.Y)*depthY+(pos.Z-c.Z)*depth.Y;
-                        projected.Add((z,i,p));
-                    }
-                    if(Mode==0)
-                        projected.Sort(static (a,b)=>a.Depth!=b.Depth?a.Depth.CompareTo(b.Depth):a.Index.CompareTo(b.Index));
-                    Point? selected=null;
-                    foreach(var (_,i,p) in projected)
-                    {
-                        var k=series.Items[i];
-                        int pixels=Mode==0?IconSize(k):size;
-                        var rect=new Rect(p.X-pixels/2d,p.Y-pixels/2d,pixels,pixels);
-                        if(Mode==1)dc.DrawRectangle(Brushes.Black,outlines[Sides.Side(k)],rect);
-                        else
+                        var camera=(series,box,mid,c,unit,yaw,pitch,roll,Cluster);
+                        bool reuse=Mode==0 && projection==camera;
+                        if(!reuse)
                         {
-                            cells[Cell(p)]=p;
-                            dc.PushOpacity(k.Id==Selected?1:1-.25*Math.Clamp((CursorUtc-k.Time).TotalSeconds/900,0,1));
+                            projected.Clear();
+                            projectedThrough=0;
+                            projection=Mode==0?camera:null;
                         }
-                        if((Mode==0?brackets[i]:Images.GetValueOrDefault(k.Victim.Ship)) is {} icon)dc.DrawImage(icon,rect);
-                        else Text("?",p.X-3,p.Y-8);
-                        if(Mode==0)dc.Pop();
-                        if(k.Id==Selected)selected=p;
-                        hits.Add((p,id,k));
+                        // During playback, project a short lookahead only once the camera has stopped.
+                        if(projectedThrough<n)
+                        {
+                            int limit=reuse?Math.Min(series.Items.Length,n+256):n;
+                            for(int step=projectedThrough;step<limit;step++)
+                            {
+                                int i=Mode==0?step:n-1-step;
+                                var k=series.Items[i];
+                                if(k.Position is not {} pos || Cluster>=0 && brackets[i].Field!=Cluster)continue;
+                                var p=Project(pos);
+                                if(!box.Contains(p))continue;
+                                if(Mode==1 && k.Id!=Selected && !cells.TryAdd(Cell(p),p))continue;
+                                double z=(pos.X-c.X)*depth.X+(pos.Y-c.Y)*depthY+(pos.Z-c.Z)*depth.Y;
+                                projected.Add(new(z,i,p));
+                            }
+                            projectedThrough=limit;
+                            if(Mode==0)
+                                projected.Sort();
+                        }
+                        located=n;
+                        if(series.MissingPosition!=0)
+                            for(int i=0;i<n;i++)if(series.Items[i].Position==null)located--;
+                        Point? selected=null;
+                        foreach(var (_,i,p) in projected)
+                        {
+                            if(i>=n)continue;
+                            var k=series.Items[i];
+                            int pixels=Mode==0?brackets[i].Pixels:size;
+                            var rect=new Rect(p.X-pixels/2d,p.Y-pixels/2d,pixels,pixels);
+                            if(Mode==1)dc.DrawRectangle(Brushes.Black,outlines[Sides.Side(k)],rect);
+                            else
+                            {
+                                if(dense)occupiedCells[(int)(p.Y/size)*columns+(int)(p.X/size)]=hits.Count+1;
+                                else cells[Cell(p)]=p;
+                                dc.PushOpacity(k.Id==Selected?1:1-.25*Math.Clamp((CursorUtc-k.Time).TotalSeconds/900,0,1));
+                            }
+                            if((Mode==0?brackets[i].Icon:Images.GetValueOrDefault(k.Victim.Ship)) is {} icon)dc.DrawImage(icon,rect);
+                            else Text("?",p.X-3,p.Y-8);
+                            if(Mode==0)dc.Pop();
+                            if(k.Id==Selected)selected=p;
+                            hits.Add((p,id,k));
+                        }
+                        if(selected is {} atPoint)dc.DrawEllipse(null,selectedRing,atPoint,size*.7,size*.7);
                     }
-                    if(selected is {} atPoint)dc.DrawEllipse(null,selectedRing,atPoint,size*.7,size*.7);
+
                     if(Mode==0 && Scenery!=2)
                     {
                         double Distance(BattlePoint d)=>Math.Sqrt(DistanceSquared(d,c));
@@ -761,7 +811,7 @@ internal sealed class BattlePlot : FrameworkElement
                     var scale=60/unit;
                     var distance=scale>=1e9?$"{scale/149597870700d:N2} AU":scale>=1000?$"{scale/1000:N1} km":$"{scale:N1} m";
                     var location=Cluster>=0?$"战场 {Cluster+1}/{areas.Length}":"全景";
-                    Text($"{location} · 画面 {projected.Count}/{n} · 缺坐标 {n-located}"+(ShowPlane?$"   |   60 px ≈ {distance}":""),9,h-21,null,w-(inset?131:ShowPlane?85:14));
+                    Text($"{location} · 画面 {hits.Count}/{n} · 缺坐标 {n-located}"+(ShowPlane?$"   |   60 px ≈ {distance}":""),9,h-21,null,w-(inset?131:ShowPlane?85:14));
                 }
                 dc.Pop();
             }

@@ -468,7 +468,6 @@ internal sealed class BattleView:UserControl
                 path=partial=Path.Combine(folder,snapshot.Id.ToString("N"));
                 Directory.CreateDirectory(path);
                 status.Text="读取公开名称与船型图标…";
-                await Task.Run(()=>BattleAssets.Names(services,snapshot,token),token);
             }
             else
             {
@@ -480,9 +479,12 @@ internal sealed class BattleView:UserControl
             var configPath=Path.Combine(path,"sides.gz");
             var sides=await Task.Run(()=>File.Exists(configPath)?BattleSnapshot.Read<BattleSides>(configPath,token):report?.Group(snapshot)??BattleSides.Infer(snapshot),token);
             sides.Check(snapshot.Id);
-            var assets=await Task.Run(()=>BattleAssets.Ships(services,snapshot,path,import,token),token);
-            var map=await Task.Run(()=>new StarmapIndex(atlas.Map),token);
-            var landmarks=await Task.Run(()=>snapshot.Scope.Systems.ToDictionary(id=>id,services.Sde.Landmarks),token);
+            var loading=Task.Run(()=>BattleAssets.Ships(services,snapshot,path,import,token),token);
+            var geography=Task.Run(()=>(new StarmapIndex(atlas.Map),
+                snapshot.Scope.Systems.ToDictionary(id=>id,services.Sde.Landmarks)),token);
+            await Task.WhenAll(loading,geography);
+            var assets=await loading;
+            var (map,landmarks)=await geography;
             if(snapshot.Scope.Systems.Any(i=>!map.SystemsById.ContainsKey(i)))throw new InvalidDataException("当前 SDE 缺少该星系。");
             token.ThrowIfCancellationRequested();
             if(import)

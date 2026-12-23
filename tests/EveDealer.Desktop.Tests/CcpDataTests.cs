@@ -1,4 +1,7 @@
 using System.IO;
+using System.Net;
+using System.Net.Http;
+using EveDealer.Core.Networking;
 using EveDealer.Core.Services;
 using EveDealer.Core.Storage;
 using EveDealer.Desktop.Services;
@@ -72,6 +75,54 @@ public sealed class CcpDataTests
         var time=Views.BattleView.ParseUtc(input);
         Assert.Equal(TimeSpan.Zero,time.Offset);
         Assert.Equal(new DateTimeOffset(2026,12,21,10,30,0,TimeSpan.Zero),time);
+    }
+
+    sealed class NameBatches:IEsiClient
+    {
+        public int Requests;
+        readonly TaskCompletionSource second=new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public HttpClient RawHttpClient=>throw new NotSupportedException();
+        public void Dispose(){}
+        public Task<EsiResponse> GetAsync(string path, Dictionary<string,string>? query=null,string? bearerToken=null,
+            int maxRetries=2,CancellationToken ct=default)=>throw new NotSupportedException();
+        public async Task<EsiResponse> PostAsync(string path,object payload,Dictionary<string,string>? query=null,
+            string? bearerToken=null,int maxRetries=2,CancellationToken ct=default)
+        {
+            Assert.Equal("/universe/names/",path);
+            Assert.Null(bearerToken);
+            var ids=Assert.IsType<long[]>(payload);
+            Assert.InRange(ids.Length,1,500);
+            Assert.DoesNotContain(1L,ids);
+            if(++Requests==1)await second.Task.WaitAsync(TimeSpan.FromSeconds(3),ct);
+            else second.TrySetResult();
+            var rows=ids.Append(1L).Append(1000000L).Select(id=>new{id,name="P"+id});
+            return new(HttpStatusCode.OK,System.Text.Json.JsonSerializer.Serialize(rows),null,null,null,null,null);
+        }
+    }
+
+    [Fact]
+    public async Task ReportNamesDeduplicateAndOverlapPublicBatchesWithoutSendingCachedNames()
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var db=new DealerDb(Path.Combine(dir.FullName,"test.db"));
+            var store=new CharacterStore(db);
+            store.UpsertUniverseNames([(1,"local","character")]);
+            using var esi=new NameBatches();
+            var at=DateTimeOffset.UtcNow;
+            var pilots=Enumerable.Range(1,1002).Select(i=>new Pilot(i,0,0,603,1)).ToArray();
+            var loss=new Loss(1,"",at,1,1,pilots[0],null,pilots);
+            var snapshot=new BattleSnapshot(1,Guid.NewGuid(),new([1],at,at.AddMinutes(1)),"sample",[loss],0,[],[]);
+            await BattleAssets.Names(esi,store,snapshot,default);
+            Assert.Equal(3,esi.Requests);
+            Assert.Equal(1002,snapshot.Names.Count);
+            Assert.Equal("local",snapshot.Names[1]);
+            Assert.Equal("P1002",snapshot.Names[1002]);
+            Assert.False(snapshot.Names.ContainsKey(1000000));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(()=>BattleAssets.Names(esi,store,snapshot,new CancellationToken(true)));
+        }
+        finally{dir.Delete(true);}
     }
 
     [Fact]

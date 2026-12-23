@@ -4,6 +4,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using EveDealer.Core.Networking;
 using EveDealer.Core.Services;
+using EveDealer.Core.Storage;
 
 namespace EveDealer.Desktop.Services;
 
@@ -13,20 +14,39 @@ internal static class BattleAssets
     static readonly HttpClient Images=new(new SocketsHttpHandler{UseCookies=false,AllowAutoRedirect=false,MaxConnectionsPerServer=2})
         {Timeout=TimeSpan.FromSeconds(10),MaxResponseContentBufferSize=256*1024};
 
-    internal static async Task Names(DesktopServices services,BattleSnapshot data,CancellationToken ct)
+    internal static async Task Names(IEsiClient esi,CharacterStore store,BattleSnapshot data,CancellationToken ct)
     {
-        var ids=data.Kills.SelectMany(k=>k.Attackers.Append(k.Victim))
-            .SelectMany(p=>new[]{p.Character,p.Corporation,p.Alliance}).Where(i=>i>0).Distinct().Take(10000).ToArray();
-        foreach(var entry in services.Characters.GetUniverseNames(ids))data.Names[entry.Key]=entry.Value;
-        foreach(var batch in ids.Where(id=>!data.Names.ContainsKey(id)).Chunk(500))
+        var ids=new HashSet<long>();
+        void Add(long id){if(id>0 && ids.Count<10000)ids.Add(id);}
+        foreach(var loss in data.Kills)
+        {
+            ct.ThrowIfCancellationRequested();
+            foreach(var p in loss.Attackers.Append(loss.Victim))
+            {
+                Add(p.Character);Add(p.Corporation);Add(p.Alliance);
+                if(ids.Count==10000)break;
+            }
+            if(ids.Count==10000)break;
+        }
+        foreach(var entry in store.GetUniverseNames(ids))data.Names[entry.Key]=entry.Value;
+        async Task<Owner[]?> TryFetch(long[] batch)
         {
             try
             {
-                var r=await services.Esi.PostAsync("/universe/names/",batch,ct:ct);
-                foreach(var entry in EsiClient.Deserialize<Owner[]>(r.Body))data.Names[entry.id]=entry.name;
+                var response=await esi.PostAsync("/universe/names/",batch,ct:ct);
+                var requested=batch.ToHashSet();
+                return EsiClient.Deserialize<Owner[]>(response.Body)
+                    .Where(entry=>requested.Contains(entry.id) && !string.IsNullOrWhiteSpace(entry.name)).ToArray();
             }
             catch(Exception e) when(!ct.IsCancellationRequested && e is EsiHttpException or HttpRequestException or
-                OperationCanceledException or System.Text.Json.JsonException){break;}
+                OperationCanceledException or System.Text.Json.JsonException){return null;}
+        }
+        foreach(var pair in ids.Where(id=>!data.Names.ContainsKey(id)).Chunk(500).Chunk(2))
+        {
+            var results=await Task.WhenAll(pair.Select(TryFetch));
+            foreach(var batch in results)
+                if(batch!=null)foreach(var entry in batch)data.Names[entry.id]=entry.name;
+            if(results.Any(b=>b==null))break;
         }
     }
 
@@ -36,14 +56,23 @@ internal static class BattleAssets
         public string Initial=>Logo!=null?"":Alliance?"盟":"团";
     }
 
-    internal static Organization[] Organizations(BattleSnapshot snapshot)=>snapshot.Kills
-        .SelectMany(k=>k.Attackers.Append(k.Victim)).Where(p=>p.Alliance>0 || p.Corporation>0)
-        .GroupBy(p=>(Id:p.Alliance>0?p.Alliance:p.Corporation,Alliance:p.Alliance>0))
-        .Select(group=>{
-            var count=group.Where(p=>p.Character>0).DistinctBy(p=>p.Character).Count();
-            var id=group.Key.Id;
-            return new Organization(id,group.Key.Alliance,group.First().Org,count,$"({count}) {snapshot.Names.GetValueOrDefault(id,"#"+id)}");
+    internal static Organization[] Organizations(BattleSnapshot snapshot)
+    {
+        var pilots=new Dictionary<(bool Alliance,long Id),(string Key,HashSet<long> Members)>();
+        foreach(var loss in snapshot.Kills)
+        foreach(var pilot in loss.Attackers.Append(loss.Victim))
+        {
+            var id=pilot.OrgId;
+            if(id.Id<=0)continue;
+            if(!pilots.TryGetValue(id,out var entry))pilots[id]=entry=(pilot.Org,[]);
+            if(pilot.Character>0)entry.Members.Add(pilot.Character);
+        }
+        return pilots.Select(pair=>{
+            var (alliance,id)=pair.Key;
+            int count=pair.Value.Members.Count;
+            return new Organization(id,alliance,pair.Value.Key,count,$"({count}) {snapshot.Names.GetValueOrDefault(id,"#"+id)}");
         }).OrderByDescending(o=>o.Count).ThenBy(o=>o.Key).ToArray();
+    }
 
     static BitmapImage Decode(byte[] bytes)
     {
@@ -108,12 +137,19 @@ internal static class BattleAssets
         var groups=new Dictionary<int,int>();
         var names=services.IndustryStore.ShipNames(types,groups);
         var images=new Dictionary<int,ImageSource>();
-        var organizations=Organizations(snapshot);
-        await LoadLogos(online?organizations.Take(32).ToArray():organizations,path,online,ct);
-        await Parallel.ForEachAsync(types.Take(256),new ParallelOptions{CancellationToken=ct,MaxDegreeOfParallelism=2},async (id,token)=>{
+        async Task<Organization[]> ReadOrganizations()
+        {
+            if(online)await Names(services.Esi,services.Characters,snapshot,ct);
+            var rows=Organizations(snapshot);
+            await LoadLogos(online?rows.Take(32).ToArray():rows,path,online,ct);
+            return rows;
+        }
+        var organizations=ReadOrganizations();
+        var ships=Parallel.ForEachAsync(types.Take(256),new ParallelOptions{CancellationToken=ct,MaxDegreeOfParallelism=2},async (id,token)=>{
             var bmp=await ReadImage(path,id,"types",online,token)??services.GetIconImage(id);
             if(bmp!=null)lock(images)images[id]=bmp;
         });
-        return (names,images,groups,organizations);
+        await Task.WhenAll(organizations,ships);
+        return (names,images,groups,await organizations);
     }
 }

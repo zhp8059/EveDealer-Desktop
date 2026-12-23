@@ -27,9 +27,28 @@ public sealed class CharacterSyncService
 
     private readonly System.Collections.Concurrent.ConcurrentDictionary<long,SemaphoreSlim> _pilotLocks = new();
 
-    public Task<(int Done,int Total)> SyncPilotsAsync(List<string> notes,
-        IProgress<(string Message,double Percent)> progress,CancellationToken ct)
-        => SyncGroupAsync(_db.ListPilots(), notes, progress, null, ct);
+    public async Task<(int Done,int Total)> SyncPilotsAsync(List<string> notes,
+        IProgress<(string Message,double Percent)> progress,CancellationToken ct,MarketSyncService? market=null)
+    {
+        ct.ThrowIfCancellationRequested();
+        var pilots=_db.ListPilots();
+        if(market==null)return await SyncGroupAsync(pilots,notes,progress,null,ct);
+
+        async Task<string?> Quote(Func<Task> fetch,string failure)
+        {
+            try {await fetch();return null;}
+            catch(Exception) when(!ct.IsCancellationRequested){return failure;}
+        }
+        progress.Report(("正在刷新全服均价、伊甸币与角色…",1));
+        var quotes=Task.WhenAll(
+            Quote(()=>market.SyncGlobalPricesAsync(ct),"全服均价未更新"),
+            Quote(()=>market.SyncPlexAsync(ct),"伊甸币报价未更新"));
+        var sync=SyncGroupAsync(pilots,notes,progress,quotes,ct);
+        await Task.WhenAll(quotes,sync);
+        ct.ThrowIfCancellationRequested();
+        notes.InsertRange(0,(await quotes).OfType<string>());
+        return await sync;
+    }
 
     public async Task<string> SyncSignedInAsync(ExtendedServices extended, long? login, Task pricesReady,
         IProgress<(string Message,double Percent)> progress, CancellationToken ct)
@@ -48,6 +67,17 @@ public sealed class CharacterSyncService
         List<string> notes, IProgress<(string Message,double Percent)> progress, Task? pricesReady, CancellationToken ct)
     {
         int done=0, started=0;
+        // Only public corporation names are shared, and only within this refresh.
+        var corporations=new Dictionary<long,Task<string>>();
+        Task<string> Name(long corp,CancellationToken token)
+        {
+            lock(corporations)
+            {
+                if(!corporations.TryGetValue(corp,out var task))
+                    corporations[corp]=task=ReadCorpNameAsync(corp,token);
+                return task;
+            }
+        }
         var options = new ParallelOptions { MaxDegreeOfParallelism = 2, CancellationToken = ct };
         await Parallel.ForEachAsync(pilots,options,async (pilot,token) =>
         {
@@ -55,7 +85,7 @@ public sealed class CharacterSyncService
             progress.Report(($"{i}/{pilots.Count} · {pilot.CharacterName}",10+90d*(i-1)/pilots.Count));
             try
             {
-                var summary=await SyncCharacterAsync(pilot.CharacterId,ct:token,pricesReady:pricesReady);
+                var summary=await SyncPilotAsync(pilot.CharacterId,null,token,pricesReady,Name);
                 Interlocked.Increment(ref done);
                 var notice=summary.SnapshotNotice??summary.Warnings.FirstOrDefault();
                 if(notice!=null)lock(notes) notes.Add($"{pilot.CharacterName} · {notice}");
@@ -69,19 +99,31 @@ public sealed class CharacterSyncService
         return (done,pilots.Count);
     }
 
-    public async Task<CharacterSyncSummary> SyncCharacterAsync(
+    public Task<CharacterSyncSummary> SyncCharacterAsync(
         long characterId,
         IProgress<(string Message, double Percent)>? progress = null,
         CancellationToken ct = default, Task? pricesReady = null)
+        => SyncPilotAsync(characterId,progress,ct,pricesReady,ReadCorpNameAsync);
+
+    private async Task<string> ReadCorpNameAsync(long id,CancellationToken ct)
+    {
+        var response=await _esi.GetAsync($"/corporations/{id}/",ct:ct);
+        return EsiClient.Deserialize<CorpPublicDto>(response.Body).Name??"";
+    }
+
+    private async Task<CharacterSyncSummary> SyncPilotAsync(long characterId,
+        IProgress<(string Message,double Percent)>? progress, CancellationToken ct, Task? pricesReady,
+        Func<long,CancellationToken,Task<string>> readName)
     {
         var gate = _pilotLocks.GetOrAdd(characterId, _ => new SemaphoreSlim(1,1));
         await gate.WaitAsync(ct);
-        try { return await SyncOneAsync(characterId, progress, ct, pricesReady); }
+        try { return await SyncOneAsync(characterId, progress, ct, pricesReady, readName); }
         finally { gate.Release(); }
     }
 
     private async Task<CharacterSyncSummary> SyncOneAsync(long characterId,
-        IProgress<(string Message,double Percent)>? progress, CancellationToken ct, Task? pricesReady)
+        IProgress<(string Message,double Percent)>? progress, CancellationToken ct, Task? pricesReady,
+        Func<long,CancellationToken,Task<string>> readName)
     {
         AuthTokenRecord tokenRec;
         string accessToken;
@@ -100,7 +142,7 @@ public sealed class CharacterSyncService
         bool assetsFinished=false;
         try
         {
-            return await SyncWithTokenAsync(characterId, tokenRec, accessToken, progress, ct, ()=>assetsFinished=true, pricesReady);
+            return await SyncWithTokenAsync(characterId, tokenRec, accessToken, progress, ct, ()=>assetsFinished=true, pricesReady, readName);
         }
         catch (Exception) when(ct.IsCancellationRequested && !assetsFinished)
         {
@@ -194,7 +236,8 @@ public sealed class CharacterSyncService
     }
 
     private async Task<CharacterSyncSummary> SyncWithTokenAsync(long characterId, AuthTokenRecord tokenRec,
-        string accessToken, IProgress<(string Message,double Percent)>? progress, CancellationToken ct, Action assetsDone, Task? pricesReady)
+        string accessToken, IProgress<(string Message,double Percent)>? progress, CancellationToken ct, Action assetsDone, Task? pricesReady,
+        Func<long,CancellationToken,Task<string>> readName)
     {
         var scopes = tokenRec.Scopes.Split(' ').ToHashSet(StringComparer.Ordinal);
         var warnings = new List<string>();
@@ -206,7 +249,8 @@ public sealed class CharacterSyncService
         // Location and roles do not depend on public affiliation. Join both branches before saving.
         long sysId = prior?.SolarSystemId??0, staId = prior?.StationId??0;
         string? newRoles = null, profileWarning = null;
-        await Task.WhenAll(ProfileAsync(),LocationAndRolesAsync());
+        void Warn(string message){lock(warnings)warnings.Add(message);}
+        await Task.WhenAll(ProfileAsync(),LocationAsync(),RolesAsync());
         if (profileWarning != null) warnings.Add(profileWarning);
         var rolesJson = newRoles ?? (prior?.CorporationId==corpId ? prior.RolesJson : "[]");
 
@@ -220,22 +264,14 @@ public sealed class CharacterSyncService
                 if(corpId!=info.CorporationId)corpName="";
                 corpId = info.CorporationId;
                 allyId = info.AllianceId ?? 0;
-                if (corpId > 0)
-                {
-                    try
-                    {
-                        var cResp = await _esi.GetAsync($"/corporations/{corpId}/", ct: ct);
-                        var cInfo = EsiClient.Deserialize<CorpPublicDto>(cResp.Body);
-                        corpName = cInfo.Name ?? "";
-                    }
-                    catch (Exception) when (!ct.IsCancellationRequested) { }
-                }
+                try { corpName=await readName(corpId,ct); }
+                catch (Exception) when (!ct.IsCancellationRequested) { }
             }
             catch (Exception ex) when(!ct.IsCancellationRequested) { profileWarning=$"公开资料：{ex.Message}"; }
         }
 
         // 2. 位置与职位
-        async Task LocationAndRolesAsync()
+        async Task LocationAsync()
         {
             if (scopes.Contains("esi-location.read_location.v1"))
             try
@@ -245,16 +281,18 @@ public sealed class CharacterSyncService
                 sysId = loc.SolarSystemId;
                 staId = loc.StationId ?? loc.StructureId ?? 0;
             }
-            catch (Exception ex) when(!ct.IsCancellationRequested) { warnings.Add($"位置：{ex.Message}"); }
+            catch (Exception ex) when(!ct.IsCancellationRequested) { Warn($"位置：{ex.Message}"); }
+        }
 
+        async Task RolesAsync()
+        {
             if (scopes.Contains("esi-characters.read_corporation_roles.v1"))
             try
             {
                 var rResp = await _esi.GetAsync($"/characters/{characterId}/roles/", bearerToken: accessToken, ct: ct);
                 newRoles = rResp.Body;
             }
-            catch (Exception ex) when(!ct.IsCancellationRequested) { warnings.Add($"职位：{ex.Message}"); }
-
+            catch (Exception ex) when(!ct.IsCancellationRequested) { Warn($"职位：{ex.Message}"); }
         }
 
         var skills = new List<CharacterSkillRow>();
@@ -265,14 +303,12 @@ public sealed class CharacterSyncService
         double wallet=prior?.WalletBalance??0;
         bool assetsSynced=false,blueprintsSynced=false,ordersSynced=false,walletSynced=false;
         bool walletGranted=scopes.Contains("esi-wallet.read_character_wallet.v1");
-        void Warn(string message){lock(warnings)warnings.Add(message);}
 
-        progress?.Report(("正在同步角色技能与工业任务...",25));
-        await Task.WhenAll(SkillsAsync(),JobsAsync());
-        progress?.Report(("正在同步个人资产与蓝图...",50));
-        await Task.WhenAll(AssetsAsync(),BlueprintsAsync());
-        progress?.Report(("正在同步个人挂单与钱包...",85));
-        await Task.WhenAll(OrdersAsync(),WalletAsync());
+        progress?.Report(("正在同步角色技能、工业任务与订单...",25));
+        await Task.WhenAll(SkillsAsync(),JobsAsync(),OrdersAsync());
+        ct.ThrowIfCancellationRequested();
+        progress?.Report(("正在同步个人资产、蓝图与钱包...",60));
+        await Task.WhenAll(AssetsAsync(),BlueprintsAsync(),WalletAsync());
         ct.ThrowIfCancellationRequested();
 
         async Task SkillsAsync()
