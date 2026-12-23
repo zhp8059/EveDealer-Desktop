@@ -720,9 +720,9 @@ public sealed class IndustryJobsView : UserControl
         try
         {
             var cid = targetCharacterId.Value;
-            await _host.RunTaskAsync("正在从 ESI 拉取（工业项目 / 蓝图 / 库存）…", async (progress, ct) =>
+            await _host.RunReadAsync("正在从 ESI 拉取（工业项目 / 蓝图 / 库存）…", async (progress, ct) =>
             {
-                var summary = await _services.CharacterSync.SyncCharacterAsync(cid, progress, ct);
+                var summary = await Task.Run(() => _services.CharacterSync.SyncCharacterAsync(cid, progress, ct), ct);
                 var msg = summary.Warnings.Count == 0
                     ? $"同步完成：{summary.CharacterName}（工业项目 {summary.JobsCount} 条）"
                     : $"同步完成（含 {summary.Warnings.Count} 项警告）：{string.Join("；", summary.Warnings.Take(3))}";

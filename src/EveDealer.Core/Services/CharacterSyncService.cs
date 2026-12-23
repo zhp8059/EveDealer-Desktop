@@ -375,9 +375,9 @@ public sealed class CharacterSyncService
             }
         }
         if (missing.Count > 0) snapshotNotice = $"未更新今日净值快照，缺少{string.Join("、",missing)}。";
-        if (assetsSynced)
-            await ResolvePlacesAsync(_esi,_chars,characterId,false,accessToken,ct,assets,
-                blueprintsSynced ? blueprints : null, scopes.Contains("esi-universe.read_structures.v1"));
+        if (assetsSynced && !await ResolvePlacesAsync(_esi,_chars,characterId,false,accessToken,ct,assets,
+                blueprintsSynced ? blueprints : null, scopes.Contains("esi-universe.read_structures.v1")))
+            warnings.Add("ESI 限流，部分位置名称未更新。");
 
         progress?.Report(($"角色 {tokenRec.CharacterName} 同步完成", 100));
         return new CharacterSyncSummary(
@@ -410,20 +410,35 @@ public sealed class CharacterSyncService
         return result;
     }
 
+    public async Task<PilotReads.Divisions> ReadDivisionsAsync(long corp,long viewer,string token,CancellationToken ct)
+    {
+        try
+        {
+            var divisions=await new PilotReads(_esi).Departments(corp,token,ct);
+            ct.ThrowIfCancellationRequested();
+            _chars.ReplaceHangars(corp,viewer,divisions);
+            return divisions;
+        }
+        catch(EsiHttpException ex) when(ex.StatusCode is System.Net.HttpStatusCode.Forbidden or System.Net.HttpStatusCode.Unauthorized)
+        {
+            _chars.ReplaceHangars(corp,viewer,null);
+            throw;
+        }
+    }
+
     public async Task<string> SyncCorporationAssetsAsync(long? corporationId, CancellationToken ct)
     {
-        var pilots = _db.ListPilots(signedInOnly:true)
-            .Where(p=>p.Scopes.Split(' ').Contains("esi-assets.read_corporation_assets.v1"))
-            .ToDictionary(p=>p.CharacterId);
+        var pilots = _db.ListPilots(signedInOnly:true).ToDictionary(p=>p.CharacterId,p=>p.Scopes.Split(' '));
+        var divisionScope=PilotReads.Required(PilotReads.Resource.Divisions);
         var groups = _chars.ListCharacters().Where(c=>c.CorporationId>0 &&
             (!corporationId.HasValue || c.CorporationId==corporationId)).GroupBy(c=>c.CorporationId);
-        int updated=0, skipped=0, count=0;
+        int updated=0, skipped=0, count=0, missingNames=0;
         string? failure=null;
         foreach (var group in groups)
         {
             ct.ThrowIfCancellationRequested();
             var done=false;
-            foreach (var pilot in group.Where(c=>pilots.ContainsKey(c.CharacterId)))
+            foreach (var pilot in group.Where(c=>pilots.TryGetValue(c.CharacterId,out var scopes) && scopes.Contains("esi-assets.read_corporation_assets.v1")))
             {
                 try
                 {
@@ -434,25 +449,42 @@ public sealed class CharacterSyncService
                     count+=assets.Count;
                     updated++;
                     done=true;
-                    await ResolvePlacesAsync(_esi,_chars,group.Key,true,token,ct,assets,
-                        readStructures:pilots[pilot.CharacterId].Scopes.Split(' ').Contains("esi-universe.read_structures.v1"));
+                    if (!await ResolvePlacesAsync(_esi,_chars,group.Key,true,token,ct,assets,
+                        readStructures:pilots[pilot.CharacterId].Contains("esi-universe.read_structures.v1")))
+                        return $"已刷新 {updated} 个军团 · ESI 限流，位置名称和后续读取已暂停。";
                     break;
                 }
                 catch (EsiHttpException ex) when (ex.StatusCode is System.Net.HttpStatusCode.Forbidden or System.Net.HttpStatusCode.Unauthorized)
                 {
                     failure="请检查军团资产授权和游戏内职位";
                 }
+                catch (EsiHttpException ex) when ((int)ex.StatusCode is 420 or 429) { throw; }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
                 {
                     failure=ex.Message;
                     break;
                 }
             }
-            if (!done) skipped++;
+            if (!done) { skipped++; continue; }
+            // Inventory and division access can belong to different members of the same corporation.
+            foreach(var reader in group.Where(c=>pilots.TryGetValue(c.CharacterId,out var scopes) && scopes.Contains(divisionScope)))
+            {
+                try
+                {
+                    var token=await _sso.GetValidAccessTokenAsync(reader.CharacterId,ct);
+                    await ReadDivisionsAsync(group.Key,reader.CharacterId,token,ct);
+                    break;
+                }
+                catch(EsiHttpException ex) when(ex.StatusCode is System.Net.HttpStatusCode.Forbidden or System.Net.HttpStatusCode.Unauthorized) { }
+                catch(EsiHttpException ex) when((int)ex.StatusCode is 420 or 429)
+                { return $"已刷新 {updated} 个军团 · ESI 限流，分区名称和后续读取已暂停。"; }
+                catch(Exception) when(!ct.IsCancellationRequested) { missingNames++; break; }
+            }
         }
         ct.ThrowIfCancellationRequested();
         if (updated==0) throw new InvalidOperationException(failure ?? "该范围没有已授权军团资产的角色，请检查角色授权及军团归属。");
         return $"已刷新 {updated} 个军团 · 库存 {count} 条" +
+            (missingNames>0 ? $" · {missingNames} 个军团分区名未更新" : "") +
             (skipped>0 ? $" · {skipped} 个未刷新，{failure ?? "缺少军团资产授权"}" : "");
     }
 
@@ -557,7 +589,7 @@ public sealed class CharacterSyncService
         [JsonPropertyName("duration")] public int Duration { get; set; }
         [JsonPropertyName("state")] public string? State { get; set; }
     }
-    internal static async Task ResolvePlacesAsync(IEsiClient esi, CharacterStore store,long owner,bool corp,string token,CancellationToken ct,
+    internal static async Task<bool> ResolvePlacesAsync(IEsiClient esi, CharacterStore store,long owner,bool corp,string token,CancellationToken ct,
         IReadOnlyList<AssetRow>? assets=null, IReadOnlyList<BlueprintInstanceRow>? blueprints=null, bool readStructures=true)
     {
         var kind = corp ? "corporation" : "character";
@@ -578,6 +610,7 @@ public sealed class CharacterSyncService
                     if (parents.Contains(entry.item_id) && !string.IsNullOrWhiteSpace(entry.name) && entry.name!="None")
                         found.Add((entry.item_id,entry.name,"container"));
             }
+            catch (EsiHttpException ex) when ((int)ex.StatusCode is 420 or 429) { return false; }
             catch (Exception) when (!ct.IsCancellationRequested) { break; }
         }
         var roots = ids.Where(id=>!parents.Contains(id) && !existing.ContainsKey(id)).ToArray();
@@ -589,14 +622,16 @@ public sealed class CharacterSyncService
                 foreach (var entry in EsiClient.Deserialize<List<UniverseNameDto>>(res.Body))
                     if (!string.IsNullOrWhiteSpace(entry.Name)) found.Add((entry.Id,entry.Name,entry.Category??""));
             }
+            catch (EsiHttpException ex) when ((int)ex.StatusCode is 420 or 429) { return false; }
             catch (Exception) when (!ct.IsCancellationRequested) { }
         }
-        if(readStructures)await ResolveStructuresAsync(esi,store,roots,token,found,ct);
+        var complete=!readStructures || await ResolveStructuresAsync(esi,store,roots,token,found,ct);
         ct.ThrowIfCancellationRequested();
         if (found.Count>0) store.UpsertUniverseNames(found);
+        return complete;
     }
 
-    internal static async Task ResolveStructuresAsync(IEsiClient esi,CharacterStore store,IEnumerable<long> roots,
+    internal static async Task<bool> ResolveStructuresAsync(IEsiClient esi,CharacterStore store,IEnumerable<long> roots,
         string token,List<(long,string,string)> found,CancellationToken ct)
     {
         foreach (var id in roots.Where(id=>id>=1_000_000_000_000))
@@ -610,10 +645,12 @@ public sealed class CharacterSyncService
                 var system = store.GetSystemName(place.solar_system_id);
                 found.Add((id,CharacterStore.StructureName(system,place.name),"structure"));
             }
+            catch (EsiHttpException ex) when ((int)ex.StatusCode is 420 or 429) { return false; }
             catch (EsiHttpException) when (!ct.IsCancellationRequested) { }
             catch (Exception) when (!ct.IsCancellationRequested) { break; }
         }
         ct.ThrowIfCancellationRequested();
+        return true;
     }
 
     private sealed record AssetName(long item_id,string name);

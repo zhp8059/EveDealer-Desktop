@@ -1273,9 +1273,9 @@ public sealed class CorpDirectorView : UserControl
         SetBusy(true);
         try
         {
-            await _host.RunTaskAsync("正在刷新军团数据…", async (progress, ct) =>
+            await _host.RunReadAsync("正在刷新军团数据…", async (progress, ct) =>
             {
-                syncResult = await _services.Extended.SyncCorpDirectorDataAsync(charId, corpId, progress, ct);
+                syncResult = await Task.Run(() => _services.Extended.SyncCorpDirectorDataAsync(charId, corpId, progress, ct), ct);
             }, refreshSnapshots: true);
 
             if(syncResult!=null)await ReadDivisionNames(corpId,charId);
@@ -1323,7 +1323,7 @@ public sealed class CorpDirectorView : UserControl
         SetBusy(true);
         try
         {
-            await _host.RunTaskAsync("正在刷新军团月矿…", async (progress, ct) =>
+            await _host.RunReadAsync("正在刷新军团月矿…", async (progress, ct) =>
             {
                 var token = await _services.Sso.GetValidAccessTokenAsync(charId, ct);
 
@@ -1337,7 +1337,7 @@ public sealed class CorpDirectorView : UserControl
                     m.ExtractionStartTime ?? "",
                     m.ChunkArrivalTime ?? "",
                     m.NaturalDecayTime ?? "")).ToList();
-                _services.ExtendedStore.ReplaceCorpMiningExtractions(corpId, dbRows);
+                await Task.Run(() => _services.ExtendedStore.ReplaceCorpMiningExtractions(corpId, dbRows), ct);
 
                 var chunkSizes = new Dictionary<(long, string), double>();
                 foreach (var m in extDtos)
@@ -1366,12 +1366,14 @@ public sealed class CorpDirectorView : UserControl
                             ct: ct);
                         ledger[obs.ObserverId] = EsiClient.Deserialize<List<EsiMiningLedgerDto>>(lResp.Body);
                     }
-                    catch (Exception ex)
+                    catch (EsiHttpException ex) when ((int)ex.StatusCode is 420 or 429) { throw; }
+                    catch (Exception ex) when (!ct.IsCancellationRequested)
                     {
                         errors[obs.ObserverId] = ex.Message;
                     }
                 }
 
+                ct.ThrowIfCancellationRequested();
                 _miningCache[corpId] = new MiningSessionCache(
                     DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
                     observers,
@@ -1419,20 +1421,20 @@ public sealed class CorpDirectorView : UserControl
         var corpId = _corpId.Value;
         var charId = _viewerCharacterId.Value;
         var division = Math.Clamp((_walletDivisionCombo.SelectedItem as DivisionOption)?.Division ?? 1, 1, 7);
+        bool completed = false;
 
         SetBusy(true);
         try
         {
-            await _host.RunTaskAsync("正在刷新军团钱包…", async (progress, ct) =>
+            await _host.RunReadAsync("正在刷新军团钱包…", async (progress, ct) =>
             {
                 var token = await _services.Sso.GetValidAccessTokenAsync(charId, ct);
 
                 progress.Report(("正在读取军团钱包余额...", 25));
                 var balResp = await _services.Esi.GetAsync($"/corporations/{corpId}/wallets/", bearerToken: token, ct: ct);
                 var balDtos = EsiClient.Deserialize<List<EsiWalletBalanceDto>>(balResp.Body);
-                _services.ExtendedStore.ReplaceCorpWalletBalances(
-                    corpId,
-                    balDtos.Select(b => new CorpWalletBalanceRow(corpId, b.Division, b.Balance)).ToList());
+                await Task.Run(() => _services.ExtendedStore.ReplaceCorpWalletBalances(corpId,
+                    balDtos.Select(b => new CorpWalletBalanceRow(corpId, b.Division, b.Balance)).ToList()), ct);
 
                 progress.Report(($"正在读取分区 {division} 日志...", 55));
                 var jResp = await _services.Esi.GetAsync($"/corporations/{corpId}/wallets/{division}/journal/", bearerToken: token, ct: ct);
@@ -1442,16 +1444,18 @@ public sealed class CorpDirectorView : UserControl
                 var tResp = await _services.Esi.GetAsync($"/corporations/{corpId}/wallets/{division}/transactions/", bearerToken: token, ct: ct);
                 var transactions = EsiClient.Deserialize<List<EsiWalletTransactionDto>>(tResp.Body);
 
+                ct.ThrowIfCancellationRequested();
                 _walletCache[(corpId, division)] = new WalletDivisionCache(
                     DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
                     journal,
                     transactions);
 
+                completed = true;
                 progress.Report(($"军团钱包已刷新：分区 {division}，{journal.Count} 条日志、{transactions.Count} 条交易。", 100));
             });
 
             LoadWallet();
-            await ReadDivisionNames(corpId,charId);
+            if (completed) await ReadDivisionNames(corpId,charId);
         }
         finally
         {

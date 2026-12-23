@@ -15,7 +15,8 @@ public sealed class StartupDispatchTests
     {
         public readonly TaskCompletionSource Filled = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int People,Companies,Peak,Active;
-        public bool MissingPages;
+        public bool MissingPages,Limited;
+        public int DirectorCalls;
         public HttpClient RawHttpClient => throw new NotSupportedException();
         public void Dispose(){}
         public Task<EsiResponse> PostAsync(string path,object payload,Dictionary<string,string>? query=null,string? bearerToken=null,int maxRetries=2,CancellationToken ct=default)
@@ -39,6 +40,15 @@ public sealed class StartupDispatchTests
                     if(page>1)await Task.Delay(2,ct);
                     var data=JsonSerializer.Serialize(new[]{new{type_id=34,order_id=page,location_id=60003760,volume_remain=2,price=page}});
                     return new(HttpStatusCode.OK,data,MissingPages?null:9,null,null,null,null);
+                }
+                if(bearerToken=="director")
+                {
+                    Interlocked.Increment(ref DirectorCalls);
+                    if(path.EndsWith("/structures/"))await Filled.Task.WaitAsync(TimeSpan.FromSeconds(3),ct);
+                    if(path.EndsWith("/assets/"))Filled.TrySetResult();
+                    if(Limited && path.Contains("/structures/"))throw new EsiHttpException(HttpStatusCode.TooManyRequests,"limit");
+                    await Task.Delay(8,ct);
+                    return new(HttpStatusCode.OK,"[]",1,null,null,null,null);
                 }
                 await Task.Delay(8,ct);
                 if(path.StartsWith("/characters/"))
@@ -75,6 +85,39 @@ public sealed class StartupDispatchTests
             await Assert.ThrowsAsync<InvalidDataException>(()=>sync.SyncHubOrdersAsync(10000002,3));
             Assert.Throws<OperationCanceledException>(()=>db.ReplaceHubOrders(10000002,1,[],ct:new CancellationToken(true)));
             Assert.Equal(9,db.GetTypeOrders(10000002,34,false).Count);
+        }
+        finally {dir.Delete(true);}
+    }
+
+    [Fact]
+    public async Task DirectorReadsTwoAtATimeAndStopsAtRateLimitOrCancellation()
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var db=new DealerDb(Path.Combine(dir.FullName,"test.db"));
+            var chars=new CharacterStore(db);
+            chars.UpsertCharacter(new(2,"P2",999,"C",0,0,"[]",0,0,1));
+            db.SaveToken(new(2,"P2","publicData",TokenProtector.Protect("test"),TokenProtector.Protect("director"),
+                DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds(),false));
+            using var esi=new Fixture();
+            var ext=new ExtendedServices(esi,new SsoAuthService(new AppConfig(),db),new ExtendedStore(db),chars);
+            Assert.Empty((await ext.SyncCorpDirectorDataAsync(2,999)).Warnings);
+            Assert.Equal(6,esi.DirectorCalls);
+            Assert.Equal(2,esi.Peak);
+            esi.Peak=0;
+            await Task.WhenAll(ext.SyncJobsAsync(999,"director",default),ext.SyncJobsAsync(999,"director",default));
+            Assert.Equal(1,esi.Peak);
+            esi.Limited=true;
+            esi.DirectorCalls=0;
+            await Assert.ThrowsAsync<EsiHttpException>(()=>ext.SyncCorpDirectorDataAsync(2,999));
+            Assert.InRange(esi.DirectorCalls,1,2);
+            esi.DirectorCalls=0;
+            Assert.False(await CharacterSyncService.ResolveStructuresAsync(esi,chars,[1_000_000_000_001,1_000_000_000_002],"director",[],default));
+            Assert.Equal(1,esi.DirectorCalls);
+            Assert.Equal(0,esi.Active);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(()=>ext.SyncCorpDirectorDataAsync(2,999,ct:new CancellationToken(true)));
+            Assert.Equal(0,esi.Active);
         }
         finally {dir.Delete(true);}
     }

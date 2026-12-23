@@ -29,6 +29,8 @@ public sealed class DesktopServices : IDisposable
     public SsoAuthService Sso { get; }
     internal CcpCombatGateway Portal { get; }
     public CharacterSyncService CharacterSync { get; }
+    internal event Action? HangarsChanged;
+    internal void NotifyHangarsChanged()=>HangarsChanged?.Invoke();
     public ExtendedServices Extended { get; }
 
     sealed class IconCacheEntry(int typeId,BitmapImage? image)

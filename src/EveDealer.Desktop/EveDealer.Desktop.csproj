@@ -9,7 +9,7 @@
     <RootNamespace>EveDealer.Desktop</RootNamespace>
     <AssemblyName>EveDealer.Desktop</AssemblyName>
     <ApplicationIcon>app.ico</ApplicationIcon>
-    <Version>3.6.0-preview.73</Version>
+    <Version>3.6.0-preview.74</Version>
     <StartupObject>EveDealer.Desktop.Program</StartupObject>
     <TieredCompilation>false</TieredCompilation>
   </PropertyGroup>
@@ -17,6 +17,7 @@
   <ItemGroup>
     <EmbeddedResource Condition="'$(DealerSeed)' != ''" Include="$(DealerSeed)" LogicalName="dealer-seed.zip" />
     <EmbeddedResource Include="ccp-atlas.json.gz" LogicalName="ccp-atlas.json.gz" />
+    <EmbeddedResource Include="bracket-map.json" LogicalName="bracket-map.json" />
     <EmbeddedResource Include="Brackets/*.png" LogicalName="Brackets.%(Filename)%(Extension)" />
     <Resource Include="app.ico" />
     <Resource Include="brand-light.png" />

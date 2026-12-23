@@ -40,6 +40,9 @@ public sealed partial class CharacterStore
                 updated_at       INTEGER NOT NULL DEFAULT 0
             );
 
+            CREATE TABLE IF NOT EXISTS corp_hangars (
+                corporation_id INTEGER NOT NULL, division INTEGER NOT NULL, viewer INTEGER NOT NULL, name TEXT NOT NULL,
+                PRIMARY KEY(corporation_id,division));
             CREATE TABLE IF NOT EXISTS character_skills (
                 character_id        INTEGER NOT NULL,
                 skill_id            INTEGER NOT NULL,
@@ -794,7 +797,53 @@ public sealed partial class CharacterStore
         return cmd.ExecuteScalar() as string ?? $"星系 #{id}";
     }
 
-    public sealed record AssetPlace(string Display, string Details);
+    internal void ReplaceHangars(long corp, long viewer, Services.PilotReads.Divisions? divisions)
+    {
+        using var conn=_db.OpenConnection();
+        using var tx=conn.BeginTransaction();
+        using var cmd=conn.CreateCommand();
+        cmd.Transaction=tx;
+        cmd.Parameters.AddWithValue("$corp",corp);
+        cmd.Parameters.AddWithValue("$viewer",viewer);
+        if(divisions==null)
+        {
+            cmd.CommandText="DELETE FROM corp_hangars WHERE corporation_id=$corp AND viewer=$viewer";
+            cmd.ExecuteNonQuery();
+        }
+        else
+        {
+            cmd.CommandText="INSERT OR REPLACE INTO corp_hangars(corporation_id,division,viewer,name) VALUES($corp,$division,$viewer,$name)";
+            var number=cmd.Parameters.Add("$division",SqliteType.Integer);
+            var name=cmd.Parameters.Add("$name",SqliteType.Text);
+            for(int i=1;i<=7;i++)
+            {
+                number.Value=i;
+                name.Value=divisions.HangarName(i);
+                cmd.ExecuteNonQuery();
+            }
+        }
+        tx.Commit();
+    }
+
+    private Dictionary<(long,string),string> HangarNames()
+    {
+        using var conn=_db.OpenConnection();
+        using var cmd=conn.CreateCommand();
+        // A prior viewer may have left the corporation or revoked division access.
+        cmd.CommandText="""
+            SELECT h.corporation_id,h.division,h.name FROM corp_hangars h
+            JOIN characters c ON c.character_id=h.viewer AND c.corporation_id=h.corporation_id
+            JOIN auth_tokens t ON t.character_id=h.viewer AND t.needs_relogin=0
+            WHERE instr(' ' || t.scopes || ' ', $scope)>0
+            """;
+        cmd.Parameters.AddWithValue("$scope"," "+Services.PilotReads.Required(Services.PilotReads.Resource.Divisions)+" ");
+        using var r=cmd.ExecuteReader();
+        var names=new Dictionary<(long,string),string>();
+        while(r.Read())names[(r.GetInt64(0),"CorpSAG"+r.GetInt32(1))]=r.GetString(2);
+        return names;
+    }
+
+    public sealed record AssetPlace(string Display, string Details, string Division="");
 
     public Func<string,long,long,string,AssetPlace> AssetPaths(IReadOnlyList<AssetRow> assets, IEnumerable<long> extra,
         IReadOnlyDictionary<int,string>? types = null)
@@ -805,11 +854,20 @@ public sealed partial class CharacterStore
         var repeated = containers.Values.Where(a=>names.ContainsKey(a.ItemId))
             .GroupBy(a=>(a.OwnerType,a.OwnerId,a.LocationId,names[a.ItemId]))
             .Where(g=>g.Count()>1).SelectMany(g=>g.Select(a=>a.ItemId)).ToHashSet();
+        var hangars=assets.Any(a=>a.OwnerType=="corporation")?HangarNames():null;
         var cache = new Dictionary<(string,long,long,string),AssetPlace>();
         return (kind,owner,id,flag) =>
         {
             var key=(kind,owner,id,flag);
             if (cache.TryGetValue(key,out var path)) return path;
+            string Label(string slot)=>kind=="corporation" ? hangars?.GetValueOrDefault((owner,slot))??Hangar(slot) : Hangar(slot);
+            string Detail(string slot)
+            {
+                var standard=Hangar(slot);
+                var label=Label(slot);
+                return standard==label?standard:$"{label}（{standard}）";
+            }
+            var division=Label(flag);
             var parts = new Stack<string>();
             var details = new Stack<string>();
             var seen = new HashSet<long>();
@@ -818,7 +876,7 @@ public sealed partial class CharacterStore
                 if (!seen.Add(id))
                 {
                     var cycle = $"容器链循环 #{id}";
-                    return cache[key] = new(cycle,cycle);
+                    return cache[key] = new(cycle,cycle,division);
                 }
                 var custom = names.GetValueOrDefault(id);
                 var name = custom ?? (types?.GetValueOrDefault(parent.TypeId) is {Length:>0} type ? type : "容器");
@@ -826,23 +884,24 @@ public sealed partial class CharacterStore
                 // A blueprint inside a box can repeat the outer hangar instead of its slot.
                 if (!string.IsNullOrWhiteSpace(flag))
                 {
-                    details.Push(Hangar(flag));
-                    if (flag != "Hangar" && !(safety && flag == "AssetSafety")) parts.Push(Hangar(flag));
+                    details.Push(Detail(flag));
+                    if (flag != "Hangar" && !(safety && flag == "AssetSafety")) parts.Push(Label(flag));
                 }
                 details.Push($"{name} #{id}");
                 if (!safety && parent.LocationFlag != "OfficeFolder") parts.Push(custom == null || repeated.Contains(id) ? $"{name} #{id}" : name);
                 flag = parent.LocationFlag;
+                if(kind=="corporation" && flag.StartsWith("CorpSAG",StringComparison.Ordinal))division=Label(flag);
                 id = parent.LocationId;
             }
             if (!string.IsNullOrWhiteSpace(flag))
             {
-                parts.Push(Hangar(flag));
-                details.Push(Hangar(flag));
+                parts.Push(Label(flag));
+                details.Push(Detail(flag));
             }
             var root = id<=0 ? "ESI 未提供地点" : names.GetValueOrDefault(id) ?? $"未缓存地点或容器 #{id}";
             parts.Push(root);
             details.Push(names.ContainsKey(id) ? $"{root} #{id}" : root);
-            return cache[key] = new(string.Join(" / ",parts),string.Join(" / ",details));
+            return cache[key] = new(string.Join(" / ",parts),string.Join(" / ",details),division);
         };
     }
 

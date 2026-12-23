@@ -31,15 +31,78 @@ internal sealed class BattlePlot : FrameworkElement
     readonly List<Reference> references=[];
     static readonly Vector[] offsets=[new(),new(0,-25),new(25,0),new(0,25),new(-25,0),new(25,-25),new(-25,25),new(-25,-25),new(25,25)];
     static readonly int[] labelOffsets=[-27,12,-44,29];
-    static readonly Vector[] spread=(from x in Enumerable.Range(-6,13) from y in Enumerable.Range(-6,13)
-        orderby x*x+y*y select new Vector(x,y)).ToArray();
-    readonly Dictionary<(int,int),int> nextOffset=[];
+    internal Loss[][] Clusters {get;private set;}=[];
+    internal int Cluster {get;private set;}=-1;
+    internal Action<int>? ChooseCluster;
+    readonly Dictionary<long,int> membership=[];
+    (BattlePoint Centre,double Radius)[] areas=[];
+    (BattlePoint Centre,double Radius) full;
+    readonly List<(Point Point,int Index)> locator=[];
+    readonly List<(double Depth,int Index,Point Point)> projected=[];
+    static (BattlePoint Centre,double Radius) Extent(BattlePoint[] points)
+    {
+        var c=new BattlePoint((points.Min(p=>p.X)+points.Max(p=>p.X))/2,
+            (points.Min(p=>p.Y)+points.Max(p=>p.Y))/2,(points.Min(p=>p.Z)+points.Max(p=>p.Z))/2);
+        return (c,Math.Max(4*FocusMetres,Math.Sqrt(points.Max(p=>DistanceSquared(p,c)))));
+    }
+
+    static double DistanceSquared(BattlePoint p,BattlePoint c)=>
+        (p.X-c.X)*(p.X-c.X)+(p.Y-c.Y)*(p.Y-c.Y)+(p.Z-c.Z)*(p.Z-c.Z);
+
+    internal string AreaLabel(int index)
+    {
+        if(index<0)return "全部战场";
+        string name=$"战场 {index+1} · {Clusters[index].Length:N0} 条";
+        if(Scenery!=2 && index<5 && Landmarks.GetValueOrDefault(FocusId) is {Length:>0} marks)
+            name+=" · "+marks.MinBy(m=>DistanceSquared(m.Position,areas[index].Centre))!.Label;
+        return name;
+    }
+
+    internal int ClusterOf(long id)=>membership.GetValueOrDefault(id,-1);
+    internal void ShowCluster(int index)
+    {
+        if(index< -1 || index>=areas.Length)return;
+        Cluster=index;
+        bounds[FocusId]=index<0?full:areas[index];
+        Reset();
+    }
+
+    void Locator(DrawingContext dc,double width,double height)
+    {
+        var centre=new Point(width-64,height-66);
+        var anchors=Landmarks.GetValueOrDefault(FocusId)??[];
+        var origin=anchors.FirstOrDefault(m=>m.Kind=="sun")?.Position??new BattlePoint(0,0,0);
+        Vector Xz(BattlePoint p)=>new(p.X-origin.X,origin.Z-p.Z);
+        var radius=areas.Max(a=>Xz(a.Centre).Length);
+        foreach(var m in anchors)
+            if(m.Kind is "planet" or "stargate")radius=Math.Max(radius,Xz(m.Position).Length);
+        double scale=49/Math.Log(2+radius/1e8);
+        Point Map(BattlePoint p)
+        {
+            var v=Xz(p);
+            double d=v.Length;
+            return d==0?centre:centre+v*(scale*Math.Log(1+d/1e8)/d);
+        }
+        dc.DrawEllipse(space,gridLine,centre,56,56);
+        dc.DrawEllipse(null,gridLine,centre,30,30);
+        dc.DrawEllipse(Brushes.Khaki,null,centre,2,2);
+        foreach(var mark in anchors)
+            if(mark.Kind is "planet" or "stargate")dc.DrawEllipse(Brushes.SlateGray,null,Map(mark.Position),1.5,1.5);
+        for(int i=0;i<areas.Length;i++)
+        {
+            var p=Map(areas[i].Centre);
+            locator.Add((p,i));
+            dc.DrawEllipse(Brushes.IndianRed,null,p,2.5,2.5);
+        }
+        if(Cluster>=0)dc.DrawEllipse(null,selectedRing,locator[Cluster].Point,6,6);
+    }
+
     readonly List<Rect> labels=[];
     static readonly Dictionary<string,(string Label,ImageSource Image)> symbols=new(){
         ["sun"]=("恒星",HullMarkers.Bracket("sun")),["planet"]=("行星",HullMarkers.Bracket("planet")),
         ["stargate"]=("星门",HullMarkers.Bracket("stargate")),
         ["moon"]=("卫星",HullMarkers.Bracket("moon")),["station"]=("空间站",HullMarkers.Bracket("station"))};
-    static readonly Pen gridLine=new(new SolidColorBrush(Color.FromRgb(21,41,48)),.75);
+    static readonly Pen gridLine=new(new SolidColorBrush(Color.FromRgb(19,34,41)),.75);
     static readonly Pen selectedRing=new(Brushes.White,1);
     internal HullMarkers.Marker Marker(int type)=>HullMarkers.For(Groups.GetValueOrDefault(type),type);
     internal ImageSource? Icon(int type,int side)=>Mode==0?Marker(type).Colors[side]:Images.GetValueOrDefault(type);
@@ -70,28 +133,49 @@ internal sealed class BattlePlot : FrameworkElement
     MouseButton? dragButton;
     bool dragged, cameraPending;
     readonly DrawingVisual map = new();
-    protected override int VisualChildrenCount => 1;
-    protected override Visual GetVisualChild(int index) => index == 0 ? map : throw new ArgumentOutOfRangeException(nameof(index));
+    readonly DrawingVisual hover=new();
+    Loss? hovered;
+    protected override int VisualChildrenCount => 2;
+    protected override Visual GetVisualChild(int index) => index switch{0=>map,1=>hover,_=>throw new ArgumentOutOfRangeException(nameof(index))};
+
+    void Hover(Loss? loss,Point p=default)
+    {
+        if(hovered==loss)return;
+        hovered=loss;
+        using var dc=hover.RenderOpen();
+        if(loss==null || Mode!=0)return;
+        var width=IconSize(loss)*2;
+        if(Icon(loss.Victim.Ship,Sides.Side(loss)) is {} icon)
+            dc.DrawImage(icon,new Rect(p.X-width/2,p.Y-width/2,width,width));
+        dc.DrawEllipse(null,selectedRing,p,width*.55,width*.55);
+    }
+
+    static int IconSize(Loss k)=>k.Value>=10_000_000_000m?32:16;
 
     static BattlePlot()
     {
         foreach(var pen in outlines)pen.Freeze();
-        axis.Freeze();line.Freeze();space.Freeze();
+        axis.Freeze();line.Freeze();space.Freeze();shade.Freeze();
         selectedRing.Freeze();gridLine.Freeze();
     }
 
     public BattlePlot()
     {
         AddVisualChild(map);
+        AddVisualChild(hover);
+        RenderOptions.SetBitmapScalingMode(map,BitmapScalingMode.NearestNeighbor);
+        RenderOptions.SetBitmapScalingMode(hover,BitmapScalingMode.NearestNeighbor);
         ClipToBounds=true;
         Focusable=true;
         Unloaded+=(_,_)=>CancelCameraFrame();
         LostMouseCapture+=(_,_)=>{dragButton=null; if(cameraPending) Redraw();};
-        System.Windows.Automation.AutomationProperties.SetName(this,"战场复盘 · 损失点、星门热度与累计估值曲线");
+        System.Windows.Automation.AutomationProperties.SetName(this,"战场复盘 · 损失点、阵营时间线、星门热度与累计估值曲线");
         MouseDown+=(_,e)=>{
             if(dragButton!=null || e.ChangedButton is not (MouseButton.Left or MouseButton.Right))return;
             start=last=e.GetPosition(this);
             if(start.Y>=ActualHeight-58 && ActualWidth>0){Seek!(start.X/ActualWidth);e.Handled=true;return;}
+            int field=Locate(start);
+            if(e.ChangedButton==MouseButton.Left && field>=0){ChooseCluster?.Invoke(field);e.Handled=true;return;}
             rotate=e.ChangedButton==MouseButton.Left;
             dragged=false;
             ToolTip=null;
@@ -101,7 +185,10 @@ internal sealed class BattlePlot : FrameworkElement
             var at=e.GetPosition(this);
             if(!IsMouseCaptured)
             {
+                int target=Locate(at);
+                if(target>=0){ToolTip=AreaLabel(target);Hover(null);return;}
                 var hit=Find(at);
+                Hover(hit.Kill,hit.Point);
                 ToolTip=hit.Kill!=null?Description!(hit.Kill):hit.Id!=0?nodeHints.GetValueOrDefault(hit.Id):null;
                 if(ToolTip==null && Mode==0)
                     foreach(var item in references)
@@ -132,6 +219,18 @@ internal sealed class BattlePlot : FrameworkElement
             zoom=next;
             QueueCameraFrame();e.Handled=true;
         };
+        MouseLeave+=(_,_)=>Hover(null);
+        int Locate(Point at)
+        {
+            double best=49;
+            int result=-1;
+            foreach(var spot in locator)
+            {
+                var d=(spot.Point-at).LengthSquared;
+                if(d<best || d==best && result==Cluster){result=spot.Index;best=d;}
+            }
+            return result;
+        }
         (Point Point,int Id,Loss? Kill) Find(Point at)
         {
             double best=225;
@@ -139,7 +238,7 @@ internal sealed class BattlePlot : FrameworkElement
             foreach(var hit in hits)
             {
                 var d=(hit.Point-at).LengthSquared;
-                if(d<best){best=d;nearest=hit;}
+                if(d<=best){best=d;nearest=hit;}
             }
             return nearest;
         }
@@ -188,6 +287,8 @@ internal sealed class BattlePlot : FrameworkElement
 
     internal void FocusLoss()
     {
+        int field=ClusterOf(Selected);
+        if(Cluster>=0 && field>=0 && field!=Cluster)ChooseCluster?.Invoke(field);
         if(Mode!=0 || !bounds.TryGetValue(FocusId,out var extent) ||
            Systems[FocusId].Items.FirstOrDefault(k=>k.Id==Selected)?.Position is not {} p)return;
         pivot=p;
@@ -224,7 +325,7 @@ internal sealed class BattlePlot : FrameworkElement
             var divisor=1+(ix*depth.X+iz*depth.Y)*spacing;
             if(divisor>.05){ix/=divisor;iz/=divisor;}
             ix=Math.Round(ix);iz=Math.Round(iz);
-            int range=(int)Math.Clamp(Math.Ceiling((box.Width+box.Height)*Math.Max(a.Length,b.Length)/Math.Abs(cross)),2,200);
+            int range=(int)Math.Clamp(Math.Ceiling(box.Width/spacing),8,24);
             var grid=new StreamGeometry();
             using(var lines=grid.Open())
             {
@@ -256,9 +357,13 @@ internal sealed class BattlePlot : FrameworkElement
 
     internal void Set(Loss[] filtered)
     {
-        chartDrawing=null;
+        eventLanes=chartDrawing=null;
         Total=new(filtered);
         brackets=[];
+        Clusters=[];
+        areas=[];
+        Cluster=-1;
+        membership.Clear();
         Systems.Clear();bounds.Clear();teams.Clear();
         foreach(int id in Scope.Systems)
         {
@@ -272,25 +377,29 @@ internal sealed class BattlePlot : FrameworkElement
             if(Mode==0 && Scenery!=2 && (Scenery==1 || points.Length==0) && Landmarks.TryGetValue(id,out var anchors))
                 points=[..points,..anchors.Select(m=>m.Position)];
             if(points.Length==0)continue;
-            var c=new BattlePoint((points.Min(p=>p.X)+points.Max(p=>p.X))/2,
-                (points.Min(p=>p.Y)+points.Max(p=>p.Y))/2,(points.Min(p=>p.Z)+points.Max(p=>p.Z))/2);
-            bounds[id]=(c,Math.Max(4*FocusMetres,Math.Sqrt(points.Max(p=>
-                (p.X-c.X)*(p.X-c.X)+(p.Y-c.Y)*(p.Y-c.Y)+(p.Z-c.Z)*(p.Z-c.Z)))));
+            bounds[id]=Extent(points);
+            if(Mode!=0 || id!=FocusId || Scenery==1)continue;
+            full=bounds[id];
+            Clusters=BattleClusters.Split(list);
+            areas=Clusters.Select(group=>Extent(group.Select(k=>k.Position!).ToArray())).ToArray();
+            for(int i=0;i<Clusters.Length;i++)
+                foreach(var k in Clusters[i])membership.Add(k.Id,i);
+            if(areas.Length>0){Cluster=0;bounds[id]=areas[0];}
         }
-        if(pivot!=null && !Systems[FocusId].Items.Any(k=>k.Id==Selected && k.Position==pivot))Reset();
-        else Redraw();
+        Reset();
     }
 
-    DrawingGroup? chartDrawing;
+    DrawingGroup? chartDrawing,eventLanes;
     bool mapDirty=true;
     Point chartEnd;
     Size mapSize;
     int drawnCount=-1;
+    long fadeStep;
     internal void Redraw(){CancelCameraFrame();mapDirty=true;InvalidateVisual();}
 
     void PaintMap(double w,double h)
     {
-        hits.Clear();references.Clear();labels.Clear();nextOffset.Clear();
+        hits.Clear();references.Clear();labels.Clear();locator.Clear();Hover(null);
         using var pen=map.RenderOpen();
         if(w<80 || h<40 || Systems.Count==0)return;
         pen.PushClip(new RectangleGeometry(new Rect(0,0,w,h)));
@@ -306,12 +415,15 @@ internal sealed class BattlePlot : FrameworkElement
         if(w<80 || h<40 || Systems.Count==0){mapDirty=true;PaintMap(w,h);return;}
         var timeline=Mode==0?Systems[FocusId]:Total;
         int count=timeline.CountAt(CursorUtc);
+        if(mapSize!=RenderSize)eventLanes=null;
         if(mapSize!=RenderSize || drawnCount!=count)chartDrawing=null;
-        if(mapDirty || cameraPending || chartDrawing==null)
+        long step=CursorUtc.ToUnixTimeSeconds()/30;
+        if(mapDirty || cameraPending || chartDrawing==null || Mode==0 && step!=fadeStep)
         {
             CancelCameraFrame();
             mapSize=RenderSize;
             drawnCount=count;
+            fadeStep=step;
             PaintMap(w,h);
         }
         if(chartDrawing==null)
@@ -320,10 +432,23 @@ internal sealed class BattlePlot : FrameworkElement
             using var chart=chartDrawing.Open();
             DrawTimeline(chart,timeline,count,w,h);
         }
+        if(Mode==0 && timeline.Items.Length>0)
+        {
+            eventLanes??=DrawEvents(timeline,w,h);
+            dc.DrawDrawing(eventLanes);
+        }
         dc.DrawDrawing(chartDrawing);
         double x=(CursorUtc-Scope.From)/(Scope.To-Scope.From)*w;
-        if(timeline.Known[count]>0)dc.DrawLine(line,chartEnd,new(x,chartEnd.Y));
-        dc.DrawLine(axis,new(x,h),new(x,h+37));
+        if(Mode==0)
+        {
+            dc.DrawRectangle(shade,null,new Rect(x,h,Math.Max(0,w-x),37));
+            dc.DrawLine(selectedRing,new(x,h),new(x,h+37));
+        }
+        else
+        {
+            if(timeline.Known[count]>0)dc.DrawLine(line,chartEnd,new(x,chartEnd.Y));
+            dc.DrawLine(axis,new(x,h),new(x,h+37));
+        }
     }
 
     readonly Dictionary<(string Label,Brush Color,double Width,double Dpi),DrawingGroup> captions=[];
@@ -398,7 +523,7 @@ internal sealed class BattlePlot : FrameworkElement
             var (sr,cr)=Math.SinCos(roll);
             var ax=new Vector(cr*cy,-cr*sy*cp-sr*sp);
             var ay=new Vector(-sr*cy,sr*sy*cp-cr*sp);
-            var az=new Vector(sy,cy*cp);
+            var az=new Vector(-sy,-cy*cp);
             foreach(var (id,series) in Systems)
             {
                 if(Mode==0 && id!=FocusId)continue;
@@ -406,7 +531,7 @@ internal sealed class BattlePlot : FrameworkElement
                 index++;
                 dc.PushClip(new RectangleGeometry(box));
                 dc.DrawRectangle(null,axis,box);
-                int n=series.CountAt(CursorUtc),located=0,overflow=0;
+                int n=series.CountAt(CursorUtc),located=0;
                 string? nearest=null;
                 cells.Clear();
                 double unit=0;
@@ -417,7 +542,7 @@ internal sealed class BattlePlot : FrameworkElement
                     var mid=new Point(box.X+width/2,box.Y+height/2)+(Mode==0?pan:default);
                     // Keep focal length proportional to zoom so cursor-anchored zoom still scales linearly.
                     var focal=Mode==0?zoom*height*2.2:double.PositiveInfinity;
-                    var depth=new Vector((-sr*cp-cr*sy*sp)/focal,cy*sp/focal);
+                    var depth=new Vector((-sr*cp-cr*sy*sp)/focal,-cy*sp/focal);
                     var depthY=(-cr*cp+sr*sy*sp)/focal;
                     Point Project(BattlePoint pos)
                     {
@@ -429,28 +554,8 @@ internal sealed class BattlePlot : FrameworkElement
                     {
                         Plane(dc,mid,ax,az,depth,unit,box);
                     }
-                    var size=Mode==0?22:13;
-                    // Keep clusters attached to the scene during pan, even at astronomical zoom.
-                    double ox=Mode==0?pan.X%size:0, oy=Mode==0?pan.Y%size:0;
-                    (int,int) Cell(Point p)=>((int)Math.Floor((p.X-ox)/size),(int)Math.Floor((p.Y-oy)/size));
-                    // Keep distinct events visible around a common projection without changing the stored coordinates.
-                    bool Place(ref Point p)
-                    {
-                        var cell=Cell(p);
-                        for(int j=nextOffset.GetValueOrDefault(cell);j<spread.Length;j++)
-                        {
-                            var candidate=p+spread[j]*size;
-                            if(candidate.X<14 || candidate.X>width-14 || candidate.Y<14 || candidate.Y>height-14)continue;
-                            if(NearLoss(candidate))continue;
-                            cells[Cell(candidate)]=candidate;
-                            nextOffset[cell]=j+1;
-                            p=candidate;
-                            return true;
-                        }
-                        nextOffset[cell]=spread.Length;
-                        return false;
-                    }
-
+                    int size=Mode==0?16:13;
+                    (int,int) Cell(Point p)=>((int)Math.Floor(p.X/size),(int)Math.Floor(p.Y/size));
                     bool NearLoss(Point p)
                     {
                         var (col,row)=Cell(p);
@@ -460,34 +565,41 @@ internal sealed class BattlePlot : FrameworkElement
                         return false;
                     }
 
+                    projected.Clear();
                     for(int step=0;step<n;step++)
                     {
                         int i=Mode==0?step:n-1-step;
                         var k=series.Items[i];
                         if(k.Position is not {} pos)continue;
                         located++;
+                        if(Cluster>=0 && ClusterOf(k.Id)!=Cluster)continue;
                         var p=Project(pos);
                         if(!box.Contains(p))continue;
-                        if(Mode==0)
-                        {
-                            var anchor=p;
-                            if(!Place(ref p) && k.Id!=Selected){overflow++;continue;}
-                            if(k.Id==Selected && anchor!=p)
-                            {
-                                dc.DrawLine(axis,anchor,p);
-                                dc.DrawEllipse(Brushes.White,null,anchor,2,2);
-                            }
-                        }
-                        else if(k.Id!=Selected && !cells.TryAdd(Cell(p),p))continue;
-                        // CCP ship bitmaps include transparent margins around the silhouette.
-                        int pixels=Mode==0 && brackets[i] is not DrawingImage?28:size;
+                        if(Mode==1 && k.Id!=Selected && !cells.TryAdd(Cell(p),p))continue;
+                        double z=(pos.X-c.X)*depth.X+(pos.Y-c.Y)*depthY+(pos.Z-c.Z)*depth.Y;
+                        projected.Add((z,i,p));
+                    }
+                    if(Mode==0)
+                        projected.Sort(static (a,b)=>a.Depth!=b.Depth?a.Depth.CompareTo(b.Depth):a.Index.CompareTo(b.Index));
+                    Point? selected=null;
+                    foreach(var (_,i,p) in projected)
+                    {
+                        var k=series.Items[i];
+                        int pixels=Mode==0?IconSize(k):size;
                         var rect=new Rect(p.X-pixels/2d,p.Y-pixels/2d,pixels,pixels);
                         if(Mode==1)dc.DrawRectangle(Brushes.Black,outlines[Sides.Side(k)],rect);
+                        else
+                        {
+                            cells[Cell(p)]=p;
+                            dc.PushOpacity(k.Id==Selected?1:1-.25*Math.Clamp((CursorUtc-k.Time).TotalSeconds/900,0,1));
+                        }
                         if((Mode==0?brackets[i]:Images.GetValueOrDefault(k.Victim.Ship)) is {} icon)dc.DrawImage(icon,rect);
                         else Text("?",p.X-3,p.Y-8);
-                        if(k.Id==Selected)dc.DrawEllipse(null,selectedRing,p,size*.66,size*.66);
+                        if(Mode==0)dc.Pop();
+                        if(k.Id==Selected)selected=p;
                         hits.Add((p,id,k));
                     }
+                    if(selected is {} atPoint)dc.DrawEllipse(null,selectedRing,atPoint,size*.7,size*.7);
                     if(Mode==0 && Scenery!=2)
                     {
                         double Distance(BattlePoint d)=>Math.Sqrt((d.X-c.X)*(d.X-c.X)+(d.Y-c.Y)*(d.Y-c.Y)+(d.Z-c.Z)*(d.Z-c.Z));
@@ -590,23 +702,60 @@ internal sealed class BattlePlot : FrameworkElement
                 if(Mode==0 && unit>0)
                 {
                     dc.DrawLine(axis,new(10,h-27),new(70,h-27));
-                    var centre=new Point(w-42,h-40);
-                    dc.DrawLine(outlines[2],centre,centre+ax*23);
-                    dc.DrawLine(outlines[3],centre,centre+ay*23);
-                    dc.DrawLine(outlines[1],centre,centre+az*23);
+                    bool inset=Scenery==0 && areas.Length>1 && w>=480 && h>=255;
+                    if(inset)Locator(dc,w,h);
+                    else
+                    {
+                        var centre=new Point(w-42,h-40);
+                        dc.DrawLine(outlines[2],centre,centre+ax*23);
+                        dc.DrawLine(outlines[3],centre,centre+ay*23);
+                        dc.DrawLine(outlines[1],centre,centre+az*23);
+                    }
                     var scale=60/unit;
                     var distance=scale>=1e9?$"{scale/149597870700d:N2} AU":scale>=1000?$"{scale/1000:N1} km":$"{scale:N1} m";
-                    Text($"中心 60 px ≈ {distance}    有坐标 {located}/{n} · 缺 {n-located} · 密集处错位显示{(overflow>0?$" · 另 {overflow} 条见列表":"")}",9,h-21,null,w-85);
+                    var location=Cluster>=0?$"战场 {Cluster+1}/{areas.Length}":"全景";
+                    Text($"{location} · 画面 {projected.Count}/{n} · 缺坐标 {n-located}   |   60 px ≈ {distance}",9,h-21,null,w-(inset?131:85));
                 }
                 dc.Pop();
             }
         }
     }
 
+    static readonly Brush shade=new SolidColorBrush(Color.FromArgb(165,7,13,17));
+
+    DrawingGroup DrawEvents(LossTimeline timeline,double w,double h)
+    {
+        var drawing=new DrawingGroup();
+        var lanes=timeline.Items.GroupBy(Sides.Side).OrderBy(g=>g.Key).ToArray();
+        using(var dc=drawing.Open())
+        {
+            for(int i=0;i<lanes.Length;i++)
+            {
+                var lane=lanes[i];
+                double y=h+37*(i+.5)/lanes.Length;
+                dc.DrawLine(gridLine,new(0,y),new(w,y));
+                int last=-1;
+                foreach(var loss in lane)
+                {
+                    int x=(int)((loss.Time-Scope.From)/(Scope.To-Scope.From)*w);
+                    if(x==last && IconSize(loss)==16)continue;
+                    last=x;
+                    double radius=IconSize(loss)==32?3:1.45;
+                    dc.DrawEllipse(Palette[lane.Key],null,new(x,y),radius,radius);
+                }
+            }
+        }
+        drawing.Freeze();
+        return drawing;
+    }
+
     void DrawTimeline(DrawingContext dc,LossTimeline timeline,int count,double w,double h)
     {
         double X(DateTimeOffset t)=>(t-Scope.From).TotalSeconds/(Scope.To-Scope.From).TotalSeconds*w;
         dc.DrawLine(axis,new(0,h),new(w,h));
+        Label(dc,$"{Scope.From:MM-dd HH:mm} UTC   ·   {(Mode==0?"各方战损":"累计 ISK")} {count}/{timeline.Items.Length}",6,h+38,null,w>370?w-126:w-8);
+        if(w>370)Label(dc,$"{Scope.To:MM-dd HH:mm} UTC",w-114,h+38,null,114);
+        if(Mode==0)return;
         double max=(double)Math.Max(1,timeline.Values[^1]);
         Point prev=new(0,h+35);
         // One vertical step per pixel column bounds drawing cost at large event counts.
@@ -628,7 +777,6 @@ internal sealed class BattlePlot : FrameworkElement
         steps.Freeze();
         if(timeline.Known[count]>0)dc.DrawGeometry(null,line,steps);
         else if(count>0)Label(dc,"暂无估值",6,h+9,null,120);
-        Label(dc,$"{Scope.From:MM-dd HH:mm} UTC   ·   累计 ISK {timeline.Known[count]}/{count}",6,h+38,null,w>370?w-126:w-8);
-        if(w>370)Label(dc,$"{Scope.To:MM-dd HH:mm} UTC",w-114,h+38,null,114);
+
     }
 }

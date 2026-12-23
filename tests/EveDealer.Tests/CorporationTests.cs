@@ -535,6 +535,7 @@ public sealed class CorporationTests
         public bool Hub {get;set;}
         public bool Duplicate {get;set;}
         public string? Wallet { get; set; }
+        public string? Hangar { get; set; }
         public bool FailOrders { get; set; }
         public string? LastHubType;
         public HttpClient? Http;
@@ -546,6 +547,13 @@ public sealed class CorporationTests
         {
             lock(Paths) Paths.Add(path);
             if(path.EndsWith("/wallet/")) WalletRequested?.TrySetResult();
+            if(path=="/corporations/9001/divisions/")
+            {
+                Assert.Equal("pilot-101",bearerToken);
+                if(Hangar==null)throw new EsiHttpException(System.Net.HttpStatusCode.Forbidden,"No divisions");
+                var json=System.Text.Json.JsonSerializer.Serialize(new {hangar=new[]{new {division=3,name=Hangar}}});
+                return Task.FromResult(new EsiResponse(System.Net.HttpStatusCode.OK,json,null,null,null,null,null));
+            }
             if(path=="/industry/systems/" && Indices!=null)
                 return Task.FromResult(new EsiResponse(System.Net.HttpStatusCode.OK,Indices,1,null,null,null,null));
             if(Many && path.StartsWith("/characters/"))
@@ -850,6 +858,57 @@ public sealed class CorporationTests
         }
         finally { dir.Delete(true); }
     }
+    [Fact]
+    public async Task InventoryUsesAuthorizedDivisionNamesPerOwnerAcrossRefreshes()
+    {
+        var dir=Directory.CreateTempSubdirectory("hangars-");
+        try
+        {
+            using var db=new DealerDb(Path.Combine(dir.FullName,"dealer.db"));
+            var store=new CharacterStore(db);
+            using var esi=new Pages{Hangar=" 初始 "};
+            var sync=new CharacterSyncService(esi,new SsoAuthService(new AppConfig(),db),db,store);
+            void Viewer(int id,long corp,string scopes)
+            {
+                store.UpsertCharacter(new(id,"P"+id,corp,"C",0,0,"[]",0,0,1));
+                db.SaveToken(new(id,"P"+id,scopes,TokenProtector.Protect("r"),TokenProtector.Protect($"pilot-{id}"),
+                    DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds(),false));
+            }
+            var scope=PilotReads.Required(PilotReads.Resource.Divisions);
+            Viewer(102,9001,"esi-assets.read_corporation_assets.v1");
+            Viewer(103,9002,scope);
+            store.ReplaceHangars(9002,103,new([new(3,"另一军团")],null));
+            await sync.SyncCorporationAssetsAsync(9001,default);
+            Assert.DoesNotContain(esi.Paths,p=>p.EndsWith("/divisions/"));
+            Viewer(101,9001,scope);
+            await sync.SyncCorporationAssetsAsync(9001,default);
+            EveDealer.Core.Models.AssetRow[] assets=[
+                new(9001,"corporation",100,42,55,"station","OfficeFolder",1,true,false),
+                new(9001,"corporation",101,42,100,"item","CorpSAG3",1,true,false),
+                new(9002,"corporation",100,42,55,"station","OfficeFolder",1,true,false),
+                new(9001,"character",100,42,55,"station","Hangar",1,true,false)];
+            var path=new CharacterStore(db).AssetPaths(assets, [100,101]);
+            Assert.Equal("初始",path("corporation",9001,100,"CorpSAG3").Division);
+            Assert.Contains("初始",path("corporation",9001,100,"CorpSAG3").Display);
+            Assert.Equal("初始",path("corporation",9001,101,"Unlocked").Division);
+            Assert.Equal("另一军团",path("corporation",9002,100,"CorpSAG3").Division);
+            Assert.Equal("军团机库 3",path("character",9001,100,"CorpSAG3").Division);
+            Assert.Equal("机库 7",path("corporation",9001,100,"CorpSAG7").Division);
+            string Current()=>store.AssetPaths(assets,[100])("corporation",9001,100,"CorpSAG3").Division;
+            esi.Hangar="改名后";
+            await sync.ReadDivisionsAsync(9001,101,"pilot-101",default);
+            Assert.Equal("改名后",Current());
+            Viewer(101,9001,"publicData");
+            Assert.Equal("军团机库 3",Current());
+            Viewer(101,9001,scope);
+            esi.Hangar=null;
+            await sync.SyncCorporationAssetsAsync(9001,default);
+            Assert.Equal("军团机库 3",Current());
+            Assert.NotEmpty(store.GetAssets(9001,"corporation"));
+        }
+        finally{dir.Delete(true);}
+    }
+
     [Fact]
     public async Task SharedCorpPagesAreAtomicAndSeparateFromPersonalAssets()
     {

@@ -15,6 +15,8 @@ public interface IHostNavigator
 {
     long? ActiveCharacterId { get; }
     Task RunTaskAsync(string title, Func<IProgress<(string Message, double Percent)>, CancellationToken, Task> work, bool refreshSnapshots = false);
+    Task RunReadAsync(string title, Func<IProgress<(string Message, double Percent)>, CancellationToken, Task> work, bool refreshSnapshots = false)
+        => RunTaskAsync(title, work, refreshSnapshots);
     void NavigateTo(string routeKey);
     void PlanBlueprint(int typeId,string label,int me,int te);
     void UpdateRouteBadge(int originRegion, int destRegion);
@@ -837,10 +839,15 @@ public partial class MainWindow : Window, IHostNavigator
     public Task RunTaskAsync(string title, Func<IProgress<(string Message, double Percent)>, CancellationToken, Task> work, bool refreshSnapshots = false)
         => RunWorkAsync(title,work,refreshSnapshots);
 
+    // One foreground ESI read can overlap startup. Updates, restores and imports stay exclusive.
+    public Task RunReadAsync(string title, Func<IProgress<(string Message, double Percent)>, CancellationToken, Task> work, bool refreshSnapshots = false)
+        => RunWorkAsync(title, work, refreshSnapshots, parallelRead:true);
+
     internal async Task RunWorkAsync(string title, Func<IProgress<(string Message, double Percent)>, CancellationToken, Task> work,
-        bool refreshSnapshots, bool startup=false, bool login=false)
+        bool refreshSnapshots, bool startup=false, bool login=false, bool parallelRead=false)
     {
-        if (_activeCts != null || _startupCts != null && !login)
+        if (_closing) return;
+        if (_activeCts != null || _startupCts != null && !login && !parallelRead)
         {
             MessageBox.Show("当前已有后台任务正在运行，请等待完成或先取消。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
             return;
@@ -892,7 +899,7 @@ public partial class MainWindow : Window, IHostNavigator
             if(startup) { _startupCts=null; _startupPrices=null; }
             else _activeCts=null;
             CancelTaskButton.IsEnabled = _activeCts!=null || _startupCts!=null;
-            if(login && _startupCts!=null)
+            if(_startupCts!=null)
             {
                 TaskLabel.Text=_startupProgress.Message;
                 GlobalProgress.Value=Math.Clamp(_startupProgress.Percent,0,100);

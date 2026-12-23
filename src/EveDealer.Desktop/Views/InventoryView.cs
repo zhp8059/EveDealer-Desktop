@@ -89,6 +89,8 @@ public sealed class InventoryView : UserControl
     {
         _services = services;
         _host = host;
+        Loaded += (_,_) => _services.HangarsChanged += RefreshData;
+        Unloaded += (_,_) => _services.HangarsChanged -= RefreshData;
 
         KeyDown += (_, e) =>
         {
@@ -368,7 +370,7 @@ public sealed class InventoryView : UserControl
                     owners.GetValueOrDefault((g.Key.OwnerType, g.Key.OwnerId)) ??
                         (g.Key.OwnerType == "corporation" ? "军团" : "角色") + $" #{g.Key.OwnerId}",
                     g.Sum(x => x.Quantity), g.Count(), _places(g.Key.OwnerType,g.Key.OwnerId,g.Key.LocationId,"").Display,
-                    EveDealer.Core.Storage.CharacterStore.Hangar(g.Key.LocationFlag), g.Key.LocationId, g.Key.OwnerId))
+                    _places(g.Key.OwnerType,g.Key.OwnerId,g.Key.LocationId,g.Key.LocationFlag).Division, g.Key.LocationId, g.Key.OwnerId))
                 .OrderByDescending(p => p.数量).ThenBy(p => p.归属ID).ThenBy(p => p.位置ID).ToList();
         }
         catch (Exception ex) { _distribution.Header = $"位置明细读取失败 · {ex.Message}"; }
@@ -679,7 +681,7 @@ public sealed class InventoryView : UserControl
     {
         if (_scopeCombo.SelectedItem is ScopeOption { OwnerType: "corporation" } scope)
         {
-            await _host.RunTaskAsync("刷新军团库存", async (progress,ct) =>
+            await _host.RunReadAsync("刷新军团库存", async (progress,ct) =>
             {
                 var result=await Task.Run(()=>_services.CharacterSync.SyncCorporationAssetsAsync(scope.OwnerId,ct),ct);
                 progress.Report((result,100));
@@ -697,9 +699,9 @@ public sealed class InventoryView : UserControl
         try
         {
             var cid = targetCharacterId.Value;
-            await _host.RunTaskAsync("正在从 ESI 拉取（工业项目 / 蓝图 / 库存）…", async (progress, ct) =>
+            await _host.RunReadAsync("正在从 ESI 拉取（工业项目 / 蓝图 / 库存）…", async (progress, ct) =>
             {
-                var summary = await _services.CharacterSync.SyncCharacterAsync(cid, progress, ct);
+                var summary = await Task.Run(()=>_services.CharacterSync.SyncCharacterAsync(cid, progress, ct),ct);
                 var msg = summary.Warnings.Count == 0
                     ? $"同步完成：{summary.CharacterName}（资产 {summary.AssetsCount} 条）"
                     : $"同步完成（含 {summary.Warnings.Count} 项警告）：{string.Join("；", summary.Warnings.Take(3))}";

@@ -210,9 +210,9 @@ internal sealed class PilotDataView:UserControl
                         info="同方向按最优价格起累计，仅本建筑挂单";
                         break;
                     case Resource.Divisions:
-                        var div=await api.Departments(org!.Value,token,ct);
+                        var div=await services.CharacterSync.ReadDivisionsAsync(org!.Value,id,token,ct);
                         rows=Enumerable.Range(1,7).Select(i=>new{部门=i,机库=div.HangarName(i),钱包=div.WalletName(i)}).ToArray();
-                        await Dispatcher.InvokeAsync(()=>{Check();DivisionNames?.Invoke(div);});
+                        await Dispatcher.InvokeAsync(()=>{Check();DivisionNames?.Invoke(div);services.NotifyHangarsChanged();});
                         break;
                     case Resource.Standings:
                         var standings=await api.Standings(id,token,ct);
@@ -264,6 +264,14 @@ internal sealed class PilotDataView:UserControl
             note.Text=$"ESI · {DateTime.Now:MM-dd HH:mm:ss} · {grid.Items.Count:N0} 条  {info}";
         }
         catch(OperationCanceledException){if(identity==bound)note.Text="读取已取消";}
+        catch(Core.Networking.EsiHttpException e) when(source==Resource.Divisions && e.StatusCode is System.Net.HttpStatusCode.Forbidden or System.Net.HttpStatusCode.Unauthorized)
+        {
+            if(identity!=bound)return;
+            grid.ItemsSource=null;
+            DivisionNames?.Invoke(new(null,null));
+            services.NotifyHangarsChanged();
+            note.Text="无权读取军团部门，已恢复默认名称。请检查授权和职位。";
+        }
         catch(Exception e){note.Text="读取失败，未覆盖已有结果。"+e.Message;}
         finally{request=null;refresh.IsEnabled=grid.IsEnabled=true;foreach(var b in actions)b.IsEnabled=true;}
     }

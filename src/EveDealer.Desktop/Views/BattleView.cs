@@ -20,6 +20,9 @@ internal sealed class BattleView:UserControl
     readonly Button reports=new(){Content="战斗报表",IsEnabled=false,ToolTip="按当前星系、筛选和游标统计伤害、人员和编成"};
     readonly CheckBox plane=new(){Content="XZ 网格",IsChecked=true,VerticalAlignment=VerticalAlignment.Center,
         ToolTip="XZ 参考面与 XYZ 三轴使用同一动态间距，右上角显示实际格距。聚焦后以选中损失点为原点。"};
+    readonly WrapPanel battlefields=new();
+    readonly ComboBox battlefield=new(){Width=192,ToolTip=$"按 {BattleClusters.RangeKm:N0} km 连通范围划分，切换取景保留星系统计与时间游标"};
+    readonly ComboBox minimum=new(){Width=118,ItemsSource=new[]{"全部估值","≥ 1000 万","≥ 1 亿","≥ 10 亿","≥ 100 亿"},SelectedIndex=0,ToolTip="最低损失 ISK。选择门槛后排除未知估值。"};
     readonly ComboBox scenery=new(){Width=108,Visibility=Visibility.Collapsed,
         ItemsSource=new[]{"战场参照","星系全景","仅战损"},SelectedIndex=0,
         ToolTip="战场参照保留局部比例，距离相对战场中心或聚焦位置。星系全景显示恒星、行星、卫星、星门与 NPC 空间站。悬停查看名称，滚轮缩放。"};
@@ -41,7 +44,7 @@ internal sealed class BattleView:UserControl
     readonly ComboBox segment=new(){Width=200,DisplayMemberPath="Label",Visibility=Visibility.Collapsed,
         ToolTip="3D 每段最长 48 小时（UTC）。多星系汇总和星图热度可查看全部日期。"};
     internal static readonly double[] Rates=[.1,.25,.5,.75,1,1.5,2,4];
-    readonly ComboBox multiplier=new(){Width=80,ItemsSource=Rates,ItemStringFormat="{}{0:0.##}×",SelectedIndex=4,ToolTip="基于左侧时间比例调整播放倍速"};
+    readonly ComboBox multiplier=new(){Width=80,ItemsSource=Rates.Select(v=>v.ToString("0.##",CultureInfo.InvariantCulture)+"×").ToArray(),SelectedIndex=4,ToolTip="基于左侧时间比例调整播放倍速"};
     readonly ComboBox speed=new(){Width=108,ItemsSource=new[]{"适配 20 秒","1 分钟/秒","10 分钟/秒","60 分钟/秒","实时 1×","10×"},SelectedIndex=0};
     readonly TextBox filter=new(){Width=124,ToolTip="按舰船、船型、受害者、军团或联盟筛选"};
     readonly TextBlock stamp=new(){VerticalAlignment=VerticalAlignment.Center,MinWidth=160};
@@ -160,6 +163,18 @@ internal sealed class BattleView:UserControl
         plane.Click+=(_,_)=>{if(plot!=null){plot.ShowPlane=plane.IsChecked==true;plot.Redraw();}};
         options.Children.Add(plane);
         options.Children.Add(scenery);
+        options.Children.Add(minimum);
+        minimum.SelectionChanged+=(_,_)=>Filter();
+        System.Windows.Automation.AutomationProperties.SetName(minimum,"最低损失 ISK");
+        System.Windows.Automation.AutomationProperties.SetName(battlefield,"切换战场");
+        battlefield.SelectionChanged+=(_,_)=>
+        {
+            if(plot==null || battlefield.SelectedIndex<0)return;
+            int index=battlefield.SelectedIndex;
+            plot.ShowCluster(index==plot.Clusters.Length?-1:index);
+            for(int i=0;i<battlefields.Children.Count-1;i++)
+                battlefields.Children[i].IsEnabled=i!=index;
+        };
         System.Windows.Automation.AutomationProperties.SetName(scenery,"3D 位置参照");
         scenery.SelectionChanged+=(_,_)=>{plot?.Reset();Filter();};
         options.Children.Add(heat);
@@ -167,6 +182,7 @@ internal sealed class BattleView:UserControl
         heat.SelectionChanged+=(_,_)=>{if(plot!=null){plot.HeatValue=heat.SelectedIndex==1;plot.Redraw();}};
         faction.SelectionChanged+=(_,_)=>{if(faction.SelectedItem!=null)Filter();};
         Dock(options);
+        Dock(battlefields);
         var stats=new WrapPanel{Children={summary,legend}};
         Dock(stats);
         System.Windows.Automation.AutomationProperties.SetName(multiplier,"播放倍速");
@@ -177,7 +193,7 @@ internal sealed class BattleView:UserControl
             ActionButton("聚焦选中",(_,_)=>{if(list.SelectedItem is EventRow row){Pick(row.Kill.SystemId,row.Kill);plot?.FocusLoss();}}),
             ActionButton("上一条",(_,_)=>StepEvent(false)),ActionButton("下一条",(_,_)=>StepEvent(true)),
             ActionButton("设为起点",(_,_)=>SetRange(1)),ActionButton("设为终点",(_,_)=>SetRange(2)),
-            ActionButton("完整区间",(_,_)=>SetRange(0)),Label("点击曲线定位 · 报表统计至游标")}};
+            ActionButton("完整区间",(_,_)=>SetRange(0)),Label("点击时间线定位 · 报表统计至游标")}};
         Dock(trim,System.Windows.Controls.Dock.Bottom);
         play.Click+=(_,_)=>{
             if(plot==null)return;
@@ -195,7 +211,7 @@ internal sealed class BattleView:UserControl
         }
         speed.SelectionChanged+=(_,_)=>{if(timer.IsEnabled)StartPlayback();};
         multiplier.SelectionChanged+=(_,_)=>{if(timer.IsEnabled)StartPlayback();};
-        double PlaybackRate(double duration)=>(double)multiplier.SelectedItem*(speed.SelectedIndex switch{1=>60,2=>600,3=>3600,4=>1,5=>10,_=>duration/20});
+        double PlaybackRate(double duration)=>Rates[Math.Max(0,multiplier.SelectedIndex)]*(speed.SelectedIndex switch{1=>60,2=>600,3=>3600,4=>1,5=>10,_=>duration/20});
         timer.Tick+=(_,_)=>{
             if(plot==null){Pause();return;}
             double duration=(plot.Scope.To-plot.Scope.From).TotalSeconds;
@@ -231,6 +247,9 @@ internal sealed class BattleView:UserControl
             var k=row.Kill;
             if(plot.Selected!=k.Id)Pause();
             if(k.Time>plot.CursorUtc)slider.Value=Math.Min(1,((k.Time-plot.Scope.From).TotalSeconds+.001)/(plot.Scope.To-plot.Scope.From).TotalSeconds);
+            int field=plot.ClusterOf(k.Id);
+            if(plot.Cluster>=0 && field>=0 && field!=plot.Cluster)
+                battlefield.SelectedIndex=field;
             plot.Selected=k.Id;details.Text=Description(k);details.ToolTip=details.Text+$"\n邮件 #{k.Id} · 承伤 {k.Victim.Damage:N0}\n{k.Time.ToLocalTime():yyyy-MM-dd HH:mm:ss zzz} · 本地时间\n"+string.Join("\n",k.Attackers.OrderByDescending(p=>p.Damage).Take(12).Select(p=>$"{PilotName(p.Character)}   {p.Damage:N0}"));plot.Redraw();
         };
         details.MaxHeight=68;
@@ -417,7 +436,7 @@ internal sealed class BattleView:UserControl
             if(!IsLoaded)return;
             Pause();
             data=snapshot;ships=assets.Names;organizations=assets.Organizations;
-            var graph=new BattlePlot{Landmarks=landmarks,Sides=sides,Scope=snapshot.Scope,Description=Description,Pick=Pick,Seek=Seek,HeatValue=heat.SelectedIndex==1};
+            var graph=new BattlePlot{Landmarks=landmarks,ChooseCluster=i=>battlefield.SelectedIndex=i,Sides=sides,Scope=snapshot.Scope,Description=Description,Pick=Pick,Seek=Seek,HeatValue=heat.SelectedIndex==1};
             foreach(int id in snapshot.Scope.Systems)
             {
                 graph.Stars[id]=map.SystemsById[id];
@@ -499,10 +518,28 @@ internal sealed class BattleView:UserControl
         heat.Visibility=plot.Mode==2?Visibility.Visible:Visibility.Collapsed;
         faction.Visibility=Visibility.Visible;
         plot.HeatSide=faction.SelectedIndex-1;
+        decimal threshold=minimum.SelectedIndex switch{1=>10_000_000,2=>100_000_000,3=>1_000_000_000,4=>10_000_000_000,_=>0};
         var filtered=data.Kills.Where(k=>k.Time>=plot.Scope.From && k.Time<plot.Scope.To &&
+            (threshold==0 || k.Value>=threshold) &&
             (plot.HeatSide<0 || plot.Sides.Side(k)==plot.HeatSide) &&
             (key.Length==0 || Description(k).Contains(key,StringComparison.OrdinalIgnoreCase))).ToArray();
         plot.Set(filtered);
+        battlefields.Children.Clear();
+        battlefield.ItemsSource=null;
+        int count=plot.Clusters.Length;
+        if(count>1)
+        {
+            for(int i=0;i<Math.Min(5,count);i++)
+            {
+                int index=i;
+                var button=ActionButton($"战场 {index+1} · {plot.Clusters[index].Length}",(_,_)=>battlefield.SelectedIndex=index);
+                button.ToolTip=plot.AreaLabel(index);
+                battlefields.Children.Add(button);
+            }
+            battlefields.Children.Add(battlefield);
+            battlefield.ItemsSource=Enumerable.Range(0,count).Select(plot.AreaLabel).Append(plot.AreaLabel(-1)).ToArray();
+            battlefield.SelectedIndex=0;
+        }
         var series=VisibleSeries();
         RefreshTimeline();
         totals=series.Items.GroupBy(plot.Sides.Side).ToDictionary(g=>g.Key,g=>new LossTimeline(g.ToArray()));

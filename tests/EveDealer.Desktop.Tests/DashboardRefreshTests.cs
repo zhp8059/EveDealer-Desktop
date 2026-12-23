@@ -65,6 +65,20 @@ public sealed class DashboardRefreshTests
                 Assert.False(startup.IsCompleted);
                 Assert.Equal("吉他 214/426",window.TaskLabel.Text);
                 Assert.True(window.CancelTaskButton.IsEnabled);
+
+                CancellationToken foreground=default;
+                await ((IHostNavigator)window).RunReadAsync("读取军团",async (_,ct)=>{
+                    foreground=ct;
+                    background!.Report(("吉他 397/426",93));
+                    await Dispatcher.Yield(DispatcherPriority.DataBind);
+                    during=window.TaskLabel.Text;
+                    window.CancelTaskButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                }).WaitAsync(guard.Token);
+                Assert.True(foreground.IsCancellationRequested);
+                Assert.False(startup.IsCompleted);
+                Assert.Equal("读取军团",during);
+                Assert.Equal("吉他 397/426",window.TaskLabel.Text);
+                Assert.Equal(93d,window.GlobalProgress.Value);
             }
             finally
             {
@@ -101,6 +115,25 @@ public sealed class DashboardRefreshTests
         plot.Arrange(new Rect(0,0,800,600));
         Assert.Same(chart,Field<object>(plot,"chartDrawing"));
         Assert.True(map.ContentBounds.Bottom<=543);
+
+        // A single distant loss must not shrink the main battlefield to one pixel.
+        var losses=Enumerable.Range(1,454).Select(i=>loss with{Id=i,Position=new(
+            8e11+(i==454?1e12:i==453?40000:0),2,3)}).ToArray();
+        plot.Set(losses);
+        plot.Arrange(new Rect(0,0,800,600));
+        Assert.Equal(0,plot.Cluster);
+        Assert.Equal(454,plot.Systems[1].Items.Length);
+        var hits=Field<List<(Point Point,int Id,EveDealer.Core.Services.Loss? Kill)>>(plot,"hits");
+        Assert.Equal(453,hits.Count);
+        Assert.Equal(2,hits.Select(h=>h.Point).Distinct().Count());
+        Assert.True((hits[0].Point-hits[^1].Point).Length>100);
+        plot.ShowCluster(1);
+        plot.Arrange(new Rect(0,0,800,600));
+        Assert.Equal(454,Assert.Single(hits).Kill!.Id);
+        plot.ShowCluster(-1);
+        plot.Arrange(new Rect(0,0,800,600));
+        Assert.Equal(454,hits.Count);
+        Assert.Equal(time,plot.CursorUtc);
         return Task.CompletedTask;
     });
 

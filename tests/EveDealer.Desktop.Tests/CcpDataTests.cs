@@ -110,7 +110,7 @@ public sealed class CcpDataTests
     public void BundledBracketsIncludeTheOfficialMoonDrillAndStructureSizes()
     {
         var files=typeof(HullMarkers).Assembly.GetManifestResourceNames().Where(x=>x.StartsWith("Brackets.")).ToArray();
-        Assert.Equal(268,files.Length);
+        Assert.Equal(271,files.Length);
         foreach(var file in files) Assert.True(HullMarkers.Bracket(file[9..^4]).IsFrozen);
         var drill=HullMarkers.For(4744,81826);
         Assert.Equal("昇威卫星钻探",drill.Name);
@@ -124,6 +124,12 @@ public sealed class CcpDataTests
         Assert.NotSame(HullMarkers.For(1657,35832),HullMarkers.For(1657,35833));
         Assert.NotSame(HullMarkers.For(1406,35835),HullMarkers.For(1406,35836));
         Assert.NotSame(drill,HullMarkers.For(416));
+        Assert.NotSame(HullMarkers.For(363,12237),HullMarkers.For(363,24646));
+        Assert.Same(HullMarkers.For(237),HullMarkers.For(25,3532));
+        Assert.Same(HullMarkers.For(513),HullMarkers.For(883));
+        Assert.Same(HullMarkers.For(1283),HullMarkers.For(0,95862));
+        Assert.Null(HullMarkers.For(1073,3522).Colors[1]);
+        Assert.Null(HullMarkers.For(1704,41235).Colors[1]);
     }
 
     [Fact]
@@ -141,12 +147,12 @@ public sealed class CcpDataTests
         Assert.NotSame(HullMarkers.For(420,89240),HullMarkers.For(420));
         foreach(string kind in new[]{"sun","moon","planet","station","stargate"})
             Assert.True(HullMarkers.Bracket(kind).IsFrozen);
-        var original=HullMarkers.Bracket("frigate_32");
+        var original=HullMarkers.Bracket("frigate_16");
         var blue=Assert.IsAssignableFrom<System.Windows.Media.Imaging.BitmapSource>(HullMarkers.For(25).Colors[1]);
-        var pixels=new byte[32*32*4];
+        var pixels=new byte[16*16*4];
         var tinted=new byte[pixels.Length];
-        original.CopyPixels(pixels,128,0);
-        blue.CopyPixels(tinted,128,0);
+        original.CopyPixels(pixels,64,0);
+        blue.CopyPixels(tinted,64,0);
         Assert.NotEqual(pixels,tinted);
         for(int i=3;i<pixels.Length;i+=4)Assert.Equal(pixels[i],tinted[i]);
     }

@@ -478,7 +478,7 @@ public sealed class OverviewView : UserControl
                 double? UnitPrice(int type) => prices.TryGetValue(type, out var price) ? price : null;
                 var places=store.AssetPaths(assets,[],names);
                 System.Collections.IList rows=tab switch{
-                    1=>assets.Select(x=>new AssetDetail(Name(x.TypeId)+x.BlueprintLabel,x.Quantity,x.IsBlueprintCopy?"不估值":prices.ContainsKey(x.TypeId)?"有价":"缺价",x.IsBlueprintCopy?null:UnitPrice(x.TypeId),x.IsBlueprintCopy?0:UnitPrice(x.TypeId)*x.Quantity,places(x.OwnerType,x.OwnerId,x.LocationId,"").Display,EveDealer.Core.Storage.CharacterStore.Hangar(x.LocationFlag),x.LocationId,x.TypeId,x.ItemId)).ToList(),
+                    1=>assets.Select(x=>new AssetDetail(Name(x.TypeId)+x.BlueprintLabel,x.Quantity,x.IsBlueprintCopy?"不估值":prices.ContainsKey(x.TypeId)?"有价":"缺价",x.IsBlueprintCopy?null:UnitPrice(x.TypeId),x.IsBlueprintCopy?0:UnitPrice(x.TypeId)*x.Quantity,places(x.OwnerType,x.OwnerId,x.LocationId,"").Display,places(x.OwnerType,x.OwnerId,x.LocationId,x.LocationFlag).Division,x.LocationId,x.TypeId,x.ItemId)).ToList(),
                     2=>jobs.Select(x=>new JobDetail(Name(x.BlueprintTypeId),GetActivityName(x.ActivityId),x.Status,x.Runs,x.InstallerId,TodoTime(x.EndDate),x.JobId,x.BlueprintTypeId)).ToList(),
                     _=>skills.Select(x=>new SkillDetail(Name(x.SkillId),x.ActiveLevel,x.TrainedLevel,x.SkillPoints,x.SkillId)).ToList()
                 };
