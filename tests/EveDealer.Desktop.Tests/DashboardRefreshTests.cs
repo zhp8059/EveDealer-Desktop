@@ -200,6 +200,8 @@ public sealed class DashboardRefreshTests
             var visible=Field<List<(Point Point,int Id,EveDealer.Core.Services.Loss? Kill)>>(plot,"hits");
             Assert.Equal(count,visible.Count);
             Assert.All(visible,h=>Assert.True(h.Kill!.Time<=plot.CursorUtc));
+            if(count>0) Assert.Same(visible[^1].Kill,plot.Find(visible[^1].Point).Kill);
+            else Assert.Null(plot.Find(new Point(400,271)).Kill);
         }
         plot.CursorUtc=time;
 
@@ -221,6 +223,21 @@ public sealed class DashboardRefreshTests
         plot.Arrange(new Rect(0,0,800,600));
         Assert.Equal(454,hits.Count);
         Assert.Equal(time,plot.CursorUtc);
+        foreach(var hit in hits.TakeLast(2))
+        foreach(var dx in new[]{-16,-15,-1,0,13,15,16})
+        {
+            var at=hit.Point+new Vector(dx,0);
+            var expected=hits.Where(h=>(h.Point-at).LengthSquared<=225)
+                .OrderByDescending(h=>(h.Point-at).LengthSquared).LastOrDefault();
+            Assert.Equal(expected,plot.Find(at));
+        }
+        plot.RaiseEvent(new RoutedEventArgs(FrameworkElement.UnloadedEvent));
+        Assert.Empty(hits);
+        Assert.Empty(Field<int[]>(plot,"previousHit"));
+        Assert.True(map.ContentBounds.IsEmpty);
+        plot.RaiseEvent(new RoutedEventArgs(FrameworkElement.LoadedEvent));
+        plot.Arrange(new Rect(0,0,800,600));
+        Assert.Equal(454,hits.Count);
 
         plot.Landmarks[1]=[
             new(11,"stargate","星门 → O-VWPB",new(1,2,3)),new(12,"stargate","星门 → 4VY-Y1",new(1,2,3)),
@@ -381,6 +398,35 @@ public sealed class DashboardRefreshTests
     }
 
     [Fact]
+    public Task InactiveMainWindowDefersDatabaseScanAndPageRebuild() => RunOnSta(async () =>
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var services=new DesktopServices(dir.FullName);
+            var window=new MainWindow(services){SuppressStartupAutomation=true,Opacity=0,ShowInTaskbar=false,ShowActivated=false};
+            try
+            {
+                window.Show();
+                await WaitUntil(()=>window.IsLoaded,"主窗");
+                Assert.False(window.IsActive);
+                await window.RunReadAsync("刷新",(_,_)=>Task.CompletedTask,true);
+                Assert.True(Field<bool>(window,"checkAgain"));
+                Assert.False(Field<bool>(window,"checking"));
+                Assert.True(Field<bool>(window,"_snapshotRefreshPending"));
+                Assert.Equal("等待检查",services.LastDbCheck);
+                var bar=window.GlobalProgress;
+                bar.Value=50;
+                window.UpdateLayout();
+                var fill=Assert.IsType<Border>(bar.Template.FindName("PART_Indicator",bar));
+                Assert.InRange(fill.Width,bar.ActualWidth/2-.01,bar.ActualWidth/2+.01);
+            }
+            finally {window.Close();}
+        }
+        finally {dir.Delete(true);}
+    });
+
+    [Fact]
     public Task InventoryKeepsOnlyLastRequestedScope() => RunOnSta(async () =>
     {
         var dir=Directory.CreateTempSubdirectory();
@@ -403,6 +449,20 @@ public sealed class DashboardRefreshTests
                 await WaitUntil(()=>Field<string?>(view,"_loadedScope")=="corporation","范围切换");
                 var grid=Field<DataGrid>(view,"_grid");
                 Assert.Equal(6,Assert.Single(grid.Items.Cast<InventoryView.InventoryRowVm>()).Quantity);
+
+                services.Characters.ReplaceAssets(9001,"corporation",Enumerable.Range(1,101).Select(i=>
+                    new EveDealer.Core.Models.AssetRow(9001,"corporation",i,i,56,"station","CorpSAG1",i,false,false)).ToArray());
+                var sort=Field<List<(string,bool)>>(view,"_sortKeys");
+                sort.Add(("type_id",false));
+                view.RefreshData();
+                await WaitUntil(()=>grid.Items.Count==100,"库存排序");
+                Assert.Equal(1,((InventoryView.InventoryRowVm)grid.Items[0]).TypeId);
+                var next=Field<Button>(view,"_nextButton");
+                Assert.True(next.IsEnabled);
+                next.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                await WaitUntil(()=>grid.Items.Count==1,"库存末页");
+                Assert.Equal(101,((InventoryView.InventoryRowVm)grid.Items[0]).TypeId);
+                Assert.False(next.IsEnabled);
             }
             finally {window.Close();}
         }

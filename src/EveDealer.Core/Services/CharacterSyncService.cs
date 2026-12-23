@@ -611,13 +611,26 @@ public sealed class CharacterSyncService
         [JsonPropertyName("trained_skill_level")] public int TrainedSkillLevel { get; set; }
         [JsonPropertyName("skillpoints_in_skill")] public long SkillpointsInSkill { get; set; }
     }
+    // Share only common ESI tags, never intern arbitrary server strings.
+    private sealed class AssetTagConverter : JsonConverter<string>
+    {
+        public override string? Read(ref Utf8JsonReader reader,Type type,JsonSerializerOptions options) =>
+            reader.ValueTextEquals("station"u8) ? "station" :
+            reader.ValueTextEquals("Hangar"u8) ? "Hangar" :
+            reader.ValueTextEquals("item"u8) ? "item" :
+            reader.ValueTextEquals("Cargo"u8) ? "Cargo" : reader.GetString();
+
+        public override void Write(Utf8JsonWriter writer,string value,JsonSerializerOptions options) =>
+            writer.WriteStringValue(value);
+    }
+
     private sealed class EsiAssetDto
     {
         [JsonPropertyName("item_id")] public long ItemId { get; set; }
         [JsonPropertyName("type_id")] public int TypeId { get; set; }
         [JsonPropertyName("location_id")] public long LocationId { get; set; }
-        [JsonPropertyName("location_type")] public string? LocationType { get; set; }
-        [JsonPropertyName("location_flag")] public string? LocationFlag { get; set; }
+        [JsonPropertyName("location_type"), JsonConverter(typeof(AssetTagConverter))] public string? LocationType { get; set; }
+        [JsonPropertyName("location_flag"), JsonConverter(typeof(AssetTagConverter))] public string? LocationFlag { get; set; }
         [JsonPropertyName("quantity")] public long Quantity { get; set; }
         [JsonPropertyName("is_singleton")] public bool IsSingleton { get; set; }
         [JsonPropertyName("is_blueprint_copy")] public bool? IsBlueprintCopy { get; set; }

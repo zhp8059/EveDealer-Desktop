@@ -358,6 +358,63 @@ public sealed partial class CharacterStore
             throw new InvalidDataException("记录归属不符，保留原快照");
         using var conn = _db.OpenConnection();
         using var tx = conn.BeginTransaction();
+        if (!SameAssets(tx, ownerId, ownerType, rows))
+            WriteAssets(tx, ownerId, ownerType, rows);
+        if(ownerType=="character")
+        {
+            Stamp(tx,ownerId,"assets");
+            using var clear = conn.CreateCommand();
+            clear.Transaction = tx;
+            clear.CommandText = """
+                DELETE FROM snapshot_times WHERE pilot=$id AND module IN ('assets.failed','assets.cancelled');
+                UPDATE plex_members SET confirmed_qty=NULL WHERE pilot=$id
+                    AND confirmed_qty<>(SELECT coalesce(sum(quantity),0) FROM assets WHERE owner_id=$id
+                        AND owner_type='character' AND type_id=44992 AND quantity>0);
+                """;
+            clear.Parameters.AddWithValue("$id",ownerId);
+            clear.ExecuteNonQuery();
+        }
+        if(ownerType=="corporation") Stamp(tx,ownerId,"corp.assets");
+        tx.Commit();
+    }
+
+    // Compare raw rows inside the write transaction. GetAssets hides old PLEX and derives copy flags.
+    private static bool SameAssets(SqliteTransaction tx, long ownerId, string ownerType, IReadOnlyList<AssetRow> rows)
+    {
+        using var cmd = tx.Connection!.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            SELECT item_id,type_id,location_id,quantity,is_singleton,is_blueprint_copy,
+                   NULLIF(location_type,'station'),NULLIF(location_flag,'Hangar')
+            FROM assets WHERE owner_id=$id AND owner_type=$kind ORDER BY item_id;
+            """;
+        cmd.Parameters.AddWithValue("$id",ownerId);
+        cmd.Parameters.AddWithValue("$kind",ownerType);
+        using var reader = cmd.ExecuteReader();
+        Dictionary<long,AssetRow>? byId = null;
+        int count = 0;
+        while (reader.Read())
+        {
+            if (count == rows.Count) return false;
+            var item = rows[count++];
+            var id = reader.GetInt64(0);
+            if (item.ItemId != id)
+            {
+                byId ??= rows.ToDictionary(row => row.ItemId);
+                if (!byId.TryGetValue(id,out item)) return false;
+            }
+            if (reader.GetInt64(1) != item.TypeId || reader.GetInt64(2) != item.LocationId ||
+                reader.GetInt64(3) != item.Quantity || reader.GetInt64(4) != (item.IsSingleton ? 1 : 0) ||
+                reader.GetInt64(5) != (item.IsBlueprintCopy ? 1 : 0) ||
+                (reader.IsDBNull(6) ? "station" : reader.GetString(6)) != item.LocationType ||
+                (reader.IsDBNull(7) ? "Hangar" : reader.GetString(7)) != item.LocationFlag) return false;
+        }
+        return count == rows.Count;
+    }
+
+    private static void WriteAssets(SqliteTransaction tx, long ownerId, string ownerType, IReadOnlyList<AssetRow> rows)
+    {
+        var conn = tx.Connection!;
         using (var del = conn.CreateCommand())
         {
             del.Transaction = tx;
@@ -398,22 +455,6 @@ public sealed partial class CharacterStore
                 ins.ExecuteNonQuery();
             }
         }
-        if(ownerType=="character")
-        {
-            Stamp(tx,ownerId,"assets");
-            using var clear = conn.CreateCommand();
-            clear.Transaction = tx;
-            clear.CommandText = """
-                DELETE FROM snapshot_times WHERE pilot=$id AND module IN ('assets.failed','assets.cancelled');
-                UPDATE plex_members SET confirmed_qty=NULL WHERE pilot=$id
-                    AND confirmed_qty<>(SELECT coalesce(sum(quantity),0) FROM assets WHERE owner_id=$id
-                        AND owner_type='character' AND type_id=44992 AND quantity>0);
-                """;
-            clear.Parameters.AddWithValue("$id",ownerId);
-            clear.ExecuteNonQuery();
-        }
-        if(ownerType=="corporation") Stamp(tx,ownerId,"corp.assets");
-        tx.Commit();
     }
 
     public IReadOnlyList<AssetRow> GetAssets(long? ownerId = null, string? ownerType = null)

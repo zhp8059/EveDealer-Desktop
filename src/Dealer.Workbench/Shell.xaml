@@ -43,7 +43,7 @@
    <Button x:Name="SdeDetails" Content="SDE 记录" Click="ShowSdeDetails" Visibility="Collapsed" ToolTip="查看本次打开工作台后最近一次静态库导入的构建、重试与备份记录"/>
    <TextBlock x:Name="SyncLabel" MaxHeight="40" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text,RelativeSource={RelativeSource Self}}" VerticalAlignment="Center" Foreground="{DynamicResource B56D6BE}" TextWrapping="Wrap"/>
   </DockPanel>
-  <ProgressBar DockPanel.Dock="Bottom" IsIndeterminate="True" Height="4" x:Name="Busy" Foreground="#44C8DC" Visibility="Collapsed"/>
+  <ProgressBar DockPanel.Dock="Bottom" IsIndeterminate="{Binding IsActive, RelativeSource={RelativeSource AncestorType=Window}}" Height="4" x:Name="Busy" Foreground="#44C8DC" Visibility="Collapsed"/>
   <ScrollViewer DockPanel.Dock="Top" x:Name="NavScroll" VerticalScrollBarVisibility="Auto"><WrapPanel>
    <Button Content="导入 SDE" x:Name="ImportZip" IsEnabled="{Binding IsEnabled, ElementName=Refresh}" Click="ImportSde"/>
    <Button x:Name="Home" Content="工作台" Click="Switch"/>

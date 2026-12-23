@@ -483,7 +483,9 @@ public sealed class InventoryView : UserControl
             var owners = _scopeCombo.Items.Cast<ScopeOption>().Where(x=>x.OwnerId.HasValue)
                 .ToDictionary(x=>(x.OwnerType,x.OwnerId!.Value),x=>x.Label);
             if (version != _loadVersion) return;
-            (IReadOnlyList<AssetRow> Assets, List<GroupedAsset> Groups, Func<string,long,long,string,EveDealer.Core.Storage.CharacterStore.AssetPlace> Places) Read()
+            var sortKeys = _sortKeys.ToArray();
+            (Dictionary<int,List<AssetRow>> Assets, List<GroupedAsset> Items, int Total,
+                Func<string,long,long,string,EveDealer.Core.Storage.CharacterStore.AssetPlace> Places) Read()
             {
                 IReadOnlyList<AssetRow> rawAssets = scope.Key == "all"
                     ? _services.Characters.GetAssets(null, null)
@@ -536,21 +538,21 @@ public sealed class InventoryView : UserControl
                         locations.Length > 1 ? $"{locations.Length} 个位置" : locations[0].Display,
                         string.Join("、",g.Select(a=>(a.OwnerType,a.OwnerId)).Distinct().Select(key=>owners.GetValueOrDefault(key)??$"#{key.OwnerId}").Distinct()),g.Key.BlueprintLabel));
                 }
-                return (rawAssets,grouped,places);
+                var sorted = ApplySorting(grouped,sortKeys);
+                page = Math.Min(page, Math.Max(0, sorted.Count - 1) / PageSize);
+                var items = sorted.Skip(page * PageSize).Take(PageSize).ToList();
+                var visible = items.Select(x => x.TypeId).ToHashSet();
+                var assets = rawAssets.Where(x => visible.Contains(x.TypeId)).GroupBy(x => x.TypeId)
+                    .ToDictionary(g => g.Key, g => g.ToList());
+                return (assets,items,sorted.Count,places);
             }
 
-            var (rawAssets,grouped,paths) = IsLoaded ? await Task.Run(Read) : Read();
+            var (pageAssets,pageItems,total,paths) = IsLoaded ? await Task.Run(Read) : Read();
             if (version != _loadVersion) return;
             _places=paths;
-            var sorted = ApplySorting(grouped);
-            page = Math.Min(page, Math.Max(0, sorted.Count - 1) / PageSize);
-            var slice = sorted.Skip(page * PageSize).Take(PageSize + 1).ToList();
-
             _page = page;
             _prevButton.IsEnabled = page > 0;
-            _nextButton.IsEnabled = slice.Count > PageSize;
-
-            var pageItems = slice.Take(PageSize).ToList();
+            _nextButton.IsEnabled = (page+1)*PageSize < total;
 
             var vms = new List<InventoryRowVm>(pageItems.Count);
             double pageTotalVol = 0;
@@ -567,9 +569,7 @@ public sealed class InventoryView : UserControl
                     r.TypeId){Owner=r.Owner,Kind=r.Kind,IconLoader=_services.GetIconImage});
             }
 
-            var visible = vms.Select(x => x.TypeId).ToHashSet();
-            _pageAssets = rawAssets.Where(x => visible.Contains(x.TypeId)).GroupBy(x => x.TypeId)
-                .ToDictionary(g => g.Key, g => g.ToList());
+            _pageAssets = pageAssets;
             _loadedScope = scope.Key;
             _grid.SelectedItem = null;
             _grid.ItemsSource = vms;
@@ -578,7 +578,7 @@ public sealed class InventoryView : UserControl
             UpdateColumnSortHeaders();
 
             var filterSuffix = string.IsNullOrEmpty(query) ? "" : $"　筛选：「{query}」";
-            _hintText.Text = $"共 {sorted.Count} 种 · 第 {page + 1} 页 · 本页 {pageItems.Count} 行 · 体积 {Math.Round(pageTotalVol, 2):0.##} m³{filterSuffix}";
+            _hintText.Text = $"共 {total} 种 · 第 {page + 1} 页 · 本页 {pageItems.Count} 行 · 体积 {Math.Round(pageTotalVol, 2):0.##} m³{filterSuffix}";
         }
         catch (Exception ex)
         {
@@ -587,9 +587,9 @@ public sealed class InventoryView : UserControl
         finally { _inventoryGate.Release(); }
     }
 
-    private List<GroupedAsset> ApplySorting(List<GroupedAsset> items)
+    private static List<GroupedAsset> ApplySorting(List<GroupedAsset> items,(string Key,bool Descending)[] sortKeys)
     {
-        if (_sortKeys.Count == 0)
+        if (sortKeys.Length == 0)
         {
             return items
                 .OrderByDescending(x => x.Quantity)
@@ -598,9 +598,9 @@ public sealed class InventoryView : UserControl
         }
 
         IOrderedEnumerable<GroupedAsset>? ordered = null;
-        for (var i = 0; i < _sortKeys.Count; i++)
+        for (var i = 0; i < sortKeys.Length; i++)
         {
-            var (key, desc) = _sortKeys[i];
+            var (key, desc) = sortKeys[i];
             if (i == 0)
             {
                 ordered = key switch

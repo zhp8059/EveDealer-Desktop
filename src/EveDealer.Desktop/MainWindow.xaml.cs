@@ -67,7 +67,12 @@ public partial class MainWindow : Window, IHostNavigator
         _isInitializing = false;
         SelectNavByTag("home");
         NavigateTo("home", recordHistory: false, selectTreeItem: false, immediate: false);
-        Activated += async (_, _) => await OfferPendingUpdate();
+        Activated += async (_, _) =>
+        {
+            if (checkAgain && !checking) RefreshDbStatus();
+            if (_snapshotRefreshPending) RefreshViews(true);
+            await OfferPendingUpdate();
+        };
         Loaded += async (_, _) => await CheckStartupUpdate();
         Loaded += async (_, _) => { if (!await TryRunStartupMarketSyncAsync()) RefreshDbStatus(); };
     }
@@ -250,7 +255,12 @@ public partial class MainWindow : Window, IHostNavigator
     private async void RefreshDbStatus()
     {
         if (_closing) return;
-        if (checking) { checkAgain=true; return; }
+        if (checking || !IsActive)
+        {
+            checkAgain=true;
+            if (!checking) DbStatusLabel.Text="等待数据库检查";
+            return;
+        }
         checking=true;
         string check;
         do
@@ -258,7 +268,7 @@ public partial class MainWindow : Window, IHostNavigator
             checkAgain=false;
             try { check=await Task.Run(_services.Db.QuickCheck); }
             catch(Exception ex) { check=PublicIntel.DisplayError(ex); }
-        } while (checkAgain && !_closing);
+        } while (checkAgain && !_closing && IsActive);
         checking=false;
         if (_closing) return;
         _services.LastDbCheck=$"{check} · {DateTime.Now:HH:mm:ss}";
@@ -971,6 +981,19 @@ public partial class MainWindow : Window, IHostNavigator
     {
         if (refreshSnapshots && !login)RefreshDbStatus();
         RefreshCharactersDropdown(refreshIntel:refreshSnapshots && !startup && !login);
+        // Keep sync and account selection live. Rebuild heavy grids once when returning from the game.
+        if (refreshSnapshots && IsLoaded && !IsActive && _floating.Count==0)
+        {
+            _snapshotRefreshPending=true;
+            return;
+        }
+        RefreshViews(refreshSnapshots);
+    }
+
+    private bool _snapshotRefreshPending;
+    private void RefreshViews(bool refreshSnapshots)
+    {
+        if (refreshSnapshots) _snapshotRefreshPending=false;
         _loadedRoutes.Clear();
         if (refreshSnapshots)
         {

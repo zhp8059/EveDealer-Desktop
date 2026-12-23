@@ -46,7 +46,9 @@ internal sealed class BattlePlot : FrameworkElement
         public int CompareTo(Projected other)=>Depth!=other.Depth?Depth.CompareTo(other.Depth):Index.CompareTo(other.Index);
     }
     readonly List<Projected> projected=[];
-    int[] occupiedCells=[];
+    const int CellSize=16;
+    int[] occupiedCells=[], previousHit=[];
+    int hitColumns,hitRows;
     static (BattlePoint Centre,double Radius) Extent(BattlePoint[] points)
     {
         var c=new BattlePoint((points.Min(p=>p.X)+points.Max(p=>p.X))/2,
@@ -177,7 +179,19 @@ internal sealed class BattlePlot : FrameworkElement
         RenderOptions.SetBitmapScalingMode(hover,BitmapScalingMode.NearestNeighbor);
         ClipToBounds=true;
         Focusable=true;
-        Unloaded+=(_,_)=>CancelCameraFrame();
+        Unloaded+=(_,_)=>{
+            CancelCameraFrame();
+            Hover(null);
+            using var empty=map.RenderOpen();
+            hits.Clear();hits.TrimExcess();
+            projected.Clear();projected.TrimExcess();
+            occupiedCells=previousHit=[];
+            hitColumns=0;
+            projection=null;
+            captions.Clear();
+            mapDirty=true;
+        };
+        Loaded+=(_,_)=>{if(mapDirty)InvalidateVisual();};
         LostMouseCapture+=(_,_)=>{dragButton=null; if(cameraPending) Redraw();};
         System.Windows.Automation.AutomationProperties.SetName(this,"战场复盘 · 损失点、阵营时间线、星门热度与累计估值曲线");
         MouseDown+=(_,e)=>{
@@ -198,6 +212,7 @@ internal sealed class BattlePlot : FrameworkElement
                 int target=Locate(at);
                 if(target>=0){ToolTip=AreaLabel(target);Hover(null);return;}
                 var hit=Find(at);
+                if(hit.Kill!=null && hovered==hit.Kill && ToolTip!=null)return;
                 Hover(hit.Kill,hit.Point);
                 ToolTip=hit.Kill!=null?Description!(hit.Kill):hit.Id!=0?nodeHints.GetValueOrDefault(hit.Id):null;
                 if(ToolTip==null && Mode==0)
@@ -241,17 +256,31 @@ internal sealed class BattlePlot : FrameworkElement
             }
             return result;
         }
-        (Point Point,int Id,Loss? Kill) Find(Point at)
+    }
+
+    internal (Point Point,int Id,Loss? Kill) Find(Point at)
+    {
+        double best=225;
+        int nearest=-1;
+        void Consider(int i)
         {
-            double best=225;
-            (Point Point,int Id,Loss? Kill) nearest=default;
-            foreach(var hit in hits)
-            {
-                var d=(hit.Point-at).LengthSquared;
-                if(d<=best){best=d;nearest=hit;}
-            }
-            return nearest;
+            var d=(hits[i].Point-at).LengthSquared;
+            if(d<best || d==best && i>nearest){best=d;nearest=i;}
         }
+        if(hitColumns==0)
+        {
+            for(int i=0;i<hits.Count;i++)Consider(i);
+        }
+        else
+        {
+            // The 15 px pick radius fits in the current cell and its eight neighbours.
+            int col=(int)Math.Floor(at.X/CellSize), row=(int)Math.Floor(at.Y/CellSize);
+            for(int y=Math.Max(0,row-1);y<=Math.Min(hitRows-1,row+1);y++)
+                for(int x=Math.Max(0,col-1);x<=Math.Min(hitColumns-1,col+1);x++)
+                    for(int h=occupiedCells[y*hitColumns+x];h!=0;h=previousHit[h-1])
+                        Consider(h-1);
+        }
+        return nearest<0?default:hits[nearest];
     }
 
     void MoveCamera(Point at)
@@ -416,6 +445,7 @@ internal sealed class BattlePlot : FrameworkElement
 
     void PaintMap(double w,double h)
     {
+        hitColumns=0;
         hits.Clear();references.Clear();labels.Clear();locator.Clear();Hover(null);
         using var pen=map.RenderOpen();
         if(w<80 || h<40 || Systems.Count==0)return;
@@ -573,13 +603,16 @@ internal sealed class BattlePlot : FrameworkElement
                     {
                         Plane(dc,mid,ax,az,depth,unit,box);
                     }
-                    int size=Mode==0?16:13;
+                    int size=Mode==0?CellSize:13;
                     (int,int) Cell(Point p)=>((int)Math.Floor(p.X/size),(int)Math.Floor(p.Y/size));
                     // Index only the current viewport. The cell stores a one-based index in hits.
                     int columns=(int)(width/size)+1, rows=(int)(height/size)+1;
                     bool dense=Mode==0 && (long)columns*rows<=262144;
                     if(dense)
                     {
+                        hitColumns=columns;
+                        hitRows=rows;
+                        if(previousHit.Length<series.Items.Length)previousHit=new int[series.Items.Length];
                         if(occupiedCells.Length<columns*rows)occupiedCells=new int[columns*rows];
                         else Array.Clear(occupiedCells,0,columns*rows);
                     }
@@ -646,7 +679,12 @@ internal sealed class BattlePlot : FrameworkElement
                             if(Mode==1)dc.DrawRectangle(Brushes.Black,outlines[Sides.Side(k)],rect);
                             else
                             {
-                                if(dense)occupiedCells[(int)(p.Y/size)*columns+(int)(p.X/size)]=hits.Count+1;
+                                if(dense)
+                                {
+                                    int cell=(int)(p.Y/size)*columns+(int)(p.X/size);
+                                    previousHit[hits.Count]=occupiedCells[cell];
+                                    occupiedCells[cell]=hits.Count+1;
+                                }
                                 else cells[Cell(p)]=p;
                                 dc.PushOpacity(k.Id==Selected?1:1-.25*Math.Clamp((CursorUtc-k.Time).TotalSeconds/900,0,1));
                             }

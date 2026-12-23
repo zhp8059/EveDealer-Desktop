@@ -169,7 +169,15 @@
                         <ColumnDefinition Width="*"/>
                     </Grid.ColumnDefinitions>
                     <TextBlock x:Name="TaskLabel" TextTrimming="CharacterEllipsis" Text="就绪" FontWeight="Bold" VerticalAlignment="Center" HorizontalAlignment="Left" Margin="0,0,10,0"/>
-                    <ProgressBar x:Name="GlobalProgress" Grid.Column="1" Height="4" VerticalAlignment="Center" Minimum="0" Maximum="100" Value="0"/>
+                    <ProgressBar x:Name="GlobalProgress" Grid.Column="1" Height="4" VerticalAlignment="Center" Minimum="0" Maximum="100" Value="0">
+                        <ProgressBar.Template>
+                            <ControlTemplate TargetType="ProgressBar">
+                                <Grid x:Name="PART_Track" Background="{TemplateBinding Background}">
+                                    <Border x:Name="PART_Indicator" Background="{TemplateBinding Foreground}" HorizontalAlignment="Left"/>
+                                </Grid>
+                            </ControlTemplate>
+                        </ProgressBar.Template>
+                    </ProgressBar>
                 </Grid>
             </DockPanel>
         </Border>

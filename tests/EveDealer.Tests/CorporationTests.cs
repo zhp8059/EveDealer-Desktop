@@ -25,6 +25,47 @@ public sealed class CorporationTests
     static readonly string WithWallet = string.Join(' ',AppConfig.CharacterScopes) + " esi-wallet.read_character_wallet.v1";
 
     [Fact]
+    public void IdenticalAssetsKeepRawRowsButRefreshStatusAndChangedRowsReplaceAtomically()
+    {
+        var dir=Directory.CreateTempSubdirectory("asset-refresh-");
+        try
+        {
+            using var db=new DealerDb(Path.Combine(dir.FullName,"dealer.db"));
+            var store=new CharacterStore(db);
+            EveDealer.Core.Models.AssetRow item=new(7,"character",1,34,55,"station","Hangar",3,false,false);
+            var legacy=item with{ItemId=2,TypeId=29668,LocationType="item",LocationFlag="Cargo"};
+            store.ReplaceAssets(7,"character",[item,legacy]);
+            store.MarkAssetFailure(7);
+            using var conn=db.OpenConnection();
+            using var cmd=conn.CreateCommand();
+            cmd.CommandText="""
+                UPDATE snapshot_times SET stamp=0 WHERE pilot=7 AND module='assets';
+                CREATE TRIGGER no_delete BEFORE DELETE ON assets BEGIN SELECT RAISE(ABORT,'unexpected rewrite'); END;
+                """;
+            cmd.ExecuteNonQuery();
+            store.ReplaceAssets(7,"character",[legacy,item]);
+            var stamps=store.SnapshotTimes();
+            Assert.True(stamps[(7,"assets")]>0);
+            Assert.False(stamps.ContainsKey((7,"assets.failed")));
+            Assert.Throws<Microsoft.Data.Sqlite.SqliteException>(()=>store.ReplaceAssets(7,"character",[item,legacy with{Quantity=1}]));
+            Assert.Equal(item,Assert.Single(store.GetAssets(7)));
+            cmd.CommandText="DROP TRIGGER no_delete";
+            cmd.ExecuteNonQuery();
+            foreach(var changed in new[]{item with{LocationFlag="Cargo"},item with{LocationType="item"},
+                item with{LocationId=56},item with{IsSingleton=true},item with{IsBlueprintCopy=true},
+                item with{Quantity=4},item with{TypeId=35},item with{ItemId=3}})
+            {
+                store.ReplaceAssets(7,"character",[changed,legacy]);
+                Assert.Equal(changed,Assert.Single(store.GetAssets(7)));
+                store.ReplaceAssets(7,"character",[item,legacy]);
+            }
+            store.ReplaceAssets(7,"character",[]);
+            Assert.Empty(store.GetAssets(7));
+        }
+        finally {dir.Delete(true);}
+    }
+
+    [Fact]
     public void BestQuotesIgnoreEmptyOrdersAndKeepMissingSidesUnknown()
     {
         var dir=Directory.CreateTempSubdirectory("eve-quotes-");
