@@ -17,6 +17,18 @@ internal sealed partial class PilotHubView
     internal static string Activity(int id)=>id switch{1=>"制造",3=>"时间研究",4=>"材料研究",5=>"拷贝",7=>"逆向工程",8=>"发明",9 or 11=>"反应",_=>$"活动 {id}"};
     record Line(string A,string B,string Search,object?[] Cells,int Type=0,double? Value=null);
 
+    internal static Style CenteredCell()
+    {
+        var cell=new Style(typeof(TextBlock),DataGridTextColumn.DefaultElementStyle);
+        cell.Setters.Add(new Setter(MarginProperty,new Thickness(7,0,7,0)));
+        cell.Setters.Add(new Setter(VerticalAlignmentProperty,VerticalAlignment.Center));
+        cell.Setters.Add(new Setter(HorizontalAlignmentProperty,HorizontalAlignment.Stretch));
+        cell.Setters.Add(new Setter(TextBlock.TextAlignmentProperty,TextAlignment.Center));
+        cell.Setters.Add(new Setter(TextBlock.TextTrimmingProperty,TextTrimming.CharacterEllipsis));
+        cell.Setters.Add(new Setter(ToolTipProperty,new Binding("Text"){RelativeSource=RelativeSource.Self}));
+        return cell;
+    }
+
     void Table(string summary,string[] columns,List<Line> rows,string[] first,string[] second,UIElement? extra=null,bool locations=false,ContentControl? target=null)
     {
         var root=new DockPanel();
@@ -27,10 +39,10 @@ internal sealed partial class PilotHubView
         if(extra!=null)
         {
             if(extra is Button)top.Children.Add(extra);
-            else top.Children.Add(new Expander{Header=locations?"主要地点估值":"各角色槽位",IsExpanded=ActualHeight>=625,
+            else top.Children.Add(new Expander{Header=locations?"主要地点估值":page=="NPC 声望"?"吉他 4-4 中介费估算":"各角色槽位",IsExpanded=ActualHeight>=625,
                 Content=locations?new ScrollViewer{Content=extra,MaxHeight=106,VerticalScrollBarVisibility=ScrollBarVisibility.Auto}:extra});
         }
-        var search=Search("名称、角色或地点");
+        var search=Search(page=="NPC 声望"?"名称、角色或对象 ID":"名称、角色或地点");
         if(page is "资产" or "蓝图" or "工业" or "市场订单" or "合同")
             Dealer.SystemSuggestions.Attach(search,s.Portal.Systems,mixed:true);
         var a=Options(first);
@@ -50,8 +62,20 @@ internal sealed partial class PilotHubView
             grid.Columns.Add(new DataGridTemplateColumn{Width=36,CellTemplate=IconTemplate()});
             grid.LoadingRow+=(_,e)=>{if(e.Row.Item is Line r)e.Row.Tag=r.Type>0?s.GetIconImage(r.Type):null;};
         }
+        var cell=CenteredCell();
         for(int n=0;n<columns.Length;n++)
-            grid.Columns.Add(new DataGridTextColumn{Header=columns[n],Binding=new Binding($"Cells[{n}]"){TargetNullValue="—",StringFormat="{0}"},CanUserSort=true,MaxWidth=390});
+        {
+            var format=columns[n] switch
+            {
+                "单价" or "中心同向最优价（快照）" or "剩余 ISK" or "估值 ISK" or "费用 ISK" or "价格" or "报酬" or "抵押"
+                    or "ISK / LP" or "按比率估值 ISK"=>"{0:#,##0.##}",
+                "剩余" or "总量" or "数量" or "流程" or "剩余流程" or "忠诚点"=>"{0:N0}",
+                "体积 m³" or "原始声望"=>"{0:#,##0.####}",
+                _=>"{0}"
+            };
+            grid.Columns.Add(new DataGridTextColumn{Header=columns[n],ElementStyle=cell,Binding=new Binding($"Cells[{n}]"){
+                TargetNullValue="—",StringFormat=format,ConverterCulture=System.Globalization.CultureInfo.InvariantCulture},CanUserSort=true,MaxWidth=390});
+        }
         root.Children.Add(grid);
         const int limit=50;
         List<Line> filtered=rows;
@@ -237,7 +261,7 @@ internal sealed partial class PilotHubView
                 DateTimeOffset? end=DateTimeOffset.TryParse(j.EndDate,out var dt)?dt:null;
                 if(end?.UtcDateTime.Date==DateTime.UtcNow.Date && j.Status is "delivered" or "ready" or "active" && end<=DateTimeOffset.UtcNow)today++;
                 rows.Add(new(state,Activity(j.ActivityId),$"{name} {type} {Name(j.OwnerId)} {place}",
-                    [name,Activity(j.ActivityId),j.Status=="paused"?"暂停":state=="历史"?j.Status:state,j.Runs,Name(j.OwnerId),j.Cost,place,When(end),j.Status=="active"?Left(end):"—"],type));
+                    [name,Activity(j.ActivityId),state=="可交付"?state:IndustryJobsView.GetStatusLabel(j.Status),j.Runs,Name(j.OwnerId),j.Cost,place,When(end),j.Status=="active"?Left(end):"—"],type));
             }
             foreach(var u in people.Where(u=>stamps.ContainsKey((u.Id,module))))
             {
@@ -288,12 +312,13 @@ internal sealed partial class PilotHubView
             var state=o.State=="active"?"当前":"历史";
             var sum=o.Price*o.VolumeRemain;
             double? benchmark=state=="当前" && benchmarks.TryGetValue((o.RegionId,o.TypeId,o.IsBuyOrder),out var best)?best:null;
-            rows.Add(new(state,side,$"{name} {o.TypeId} {Name(o.CharacterId)} {place}",
-                [name,side,state=="当前"?state:o.State,o.Price,benchmark,o.VolumeRemain,o.VolumeTotal,MathRound(sum),Name(o.CharacterId),place,
+            var label=WealthView.StateLabel(o.State);
+            rows.Add(new(state,side,$"{name} {o.TypeId} {Name(o.CharacterId)} {place} {label} {o.State}",
+                [name,side,label,o.Price,benchmark,o.VolumeRemain,o.VolumeTotal,MathRound(sum),Name(o.CharacterId),place,
                  DateTimeOffset.TryParse(o.Issued,out var date)?When(date.AddDays(o.Duration)):"—"],o.TypeId,sum));
         }
         double Total(string side)=>rows.Where(r=>r.A=="当前"&&r.B==side).Sum(r=>r.Value??0);
-        return ()=>Table($"{known}   ·   当前 {rows.Count(x=>x.A=="当前")} 单   ·   买入 {Total("买入"):N0}   ·   卖出 {Total("卖出"):N0} ISK",
+        return ()=>Table($"{known}   ·   当前 {rows.Count(x=>x.A=="当前")} 单   ·   历史 {rows.Count(x=>x.A=="历史")} 单   ·   买入 {Total("买入"):N0}   ·   卖出 {Total("卖出"):N0} ISK",
             ["物品","方向","状态","单价","中心同向最优价（快照）","剩余","总量","剩余 ISK","角色","地点","到期 UTC"],rows,["全部状态","当前","历史"],["全部方向","买入","卖出"],Capacity());
     }
 

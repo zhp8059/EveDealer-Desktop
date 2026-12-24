@@ -32,6 +32,7 @@ public sealed class PilotBriefing
     public Clones? Locations;
     public int[]? Implants;
     public Balance[]? Lp;
+    public PilotReads.Standing[]? Standings;
     public List<PilotReads.Contract>? Contracts;
     public Letter[]? Mail;
     public Labels? Folders;
@@ -85,6 +86,7 @@ public sealed class PilotBriefing
             reads.Add(ReadOne<Clones>(v=>Locations=v,"clones","esi-clones.read_clones.v1","克隆"));
             if(page=="植入体") reads.Add(ReadOne<int[]>(v=>Implants=v,"implants","esi-clones.read_implants.v1","植入体"));
         }
+        if(page=="NPC 声望") Standings=await Get<PilotReads.Standing[]>("standings",PilotReads.Required(PilotReads.Resource.Standings),page);
         if(page=="忠诚点") Lp=await Get<Balance[]>("loyalty/points","esi-characters.read_loyalty.v1","忠诚点");
         if(page=="合同")
         {

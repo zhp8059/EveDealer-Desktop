@@ -776,7 +776,7 @@ public sealed class IndustryJobsView : UserControl
         _ => 6
     };
 
-    private static string GetStatusLabel(string statusCode) => statusCode switch
+    internal static string GetStatusLabel(string statusCode) => statusCode switch
     {
         "active" => "进行中",
         "ready" => "待交付",

@@ -85,9 +85,7 @@ internal sealed partial class PilotHubView
         {
             var cards=new WrapPanel();
             cards.Loaded+=(_,_)=>cards.SetValue(BattleThumb.CatalogProperty,
-                new BattleReportImages(async (key,token)=>
-                    await EveDealer.Desktop.Services.BattleAssets.Portrait(s.Config.DataDirectory,key.Id,
-                        !s.Config.OfflineImages && !shell.SuppressStartupAutomation,token)){MaxConcurrent=4});
+                BattleReportImages.Create(s.Config.DataDirectory,!s.Config.OfflineImages && !shell.SuppressStartupAutomation));
             cards.Unloaded+=(_,_)=>{
                 (cards.GetValue(BattleThumb.CatalogProperty) as BattleReportImages)?.Dispose();
                 cards.ClearValue(BattleThumb.CatalogProperty);

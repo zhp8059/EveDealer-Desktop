@@ -735,11 +735,8 @@ internal sealed class BattleView:UserControl
                 graph.Stars,
                 organizations.DistinctBy(o=>o.Id).ToDictionary(o=>o.Id,o=>o.Logo));
             var directory=Current;
-            BattleReportImages Pictures(bool online)=>new(async (key,ct)=>{
-                if(!key.Ship)return await BattleAssets.Portrait(services.Config.DataDirectory,key.Id,online,ct);
-                int type=checked((int)key.Id);
-                return services.GetIconImage(type)??await BattleAssets.ShipRender(directory,type,online,ct);
-            }){MaxConcurrent=4};
+            BattleReportImages Pictures(bool online)=>BattleReportImages.Create(services.Config.DataDirectory,online,
+                async (type,download,ct)=>(download?null:services.GetIconImage(type))??await BattleAssets.ShipRender(directory,type,download,ct));
             using(var local=Pictures(false))
             using(var network=Pictures(true))
             {

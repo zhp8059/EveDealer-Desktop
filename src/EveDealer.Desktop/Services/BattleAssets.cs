@@ -11,7 +11,7 @@ namespace EveDealer.Desktop.Services;
 internal static class BattleAssets
 {
     record Owner(long id,string name);
-    static readonly HttpClient Images=new(new SocketsHttpHandler{UseCookies=false,AllowAutoRedirect=false,MaxConnectionsPerServer=4,PooledConnectionLifetime=TimeSpan.FromMinutes(10)})
+    static readonly HttpClient Images=new(new SocketsHttpHandler{UseCookies=false,AllowAutoRedirect=false,MaxConnectionsPerServer=PublicImages.MaxDownloads,PooledConnectionLifetime=TimeSpan.FromMinutes(10)})
         {Timeout=TimeSpan.FromSeconds(6),MaxResponseContentBufferSize=256*1024};
 
     internal static async Task Names(IEsiClient esi,CharacterStore store,BattleSnapshot data,CancellationToken ct)
@@ -83,16 +83,18 @@ internal static class BattleAssets
         return image;
     }
 
-    static readonly PublicImages Cache=new(Images);
+    internal static readonly PublicImages Cache=new(Images);
     internal sealed class PublicImages(HttpClient client)
     {
         const int Limit=256*1024;
-        readonly SemaphoreSlim lanes=new(4);
+        internal const int MaxDownloads=8;
+        readonly SemaphoreSlim lanes=new(MaxDownloads);
+        long resumeAt;
         readonly record struct Id(string File,string Kind);
         sealed class Job
         {
             internal readonly CancellationTokenSource Stop=new();
-            internal Task<BitmapImage?> Result=null!;
+            internal Lazy<Task<BitmapImage?>> Result=null!;
             internal int Waiters;
         }
         readonly object gate=new();
@@ -100,12 +102,21 @@ internal static class BattleAssets
         readonly Dictionary<Id,BitmapImage> recent=[];
         readonly Queue<Id> order=[];
 
+        static string FileName(string path,long id,string kind)=>
+            Path.Combine(path,(kind=="types"?id:-id).ToString(System.Globalization.CultureInfo.InvariantCulture)+".img");
+
+        internal BitmapImage? CachedPortrait(string path,long id)
+        {
+            var key=new Id(FileName(path,id,"characters"),"characters");
+            lock(gate)return recent.GetValueOrDefault(key);
+        }
+
         // Do not allow a cache-only request to start or join an online download.
         internal async Task<BitmapImage?> Get(string path,long id,string kind,bool online,CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
             if(id<=0 || kind is not ("characters" or "types" or "alliances" or "corporations"))return null;
-            string file=Path.Combine(path,(kind=="types"?id:-id).ToString(System.Globalization.CultureInfo.InvariantCulture)+".img");
+            string file=FileName(path,id,kind);
             var key=new Id(file,kind);
             Job job;
             lock(gate)
@@ -114,13 +125,14 @@ internal static class BattleAssets
                 if(!jobs.TryGetValue((key,online),out job!))
                 {
                     jobs[(key,online)]=job=new();
-                    job.Result=Read(file,id,kind,online,job.Stop.Token);
+                    // Start disk/network I/O outside the lock used by the UI memory lookup.
+                    job.Result=new(()=>Read(file,id,kind,online,job.Stop.Token));
                 }
                 job.Waiters++;
             }
             try
             {
-                var result=await job.Result.WaitAsync(ct).ConfigureAwait(false);
+                var result=await job.Result.Value.WaitAsync(ct).ConfigureAwait(false);
                 if(result!=null)lock(gate)
                 {
                     if(recent.TryAdd(key,result))
@@ -141,7 +153,7 @@ internal static class BattleAssets
                 }
                 if(last)
                 {
-                    if(!job.Result.IsCompleted)job.Stop.Cancel();
+                    if(!job.Result.Value.IsCompleted)job.Stop.Cancel();
                     job.Stop.Dispose();
                 }
             }
@@ -167,11 +179,20 @@ internal static class BattleAssets
             await lanes.WaitAsync(token).ConfigureAwait(false);
             try
             {
+                if(Environment.TickCount64<Interlocked.Read(ref resumeAt))return null;
                 var variant=kind switch{"types"=>"render","characters"=>"portrait",_=>"logo"};
                 using var request=new HttpRequestMessage(HttpMethod.Get,FormattableString.Invariant(
                     $"https://images.evetech.net/{kind}/{id}/{variant}?size=64"));
+                request.Version=System.Net.HttpVersion.Version20;
+                request.VersionPolicy=HttpVersionPolicy.RequestVersionOrLower;
                 request.Headers.UserAgent.ParseAdd("EveDealer/3.6.0");
                 using var response=await client.SendAsync(request,token).ConfigureAwait(false);
+                if(response.StatusCode==System.Net.HttpStatusCode.TooManyRequests)
+                {
+                    var retry=response.Headers.RetryAfter;
+                    var wait=retry?.Delta??(retry?.Date-DateTimeOffset.UtcNow)??TimeSpan.FromSeconds(15);
+                    lock(gate)resumeAt=Math.Max(resumeAt,Environment.TickCount64+(long)Math.Clamp(wait.TotalMilliseconds,1000,3600000));
+                }
                 if(!response.IsSuccessStatusCode)return null;
                 var bytes=await response.Content.ReadAsByteArrayAsync(token).ConfigureAwait(false);
                 if(bytes.Length is 0 or >Limit)return null;
@@ -195,9 +216,6 @@ internal static class BattleAssets
             finally {lanes.Release();}
         }
     }
-
-    internal static Task<BitmapImage?> Portrait(string data,long pilot,bool online,CancellationToken ct)=>
-        Cache.Get(Path.Combine(data,"portraits"),pilot,"characters",online,ct);
 
     internal static async Task<BitmapImage?> ShipRender(string path,int type,bool online,CancellationToken ct)
     {

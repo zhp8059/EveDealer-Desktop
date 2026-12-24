@@ -413,6 +413,105 @@ public sealed class DashboardRefreshTests
     }
 
     [Fact]
+    public void OlderExternalPackFallsBackToEmbeddedZirnitraIcon()
+    {
+        var folder=Directory.CreateTempSubdirectory();
+        try
+        {
+            var path=Path.Combine(folder.FullName,"icons.pack");
+            using(var zip=System.IO.Compression.ZipFile.Open(path,System.IO.Compression.ZipArchiveMode.Create))
+            using(var writer=new StreamWriter(zip.CreateEntry("index.json").Open()))
+                writer.Write("""{"101":"missing.png"}""");
+            using var services=new DesktopServices(folder.FullName);
+            Assert.Equal(64,services.GetIconImage(52907)?.PixelWidth);
+            Assert.NotNull(services.GetIconImage(35825));
+            Assert.Null(services.GetIconImage(-1));
+        }
+        finally{folder.Delete(true);}
+    }
+
+    [Fact]
+    public Task CorporationContractStatusCombinesWithSearchAndResetsOnSwitch() => RunOnSta(() =>
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var services=new DesktopServices(dir.FullName);
+            long corp=9001;
+            var view=new PilotDataView(services,EveDealer.Core.Services.PilotReads.Resource.CorpContracts,()=>101,()=>corp);
+            var rows=new[]{new{标题="吉他",状态=PilotDataView.Status("outstanding")},
+                new{标题="已完成 吉他",状态="待接受"},new{标题="吉他",状态="已完成"},new{标题="艾玛",状态="已完成"}};
+            view.BindRows(rows);
+            var status=Field<ComboBox>(view,"contractStatus");
+            var search=Field<TextBox>(view,"search");
+            var grid=Field<DataGrid>(view,"grid");
+            Assert.Equal("全部状态",status.SelectedItem);
+            Assert.Equal(3,status.Items.Count);
+            status.SelectedItem="已完成";
+            Assert.Equal(2,grid.Items.Count);
+            search.Text="吉他";
+            Assert.Same(rows[2],Assert.Single(grid.Items.Cast<object>()));
+            Assert.Equal("1 / 4 条",Field<TextBlock>(view,"contractCount").Text);
+            view.BindRows(rows[..3]);
+            Assert.Equal("已完成",status.SelectedItem);
+            view.BindRows(rows[..2]);
+            Assert.Equal("全部状态",status.SelectedItem);
+            Assert.Equal(2,grid.Items.Count);
+            status.SelectedItem="待接受";
+            corp++;
+            view.EnsurePilot();
+            Assert.Single(status.Items.Cast<object>());
+            Assert.Empty(grid.Items.Cast<object>());
+            Assert.Empty(search.Text);
+        }
+        finally{dir.Delete(true);}
+        return Task.CompletedTask;
+    });
+
+    [Fact]
+    public Task SovereigntyStartupObservesOnceWithoutOpeningThePage() => RunOnSta(async () =>
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        var memory=(Dictionary<string,object>)typeof(PublicIntel).GetField("Memory",BindingFlags.Static|BindingFlags.NonPublic)!.GetValue(null)!;
+        const string campaigns="sovereignty/campaigns", systems="sovereignty/systems";
+        var saved=memory.Where(p=>p.Key is campaigns or systems).ToArray();
+        try
+        {
+            using var services=new DesktopServices(dir.FullName);
+            var shell=new MainWindow(services){SuppressStartupAutomation=true};
+            try
+            {
+                var now=DateTimeOffset.UtcNow;
+                var claims=Enumerable.Range(1,1000).Select(i=>new PublicIntel.SystemClaim(i,new(null,null,true))).ToArray();
+                memory[campaigns]=new PublicIntel.Snapshot<UniverseView.Campaign[]>([],now,null,now.AddMinutes(2));
+                memory[systems]=new PublicIntel.Snapshot<PublicIntel.Map>(new(claims),now,null,now.AddMinutes(2));
+                void Show(bool enable)=>typeof(MainWindow).GetMethod("ShowIntel",BindingFlags.Instance|BindingFlags.NonPublic)!.Invoke(shell,[enable]);
+                Show(true);
+                Assert.Null(shell.StartupSovereignty);
+                shell.SuppressStartupAutomation=false;
+                Show(false);
+                Assert.Null(shell.StartupSovereignty);
+                Show(true);
+                await shell.StartupSovereignty!;
+                var started=shell.StartupSovereignty;
+                Show(true);
+                Assert.Same(started,shell.StartupSovereignty);
+                Assert.Throws<InvalidDataException>(()=>UniverseView.RecordClaims(services.Db,new(new([]),now.AddSeconds(1),null,now)));
+                var changes=new EveDealer.Core.Storage.IntelHistory(services.Db).SovereigntyChanges(new(){[42]=7},now.ToUnixTimeSeconds()+2);
+                Assert.Equal(42,Assert.Single(changes).SystemId);
+            }
+            finally{shell.Close();}
+        }
+        finally
+        {
+            memory.Remove(campaigns);
+            memory.Remove(systems);
+            foreach(var pair in saved)memory[pair.Key]=pair.Value;
+            dir.Delete(true);
+        }
+    });
+
+    [Fact]
     public Task PilotHubOpensAllTabsOfflineAndPaginatesOnlyPersonalItems() => RunOnSta(async () =>
     {
         var dir=Directory.CreateTempSubdirectory();
@@ -425,8 +524,14 @@ public sealed class DashboardRefreshTests
             store.ReplaceAssets(9001,"corporation",[new(9001,"corporation",88,34,56,"station","CorpSAG1",1,false,false)]);
             store.ReplaceCharacterOrders(101,true,[new(101,123,34,1,55,false,false,10,5,5,1,"2026-12-01",30,"active")]);
             services.Db.ReplaceHubOrders(1,1,[new(1,123,34,false,10,5,1),new(1,124,34,false,11,5,1),new(1,125,34,true,8,5,1)]);
+            services.Db.SaveToken(new(101,"Pilot","publicData","","",0,true));
+            store.UpsertCharacter(new(102,"Other",9001,"Corp",0,0,"[]",0,0,1),walletSynced:true);
             var shell=new MainWindow(services){SuppressStartupAutomation=true};
+            Assert.Equal(101,shell.ActiveCharacterId);
+            shell.NavigateToImmediate("character-profile");
+            var redirected=shell.PageHost.Content;
             shell.NavigateToImmediate("pilot-hub");
+            Assert.Same(redirected,shell.PageHost.Content);
             var hub=Assert.IsType<PilotHubView>(shell.PageHost.Content);
             Assert.IsType<BusinessWorkspace>(hub.Content);
             shell.PageHost.Content=null;
@@ -435,7 +540,19 @@ public sealed class DashboardRefreshTests
             {
                 window.Show();
                 var body=Field<ContentControl>(hub,"body");
-                Assert.Equal(14,PilotHubView.Pages.Length);
+                await WaitUntil(()=>Field<Button>(hub,"fetch").IsEnabled,"角色总览");
+                var picker=Field<ComboBox>(hub,"picker");
+                Assert.Equal("全部角色",picker.SelectedItem.ToString());
+                Assert.Equal(3,picker.Items.Count);
+                hub.SelectActive();
+                await WaitUntil(()=>Field<Button>(hub,"fetch").IsEnabled,"重新绑定");
+                Assert.Equal(0,picker.SelectedIndex);
+                picker.SelectedIndex=1;
+                await WaitUntil(()=>Field<Button>(hub,"fetch").IsEnabled,"选择单个角色");
+                Assert.Equal(1,picker.SelectedIndex);
+                picker.SelectedIndex=0;
+                Assert.Equal(15,PilotHubView.Pages.Length);
+                Assert.Contains("NPC 声望",PilotHubView.Pages);
                 foreach(var tab in PilotHubView.Pages)
                 {
                     hub.Go(tab);
@@ -457,6 +574,27 @@ public sealed class DashboardRefreshTests
                 var order=Assert.Single(((DockPanel)body.Content).Children.OfType<DataGrid>().Single().Items.Cast<object>());
                 var cells=Assert.IsType<object[]>(order.GetType().GetProperty("Cells")!.GetValue(order));
                 Assert.Equal(11d,cells[4]);
+                store.ReplaceCharacterOrders(101,false,[new(101,987,52907,1,55,true,false,4988000.25,2000,0,1,"2026-11-01",30,"expired")]);
+                hub.Go("市场订单");
+                await WaitUntil(()=>Field<Button>(hub,"fetch").IsEnabled,"历史订单");
+                window.Width=1200;
+                window.UpdateLayout();
+                var orders=((DockPanel)body.Content).Children.OfType<DataGrid>().Single();
+                var past=orders.Items.Cast<object>().Single(x=>((object[])x.GetType().GetProperty("Cells")!.GetValue(x)!)[2].Equals("已过期"));
+                string Cell(string header)
+                {
+                    var col=orders.Columns.Single(c=>Equals(c.Header,header));
+                    orders.ScrollIntoView(past,col);
+                    orders.UpdateLayout();
+                    var text=Assert.IsType<TextBlock>(col.GetCellContent(past));
+                    Assert.Equal(TextAlignment.Center,text.TextAlignment);
+                    return text.Text;
+                }
+                Assert.Equal("已过期",Cell("状态"));
+                Assert.Equal("4,988,000.25",Cell("单价"));
+                Assert.Equal("2,000",Cell("总量"));
+                Assert.Equal("—",Cell("中心同向最优价（快照）"));
+                Assert.NotNull(services.GetIconImage(52907));
             }
             finally{window.Close();shell.Close();}
         }

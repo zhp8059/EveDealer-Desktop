@@ -20,6 +20,8 @@ internal sealed class PilotDataView:UserControl
     readonly Button refresh=new(){Content="从 ESI 读取"};
     readonly TextBox structure=new(){Width=158,ToolTip="可访问市场的建筑 ID"};
     readonly TextBox search=new(){Width=140};
+    readonly ComboBox? contractStatus;
+    readonly TextBlock? contractCount;
     readonly TextBlock note=new(){TextWrapping=TextWrapping.Wrap,Margin=new(3,6,3,6)};
     readonly DataGrid grid=Table();
     readonly TabControl details=new(){Visibility=Visibility.Collapsed};
@@ -30,6 +32,7 @@ internal sealed class PilotDataView:UserControl
 
     static DataGrid Table()
     {
+        var cell=PilotHubView.CenteredCell();
         var table=new DataGrid{IsReadOnly=true,CanUserAddRows=false,AutoGenerateColumns=true,EnableRowVirtualization=true,
             EnableColumnVirtualization=true,SelectionMode=DataGridSelectionMode.Single};
         table.AutoGeneratingColumn+=(_,e)=>{
@@ -39,10 +42,7 @@ internal sealed class PilotDataView:UserControl
                 e.PropertyName is "数量" or "累计数量" or "挂单数"?"N0":null;
             col.Binding=new Binding(e.PropertyName){StringFormat=format,TargetNullValue="—",Mode=BindingMode.OneWay};
             col.MinWidth=format=="yyyy-MM-dd HH:mm:ss"?158:82;
-            var style=new Style(typeof(TextBlock));
-            style.Setters.Add(new Setter(TextBlock.TextAlignmentProperty,TextAlignment.Center));
-            style.Setters.Add(new Setter(VerticalAlignmentProperty,VerticalAlignment.Center));
-            col.ElementStyle=style;
+            col.ElementStyle=cell;
         };
         return table;
     }
@@ -65,6 +65,17 @@ internal sealed class PilotDataView:UserControl
             var button=new Button{Content=key,Margin=new(3,0,0,0)};
             button.Click+=async(_,_)=>await Read(key);
             actions.Add(button);bar.Children.Add(button);
+        }
+        if(source==Resource.CorpContracts)
+        {
+            contractStatus=new ComboBox{MinWidth=118,Margin=new(6,0,0,0),ToolTip="按军团合同状态筛选",
+                ItemsSource=new[]{"全部状态"},SelectedIndex=0};
+            System.Windows.Automation.AutomationProperties.SetName(contractStatus,"军团合同状态");
+            contractStatus.SelectionChanged+=(_,_)=>Filter();
+            bar.Children.Add(new TextBlock{Text="  状态",VerticalAlignment=VerticalAlignment.Center});
+            bar.Children.Add(contractStatus);
+            contractCount=new TextBlock{VerticalAlignment=VerticalAlignment.Center,Margin=new(6,0,0,0)};
+            bar.Children.Add(contractCount);
         }
         bar.Children.Add(new TextBlock{Text="  筛选 ",VerticalAlignment=VerticalAlignment.Center});
         bar.Children.Add(search);
@@ -106,19 +117,38 @@ internal sealed class PilotDataView:UserControl
         {
             bound=next;
             grid.ItemsSource=null;
+            if(contractStatus!=null){contractStatus.ItemsSource=new[]{"全部状态"};contractStatus.SelectedIndex=0;}
             search.Clear();
             structure.Clear();
         }
         grid.ItemsSource=null;details.Items.Clear();details.Visibility=Visibility.Collapsed;
+        if(contractCount!=null)contractCount.Text="";
         note.Text=source==Resource.Market?"输入玩家建筑 ID，按物品、买卖方向和价格汇总剩余量与深度。需有建筑市场访问权限。":
-            "读取当前角色获准查阅的数据，所有时间为本机时间。"+(source==Resource.Standings?"吉他中介费按原始声望计算。":"");
+            "读取当前角色获准查阅的数据，所有时间为本机时间。";
     }
+    internal void BindRows(IEnumerable rows)
+    {
+        if(contractStatus!=null)
+        {
+            var selected=contractStatus.SelectedItem as string;
+            grid.ItemsSource=null;
+            var options=rows.Cast<object>().Select(ContractStatus).Distinct().Order().Prepend("全部状态").ToArray();
+            contractStatus.ItemsSource=options;
+            contractStatus.SelectedIndex=Math.Max(0,Array.IndexOf(options,selected));
+        }
+        grid.ItemsSource=rows;
+        Filter();
+    }
+    static string ContractStatus(object row)=>row.GetType().GetProperty("状态")?.GetValue(row) as string??"未知";
     void Filter()
     {
         if(grid.ItemsSource==null)return;
         string key=search.Text.Trim();
         var view=CollectionViewSource.GetDefaultView(grid.ItemsSource);
-        view.Filter=key.Length==0?null:x=>x.ToString()?.Contains(key,StringComparison.OrdinalIgnoreCase)==true;
+        var state=contractStatus is {SelectedIndex:>0}?contractStatus.SelectedItem as string:null;
+        view.Filter=key.Length==0 && state==null?null:x=>
+            (state==null || ContractStatus(x)==state) && (key.Length==0 || x.ToString()?.Contains(key,StringComparison.OrdinalIgnoreCase)==true);
+        if(contractCount!=null && grid.ItemsSource is ICollection rows)contractCount.Text=$"{grid.Items.Count:N0} / {rows.Count:N0} 条";
     }
     void Detail(string title,IEnumerable values)
     {
@@ -216,15 +246,6 @@ internal sealed class PilotDataView:UserControl
                         rows=Enumerable.Range(1,7).Select(i=>new{部门=i,机库=div.HangarName(i),钱包=div.WalletName(i)}).ToArray();
                         await Dispatcher.InvokeAsync(()=>{Check();DivisionNames?.Invoke(div);services.NotifyHangarsChanged();});
                         break;
-                    case Resource.Standings:
-                        var standings=await api.Standings(id,token,ct);
-                        var skills=services.Characters.GetSkills(id);
-                        var level=skills.FirstOrDefault(x=>x.SkillId==3446)?.ActiveLevel??0;
-                        info=skills.Count==0?"缺少技能快照，刷新角色后可计算吉他费率":$"经纪人关系学 {level} 级 · 吉他 4-4 中介费 {JitaRate(standings,level):0.####}%";
-                        var owners=await api.ResolveNames(services.Characters,standings.Select(x=>x.from_id),ct);
-                        rows=standings.OrderByDescending(x=>x.standing).Select(x=>new{类别=x.from_type switch{"agent"=>"代理人","npc_corp"=>"NPC 军团","faction"=>"势力",_=>x.from_type},
-                            名称=x.from_id switch{1000035=>"加达里海军",500001=>"加达里合众国",_=>owners.GetValueOrDefault(x.from_id,$"#{x.from_id}")},原始声望=x.standing.ToString("0.####"),对象ID=x.from_id}).ToArray();
-                        break;
                     case Resource.Colony:
                         if(!detail)
                         {
@@ -261,9 +282,10 @@ internal sealed class PilotDataView:UserControl
             },ct);
             Check();
             if(detail && chosen!=Selected(source==Resource.Colony?"行星ID":"合同ID"))throw new OperationCanceledException();
-            if(rows!=null){grid.ItemsSource=rows;Filter();}
+            if(rows!=null)BindRows(rows);
             details.Items.Clear();foreach(var (title,items) in content)Detail(title,items);
-            note.Text=$"ESI · {DateTime.Now:MM-dd HH:mm:ss} · {grid.Items.Count:N0} 条  {info}";
+            var count=contractCount==null?$" · {grid.Items.Count:N0} 条":"";
+            note.Text=$"ESI · {DateTime.Now:MM-dd HH:mm:ss}{count}  {info}";
         }
         catch(OperationCanceledException){if(identity==bound)note.Text="读取已取消";}
         catch(Core.Networking.EsiHttpException e) when(source==Resource.Divisions && e.StatusCode is System.Net.HttpStatusCode.Forbidden or System.Net.HttpStatusCode.Unauthorized)

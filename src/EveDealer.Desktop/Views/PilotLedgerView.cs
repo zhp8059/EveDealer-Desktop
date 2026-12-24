@@ -242,8 +242,9 @@ internal sealed class PilotLedgerView : UserControl
         var grid=new DataGrid{AutoGenerateColumns=false,IsReadOnly=true,CanUserAddRows=false,
             CanUserDeleteRows=false,EnableRowVirtualization=true,EnableColumnVirtualization=true,
             HeadersVisibility=DataGridHeadersVisibility.Column,ItemsSource=rows,Height=Math.Clamp(43+rows.Length*31,86,330)};
+        var cell=PilotHubView.CenteredCell();
         foreach(var c in cols)
-            grid.Columns.Add(new DataGridTextColumn{Header=c.Header,Width=c.Width,
+            grid.Columns.Add(new DataGridTextColumn{Header=c.Header,Width=c.Width,ElementStyle=cell,
                 Binding=new Binding(c.Path){Mode=BindingMode.OneWay,StringFormat=c.Format,TargetNullValue="—"}});
         return grid;
     }

@@ -16,7 +16,7 @@ public sealed class SecretaryView : UserControl
 这不是自动交易脚本，也不保证收益。EVE 经济会变，先看成交量、成本和竞争，再决定是否下单。
 
 ## 一、先准备角色设置
-1. 打开「人物档案」，设置技能、商业植入体（RR/MY/SC/BX/RX）、声望和挂单中介费。
+1. 打开「角色中心」，查看技能和植入体，在「NPC 声望」中读取角色声望与吉他中介费估算。
 2. 设置里的「采购价来源」决定默认估值；需要分别控制材料和成品价时，在「设置 → 市场与价源」填写材料/成品价源。
 3. 有特定物品的合同/市场成交价时，可用「自定义价格」覆盖。
 
@@ -56,7 +56,7 @@ public sealed class SecretaryView : UserControl
     private static readonly (string Label, string ModuleKey)[] ModuleButtons =
     [
         ("商品分析", "product-analysis"),
-        ("人物档案", "character-profile"),
+        ("角色中心", "pilot-hub"),
         ("资产财富", "asset-wealth"),
         ("军团总监", "corp-director"),
         ("宏观经济", "macro-economy"),

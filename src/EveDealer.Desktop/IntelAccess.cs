@@ -8,6 +8,7 @@ namespace EveDealer.Desktop;
 public partial class MainWindow
 {
     internal bool IntelVisible {get;private set;}
+    internal Task? StartupSovereignty {get;private set;}
     CancellationTokenSource? _membership;
     internal static bool Restricted(string key)=>key is "萨沙入侵" or "势力战争" or "叛乱" or "战场复盘" or "主权" or "工业系数";
     // Both IDs must belong to the same signed-in pilot, independent of the current selection.
@@ -85,7 +86,12 @@ public partial class MainWindow
                 if(item.Tag is string key && Restricted(key))
                     item.Visibility=allowed?Visibility.Visible:Visibility.Collapsed;
         foreach(var dashboard in _viewCache.Values.OfType<DashboardView>())dashboard.ShowIntel(allowed);
-        if(allowed)return;
+        if(allowed)
+        {
+            if(!SuppressStartupAutomation && !_closing && !Services.PublicIntel.Testing)
+                StartupSovereignty??=UniverseView.RefreshSovereignty(_services);
+            return;
+        }
         foreach(var pair in _floating.Where(p=>Restricted(p.Key)).ToArray())pair.Value.Close();
         if(_currentRoute!=null && Restricted(_currentRoute))NavigateTo("home",false);
     }

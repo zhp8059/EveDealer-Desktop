@@ -37,7 +37,7 @@ internal sealed class UniverseView : UserControl
     record SystemRow(long Id,string Region,string Constellation,string System,string Zone);
     string costReport="";
     record Cost(SystemRow Place,double?[] Values);
-    record Campaign(long solar_system_id,long defender_id,DateTimeOffset start_time,string event_type);
+    internal record Campaign(long solar_system_id,long defender_id,DateTimeOffset start_time,string event_type);
     record Owner(long id,string name);
     internal static string RemainingTime(TimeSpan t) => t<=TimeSpan.Zero?"已到时":
         (t.Days>0?$"{t.Days}天":"")+$"{t.Hours:D2}小时{t.Minutes:D2}分{t.Seconds:D2}秒";
@@ -230,6 +230,7 @@ internal sealed class UniverseView : UserControl
             map=new StarmapIndex((await services.Portal.Atlas()).Map);
             if(sovereignty)
             {
+                if(host is MainWindow { StartupSovereignty:{IsCompleted:false} startup })await startup;
                 bool HasData()=>PublicIntel.Available("sovereignty/campaigns") && PublicIntel.Available("sovereignty/systems");
                 if(!refresh && !HasData())
                 {
@@ -292,27 +293,41 @@ internal sealed class UniverseView : UserControl
         finally{scan.IsEnabled=true;busy=false;}
     }
 
-    async Task Claims(bool refresh)
+    internal static async Task RefreshSovereignty(DesktopServices services)
     {
-        var history=new IntelHistory(services.Db);
+        try { await ReadClaims(services,true); }
+        catch(Exception ex){System.Diagnostics.Trace.WriteLine("主权启动刷新失败 · "+PublicIntel.DisplayError(ex));}
+    }
+
+    static async Task<(Campaign[] Campaigns,List<IntelHistory.Change> Changes,DateTimeOffset Stamp)> ReadClaims(DesktopServices services,bool refresh)
+    {
         var campaignsTask=PublicIntel.Read<Campaign[]>("sovereignty/campaigns",diskOnly:!refresh);
         var mapTask=PublicIntel.Read<PublicIntel.Map>("sovereignty/systems",diskOnly:!refresh);
         await Task.WhenAll(campaignsTask,mapTask);
-        var campaigns=await campaignsTask;
-        var source=await mapTask;
-        if(source.solar_systems.Length<1000)throw new InvalidDataException("主权快照不完整");
-        var states=new Dictionary<long,long>();
-        foreach(var s in source.solar_systems)
+        var snapshot=PublicIntel.Cached<PublicIntel.Map>("sovereignty/systems")!;
+        var changes=await Task.Run(()=>RecordClaims(services.Db,snapshot));
+        return (await campaignsTask,changes,snapshot.Time);
+    }
+
+    internal static List<IntelHistory.Change> RecordClaims(DealerDb db,PublicIntel.Snapshot<PublicIntel.Map> snapshot)
+    {
+        if(snapshot.Value.solar_systems is not {Length:>=1000} systems)throw new InvalidDataException("主权快照不完整");
+        var states=new Dictionary<long,long>(systems.Length);
+        foreach(var s in systems)
         {
             if(s.claim?.alliance is {} a) states.Add(s.solar_system_id,a.alliance_id);
             else if(s.claim?.unclaimed==true) states.Add(s.solar_system_id,0);
             else if(s.claim?.faction is {} npc) states.Add(s.solar_system_id,-npc.faction_id);
         }
-        var stamp=PublicIntel.Cached<PublicIntel.Map>("sovereignty/systems")!.Time;
-        var changes=await Task.Run(()=>history.SovereigntyChanges(states,stamp.ToUnixTimeSeconds()));
+        return new IntelHistory(db).SovereigntyChanges(states,snapshot.Time.ToUnixTimeSeconds());
+    }
+
+    async Task Claims(bool refresh)
+    {
+        var (campaigns,changes,stamp)=await ReadClaims(services,refresh);
         var ids=campaigns.Select(x=>x.defender_id).Concat(changes.SelectMany(x=>new[]{x.Previous,x.Current}))
             .Where(x=>x!=0).Select(Math.Abs).Distinct().ToArray();
-        var names=services.Characters.GetUniverseNames(ids);
+        var names=await Task.Run(()=>services.Characters.GetUniverseNames(ids));
         foreach(var batch in ids.Where(id=>!names.ContainsKey(id) && refresh).Chunk(500))
         {
             try

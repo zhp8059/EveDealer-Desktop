@@ -10,7 +10,7 @@ namespace EveDealer.Desktop.Views;
 
 internal sealed partial class PilotHubView : UserControl
 {
-    internal static readonly string[] Pages = ["总览","技能","植入体","钱包","刷怪报表","账单","资产","蓝图","工业","市场订单","合同","采矿记录","忠诚点","邮件"];
+    internal static readonly string[] Pages = ["总览","技能","植入体","钱包","刷怪报表","账单","资产","蓝图","工业","市场订单","合同","采矿记录","忠诚点","NPC 声望","邮件"];
     readonly DesktopServices s;
     readonly MainWindow shell;
     readonly ComboBox picker = new(){ MinWidth=148, MaxWidth=235, Margin=new(3) };
@@ -33,7 +33,6 @@ internal sealed partial class PilotHubView : UserControl
     {
         s=services;
         shell=host;
-        pilot=host.ActiveCharacterId;
         fetch=ButtonOf("读取本页",()=>LoadPage(true));
         picker.SelectionChanged+=(_,_)=>{ if(!binding && picker.SelectedItem is Choice item) { pilot=item.Id; LoadPage(); } };
         foreach(var tab in Pages) tabs.Children.Add(ButtonOf(tab,()=>Go(tab)));
@@ -51,7 +50,7 @@ internal sealed partial class PilotHubView : UserControl
         Unloaded+=(_,_)=>{pending?.Cancel();body.Content=null;};
     }
 
-    internal void SelectActive(){pilot=shell.ActiveCharacterId;LoadPage();}
+    internal void SelectActive(){if(pilot.HasValue)pilot=shell.ActiveCharacterId;LoadPage();}
     internal void RefreshData(){if(IsLoaded && pending==null && page is "总览" or "技能" or "资产" or "蓝图" or "工业" or "市场订单") LoadPage();}
     internal void Go(string tab){page=tab;LoadPage();}
     void Select(long id,string tab){pilot=id;Go(tab);}
@@ -118,7 +117,7 @@ internal sealed partial class PilotHubView : UserControl
                 return tab switch
                 {
                     "总览" or "技能" or "植入体"=>Profiles(users,tab,ct),
-                    "合同" or "忠诚点" or "邮件"=>await Private(users,tab,online,ct),
+                    "合同" or "忠诚点" or "NPC 声望" or "邮件"=>await Private(users,tab,online,ct),
                     _=>Snapshots(users,selected,tab,ct)
                 };
             },ct);
@@ -153,6 +152,7 @@ internal sealed partial class PilotHubView : UserControl
     static Border Card(UIElement content,double width=double.NaN)
     {
         var card=new Border{Child=content,Width=width,Padding=new(7),Margin=new(4),CornerRadius=new(6),BorderThickness=new(1)};
+        card.SetValue(TextBlock.TextAlignmentProperty,TextAlignment.Center);
         card.SetResourceReference(Border.BackgroundProperty,"CardBgBrush");
         card.SetResourceReference(Border.BorderBrushProperty,"BorderBrushMain");
         return card;

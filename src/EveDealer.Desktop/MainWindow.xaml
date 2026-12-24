@@ -37,7 +37,7 @@
                 </Image>
                 <Button x:Name="RefreshDataButton" Content="刷新数据" ToolTip="同步行情及全部已登录角色" Style="{DynamicResource PrimaryButtonStyle}" DockPanel.Dock="Right" Margin="6,0,0,0" VerticalAlignment="Center" Click="OnRefreshData"/>
                 <Button x:Name="LoginButton" Content="登录 EVE" DockPanel.Dock="Right" Margin="6,0,0,0" VerticalAlignment="Center" Click="OnLoginEve"/>
-                <ComboBox x:Name="CharacterCombo" ToolTip="切换当前角色，联动库存、蓝图、任务、财富、人物档案与所属军团" Width="170" DockPanel.Dock="Right" Margin="8,0,0,0" VerticalAlignment="Center"/>
+                <ComboBox x:Name="CharacterCombo" ToolTip="切换当前角色，联动库存、蓝图、任务、财富、角色中心与所属军团" Width="170" DockPanel.Dock="Right" Margin="8,0,0,0" VerticalAlignment="Center"/>
                 <Button Content="搜索" DockPanel.Dock="Right" Margin="6,0,0,0" VerticalAlignment="Center" Click="OnGlobalSearchClick"/>
 
                 <Grid>
@@ -138,7 +138,6 @@
                         <TreeViewItem Header="角色管理" ItemContainerStyle="{DynamicResource NavTreeItemStyle}" Uid="&#xE77B;" IsExpanded="False">
                             <TreeViewItem Header="角色中心" Tag="pilot-hub"/>
                             <TreeViewItem Header="角色与军团总览" Tag="overview"/>
-                            <TreeViewItem Header="人物档案" Tag="character-profile"/>
                         </TreeViewItem>
 
                         <TreeViewItem Header="军团管理" ItemContainerStyle="{DynamicResource NavTreeItemStyle}" Uid="&#xE716;" IsExpanded="False">

@@ -11,6 +11,7 @@ public sealed class IconPackService : IDisposable
 {
     private readonly object _lock = new();
     private ZipArchive? _zip;
+    private Lazy<IconPackService>? _embedded;
     private Dictionary<string, string> _index = new();
 
     public bool IsLoaded => _zip is not null && _index.Count > 0;
@@ -20,7 +21,12 @@ public sealed class IconPackService : IDisposable
     {
         try
         {
-            if (File.Exists(packPath)) _zip = ZipFile.OpenRead(packPath);
+            if (File.Exists(packPath))
+            {
+                // A previously installed pack may predate ships included with this build.
+                if(fallback!=null)_embedded=new(()=>new IconPackService(null,fallback));
+                _zip = ZipFile.OpenRead(packPath);
+            }
             else if (fallback?.Invoke() is Stream embedded) _zip = new ZipArchive(embedded, ZipArchiveMode.Read);
             else return;
             var idxEntry = _zip.GetEntry("index.json");
@@ -40,11 +46,10 @@ public sealed class IconPackService : IDisposable
 
     public byte[]? GetIconPngBytes(int typeId)
     {
-        if (!_index.TryGetValue(typeId.ToString(), out var entryName)) return null;
         lock (_lock)
         {
-            var entry = _zip?.GetEntry(entryName);
-            if (entry is null) return null;
+            if (!_index.TryGetValue(typeId.ToString(), out var entryName) || _zip?.GetEntry(entryName) is not {} entry)
+                return _embedded?.Value.GetIconPngBytes(typeId);
             using var src = entry.Open();
             using var ms = new MemoryStream((int)Math.Max(1024, entry.Length));
             src.CopyTo(ms);
@@ -58,6 +63,8 @@ public sealed class IconPackService : IDisposable
         {
             _zip?.Dispose();
             _zip = null;
+            if(_embedded?.IsValueCreated==true)_embedded.Value.Dispose();
+            _embedded=null;
         }
     }
 }

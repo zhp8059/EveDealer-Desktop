@@ -7,15 +7,57 @@ namespace EveDealer.Desktop.Views;
 
 internal sealed partial class PilotHubView
 {
+    Action StandingTable(List<Person> users,Func<long,string> name,CancellationToken ct)
+    {
+        var lines=new List<Line>();
+        var summary=new List<(string Pilot,string Estimate)>();
+        var stamps=s.Characters.SnapshotTimes();
+        foreach(var u in users)
+        {
+            ct.ThrowIfCancellationRequested();
+            if(u.Info.Standings is not {} values)
+            {
+                summary.Add((u.Name,u.Info.Missing.Count>0?"未授权":"读取失败"));
+                continue;
+            }
+            string estimate="缺少技能快照";
+            if(stamps.ContainsKey((u.Id,"skills")))
+            {
+                int level=s.Characters.GetSkills(u.Id).FirstOrDefault(x=>x.SkillId==3446)?.ActiveLevel??0;
+                estimate=$"经纪人关系学 {level} 级 · {PilotReads.JitaRate(values,level):0.####}%";
+            }
+            summary.Add((u.Name,estimate));
+            foreach(var x in values.OrderByDescending(x=>x.standing))
+            {
+                var kind=x.from_type switch{"agent"=>"代理人","npc_corp"=>"NPC 军团","faction"=>"势力",_=>"其他"};
+                var label=x.from_id switch{1000035=>"加达里海军",500001=>"加达里合众国",_=>name(x.from_id)};
+                lines.Add(new(u.Name,kind,$"{u.Name} {kind} {label} {x.from_id} {x.standing}",
+                    [label,x.standing,kind,u.Name,x.from_id]));
+            }
+        }
+        return ()=>
+        {
+            var cards=new WrapPanel();
+            foreach(var item in summary)
+                cards.Children.Add(Card(new StackPanel{Children={Text(item.Pilot,15,"SignalBrush"),Text(item.Estimate)}},220));
+            Table($"已读取 {users.Count(u=>u.Info.Standings!=null)}/{users.Count} 人   ·   原始声望 {lines.Count:N0} 条",
+                ["名称","原始声望","类别","角色","对象 ID"],lines,OptionsFor(lines.Select(x=>x.A),"全部角色"),
+                OptionsFor(lines.Select(x=>x.B),"全部类别"),
+                new ScrollViewer{Content=cards,MaxHeight=154,VerticalScrollBarVisibility=ScrollBarVisibility.Auto});
+        };
+    }
+
     async Task<Action> Private(List<Person> users,string tab,bool online,CancellationToken ct)
     {
         if(!online)
             return ()=>body.Content=Card(Text(tab switch{
+                "NPC 声望"=>"点击“读取本页”查看势力、NPC 军团和代理人的原始声望，以及吉他 4-4 中介费估算。可选择单个角色或全部角色。",
                 "邮件"=>"点击“读取本页”查看已授权的邮件。需要在角色中心档位勾选邮件正文，正文只在选中后读取。草稿和标记仅在本地使用。",
                 "合同"=>"读取个人合同后可按方向、类型和状态查看。合同物品与竞价详情仍可从市场交易中的个人合同打开。",
                 _=>"读取角色忠诚点后，使用本机 LP 商店缓存和市场价格估算兑换收益。"},15));
         IEnumerable<long> Keys(Person u)=>tab switch
         {
+            "NPC 声望"=>(u.Info.Standings??[]).Select(x=>x.from_id),
             "忠诚点"=>(u.Info.Lp??[]).Select(x=>(long)x.corporation_id),
             "合同"=>(u.Info.Contracts??[]).SelectMany(x=>new[]{x.issuer_id,x.assignee_id,x.acceptor_id,x.start_location_id,x.end_location_id}),
             _=>(u.Info.Mail??[]).Select(x=>x.from)
@@ -24,6 +66,7 @@ internal sealed partial class PilotHubView
         var names=await new PilotReads(s.Esi).ResolveNames(s.Characters,keys,ct);
         foreach(var u in users)names[u.Id]=u.Name;
         string Name(long id)=>id==0?"—":names.GetValueOrDefault(id,$"#{id}");
+        if(tab=="NPC 声望")return StandingTable(users,Name,ct);
         if(tab=="邮件")
         {
             var mail=users.SelectMany(u=>(u.Info.Mail??[]).Select(x=>new Envelope(u,x,Name(x.from)))).OrderByDescending(x=>x.Mail.timestamp).ToList();
@@ -85,7 +128,7 @@ internal sealed partial class PilotHubView
             var owner=string.Join("、",group.Select(x=>x.User.Name));
             var state=active?"进行中":"历史";
             rows.Add(new(state,type,$"{owner} {c.title} {c.contract_id} {Name(c.issuer_id)} {Name(c.assignee_id)} {Name(c.start_location_id)} {Name(c.end_location_id)} {direction}",
-                [type,c.title??"—",direction,c.status,owner,Name(c.issuer_id),Name(c.assignee_id),c.price,c.reward,c.collateral,Name(c.start_location_id),Name(c.end_location_id),When(c.date_expired),c.contract_id]));
+                [type,c.title??"—",direction,PilotDataView.Status(c.status),owner,Name(c.issuer_id),Name(c.assignee_id),c.price,c.reward,c.collateral,Name(c.start_location_id),Name(c.end_location_id),When(c.date_expired),c.contract_id]));
         }
         return ()=>Table($"已读取 {users.Count(x=>x.Info.Contracts!=null)}/{users.Count} 人   ·   进行中 {rows.Count(r=>r.A=="进行中")}   ·   历史 {rows.Count(r=>r.A=="历史")}   ·   搜索“发出”或“收到”可筛选方向",
             ["类型","标题","方向","状态","关联角色","发布人","受让人","价格","报酬","抵押","起点","终点","到期 UTC","编号"],

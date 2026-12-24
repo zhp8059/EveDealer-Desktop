@@ -18,12 +18,14 @@ public sealed class BattleImageRecoveryTests
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage req,CancellationToken ct)=>send(req,ct);
     }
 
-    static HttpResponseMessage Good()
+    static HttpResponseMessage Good()=>new(HttpStatusCode.OK){Content=new ByteArrayContent(Sample())};
+
+    static byte[] Sample()
     {
         using var input=typeof(BattleView).Assembly.GetManifestResourceStream("Brackets.stargate.png")!;
         using var output=new MemoryStream();
         input.CopyTo(output);
-        return new(HttpStatusCode.OK){Content=new ByteArrayContent(output.ToArray())};
+        return output.ToArray();
     }
 
     [Fact]
@@ -85,33 +87,116 @@ public sealed class BattleImageRecoveryTests
     }
 
     [Fact]
-    public Task FailedVisibleImageRetriesWithoutRebindingOrReopening()
+    public async Task RateLimitPausesOnlyNetworkAndKeepsLocalImagesAvailable()
+    {
+        var folder=Directory.CreateTempSubdirectory("portrait-limit-");
+        try
+        {
+            int calls=0;
+            using var client=new HttpClient(new Handler((req,ct)=>{
+                Assert.Equal(HttpVersion.Version20,req.Version);
+                Interlocked.Increment(ref calls);
+                var response=new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+                response.Headers.RetryAfter=new(TimeSpan.FromSeconds(60));
+                return Task.FromResult(response);
+            }));
+            var cache=new BattleAssets.PublicImages(client);
+            Assert.Null(await cache.Get(folder.FullName,1,"characters",true,default));
+            Assert.Null(await cache.Get(folder.FullName,2,"characters",true,default));
+            File.WriteAllBytes(Path.Combine(folder.FullName,"-3.img"),Sample());
+            Assert.NotNull(await cache.Get(folder.FullName,3,"characters",true,default));
+            Assert.Equal(1,calls);
+        }
+        finally{folder.Delete(true);}
+    }
+
+    [Fact]
+    public Task LocalPortraitBypassesBlockedDownloadsAndRecyclingCancelsOldRow()=>OnSta(()=>
+    {
+        var folder=Directory.CreateTempSubdirectory("portrait-mixed-");
+        try
+        {
+            var path=folder.CreateSubdirectory("portraits").FullName;
+            File.WriteAllBytes(Path.Combine(path,"-42.img"),Sample());
+            var gate=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int calls=0,stopped=0;
+            using var client=new HttpClient(new Handler(async (req,ct)=>{
+                Interlocked.Increment(ref calls);
+                try{await gate.Task.WaitAsync(ct);}
+                catch(OperationCanceledException){Interlocked.Increment(ref stopped);throw;}
+                return Good();
+            }));
+            var cache=new BattleAssets.PublicImages(client);
+            using var pictures=BattleReportImages.Create(folder.FullName,true,cache:cache);
+            var panel=new StackPanel();
+            panel.SetValue(BattleThumb.CatalogProperty,pictures);
+            BattleThumb Add(long id)
+            {
+                var t=new BattleThumb{Id=id};
+                panel.Children.Add(t);
+                t.RaiseEvent(new RoutedEventArgs(FrameworkElement.LoadedEvent));
+                return t;
+            }
+            int limit=BattleAssets.PublicImages.MaxDownloads;
+            var rows=Enumerable.Range(1,limit).Select(i=>Add(i)).ToList();
+            WaitUntil(()=>calls==limit);
+            var extra=Add(41);
+            var disk=Add(42);
+            WaitUntil(()=>disk.Source is System.Windows.Media.Imaging.BitmapImage);
+            Assert.Equal(limit,calls);
+            using var offline=BattleReportImages.Create(folder.FullName,false,cache:cache);
+            var copy=new BattleThumb();
+            offline.Attach(new(42,false),copy);
+            Assert.Same(disk.Source,copy.Source);
+            rows[0].Id=42;
+            Assert.Same(disk.Source,rows[0].Source);
+            WaitUntil(()=>stopped==1 && calls==limit+1);
+            gate.SetResult();
+            WaitUntil(()=>extra.Source is System.Windows.Media.Imaging.BitmapImage &&
+                rows.Skip(1).All(t=>t.Source is System.Windows.Media.Imaging.BitmapImage));
+            Assert.Same(disk.Source,rows[0].Source);
+        }
+        finally{folder.Delete(true);}
+    });
+
+    static void WaitUntil(Func<bool> ready,Action? retry=null)
+    {
+        var frame=new DispatcherFrame();
+        var timer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(10)};
+        var stopwatch=System.Diagnostics.Stopwatch.StartNew();
+        timer.Tick+=(_,_)=>{
+            if(ready() || stopwatch.Elapsed.TotalSeconds>4)frame.Continue=false;
+            else retry?.Invoke();
+        };
+        timer.Start();
+        Dispatcher.PushFrame(frame);
+        timer.Stop();
+        Assert.True(ready());
+    }
+
+    [Fact]
+    public Task FailedVisibleImageRetriesWithoutRebindingOrReopening()=>OnSta(()=>
+    {
+        var image=new DrawingImage();
+        image.Freeze();
+        int calls=0;
+        using var pictures=new BattleReportImages((key,ct)=>Task.FromResult<ImageSource?>(Interlocked.Increment(ref calls)==1?null:image));
+        var panel=new StackPanel();
+        var target=new BattleThumb{Id=1};
+        panel.SetValue(BattleThumb.CatalogProperty,pictures);
+        panel.Children.Add(target);
+        target.RaiseEvent(new RoutedEventArgs(FrameworkElement.LoadedEvent));
+        WaitUntil(()=>target.Source==image,pictures.Retry);
+        Assert.Equal(2,calls);
+    });
+
+    static Task OnSta(Action body)
     {
         var done=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread=new Thread(()=>{
             try
             {
-                var image=new DrawingImage();
-                image.Freeze();
-                int calls=0;
-                using var pictures=new BattleReportImages((key,ct)=>Task.FromResult<ImageSource?>(Interlocked.Increment(ref calls)==1?null:image));
-                var panel=new StackPanel();
-                var target=new BattleThumb{Id=1};
-                panel.SetValue(BattleThumb.CatalogProperty,pictures);
-                panel.Children.Add(target);
-                target.RaiseEvent(new RoutedEventArgs(FrameworkElement.LoadedEvent));
-                var frame=new DispatcherFrame();
-                var timer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(15)};
-                var stopwatch=System.Diagnostics.Stopwatch.StartNew();
-                timer.Tick+=(_,_)=>{
-                    if(target.Source==image || stopwatch.Elapsed.TotalSeconds>3)frame.Continue=false;
-                    else pictures.Retry();
-                };
-                timer.Start();
-                Dispatcher.PushFrame(frame);
-                timer.Stop();
-                Assert.Same(image,target.Source);
-                Assert.Equal(2,calls);
+                body();
                 done.SetResult();
             }
             catch(Exception ex){done.SetException(ex);}
@@ -119,6 +204,6 @@ public sealed class BattleImageRecoveryTests
         }){IsBackground=true};
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
-        return done.Task.WaitAsync(TimeSpan.FromSeconds(8));
+        return done.Task.WaitAsync(TimeSpan.FromSeconds(16));
     }
 }

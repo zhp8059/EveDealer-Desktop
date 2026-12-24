@@ -236,7 +236,6 @@ public partial class MainWindow : Window, IHostNavigator
                 DashboardView dash => dash.RefreshStats,
                 OverviewView overview => overview.SelectActive,
                 PilotHubView hub => hub.SelectActive,
-                ProfilesView profiles => profiles.SelectActive,
                 WealthView wealth => wealth.SelectActive,
                 InventoryView inventory => inventory.SelectActive,
                 CorpDirectorView corp => corp.SelectActive,
@@ -562,6 +561,7 @@ public partial class MainWindow : Window, IHostNavigator
 
     private void NavigateTo(string routeKey, bool recordHistory, bool selectTreeItem = true, bool immediate = false)
     {
+        if (routeKey=="character-profile")routeKey="pilot-hub";
         if (Restricted(routeKey) && !IntelVisible){SelectNavByTag(_currentRoute??"home");return;}
         if (_floating.TryGetValue(WindowKey(routeKey), out var floating))
         {
@@ -609,7 +609,7 @@ public partial class MainWindow : Window, IHostNavigator
                 break;
             case "工业系数":
             case "主权":
-                PageHost.Content = GetOrCreateView(routeKey, () => new UniverseView(_services,routeKey=="主权"));
+                PageHost.Content = GetOrCreateView(routeKey, () => new UniverseView(_services,routeKey=="主权",routeKey=="主权"?this:null));
                 StatusText.Text = $"战况情报 · {routeKey}";
                 break;
             case "叛乱":
@@ -778,12 +778,6 @@ public partial class MainWindow : Window, IHostNavigator
                 PageHost.Content = ov;
                 StatusText.Text = "功能模块：角色与军团总览";
                 Schedule(ov.RefreshData);
-                break;
-            case "character-profile":
-                var profiles = GetOrCreateView("character-profile", () => new ProfilesView(_services, this));
-                PageHost.Content = profiles;
-                StatusText.Text = "功能模块：人物档案";
-                Schedule(profiles.RefreshData);
                 break;
             case "corp-director":
                 var corp = GetOrCreateView("corp-director", () => new CorpDirectorView(_services, this));

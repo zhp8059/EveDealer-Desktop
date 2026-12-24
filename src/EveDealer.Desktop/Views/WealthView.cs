@@ -1796,13 +1796,17 @@ public sealed class WealthView : UserControl
         _ => bucket
     };
 
-    private static string StateLabel(string? state) => state switch
+    internal static string StateLabel(string? state) => state switch
     {
         "active" => "当前",
-        "expired" => "过期",
-        "cancelled" => "撤销",
-        "completed" => "完成",
-        "failed" => "失败",
+        "expired" => "已过期",
+        "cancelled" or "canceled" => "已撤销",
+        "completed" or "fulfilled" => "已完成",
+        "failed" => "已失败",
+        "partial" => "部分成交",
+        "pending" => "待处理",
+        "revoked" => "已撤销",
+        "rejected" => "已拒绝",
         null or "" => "-",
         _ => state
     };

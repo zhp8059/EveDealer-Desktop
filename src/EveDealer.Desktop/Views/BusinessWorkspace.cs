@@ -36,11 +36,10 @@ internal sealed class BusinessWorkspace : DockPanel
         ["locations"] = (670, 380, "库存", "asset-wealth"),
         ["asset-wealth"] = (700, 460, "库存", "overview"),
         ["pilot-hub"] = (420, 460, "overview", "设置"),
-        ["overview"] = (700, 460, "character-profile", "工业项目"),
-        ["character-profile"] = (700, 420, "overview", "设置"),
+        ["overview"] = (700, 460, "pilot-hub", "工业项目"),
         ["corp-director"] = (700, 440, "overview", "库存"),
         ["maintenance"] = (680, 430, "设置", "home"),
-        ["设置"] = (670, 360, "maintenance", "character-profile"),
+        ["设置"] = (670, 360, "maintenance", "pilot-hub"),
         ["secretary"] = (520, 380, "生产规划", "routes")
     };
 

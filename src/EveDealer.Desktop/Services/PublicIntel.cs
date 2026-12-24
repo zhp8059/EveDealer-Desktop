@@ -77,6 +77,7 @@ internal static class PublicIntel
                 next=new(value,now,response.Headers.ETag?.ToString(),until);
             }
         }
+        if(next.Value is Map { solar_systems: not { Length: >= 1000 } })throw new InvalidDataException("主权快照不完整");
         Memory[key]=next;
         try
         {

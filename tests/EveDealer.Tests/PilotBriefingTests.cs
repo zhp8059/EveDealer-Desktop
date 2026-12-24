@@ -20,6 +20,7 @@ public class PilotBriefingTests
                 "/characters/5/mail/"=>"""[{"from":1,"mail_id":42,"is_read":false,"subject":"hi","labels":[1],"timestamp":"2026-12-03T00:43:00Z"}]""",
                 "/characters/5/mail/labels/"=>"""{"labels":[{"label_id":1,"name":"Inbox","unread_count":1}]}""",
                 "/characters/5/mail/42/"=>"""{"body":"<font color='red'>hi</font><br/>a &amp; b"}""",
+                "/characters/5/standings/"=>"""[{"from_id":500001,"from_type":"faction","standing":7},{"from_id":1000035,"from_type":"npc_corp","standing":5}]""",
                 "/characters/5/skills/"=>"""{"total_sp":900,"unallocated_sp":25}""",
                 "/characters/5/skillqueue/"=>"""[{"skill_id":2,"finished_level":3,"queue_position":0}]""",
                 _=>throw new HttpRequestException()
@@ -27,6 +28,26 @@ public class PilotBriefingTests
             return Task.FromResult(new EsiResponse(HttpStatusCode.OK,json,null,null,null,null,null));
         }
         public void Dispose(){}
+    }
+
+    [Fact]
+    public async Task NpcStandingsUseOnlyTheSelectedPilotAndNeverAssumeMissingIsZero()
+    {
+        using var api=new Fake();
+        var denied=new PilotBriefing();
+        await denied.Read(api,6,"",()=>throw new InvalidOperationException(),"NPC 声望",default);
+        Assert.Null(denied.Standings);
+        Assert.Contains("NPC 声望",denied.Missing);
+        Assert.Empty(api.Calls);
+        var data=new PilotBriefing();
+        var scope=PilotReads.Required(PilotReads.Resource.Standings);
+        await data.Read(api,5,scope,()=>Task.FromResult("sample"),"NPC 声望",default);
+        Assert.Equal(["/characters/5/standings/ sample"],api.Calls);
+        Assert.Equal(1.19m,PilotReads.JitaRate(data.Standings!,5));
+        var failed=new PilotBriefing();
+        await failed.Read(api,6,scope,()=>Task.FromResult("second"),"NPC 声望",default);
+        Assert.Null(failed.Standings);
+        Assert.Contains("NPC 声望",failed.Failed);
     }
 
     [Fact]

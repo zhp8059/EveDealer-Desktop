@@ -2,6 +2,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Threading;
+using EveDealer.Desktop.Services;
 
 namespace EveDealer.Desktop.Views;
 
@@ -17,12 +18,32 @@ internal sealed class BattleReportImages(Func<BattleReportImages.Key,Cancellatio
         public LinkedListNode<Request>? Node;
     }
     readonly Dictionary<Key,Request> pending=[];
-    readonly LinkedList<Request> waiting=[];
+    readonly LinkedList<Request> waiting=[],local=[];
     readonly Dictionary<Key,ImageSource> cache=[];
     readonly Queue<Key> order=[];
-    int active;
+    int active,reading;
+    Func<long,ImageSource?>? cachedPortrait;
+    Func<Key,CancellationToken,Task<ImageSource?>>? checkLocal;
     bool scheduled,disposed;
     internal int MaxConcurrent {get;init;}=2;
+
+    internal static BattleReportImages Create(string data,bool online,
+        Func<int,bool,CancellationToken,Task<ImageSource?>>? ship=null,BattleAssets.PublicImages? cache=null)
+    {
+        var source=cache??BattleAssets.Cache;
+        var path=System.IO.Path.Combine(data,"portraits");
+        async Task<ImageSource?> Fetch(Key key,bool download,CancellationToken ct)
+        {
+            if(!key.Ship)return await source.Get(path,key.Id,"characters",download,ct);
+            return ship==null?null:await ship(checked((int)key.Id),download,ct);
+        }
+        return new((key,ct)=>Fetch(key,online,ct))
+        {
+            cachedPortrait=id=>source.CachedPortrait(path,id),
+            checkLocal=online?(key,ct)=>Fetch(key,false,ct):null,
+            MaxConcurrent=online?BattleAssets.PublicImages.MaxDownloads:3
+        };
+    }
 
     internal void Retry()
     {
@@ -40,10 +61,16 @@ internal sealed class BattleReportImages(Func<BattleReportImages.Key,Cancellatio
             target.Source=image;
             return;
         }
+        if(!key.Ship && cachedPortrait?.Invoke(key.Id) is {} face)
+        {
+            target.Source=face;
+            return;
+        }
         if(!pending.TryGetValue(key,out var request))
         {
             pending.Add(key,request=new(key));
-            request.Node=waiting.AddLast(request);
+            // Cached portraits must not queue behind network timeouts.
+            request.Node=checkLocal!=null?local.AddLast(request):waiting.AddLast(request);
         }
         request.Targets.Add(target);
         Schedule();
@@ -51,7 +78,7 @@ internal sealed class BattleReportImages(Func<BattleReportImages.Key,Cancellatio
 
     void Schedule()
     {
-        if(scheduled || active>=MaxConcurrent || waiting.Count==0)return;
+        if(scheduled || (local.Count==0 && waiting.Count==0))return;
         scheduled=true;
         Dispatcher.InvokeAsync(Pump,DispatcherPriority.Background);
     }
@@ -62,29 +89,43 @@ internal sealed class BattleReportImages(Func<BattleReportImages.Key,Cancellatio
         request.Targets.Remove(target);
         if(request.Targets.Count!=0)return;
         pending.Remove(key);
-        if(request.Node!=null)waiting.Remove(request.Node);
+        if(request.Node is {} node)node.List?.Remove(node);
         request.Stop?.Cancel();
     }
 
     void Pump()
     {
         scheduled=false;
+        while(!disposed && reading<3 && local.First is {} disk)
+        {
+            local.RemoveFirst();
+            reading++;
+            Start(disk.Value,true);
+        }
         while(!disposed && active<MaxConcurrent && waiting.First is {} node)
         {
             waiting.RemoveFirst();
-            var request=node.Value;
-            request.Node=null;
-            request.Stop=new();
             active++;
-            _=Load(request.Key,request,request.Stop);
+            Start(node.Value,false);
         }
     }
 
-    async Task Load(Key key,Request request,CancellationTokenSource stop)
+    void Start(Request request,bool lookup)
+    {
+        request.Node=null;
+        request.Stop=new();
+        _=Load(request.Key,request,request.Stop,lookup);
+    }
+
+    async Task Load(Key key,Request request,CancellationTokenSource stop,bool lookup)
     {
         var token=stop.Token;
         ImageSource? image=null;
-        try {image=await Task.Run(()=>fetch(key,token),token);}
+        try
+        {
+            var read=lookup?checkLocal!:fetch;
+            image=await Task.Run(()=>read(key,token),token);
+        }
         catch(OperationCanceledException){}
         catch(Exception e) when(e is not OutOfMemoryException and not AccessViolationException)
         {
@@ -92,12 +133,14 @@ internal sealed class BattleReportImages(Func<BattleReportImages.Key,Cancellatio
         }
         finally
         {
-            active--;
+            if(lookup)reading--;else active--;
             request.Stop=null;
             stop.Dispose();
         }
         // Keep failed visible targets retryable. Never cache a null result.
-        if(image!=null && !disposed && !token.IsCancellationRequested && pending.GetValueOrDefault(key)==request)
+        bool current=!disposed && !token.IsCancellationRequested && pending.GetValueOrDefault(key)==request;
+        if(current && lookup && image==null)request.Node=waiting.AddLast(request);
+        if(current && image!=null)
         {
             pending.Remove(key);
             if(cache.Count>=128)cache.Remove(order.Dequeue());
@@ -112,7 +155,7 @@ internal sealed class BattleReportImages(Func<BattleReportImages.Key,Cancellatio
     {
         disposed=true;
         foreach(var request in pending.Values)request.Stop?.Cancel();
-        pending.Clear();waiting.Clear();cache.Clear();order.Clear();
+        pending.Clear();waiting.Clear();local.Clear();cache.Clear();order.Clear();
     }
 }
 
