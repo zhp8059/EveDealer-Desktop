@@ -18,6 +18,8 @@ internal sealed partial class PilotDataView
         public string 类型=>Entry.type switch{"auction"=>"拍卖","courier"=>"快递","item_exchange"=>"物品交换","loan"=>"贷款",_=>Entry.type};
         public string 状态=>Status(Entry.status);
         public string 提醒=>Entry.Reminder(DateTimeOffset.UtcNow,Issuer,Contractor);
+        public DateTime? 接单截止UTC=>Entry.date_expired==default?null:Entry.date_expired.UtcDateTime;
+        public DateTime? 交付截止UTC=>Entry.DeliveryDeadline?.UtcDateTime;
         public required string 方向 {get;init;}
         public required string 关联角色 {get;init;}
         public required string 发布人 {get;init;}
@@ -31,7 +33,6 @@ internal sealed partial class PilotDataView
         public decimal? 保证金ISK=>Entry.collateral;
         public decimal? 一口价ISK=>Entry.buyout;
         public DateTime 发布时间UTC=>Entry.date_issued.UtcDateTime;
-        public DateTime? 到期UTC=>Entry.date_expired==default?null:Entry.date_expired.UtcDateTime;
         public long 发布人ID=>Entry.issuer_id;
         public long 发布军团ID=>Entry.issuer_corporation_id;
         public long 接受者ID=>Entry.acceptor_id;
@@ -43,6 +44,7 @@ internal sealed partial class PilotDataView
         {
             null or "全部状态"=>true,
             "请关注"=>提醒!="",
+            "已逾期"=>Entry.Overdue(DateTimeOffset.UtcNow)!="",
             "出价者"=>bids.Contains(合同ID),
             _=>Entry.Stage==state
         };

@@ -18,14 +18,22 @@ public sealed class PilotReads(IEsiClient esi)
         };
 
         // ESI keeps overdue deliveries in progress. The listing deadline only applies before acceptance.
-        public string Reminder(DateTimeOffset now,bool issuer,bool contractor)=>status switch
+        public DateTimeOffset? DeliveryDeadline=>type=="courier" && date_accepted is {} start && start!=default &&
+            days_to_complete is >0 && days_to_complete.Value<=(DateTimeOffset.MaxValue-start).Days
+            ? start.ToUniversalTime().AddDays(days_to_complete.Value) : null;
+
+        public string Overdue(DateTimeOffset now)=>status switch
         {
             "outstanding" when date_expired!=default && date_expired<=now=>"已过期",
-            "in_progress" when type=="courier" && date_accepted is {} start && days_to_complete is >0 &&
-                (now-start).TotalDays>=days_to_complete.Value=>"交付逾期",
+            "in_progress" when DeliveryDeadline<=now=>"交付逾期",
+            _=>""
+        };
+
+        public string Reminder(DateTimeOffset now,bool issuer,bool contractor)=>status switch
+        {
             "finished_issuer" when contractor=>"承接方待结算",
             "finished_contractor" when issuer=>"发布方待结算",
-            _=>""
+            _=>Overdue(now)
         };
     }
     public record Item(long record_id,int type_id,long quantity,bool is_included,bool is_singleton,int? raw_quantity);

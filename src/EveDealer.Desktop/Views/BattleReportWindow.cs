@@ -22,9 +22,8 @@ internal sealed class BattleReportWindow:Window
         Dictionary<int,string> ships,Dictionary<int,ImageSource> images,string scope,Dictionary<int,string> groups,
         Dictionary<int,MaoshaPort.Starmap.StarSystem> stars,Dictionary<long,ImageSource?> logos)
     {
-        Owner=owner;
         Title="战场复盘 · 战斗报表";
-        WindowStartupLocation=WindowStartupLocation.CenterOwner;
+        WindowStartupLocation=WindowStartupLocation.CenterScreen;
         Width=Math.Min(1250,Math.Max(650,owner.ActualWidth-32));
         Height=Math.Min(780,Math.Max(490,owner.ActualHeight-44));
         MinWidth=560;MinHeight=460;
@@ -88,6 +87,17 @@ internal sealed class BattleReportWindow:Window
         Closed+=(_,_)=>delay.Stop();
         tabs.SelectedIndex=0;
         Refresh();
+    }
+
+    // A WPF owned window stays above its owner even when the user activates the dashboard.
+    internal async Task ShowAlongsideAsync(Window dashboard)
+    {
+        var closed=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnDashboardClosed(object? sender,EventArgs e)=>Close();
+        Closed+=(_,_)=>closed.TrySetResult();
+        dashboard.Closed+=OnDashboardClosed;
+        try { Show(); await closed.Task; }
+        finally { dashboard.Closed-=OnDashboardClosed; }
     }
 
     internal void ConfigurePictures(BattleReportImages? local,BattleReportImages network,bool offline=false)

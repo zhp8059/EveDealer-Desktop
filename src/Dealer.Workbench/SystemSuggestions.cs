@@ -11,12 +11,15 @@ namespace Dealer;
 // The catalogue belongs to the current atlas or route graph, never to a static window.
 internal sealed class SystemCatalog
 {
+    internal static string Label(string name,string region)=>string.IsNullOrWhiteSpace(region)?name:$"{name} · {region}";
+
     internal sealed record Entry(LogisticsRouteSystem Star,string Name,string Id,string Compact,string Value)
     {
         public string Caption=>Name.Equals(Star.English,StringComparison.OrdinalIgnoreCase)||Star.English.Length==0
-            ? Name : $"{Name}   {Star.English}";
+            ? Label(Name,Star.Region) : $"{Label(Name,Star.Region)}   {Star.English}";
     }
     readonly Entry[] stars;
+    internal Entry[] FirstPage()=>stars.Take(8).ToArray();
 
     internal SystemCatalog(IEnumerable<LogisticsRouteSystem> systems)
     {
@@ -89,11 +92,11 @@ internal sealed class SystemSuggestions
     CancellationTokenSource? request;
     Window? owner;
     bool applying,composing;
-    readonly bool mixed;
+    readonly bool mixed,includeRegion;
     Token token;
 
-    internal static void Attach(TextBox input,Func<Task<SystemCatalog>> source,bool multiple=false,Action? accepted=null,Func<bool>? enabled=null,bool mixed=false)
-        =>_=new SystemSuggestions(input,source,multiple,accepted,enabled,mixed);
+    internal static void Attach(TextBox input,Func<Task<SystemCatalog>> source,bool multiple=false,Action? accepted=null,Func<bool>? enabled=null,bool mixed=false,bool includeRegion=false)
+        =>_=new SystemSuggestions(input,source,multiple,accepted,enabled,mixed,includeRegion);
 
     internal static void Route(TextBox from,TextBox to,TextBox avoid,IEnumerable<LogisticsRouteSystem> systems)
     {
@@ -118,7 +121,7 @@ internal sealed class SystemSuggestions
         combo.DropDownOpened+=(_,_)=>current?.Close();
     }
 
-    internal SystemSuggestions(TextBox input,Func<Task<SystemCatalog>> source,bool multiple,Action? accepted,Func<bool>? enabled,bool mixed=false)
+    internal SystemSuggestions(TextBox input,Func<Task<SystemCatalog>> source,bool multiple,Action? accepted,Func<bool>? enabled,bool mixed=false,bool includeRegion=false)
     {
         this.input=input;
         this.source=source;
@@ -126,6 +129,7 @@ internal sealed class SystemSuggestions
         this.accepted=accepted;
         this.enabled=enabled;
         this.mixed=mixed;
+        this.includeRegion=includeRegion;
         popup=new Popup{PlacementTarget=input,Placement=PlacementMode.Bottom,VerticalOffset=2,
             Child=list,StaysOpen=true,Focusable=false,AllowsTransparency=true};
         if(input.TryFindResource("PanelBgBrush")!=null)
@@ -136,6 +140,13 @@ internal sealed class SystemSuggestions
         }
         ScrollViewer.SetHorizontalScrollBarVisibility(list,ScrollBarVisibility.Disabled);
         System.Windows.Automation.AutomationProperties.SetName(list,"星系候选");
+        if(includeRegion)input.AddHandler(ButtonBase.ClickEvent,new RoutedEventHandler((_,e)=>
+        {
+            e.Handled=true;
+            if(popup.IsOpen){Close();return;}
+            input.Focus();
+            Schedule(browse:true);
+        }));
         input.TextChanged+=(_,_)=>Schedule();
         input.SelectionChanged+=(_,_)=>{
             if(multiple && popup.IsOpen && Current(input.Text,input.CaretIndex,true)!=token)Schedule();
@@ -164,7 +175,7 @@ internal sealed class SystemSuggestions
         list.Items.Clear();
         if(owner!=null){owner.Deactivated-=Deactivate;owner.LocationChanged-=Deactivate;owner=null;}
     }
-    async void Schedule()
+    async void Schedule(bool browse=false)
     {
         if(applying)return;
         Close();
@@ -174,11 +185,12 @@ internal sealed class SystemSuggestions
         try
         {
             // TextChanged may run before WPF updates the caret after a paste or IME commit.
-            await Task.Delay(115,work.Token);
+            if(!browse)await Task.Delay(115,work.Token);
             var part=Current(input.Text,input.CaretIndex,multiple);
-            if(part.Query.Length==0)return;
+            var query=includeRegion?part.Query.Split('·',2)[0].Trim():part.Query;
+            if(query.Length==0 && !browse)return;
             var catalogue=await source().WaitAsync(work.Token);
-            var rows=await Task.Run(()=>catalogue.Find(part.Query,work.Token),work.Token);
+            var rows=query.Length==0?catalogue.FirstPage():await Task.Run(()=>catalogue.Find(query,work.Token),work.Token);
             if(work.IsCancellationRequested || enabled?.Invoke()==false || !input.IsKeyboardFocusWithin || !input.IsVisible ||
                 Current(input.Text,input.CaretIndex,multiple)!=part || rows.Length==0)return;
             Show(part,rows);
@@ -195,7 +207,7 @@ internal sealed class SystemSuggestions
     internal void Show(Token part,SystemCatalog.Entry[] rows)
     {
         token=part;
-        list.Width=Math.Clamp(input.ActualWidth,300,430);
+        list.Width=Math.Clamp(input.ActualWidth,360,460);
         foreach(var star in rows)
         {
             var detail=$"{star.Id}   ·   安等 {star.Star.Security?.ToString("0.0",CultureInfo.InvariantCulture)??"—"}";
@@ -250,8 +262,9 @@ internal sealed class SystemSuggestions
         try
         {
             input.Select(token.Start,token.Length);
-            input.SelectedText=star.Value;
-            input.Select(token.Start+star.Value.Length,0);
+            var value=includeRegion?SystemCatalog.Label(star.Value,star.Star.Region):star.Value;
+            input.SelectedText=value;
+            input.Select(token.Start+value.Length,0);
         }
         finally{applying=false;}
         accepted?.Invoke();

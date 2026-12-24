@@ -6,6 +6,8 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Threading;
 using EveDealer.Core.Configuration;
+using EveDealer.Core.Services;
+using EveDealer.Core.Models;
 using EveDealer.Desktop;
 using EveDealer.Desktop.Services;
 using EveDealer.Desktop.Views;
@@ -15,6 +17,115 @@ namespace EveDealer.Desktop.Tests;
 
 public sealed class DashboardRefreshTests
 {
+    [Fact]
+    public Task BattleReportLeavesDashboardEnabledAndFollowsItsLifetime()=>RunOnSta(async ()=>
+    {
+        var dashboard=new Window {Width=800,Height=550,ShowInTaskbar=false,ShowActivated=false,Opacity=0};
+        dashboard.Show();
+        var sides=new BattleSides(1,Guid.NewGuid(),new(),[],[],["a","b","c","d","e","f"]);
+        BattleReportWindow Open()=>new(dashboard,new BattleReports([],sides),sides,new(),new(),new(),"测试",new(),new(),new())
+            {ShowInTaskbar=false,ShowActivated=false,Opacity=0};
+        try
+        {
+            var report=Open();
+            var first=report.ShowAlongsideAsync(dashboard);
+            Assert.False(first.IsCompleted);
+            Assert.True(report.IsVisible && dashboard.IsEnabled);
+            Assert.Null(report.Owner);
+            dashboard.Content=new TextBox{Text="综合驾驶舱"};
+            report.Close();
+            await first.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.True(dashboard.IsVisible);
+            report=Open();
+            var next=report.ShowAlongsideAsync(dashboard);
+            dashboard.Close();
+            await next.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.False(report.IsVisible);
+        }
+        finally{if(dashboard.IsVisible)dashboard.Close();}
+    });
+
+    [Fact]
+    public Task LpStoreUsesFullListBeforePagingAndSkipsIncompleteOrThinQuotes()=>RunOnSta(async ()=>
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var s=new DesktopServices(dir.FullName);
+            s.ExtendedStore.ReplaceSdeExtendedData([],[],[new(123,"商店","Store",null,"A","[]",true,false)]);
+            var offers=Enumerable.Range(1,51).Select(id=>new LpOfferRow(123,id,34,1,10,id,0,"[]")).ToList();
+            offers.Add(new(123,52,35,5,1,0,0,"[]"));
+            offers.Add(new(123,53,36,1,1,0,0,"[]"));
+            s.ExtendedStore.ReplaceLpOffers(123,offers);
+            const int region=10000002;
+            s.Db.ReplaceHubOrders(region,1,[new(region,1,34,true,1001,100,1),new(region,2,35,true,3000,10,1),
+                new(region,3,34,false,2000,100,1)]);
+            var day=DateTime.UtcNow.AddDays(-1).ToString("yyyy-MM-dd");
+            foreach(int id in new[]{34,35})s.Db.UpsertMarketHistory(region,id,[new(region,id,day,1,1,1,1,id==34?11:0)]);
+            var view=new LpStoreView(s,new Host());
+            var list=Field<DataGrid>(view,"_offerGrid");
+            Field<ComboBox>(view,"_corpGrid").SelectedIndex=0;
+            var best=Field<TextBlock>(view,"BestValue");
+            for(int i=0;i<100 && list.Items.Count==0;i++)await Task.Delay(20);
+            Assert.Equal("100",best.Text);
+            Assert.Equal(50,list.Items.Count);
+            string Read(int index,string property)=>list.Items[index].GetType().GetProperty(property)!.GetValue(list.Items[index])!.ToString()!;
+            Assert.Contains("少",Read(0,"Warning"));
+            Assert.Equal("11",Read(1,"DailyText"));
+            Field<Button>(view,"Next").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Equal(3,list.Items.Count);
+            Assert.Equal("缺价",Read(2,"Warning"));
+            Assert.Equal("—",Read(2,"RatioText"));
+            Assert.Equal("—",Read(2,"DailyText"));
+            Field<TextBox>(view,"_offerSearchBox").Text="35";
+            Assert.Single(list.Items.Cast<object>());
+            Assert.Equal("35",Read(0,"TypeId"));
+            var sell=Field<RadioButton>(view,"SellToSell");
+            sell.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            for(int i=0;i<100 && best.Text=="100";i++)await Task.Delay(20);
+            Assert.Equal("195",best.Text);
+            s.Config.OfflineImages=true;
+            var window=new Window{Width=1060,Height=720,Content=view,Opacity=0,ShowActivated=false,ShowInTaskbar=false};
+            try
+            {
+                window.Show();
+                window.UpdateLayout();
+                var line=Assert.IsType<DataGridRow>(list.ItemContainerGenerator.ContainerFromIndex(0));
+                line.RaiseEvent(new System.Windows.Input.MouseButtonEventArgs(System.Windows.Input.Mouse.PrimaryDevice,0,System.Windows.Input.MouseButton.Left)
+                    {RoutedEvent=System.Windows.Input.Mouse.MouseUpEvent});
+                Assert.True(Field<Grid>(view,"Drawer").IsVisible);
+                Assert.Equal(2,Field<ItemsControl>(view,"DetailLines").Items.Count);
+                Field<Button>(view,"Dismiss").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert.False(Field<Grid>(view,"Drawer").IsVisible);
+            }
+            finally{window.Close();}
+        }
+        finally{dir.Delete(true);}
+    });
+
+    [Fact]
+    public void RouteFieldsCheckTheRegionAndStillAcceptBareNamesAndIds()
+    {
+        var map=new MaoshaPort.Starmap.StarmapIndex(new()
+        {
+            Regions=[new(){Id=1,Name=new(){Zh="静寂谷"}},new(){Id=2,Name=new(){Zh="另一星域"}}],
+            Systems=[
+                new(){Id=30000240,Name=new(){En="4-HWWF"},RegionId=1},
+                new(){Id=30000247,Name=new(){En="9OO-LH"},RegionId=1},
+                new(){Id=3,Name=new(){Zh="同名",En="Alpha"},RegionId=1},
+                new(){Id=4,Name=new(){Zh="同名",En="Beta"},RegionId=2}]
+        });
+        Assert.Equal(30000240,PortalView.MatchSystem(map,"4-hwwf · 静寂谷")?.Id);
+        Assert.Equal(30000247,PortalView.MatchSystem(map,"9OO-LH·静寂谷")?.Id);
+        Assert.Equal(30000247,PortalView.MatchSystem(map,"30000247")?.Id);
+        Assert.Equal(3,PortalView.MatchSystem(map,"alpha")?.Id);
+        Assert.Equal(4,PortalView.MatchSystem(map,"同名 · 另一星域")?.Id);
+        Assert.Null(PortalView.MatchSystem(map,"同名"));
+        Assert.Null(PortalView.MatchSystem(map,"4-HWWF · 另一星域"));
+        Assert.Null(PortalView.MatchSystem(map,"30000247 · 另一星域"));
+        Assert.Null(PortalView.MatchSystem(map,"9OO-LH · "));
+    }
+
     [Fact]
     public void CorporationProjectRowKeepsUnknownRewardSeparateFromZero()
     {
@@ -451,6 +562,9 @@ public sealed class DashboardRefreshTests
             false,102,0,100,null,null,null,now.AddDays(-5),now.AddDays(-3),0,0,now.AddDays(-2),3);
         Assert.Equal("正在进行",c.Stage);
         Assert.Empty(c.Reminder(now,true,false));
+        Assert.Equal(now.AddDays(1),c.DeliveryDeadline);
+        Assert.Empty(c.Overdue(now.AddDays(1).AddTicks(-1)));
+        Assert.Null((c with {days_to_complete=int.MaxValue}).DeliveryDeadline);
         Assert.Equal("交付逾期",c.Reminder(now.AddDays(1),true,false));
         Assert.Empty((c with {date_accepted=null}).Reminder(now.AddDays(5),true,false));
         Assert.Empty((c with {status="finished"}).Reminder(now,true,true));
@@ -464,6 +578,15 @@ public sealed class DashboardRefreshTests
         Assert.True(row.Matches("出价者",new HashSet<long>{12}));
         Assert.False(row.Matches("出价者",new HashSet<long>{1}));
         Assert.True(row.Matches("请关注",new HashSet<long>()));
+        var bids=new HashSet<long>();
+        Assert.True(row.Matches("已逾期",bids));
+        Assert.False((row with {Entry=c}).Matches("已逾期",bids));
+        Assert.True((row with {Entry=c with {days_to_complete=1}}).Matches("已逾期",bids));
+        var settlement=row with {Entry=c with {status="finished_contractor"},Issuer=true};
+        Assert.True(settlement.Matches("请关注",bids));
+        Assert.False(settlement.Matches("已逾期",bids));
+        Assert.Empty((auction with {date_expired=default}).Overdue(now));
+        Assert.Empty((c with {date_accepted=DateTimeOffset.MinValue}).Overdue(now));
     }
 
     [Theory]
@@ -534,10 +657,12 @@ public sealed class DashboardRefreshTests
             var search=Field<TextBox>(view,"search");
             var grid=Field<DataGrid>(view,"grid");
             Assert.Equal("全部状态",status.SelectedItem);
-            Assert.Equal(new[]{"全部状态","未决","正在进行","已结束","请关注","出价者"},status.Items.Cast<string>());
+            Assert.Equal(new[]{"全部状态","未决","正在进行","已结束","请关注","出价者","已逾期"},status.Items.Cast<string>());
             status.SelectedItem="请关注";
             Assert.Same(rows[1],Assert.Single(grid.Items.Cast<object>()));
             Assert.Equal("已过期",rows[1].提醒);
+            status.SelectedItem="已逾期";
+            Assert.Same(rows[1],Assert.Single(grid.Items.Cast<object>()));
             status.SelectedItem="已结束";
             Assert.Equal(2,grid.Items.Count);
             search.Text="吉他";

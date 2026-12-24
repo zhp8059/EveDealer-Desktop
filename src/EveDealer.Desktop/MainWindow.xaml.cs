@@ -762,7 +762,7 @@ public partial class MainWindow : Window, IHostNavigator
             case "lp-store":
                 var lp = GetOrCreateView("lp-store", () => new LpStoreView(_services, this));
                 PageHost.Content = lp;
-                StatusText.Text = "功能模块：忠诚点价值";
+                StatusText.Text = "功能模块：忠诚点商店";
                 Schedule(lp.RefreshData);
                 break;
             case "macro-economy":

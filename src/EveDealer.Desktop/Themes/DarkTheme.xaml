@@ -1,6 +1,9 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
     <SolidColorBrush x:Key="SignalBrush" Color="#54D6EB"/>
+    <SolidColorBrush x:Key="MapPanelBrush" Color="#0B0B0B"/>
+    <SolidColorBrush x:Key="MapLineBrush" Color="#303030"/>
+    <SolidColorBrush x:Key="MapActiveBrush" Color="#17252B"/>
     <SolidColorBrush x:Key="AppBgBrush" Color="#0A1018"/>
     <SolidColorBrush x:Key="PanelBgBrush" Color="#101A26"/>
     <SolidColorBrush x:Key="CardBgBrush" Color="#192735"/>

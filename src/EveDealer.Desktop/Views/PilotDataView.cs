@@ -69,8 +69,8 @@ internal sealed partial class PilotDataView:UserControl
         if(source is Resource.CorpContracts or Resource.PersonalContracts)
         {
             contractStatus=new ComboBox{MinWidth=118,Margin=new(6,0,0,0),
-                ToolTip="请关注包含已过期的未决合同、交付逾期和待本方结算。出价者按需读取拍卖记录。",
-                ItemsSource=new[]{"全部状态","未决","正在进行","已结束","请关注","出价者"},SelectedIndex=0};
+                ToolTip="已逾期包括未接单过期、快递交付逾期。请关注还包括待本方结算。出价者按需读取拍卖记录。",
+                ItemsSource=new[]{"全部状态","未决","正在进行","已结束","请关注","出价者","已逾期"},SelectedIndex=0};
             System.Windows.Automation.AutomationProperties.SetName(contractStatus,source==Resource.CorpContracts?"军团合同状态":"个人合同状态");
             contractStatus.SelectionChanged+=(_,_)=>FindBids();
             contractType=new ComboBox{MinWidth=108,Margin=new(6,0,0,0),ItemsSource=new[]{"全部类型"},SelectedIndex=0};
@@ -107,7 +107,7 @@ internal sealed partial class PilotDataView:UserControl
         Grid.SetRow(details,1);details.Height=188;
         split.Children.Add(grid);split.Children.Add(details);root.Children.Add(split);
         Content=root;
-        Loaded+=(_,_)=>{EnsurePilot();if(contractStatus?.SelectedItem as string=="请关注")Filter();};
+        Loaded+=(_,_)=>{EnsurePilot();if(contractStatus?.SelectedItem is "请关注" or "已逾期")Filter();};
         Unloaded+=(_,_)=>
         {
             request?.Cancel();

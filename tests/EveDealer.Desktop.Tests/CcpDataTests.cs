@@ -247,6 +247,13 @@ public sealed class CcpDataTests
             Assert.Throws<ArgumentException>(()=>LocalNavigation.Gates(index,30000142,30002187,[],[30000142],"secure",default));
             var ship=atlas.Ships.Ships.Single(s=>s.TypeId==23757);
             Assert.Equal(7,StarmapAnalyzer.GetDisplayedRangeLy(ship,5));
+            var jump=LocalNavigation.Jump(index,ship,new(){From=30000240,To=30000247},default);
+            var hop=Assert.Single(jump.Hops);
+            Assert.Equal(2.758829,hop.DistanceLy,6);
+            Assert.Equal(4139,jump.TotalFuel);
+            Assert.Equal(0,jump.WaitMinutes);
+            Assert.Equal(3.8,Math.Round(hop.CooldownMinutes,1));
+            Assert.Equal("0:38",StarmapAnalyzer.FormatFatigue(hop.FatigueMinutes));
             var now=DateTimeOffset.UtcNow;
             int i=(int)route[0],j=(int)route[1];
             var first=gateway.BuildWar(atlas.Map,[new(i,1,1,"contested",1,4),new(j,2,2)],now);
@@ -276,11 +283,33 @@ public sealed class CcpDataTests
         finally {File.Delete(file);}
     }
 
+    const double JumpLy=9_460_000_000_000_000d/9_460_730_472_580_800d;
+
+    [Fact]
+    public void JumpWaitExcludesTheLastCooldownAndFatigueDecaysAcrossWaypoints()
+    {
+        var map=new StarmapIndex(new StarmapResponse{
+            Systems=Enumerable.Range(1,4).Select(i=>new StarSystem {Id=i,Position=[5*i*JumpLy,0,0]}).ToList(),
+            Jumps=[[1,2],[2,3],[3,4]]});
+        var ship=new JumpShip{BaseRangeLy=3.5,FuelPerLy=3000,FatigueMultiplier=1};
+        var path=LocalNavigation.Jump(map,ship,new(){From=1,To=4,Waypoints=[2,3]},default);
+        Assert.Equal(new double[]{6,6,29.4},path.Hops.Select(x=>Math.Round(x.CooldownMinutes,1)));
+        Assert.Equal(new double[]{60,300,300},path.Hops.Select(x=>Math.Round(x.FatigueMinutes,1)));
+        Assert.Equal(12,path.WaitMinutes,8);
+        map.SystemsById[2].Position=[7.75861591*JumpLy,0,0];
+        ship.BaseRangeLy=4;
+        ship.FatigueMultiplier=0.1;
+        path=LocalNavigation.Jump(map,ship,new(){From=1,To=4,Waypoints=[2,1]},default);
+        Assert.Equal(1.275861591,path.Hops[0].CooldownMinutes,8);
+        Assert.Equal(9*Math.Pow(1.275861591,2),path.Hops[1].FatigueMinutes,8);
+        Assert.Equal(path.Hops.SkipLast(1).Sum(h=>h.CooldownMinutes),path.WaitMinutes,8);
+    }
+
     [Fact]
     public void JumpUsesRealDistanceAndHonoursSecurityWaypointsAndAvoidance()
     {
         var map=new StarmapIndex(new StarmapResponse{
-            Systems=[new(){Id=1,Position=[0,0,0]},new(){Id=2,Position=[3,4,0]},new(){Id=3,Position=[6,8,0]},
+            Systems=[new(){Id=1,Position=[0,0,0]},new(){Id=2,Position=[3*JumpLy,4*JumpLy,0]},new(){Id=3,Position=[6*JumpLy,8*JumpLy,0]},
                 new(){Id=4,Position=[1,1,0],Security=0.8}],
             Jumps=[[1,2],[2,3],[3,4]]});
         var ship=new JumpShip{BaseRangeLy=2.5,FuelPerLy=100,FatigueMultiplier=1};

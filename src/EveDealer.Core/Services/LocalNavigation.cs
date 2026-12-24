@@ -25,7 +25,9 @@ public static class LocalNavigation
         var p=a.Position; var q=b.Position;
         if(p.Length<3 || q.Length<3)return double.PositiveInfinity;
         var x=p[0]-q[0]; var y=p[1]-q[1]; var z=p[2]-q[2];
-        return Math.Sqrt(x*x+y*y+z*z);
+        // Stored atlases use astronomical ly. Jump drives use CCP's shorter ly (developers.eveonline.com/docs/guides/map-data/).
+        const double jumpLy=9_460_000_000_000_000d/SdeAtlas.MetersPerLy;
+        return Math.Sqrt(x*x+y*y+z*z)/jumpLy;
     }
 
     // Static reachability only. A valid cyno, system access and the pilot's timers are not in the SDE.
@@ -38,7 +40,7 @@ public static class LocalNavigation
         if(blocked.Contains(from.Id)||from.RegionId==10000070) throw new InvalidDataException("起点在避开列表或属于特殊空间。");
         var candidates=map.SystemsById.Values.Where(s=>s.Security<0.45 && !blocked.Contains(s.Id)
             && s.RegionId!=10000070 && s.RegionId<11000000 && map.GetNeighbourIds(s.Id).Count>0).ToArray();
-        double fatigue=0;
+        double fatigue=0,waitBeforeNext=0;
         foreach(var end in (query.Waypoints??[]).Append(query.To))
         {
             if(end==from.Id)continue;
@@ -71,17 +73,18 @@ public static class LocalNavigation
                 var factor=1+ly*ship.FatigueMultiplier;
                 var cooldown=Math.Min(30,Math.Max(factor,fatigue/10));
                 fatigue=Math.Min(300,Math.Max(10,fatigue)*factor);
-                result.Hops.Add(new(){From=from.Id,To=next.Id,DistanceLy=Math.Round(ly,3),Fuel=fuel,
-                    CooldownMinutes=Math.Round(cooldown,1),FatigueMinutes=Math.Round(fatigue,1)});
+                result.Hops.Add(new(){From=from.Id,To=next.Id,DistanceLy=ly,Fuel=fuel,
+                    CooldownMinutes=cooldown,FatigueMinutes=fatigue});
                 result.TotalFuel+=fuel;
                 result.TotalLy+=ly;
-                result.WaitMinutes+=cooldown;
+                // Only the cooldown before departure delays arrival. Keep full precision across waypoints.
+                result.WaitMinutes+=waitBeforeNext;
+                waitBeforeNext=cooldown;
                 fatigue-=cooldown;
                 from=next;
             }
         }
         if(result.Hops.Count==0)throw new InvalidDataException("请选择不同的起点和终点。");
-        result.WaitMinutes=Math.Max(0,result.WaitMinutes-result.Hops[^1].CooldownMinutes);
         return result;
     }
 }

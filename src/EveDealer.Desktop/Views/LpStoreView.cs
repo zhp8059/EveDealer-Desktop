@@ -1,13 +1,12 @@
 using System.Globalization;
 using System.IO;
-using System.Text;
+using System.Windows.Input;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Data;
-using System.Windows.Input;
-using System.Windows.Media;
+using System.ComponentModel;
+using System.Net.Http;
 using EveDealer.Core.Configuration;
 using EveDealer.Core.Models;
 using EveDealer.Desktop.Services;
@@ -15,89 +14,15 @@ using Microsoft.Data.Sqlite;
 
 namespace EveDealer.Desktop.Views;
 
-/// <summary>
-/// 严格 1:1 复刻原版 EVE-Dealer 2.5.0「市场贸易 → 忠诚点价值」页面
-/// （desktop/dealer_ui/lp_store.py + app/dealer/lp.py）。
-/// </summary>
-public sealed class LpStoreView : UserControl
+public sealed partial class LpStoreView : UserControl
 {
     private readonly DesktopServices _services;
     private readonly IHostNavigator _host;
 
-    // 价格设置控件
-    private readonly ComboBox _outputModeCombo = new() { Width = 86 };
-    private readonly ComboBox _requiredModeCombo = new() { Width = 86 };
-    private readonly TextBox _salesTaxBox = new() { Width = 62, Text = "1.500" };
-    private readonly TextBox _brokerFeeBox = new() { Width = 62, Text = "1.000" };
-    private readonly Button _recalcBtn = new() { Content = "重新计算", Margin = new Thickness(0, 0, 6, 0) };
-    private readonly Button _helpBtn = new() { Content = "说明" };
-    private readonly TextBlock _priceRegionText = new()
-    {
-        VerticalAlignment = VerticalAlignment.Center,
-        Margin = new Thickness(12, 0, 0, 0)
-    };
-
-    // 左侧军团面板
-    private readonly ComboBox _factionCombo = new() { Width = 148 };
-    private readonly TextBox _corpSearchBox = new();
-    private readonly Button _corpFilterBtn = new() { Content = "筛选", Margin = new Thickness(4, 0, 0, 0), Padding = new Thickness(10, 3, 10, 3) };
-    private readonly DataGrid _corpGrid = new() { CanUserAddRows = false };
-    private readonly TextBlock _corpCountText = new() { Margin = new Thickness(0, 3, 0, 0), FontSize = 12 };
-
-    // 右侧报价面板
-    private readonly Button _refreshStoreBtn = new() { Content = "刷新商店" };
-    private readonly TextBlock _currentCorpText = new()
-    {
-        Text = "请选择左侧军团",
-        VerticalAlignment = VerticalAlignment.Center,
-        Margin = new Thickness(10, 0, 10, 0)
-    };
-    private readonly CheckBox _lpCapCheck = new() { Content = "LP上限", VerticalAlignment = VerticalAlignment.Center };
-    private readonly TextBox _lpCapBox = new() { Width = 88, Text = "100000", Margin = new Thickness(4, 0, 10, 0) };
-    private readonly TextBox _offerSearchBox = new() { Width = 165, Margin = new Thickness(4, 0, 4, 0) };
-    private readonly Button _offerFilterBtn = new() { Content = "筛选" };
-    private readonly TextBlock _offerStateText = new()
-    {
-        Text = "尚未选择军团。",
-        Margin = new Thickness(0, 4, 0, 3),
-        FontSize = 12
-    };
-    private readonly DataGrid _offerGrid = new() { CanUserAddRows = false };
-    private readonly ComboBox _offerLayout = new()
-    {
-        Width = 104, ItemsSource = new[] { "收益概览", "成本明细", "全部列" },
-        ToolTip = "切换报价列，保留排序和选中的商品。可用列设置继续调整。"
-    };
-
-    // 底部兑换详情
-    private readonly TextBlock _selectedItemText = new() { Text = "选择的兑换商品：-" };
-    private readonly TextBlock _rateText = new() { Text = "兑换比率：-" };
-    private readonly TextBox _detailText = new()
-    {
-        IsReadOnly = true,
-        AcceptsReturn = true,
-        TextWrapping = TextWrapping.Wrap,
-        VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-        Height = 100,
-        Margin = new Thickness(0, 4, 0, 4),
-        FontFamily = new FontFamily("Consolas, Microsoft YaHei UI")
-    };
-    private readonly Button _copyReqBtn = new()
-    {
-        Content = "复制所需至剪贴板",
-        HorizontalAlignment = HorizontalAlignment.Right
-    };
-    private readonly TextBlock _footerText = new()
-    {
-        Margin = new Thickness(0, 4, 0, 0),
-        FontSize = 12,
-        Text = "忠诚点价值：就绪"
-    };
-
     // 状态
     private LpSettings _settings = new();
     private bool _suppressEvents;
-    private bool _isRefreshing;
+    private readonly HashSet<int> _refreshing=[];
     private int? _currentCorpId;
     private int? _selectedOfferId;
     private readonly Dictionary<int, string> _factionNameById = new();
@@ -126,7 +51,8 @@ public sealed class LpStoreView : UserControl
         _host = host;
 
         _settings = LoadSettings();
-        BuildUi();
+        InitializeComponent();
+        _outputModeCombo.ItemsSource=_requiredModeCombo.ItemsSource=PriceModeOptions;
         ApplySettingsToControls();
         UpdatePriceRegionLabel();
         WireEvents();
@@ -137,316 +63,198 @@ public sealed class LpStoreView : UserControl
     {
         UpdatePriceRegionLabel();
         LoadNpcData();
+        if (!_currentCorpId.HasValue && _corpGrid.Items.Count>0)
+        {
+            using var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=_services.Config.DbPath,Mode=SqliteOpenMode.ReadOnly}.ToString());
+            db.Open();
+            using var cmd=db.CreateCommand();
+            cmd.CommandText="SELECT corporation_id FROM lp_offers ORDER BY rowid DESC LIMIT 1";
+            if(cmd.ExecuteScalar() is long id && _corpRowMap.TryGetValue((int)id,out var cached))
+            {
+                _corpGrid.SelectedItem=cached;
+                return;
+            }
+        }
         if (_currentCorpId.HasValue)
         {
             _offers = _services.ExtendedStore.ListLpOffers(_currentCorpId.Value).ToList();
-            if (_offers.Count > 0)
-            {
-                UpdateOfferStateLabel(_currentCorpId.Value, _offers.Count);
-                ComputeOffers();
-            }
+            UpdateOfferStateLabel(_currentCorpId.Value, _offers.Count);
+            ComputeOffers();
         }
     }
 
-    // ------------------------------------------------------------------
-    // 界面构建（严格对照 desktop/dealer_ui/lp_store.py）
-    // ------------------------------------------------------------------
-    private void BuildUi()
-    {
-        var root = new Grid { Margin = new Thickness(4) };
-        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 价格设置
-        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // 左右分栏
-        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 状态提示
-
-        // 1. 顶部「价格设置」GroupBox
-        var settingsBox = new Expander { Header = "价格设置", Margin = new Thickness(0, 0, 0, 6) };
-        var settingsRow = new WrapPanel { Margin = new Thickness(2, 2, 2, 2) };
-
-        foreach (var opt in PriceModeOptions)
-        {
-            _outputModeCombo.Items.Add(opt);
-            _requiredModeCombo.Items.Add(opt);
-        }
-
-        _recalcBtn.SetResourceReference(FrameworkElement.StyleProperty, "PrimaryButtonStyle");
-        _priceRegionText.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
-
-        settingsRow.Children.Add(Lbl("获得商品", new Thickness(0, 0, 4, 0)));
-        settingsRow.Children.Add(_outputModeCombo);
-        settingsRow.Children.Add(Lbl("所需物品", new Thickness(10, 0, 4, 0)));
-        settingsRow.Children.Add(_requiredModeCombo);
-        settingsRow.Children.Add(Lbl("销售税 %", new Thickness(10, 0, 4, 0)));
-        settingsRow.Children.Add(_salesTaxBox);
-        settingsRow.Children.Add(Lbl("中介费 %", new Thickness(10, 0, 4, 0)));
-        settingsRow.Children.Add(_brokerFeeBox);
-        settingsRow.Children.Add(Spacer(10));
-        settingsRow.Children.Add(_recalcBtn);
-        settingsRow.Children.Add(_helpBtn);
-        settingsRow.Children.Add(_priceRegionText);
-
-        BusinessWorkspace.PairFields(settingsRow);
-        settingsBox.Content = settingsRow;
-        Grid.SetRow(settingsBox, 0);
-        root.Children.Add(settingsBox);
-
-        // 2. 左右分栏（GridSplitter，1 : 3）
-        var splitGrid = new Grid();
-        splitGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star), MinWidth = 216 });
-        splitGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
-        splitGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(3, GridUnitType.Star), MinWidth = 430 });
-
-        var leftGroup = BuildLeftPanel();
-        Grid.SetColumn(leftGroup, 0);
-        splitGrid.Children.Add(leftGroup);
-
-        var splitter = new GridSplitter
-        {
-            Width = 4,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Stretch,
-            ResizeBehavior = GridResizeBehavior.PreviousAndNext
-        };
-        splitter.SetResourceReference(Control.BackgroundProperty, "BorderBrushMain");
-        Grid.SetColumn(splitter, 1);
-        splitGrid.Children.Add(splitter);
-
-        var rightPanel = BuildRightPanel(root, settingsBox);
-        Grid.SetColumn(rightPanel, 2);
-        splitGrid.Children.Add(rightPanel);
-
-        Grid.SetRow(splitGrid, 1);
-        root.Children.Add(splitGrid);
-
-        // 3. 页面底栏状态文本
-        _footerText.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
-        Grid.SetRow(_footerText, 2);
-        root.Children.Add(_footerText);
-
-        System.Windows.Automation.AutomationProperties.SetName(_corpGrid, "军团");
-        System.Windows.Automation.AutomationProperties.SetName(_offerGrid, "兑换方案");
-        Content = root;
-    }
-
-    private GroupBox BuildLeftPanel()
-    {
-        var corpBox = new GroupBox { Header = "军团（有 LP 商店）" };
-        var grid = new Grid { Margin = new Thickness(2) };
-        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 势力
-        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 搜索
-        grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // 军团表
-        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 计数
-
-        var factionRow = new DockPanel { LastChildFill = true, Margin = new Thickness(0, 0, 0, 4) };
-        var factionLbl = Lbl("势力", new Thickness(0, 0, 6, 0));
-        DockPanel.SetDock(factionLbl, Dock.Left);
-        factionRow.Children.Add(factionLbl);
-        _factionCombo.Width = double.NaN;
-        _factionCombo.HorizontalAlignment = HorizontalAlignment.Stretch;
-        factionRow.Children.Add(_factionCombo);
-        Grid.SetRow(factionRow, 0);
-        grid.Children.Add(factionRow);
-
-        var searchRow = new Grid { Margin = new Thickness(0, 0, 0, 4) };
-        searchRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        searchRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        Grid.SetColumn(_corpSearchBox, 0);
-        Grid.SetColumn(_corpFilterBtn, 1);
-        searchRow.Children.Add(_corpSearchBox);
-        searchRow.Children.Add(_corpFilterBtn);
-        Grid.SetRow(searchRow, 1);
-        grid.Children.Add(searchRow);
-
-        // 军团表（3 列：军团、势力、代码）
-        _corpGrid.Columns.Add(CreateTextColumn("军团", nameof(LpCorpGridRow.Name), 144, false, nameof(LpCorpGridRow.Name)));
-        _corpGrid.Columns.Add(CreateTextColumn("势力", nameof(LpCorpGridRow.FactionName), 88, false, nameof(LpCorpGridRow.FactionName)));
-        _corpGrid.Columns.Add(CreateTextColumn("代码", nameof(LpCorpGridRow.Ticker), 52, false, nameof(LpCorpGridRow.Ticker)));
-        BusinessWorkspace.FitColumns(_corpGrid);
-        Grid.SetRow(_corpGrid, 2);
-        grid.Children.Add(_corpGrid);
-
-        _corpCountText.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
-        Grid.SetRow(_corpCountText, 3);
-        grid.Children.Add(_corpCountText);
-
-        corpBox.Content = grid;
-        return corpBox;
-    }
-
-    private Grid BuildRightPanel(Grid root, Expander settingsBox)
-    {
-        var right = new Grid { Margin = new Thickness(4, 0, 0, 0) };
-        right.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 顶部工具栏
-        right.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 商店状态
-        right.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // 兑换结果表
-        right.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 兑换详情
-
-        // 工具栏
-        var topBar = new WrapPanel { Margin = new Thickness(0, 0, 0, 2) };
-        topBar.Children.Add(_refreshStoreBtn);
-        topBar.Children.Add(_currentCorpText);
-        topBar.Children.Add(_lpCapCheck);
-        topBar.Children.Add(_lpCapBox);
-        topBar.Children.Add(Lbl("搜索物品名", new Thickness(0, 0, 4, 0)));
-        topBar.Children.Add(_offerSearchBox);
-        topBar.Children.Add(_offerFilterBtn);
-        Grid.SetRow(topBar, 0);
-        BusinessWorkspace.PairFields(topBar);
-        right.Children.Add(topBar);
-
-        // 商店状态行
-        _offerStateText.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
-        var stateBar = new DockPanel { Margin = new Thickness(0, 1, 0, 4) };
-        System.Windows.Automation.AutomationProperties.SetName(_offerLayout, "报价列");
-        DockPanel.SetDock(_offerLayout, Dock.Right);
-        stateBar.Children.Add(_offerLayout);
-        _offerStateText.TextTrimming = TextTrimming.CharacterEllipsis;
-        _offerStateText.SetBinding(ToolTipProperty, new Binding("Text") { Source = _offerStateText });
-        stateBar.Children.Add(_offerStateText);
-        Grid.SetRow(stateBar, 1);
-        right.Children.Add(stateBar);
-
-        // 兑换结果表（严格 12 列顺序对照 lp_store.py）
-        _offerGrid.RowStyle = BuildOfferRowStyle();
-        _offerGrid.Columns.Add(CreateTextColumn("物品", nameof(LpOfferComputedRow.Name), 220, false, nameof(LpOfferComputedRow.Name)));
-        _offerGrid.Columns.Add(CreateTextColumn("类型", nameof(LpOfferComputedRow.Kind), 80, false, nameof(LpOfferComputedRow.Kind)));
-        _offerGrid.Columns.Add(CreateTextColumn("数量/流程", nameof(LpOfferComputedRow.QuantityLabel), 80, true, nameof(LpOfferComputedRow.Quantity)));
-        _offerGrid.Columns.Add(CreateTextColumn("LP", nameof(LpOfferComputedRow.LpCostText), 80, true, nameof(LpOfferComputedRow.LpCost)));
-        _offerGrid.Columns.Add(CreateTextColumn("ISK", nameof(LpOfferComputedRow.IskCostText), 95, true, nameof(LpOfferComputedRow.IskCost)));
-        _offerGrid.Columns.Add(CreateTextColumn("需求成本", nameof(LpOfferComputedRow.RequiredCostText), 95, true, nameof(LpOfferComputedRow.RequiredCost)));
-        _offerGrid.Columns.Add(CreateTextColumn("制造成本", nameof(LpOfferComputedRow.ManufacturingCostText), 95, true, nameof(LpOfferComputedRow.ManufacturingCost)));
-        _offerGrid.Columns.Add(CreateTextColumn("收入", nameof(LpOfferComputedRow.IncomeText), 100, true, nameof(LpOfferComputedRow.Income)));
-        _offerGrid.Columns.Add(CreateTextColumn("利润", nameof(LpOfferComputedRow.ProfitText), 105, true, nameof(LpOfferComputedRow.Profit)));
-        _offerGrid.Columns.Add(CreateTextColumn("ISK/LP", nameof(LpOfferComputedRow.RatioText), 85, true, nameof(LpOfferComputedRow.RatioSortKey)));
-        _offerGrid.Columns.Add(CreateTextColumn("AK", nameof(LpOfferComputedRow.AkCostText), 45, true, nameof(LpOfferComputedRow.AkCost)));
-        _offerGrid.Columns.Add(CreateTextColumn("所需物品", nameof(LpOfferComputedRow.RequiredSummary), 200, false, nameof(LpOfferComputedRow.RequiredSummary)));
-        BusinessWorkspace.FitColumns(_offerGrid);
-        _offerLayout.SelectionChanged += (_, _) =>
-        {
-            _offerGrid.FrozenColumnCount = _offerLayout.SelectedIndex == 2 ? 1 : 0;
-            if (_offerLayout.SelectedIndex == 0)
-                BusinessWorkspace.ShowColumns(_offerGrid, "物品", "数量/流程", "LP", "收入", "利润", "ISK/LP");
-            else if (_offerLayout.SelectedIndex == 1)
-                BusinessWorkspace.ShowColumns(_offerGrid, "物品", "LP", "ISK", "需求成本", "制造成本", "AK", "所需物品");
-            else
-                BusinessWorkspace.ShowColumns(_offerGrid);
-        };
-        _offerLayout.SelectedIndex = 0;
-        _offerGrid.Margin = new Thickness(0, 0, 0, 6);
-        Grid.SetRow(_offerGrid, 2);
-        right.Children.Add(_offerGrid);
-
-        // 兑换详情 GroupBox
-        var detailBox = new Expander { Header = "兑换详情与材料复制", IsExpanded = false };
-        var detailStack = new StackPanel { Margin = new Thickness(2) };
-
-        var detailHead = new DockPanel();
-        DockPanel.SetDock(_rateText, Dock.Right);
-        detailHead.Children.Add(_rateText);
-        _selectedItemText.TextTrimming = TextTrimming.CharacterEllipsis;
-        _selectedItemText.SetBinding(ToolTipProperty, new Binding("Text") { Source = _selectedItemText });
-        detailHead.Children.Add(_selectedItemText);
-        detailStack.Children.Add(detailHead);
-
-        detailStack.Children.Add(_detailText);
-        detailStack.Children.Add(_copyReqBtn);
-
-        detailBox.Content = detailStack;
-        BusinessWorkspace.AlternatePanels(root, settingsBox, detailBox);
-        root.SizeChanged += (_, e) => _detailText.Height = e.NewSize.Height < 540 ? 72 : 100;
-        _offerGrid.MouseDoubleClick += (_, e) =>
-        {
-            if (e.OriginalSource is DependencyObject source && ItemsControl.ContainerFromElement(_offerGrid, source) is DataGridRow)
-                detailBox.IsExpanded = !detailBox.IsExpanded;
-        };
-        Grid.SetRow(detailBox, 3);
-        right.Children.Add(detailBox);
-
-        return right;
-    }
-
-    private static Style BuildOfferRowStyle()
-    {
-        var style = new Style(typeof(DataGridRow));
-
-        var profitTrigger = new MultiDataTrigger();
-        profitTrigger.Conditions.Add(new Condition { Binding = new Binding(nameof(LpOfferComputedRow.IsProfit)), Value = true });
-        profitTrigger.Conditions.Add(new Condition { Binding = new Binding("IsSelected") { RelativeSource = new RelativeSource(RelativeSourceMode.Self) }, Value = false });
-        profitTrigger.Setters.Add(new Setter(Control.ForegroundProperty, new DynamicResourceExtension("PositiveBrush")));
-        style.Triggers.Add(profitTrigger);
-
-        var lossTrigger = new MultiDataTrigger();
-        lossTrigger.Conditions.Add(new Condition { Binding = new Binding(nameof(LpOfferComputedRow.IsProfit)), Value = false });
-        lossTrigger.Conditions.Add(new Condition { Binding = new Binding("IsSelected") { RelativeSource = new RelativeSource(RelativeSourceMode.Self) }, Value = false });
-        lossTrigger.Setters.Add(new Setter(Control.ForegroundProperty, new DynamicResourceExtension("DangerBrush")));
-        style.Triggers.Add(lossTrigger);
-
-        var selectedTrigger = new Trigger { Property = DataGridRow.IsSelectedProperty, Value = true };
-        selectedTrigger.Setters.Add(new Setter(Control.ForegroundProperty, Brushes.White));
-        style.Triggers.Add(selectedTrigger);
-
-        return style;
-    }
-
-    private static DataGridTextColumn CreateTextColumn(string header, string bindingPath, double width, bool rightAlign, string sortMember)
-    {
-        var col = new DataGridTextColumn
-        {
-            Header = header,
-            Binding = new Binding(bindingPath),
-            Width = width,
-            SortMemberPath = sortMember
-        };
-        if (rightAlign)
-        {
-            var elemStyle = new Style(typeof(TextBlock));
-            elemStyle.Setters.Add(new Setter(TextBlock.TextAlignmentProperty, TextAlignment.Right));
-            elemStyle.Setters.Add(new Setter(FrameworkElement.MarginProperty, new Thickness(0, 0, 4, 0)));
-            col.ElementStyle = elemStyle;
-        }
-        return col;
-    }
+    private string _category="全部";
+    private int _page, _revision;
+    private string _sortKey=nameof(LpOfferComputedRow.RatioSortKey);
+    private bool _descending=true;
+    private int Size=>PageSize.SelectedIndex switch {1=>100,2=>200,_=>50};
 
     private void WireEvents()
     {
-        _recalcBtn.Click += (_, _) => Recalculate();
-        _helpBtn.Click += (_, _) => ShowHelp();
-
-        _factionCombo.SelectionChanged += (_, _) =>
-        {
-            if (!_suppressEvents) LoadCorps();
+        _offerLayout.ItemsSource=new[]{"收益概览","成本明细","全部列"};
+        _offerLayout.SelectionChanged+=(_,_)=>{
+            if(_offerLayout.SelectedIndex==0)
+                BusinessWorkspace.ShowColumns(_offerGrid,"物品","所需物品","LP","ISK","成本","收入","利润","日均成交","ISK/LP");
+            else if(_offerLayout.SelectedIndex==1)
+                BusinessWorkspace.ShowColumns(_offerGrid,"物品","所需物品","LP","ISK","需求成本","制造成本","成本","AK");
+            else BusinessWorkspace.ShowColumns(_offerGrid);
         };
-        _corpSearchBox.TextChanged += (_, _) =>
-        {
-            if (!_suppressEvents) LoadCorps();
+        _offerLayout.SelectedIndex=0;
+        PageSize.ItemsSource=new[]{"50 / 页","100 / 页","200 / 页"};
+        PageSize.SelectedIndex=0;
+        PageSize.SelectionChanged+=(_,_)=>{_page=0;RenderOffers();};
+        Prev.Click+=(_,_)=>{_page--;RenderOffers();};
+        Next.Click+=(_,_)=>{_page++;RenderOffers();};
+        _offerGrid.Sorting+=(_,e)=>{
+            e.Handled=true;
+            _descending=_sortKey!=e.Column.SortMemberPath || !_descending;
+            _sortKey=e.Column.SortMemberPath;
+            ApplyFilters();
         };
-        _corpSearchBox.KeyDown += (_, e) =>
-        {
-            if (e.Key == Key.Enter) LoadCorps();
+        More.Click+=(_,_)=>{
+            Settings.Visibility=Settings.Visibility==Visibility.Visible?Visibility.Collapsed:Visibility.Visible;
+            More.Content=Settings.Visibility==Visibility.Visible?"收起设置":"更多设置";
         };
-        _corpFilterBtn.Click += (_, _) => LoadCorps();
-        _corpGrid.SelectionChanged += (_, _) =>
-        {
-            if (!_suppressEvents) OnCorpSelected();
+        _offerGrid.AddHandler(Mouse.MouseUpEvent,new MouseButtonEventHandler((_,e)=>{
+            if(e.ChangedButton!=MouseButton.Left || e.OriginalSource is not DependencyObject hit)return;
+            if(ItemsControl.ContainerFromElement(_offerGrid,hit) is not DataGridRow row)return;
+            _offerGrid.SelectedItem=row.Item;
+            OpenDetail();
+        }),true);
+        _offerGrid.PreviewKeyDown+=(_,e)=>{if(e.Key==Key.Enter){e.Handled=true;OpenDetail();}};
+        _offerGrid.SelectionChanged+=(_,_)=>{
+            if(!_suppressEvents && _offerGrid.SelectedItem is LpOfferComputedRow row)_selectedOfferId=row.OfferId;
         };
-
-        _refreshStoreBtn.Click += async (_, _) => await RefreshStoreAsync(auto: false);
-        _lpCapCheck.Click += (_, _) => ApplyFilters();
-        _lpCapBox.KeyDown += (_, e) =>
-        {
-            if (e.Key == Key.Enter) ApplyFilters();
-        };
-        _offerSearchBox.KeyDown += (_, e) =>
-        {
-            if (e.Key == Key.Enter) ApplyFilters();
-        };
-        _offerFilterBtn.Click += (_, _) => ApplyFilters();
-        _offerGrid.SelectionChanged += (_, _) => ShowSelectedDetail();
-        _copyReqBtn.Click += (_, _) => CopyRequirements();
+        Dismiss.Click+=(_,_)=>CloseDetail();
+        Scrim.MouseLeftButtonDown+=(_,e)=>{e.Handled=true;CloseDetail();};
+        PreviewKeyDown+=(_,e)=>{if(e.Key==Key.Escape && Drawer.IsVisible){e.Handled=true;CloseDetail();}};
+        _recalcBtn.Click+=(_,_)=>Recalculate();
+        _helpBtn.Click+=(_,_)=>ShowHelp();
+        _copyReqBtn.Click+=(_,_)=>CopyRequirements();
+        _factionCombo.SelectionChanged+=(_,_)=>{if(!_suppressEvents)LoadCorps();};
+        _corpSearchBox.TextChanged+=(_,_)=>{if(!_suppressEvents)LoadCorps();};
+        _corpGrid.SelectionChanged+=(_,_)=>{if(!_suppressEvents)OnCorpSelected();};
+        _corpGrid.DropDownOpened+=(_,_)=>PreviewRates();
+        _refreshStoreBtn.Click+=async (_,_)=>await RefreshStoreAsync(auto:false);
+        FetchHistory.Click+=async (_,_)=>await RefreshHistory();
+        _lpCapCheck.Click+=(_,_)=>ApplyFilters();
+        _lpCapBox.TextChanged+=(_,_)=>{if(_lpCapCheck.IsChecked==true)ApplyFilters();};
+        _offerSearchBox.TextChanged+=(_,_)=>ApplyFilters();
+        foreach(var (button,box,mode) in new[]{(SellToBuy,_outputModeCombo,"buy"),(SellToSell,_outputModeCombo,"sell"),
+            (CostBuy,_requiredModeCombo,"buy"),(CostSell,_requiredModeCombo,"sell")})
+            button.Click+=(_,_)=>{box.SelectedItem=FindModeOption(mode,mode);Recalculate();};
+        SyncModes();
     }
 
-    // ------------------------------------------------------------------
-    // 价格设置读写
-    // ------------------------------------------------------------------
+    private void SyncModes()
+    {
+        SellToBuy.IsChecked=_settings.OutputPriceMode=="buy";
+        SellToSell.IsChecked=_settings.OutputPriceMode=="sell";
+        CostBuy.IsChecked=_settings.RequiredPriceMode=="buy";
+        CostSell.IsChecked=_settings.RequiredPriceMode=="sell";
+    }
+
+    private void ItemChanged(object sender,DependencyPropertyChangedEventArgs e)=>SetIcon((Image)sender,e.NewValue);
+    private void ItemIcon(object sender,RoutedEventArgs e)=>SetIcon((Image)sender,((Image)sender).DataContext);
+    private void SetIcon(Image image,object? row)
+    {
+        var id=row switch {LpOfferComputedRow offer=>offer.TypeId,LpDetailLine line=>line.TypeId,Detail item=>item.TypeId,_=>0};
+        image.Source=id>0?_services.GetIconImage(id):null;
+    }
+    private void CorpChanged(object sender,DependencyPropertyChangedEventArgs e)=>SetLogo((Image)sender,e.NewValue);
+    private void CorpLogo(object sender,RoutedEventArgs e)=>SetLogo((Image)sender,((Image)sender).DataContext);
+    private async void SetLogo(Image image,object? row)
+    {
+        image.Source=null;
+        if(!image.IsLoaded || row is not LpCorpGridRow corp)return;
+        try
+        {
+            var logo=await CombatEmblems.Shared.Load(new(corp.CorporationId),!PublicIntel.Testing && !_services.Config.OfflineImages && _host!=null);
+            if(image.DataContext==row && image.IsLoaded)image.Source=logo;
+        }
+        catch(Exception ex) when(ex is not OutOfMemoryException and not AccessViolationException)
+        {
+            System.Diagnostics.Debug.WriteLine($"军团徽标加载失败 {ex.GetType().Name}");
+        }
+    }
+
+    private async Task RefreshHistory()
+    {
+        if(_currentCorpId is not int corp)return;
+        var region=GetPriceRegionId();
+        var types=_offerGrid.Items.OfType<LpOfferComputedRow>().Select(r=>r.TradedId).Distinct().ToArray();
+        if(types.Length==0)return;
+        FetchHistory.IsEnabled=false;
+        try
+        {
+            int done=0,failed=0;
+            await _host.RunReadAsync("更新日均成交",async (progress,ct)=>{
+                var fresh=_services.Db.LoadMarketHistoryFreshness(region);
+                var now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                var pending=types.Where(id=>!fresh.TryGetValue(id,out var state)||state.Expires<=now).ToArray();
+                await Parallel.ForEachAsync(pending,new ParallelOptions{MaxDegreeOfParallelism=2,CancellationToken=ct},async (id,token)=>{
+                    try{await _services.MarketSync.SyncHistoryAsync(region,id,token);}
+                    catch(Exception ex) when(ex is HttpRequestException or InvalidDataException or JsonException){Interlocked.Increment(ref failed);}
+                    var count=Interlocked.Increment(ref done);
+                    progress.Report(($"更新成交 {count} / {pending.Length}",100d*count/pending.Length));
+                });
+            },resourceKey:$"lp-history:{corp}");
+            if(corp==_currentCorpId)
+            {
+                _offerStateText.Text=$"成交更新 {done-failed} 项 · 失败 {failed} 项";
+                ComputeOffers();
+            }
+        }
+        catch(OperationCanceledException){SetStatus("成交更新已取消");}
+        catch(Exception ex) when(ex is not OutOfMemoryException and not AccessViolationException)
+        {
+            SetStatus($"成交更新失败 · {ex.Message}");
+        }
+        finally{FetchHistory.IsEnabled=true;}
+    }
+
+    // Only rank cached stores. Opening the selector must not download every NPC corporation.
+    private async void PreviewRates()
+    {
+        int revision=_revision,region=GetPriceRegionId();
+        var settings=_settings;
+        try
+        {
+            var cached=await Task.Run(()=>{
+                using var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=_services.Config.DbPath,Mode=SqliteOpenMode.ReadOnly}.ToString());
+                db.Open();
+                using var cmd=db.CreateCommand();
+                cmd.CommandText="SELECT DISTINCT corporation_id FROM lp_offers";
+                using var reader=cmd.ExecuteReader();
+                var result=new HashSet<int>();
+                while(reader.Read())result.Add(reader.GetInt32(0));
+                return result;
+            });
+            foreach(var corp in _corpRowMap.Values.Where(x=>cached.Contains(x.CorporationId)).ToArray())
+            {
+                if(!_corpGrid.IsDropDownOpen || revision!=_revision)return;
+                if(corp.Rate!="—")continue;
+                var best=await Task.Run(()=>Top(EvaluateOffers(_services,_services.ExtendedStore.ListLpOffers(corp.CorporationId).ToList(),settings,region)));
+                if(revision==_revision)corp.ShowRate(best?.ProfitPerLp);
+            }
+        }
+        catch(Exception ex) when(ex is not OutOfMemoryException and not AccessViolationException){SetStatus("军团预估比率暂不可用");}
+    }
+
+    private static LpOfferComputedRow? Top(List<LpOfferComputedRow> rows)=>
+        rows.FirstOrDefault(r=>r.ProfitPerLp>0 && r.Daily>=r.OutputCount)
+        ?? rows.FirstOrDefault(r=>r.ProfitPerLp>0 && r.Daily==null);
+
+    private void ShowBest()
+    {
+        var top=Top(_computedRows);
+        StoreCount.Text=$"{_computedRows.Count:N0} 项";
+        BestTitle.Text=top is {Daily:null}?"参考 ISK/LP · 缺成交":"最高 ISK/LP";
+        BestValue.Text=top?.ProfitPerLp?.ToString("N0")??"—";
+        BestItem.Text=top?.Name??(_computedRows.Count==0?"":"暂无成交充足的正收益报价");
+        if(_corpGrid.SelectedItem is LpCorpGridRow corp)corp.ShowRate(top?.ProfitPerLp);
+    }
+
     private string SettingsFilePath => Path.Combine(_services.Config.DataDirectory, "lp-settings.json");
 
     private LpSettings LoadSettings()
@@ -525,7 +333,7 @@ public sealed class LpStoreView : UserControl
             return false;
         }
 
-        if (salesPct < 0 || salesPct > 100 || brokerPct < 0 || brokerPct > 100)
+        if (!double.IsFinite(salesPct) || !double.IsFinite(brokerPct) || salesPct < 0 || salesPct > 100 || brokerPct < 0 || brokerPct > 100)
         {
             error = "销售税/中介费应在 0 到 100 之间。";
             return false;
@@ -550,6 +358,8 @@ public sealed class LpStoreView : UserControl
         }
 
         _settings = parsed;
+        SyncModes();
+        foreach(var corp in _corpRowMap.Values)corp.ShowRate(null);
         try
         {
             SaveSettings(_settings);
@@ -644,7 +454,7 @@ public sealed class LpStoreView : UserControl
         if (allCorps.Count == 0)
             SetStatus("未找到 NPC 军团数据；请先在「设置」中更新/导入 SDE。");
         else if (!_currentCorpId.HasValue)
-            SetStatus("请选择左侧军团；首次选择会自动从 ESI 拉取该军团的 LP 商店。");
+            SetStatus("选择军团后自动读取商店，单击商品查看兑换材料。");
     }
 
     private void LoadCorps()
@@ -697,12 +507,14 @@ public sealed class LpStoreView : UserControl
             else if (selectedCorpId.HasValue && !_corpRowMap.ContainsKey(selectedCorpId.Value))
             {
                 _currentCorpId = null;
-                _currentCorpText.Text = "请选择左侧军团";
+                _revision++;
+                _currentCorpText.Text = "请选择军团";
                 _offers = [];
                 _computedRows = [];
                 _visibleRows = [];
                 _selectedOfferId = null;
-                RenderOffers();
+                ApplyFilters();
+                ShowBest();
                 _offerStateText.Text = "尚未选择军团。";
             }
         }
@@ -721,12 +533,18 @@ public sealed class LpStoreView : UserControl
     {
         if (_corpGrid.SelectedItem is not LpCorpGridRow row) return;
         if (row.CorporationId == _currentCorpId) return;
+        _refreshStoreBtn.IsEnabled=!_refreshing.Contains(row.CorporationId);
 
+        _revision++;
         _currentCorpId = row.CorporationId;
         _selectedOfferId = null;
-        _currentCorpText.Text = string.IsNullOrEmpty(row.FactionName)
-            ? $"当前军团：{row.Name}"
-            : $"当前军团：{row.Name}（{row.FactionName}）";
+        _category="全部";
+        _page=0;
+        _currentCorpText.Text = row.Name;
+        _currentCorpText.ToolTip = row.FactionName;
+        _computedRows=[];
+        ShowBest();
+        ApplyFilters();
 
         try
         {
@@ -758,7 +576,7 @@ public sealed class LpStoreView : UserControl
         if (_refreshedAt.TryGetValue(corporationId, out var ts))
             _offerStateText.Text = $"报价 {offerCount} 条 ｜ 商店更新于 {ts:yyyy-MM-dd HH:mm}";
         else
-            _offerStateText.Text = $"报价 {offerCount} 条 ｜ 本地已缓存报价（来源：ESI LP 商店）";
+            _offerStateText.Text = $"报价 {offerCount} 条 · 本地 ESI 缓存";
     }
 
     private async Task RefreshStoreAsync(bool auto)
@@ -769,16 +587,9 @@ public sealed class LpStoreView : UserControl
             return;
         }
 
-        if (_isRefreshing)
-        {
-            if (!auto)
-                MessageBox.Show("上一个操作还在进行中。", "请稍候", MessageBoxButton.OK, MessageBoxImage.Information);
-            return;
-        }
-
         var cid = _currentCorpId.Value;
-        _isRefreshing = true;
-        SetBusy(true);
+        if(!_refreshing.Add(cid))return;
+        _refreshStoreBtn.IsEnabled=false;
         try
         {
             bool succeeded = false;
@@ -796,7 +607,7 @@ public sealed class LpStoreView : UserControl
                 if (_currentCorpId == cid)
                 {
                     _offers = _services.ExtendedStore.ListLpOffers(cid).ToList();
-                    _offerStateText.Text = $"报价 {_offers.Count} 条 ｜ 刚刚刷新";
+                    UpdateOfferStateLabel(cid,_offers.Count);
                     ComputeOffers();
                     SetStatus($"已刷新 LP 商店：{_offers.Count} 条报价。");
                 }
@@ -814,27 +625,22 @@ public sealed class LpStoreView : UserControl
         }
         finally
         {
-            _isRefreshing = false;
-            SetBusy(false);
+            _refreshing.Remove(cid);
+            _refreshStoreBtn.IsEnabled=!_currentCorpId.HasValue || !_refreshing.Contains(_currentCorpId.Value);
         }
-    }
-
-    private void SetBusy(bool busy)
-    {
-        _refreshStoreBtn.IsEnabled = !busy;
-        _recalcBtn.IsEnabled = !busy;
     }
 
     // ------------------------------------------------------------------
     // 估值计算（1:1 复刻 app/dealer/lp.py + 自定义价格优先）
     // ------------------------------------------------------------------
-    private void ComputeOffers()
+    private async void ComputeOffers()
     {
+        var revision=++_revision;
         if (_offers.Count == 0)
         {
             _computedRows = [];
-            _visibleRows = [];
-            RenderOffers();
+            ShowBest();
+            ApplyFilters();
             return;
         }
 
@@ -846,15 +652,18 @@ public sealed class LpStoreView : UserControl
 
         try
         {
-            _computedRows = EvaluateOffers(_services, _offers, settings, GetPriceRegionId());
+            var offers=_offers;
+            var region=GetPriceRegionId();
+            var computed=await Task.Run(()=>EvaluateOffers(_services,offers,settings,region));
+            if(revision!=_revision)return;
+            _computedRows=computed;
+            ShowBest();
+            ApplyFilters(resetPage:false);
         }
-        catch (Exception ex)
+        catch(Exception ex) when(ex is not OutOfMemoryException and not AccessViolationException)
         {
-            MessageBox.Show(ex.Message, "LP 估值失败", MessageBoxButton.OK, MessageBoxImage.Warning);
-            return;
+            if(revision==_revision)SetStatus($"LP 估值失败 · {ex.Message}");
         }
-
-        ApplyFilters();
     }
 
     internal static (double? Rate,string Item) BestRate(DesktopServices services, int corp, long balance, string output, string materials)
@@ -925,6 +734,20 @@ public sealed class LpStoreView : UserControl
             LoadTypeMeta(conn, allIds.Where(id => !typeMeta.ContainsKey(id)), typeMeta);
         }
 
+        var volume=new Dictionary<int,double>();
+        foreach(var chunk in allIds.Chunk(500))
+        {
+            using var cmd=conn.CreateCommand();
+            cmd.Parameters.AddWithValue("$region",regionId);
+            var names=BuildInParams(cmd,chunk);
+            cmd.CommandText=$"""
+                SELECT type_id, AVG(volume) FROM market_history WHERE region_id=$region
+                  AND date>=date('now','-30 days') AND date<date('now') AND volume>=0
+                  AND type_id IN ({names}) GROUP BY type_id
+                """;
+            using var reader=cmd.ExecuteReader();
+            while(reader.Read())volume[reader.GetInt32(0)]=reader.GetDouble(1);
+        }
         LoadMarketPrices(conn, allIds, marketPrices);
         if (outputMode is "sell" or "buy" || requiredMode is "sell" or "buy")
             LoadHubBestPrices(conn, regionId, allIds, hubSellMap, hubBuyMap);
@@ -1062,10 +885,12 @@ public sealed class LpStoreView : UserControl
             }
 
             var profit = income - manufacturingCost - requiredCost - iskCost;
-            double? profitPerLp = lpCost > 0 && akCost == 0 ? profit / lpCost : null;
+            var product=prodLines.FirstOrDefault();
+            var tradedId=product?.TypeId??offer.TypeId;
+            double? profitPerLp = missing.Count==0 && lpCost>0 && akCost==0 ? profit/lpCost : null;
             var ratioText = profitPerLp.HasValue
-                ? FormatIsk(profitPerLp.Value)
-                : (akCost > 0 ? "AK" : "无LP");
+                ? profitPerLp.Value.ToString("N0")
+                : missing.Count>0?"—":akCost>0?"AK":"无LP";
 
             var reqSummary = string.Join("，", reqLines.Select(x => $"{x.Name}×{x.Quantity}"));
 
@@ -1075,6 +900,9 @@ public sealed class LpStoreView : UserControl
                 OfferId = offer.OfferId,
                 TypeId = offer.TypeId,
                 Name = TypeName(offer.TypeId),
+                Category = CategoryName(offerMeta?.CategoryId??0),
+                TradedId=tradedId, OutputCount=product?.Quantity??quantity,
+                Daily=volume.TryGetValue(tradedId,out var daily)?daily:null,
                 Kind = kind,
                 Quantity = quantity,
                 QuantityLabel = quantityLabel,
@@ -1089,10 +917,9 @@ public sealed class LpStoreView : UserControl
                 ManufacturingCost = manufacturingCost,
                 ManufacturingCostText = FormatCompact(manufacturingCost),
                 Income = income,
-                IncomeText = FormatCompact(income),
+                IncomeText = missing.Count==0?FormatCompact(income):"—",
                 Profit = profit,
-                ProfitText = FormatCompact(profit),
-                IsProfit = profit >= 0,
+                ProfitText = missing.Count==0 && akCost==0?FormatCompact(profit):"—",
                 ProfitPerLp = profitPerLp,
                 RatioText = ratioText,
                 RatioSortKey = profitPerLp ?? double.NegativeInfinity,
@@ -1101,6 +928,7 @@ public sealed class LpStoreView : UserControl
                 BlueprintMaterials = matLines,
                 BlueprintProducts = prodLines,
                 ValuationNote = valuationNote,
+                OutputCustom = offerUsedCustomPrice,
                 UsedCustomPrice = offerUsedCustomPrice || reqLines.Any(x => x.IsCustomPrice) || matLines.Any(x => x.IsCustomPrice) || prodLines.Any(x => x.IsCustomPrice),
                 MissingPrices = missing.OrderBy(x => x, StringComparer.Ordinal).ToList(),
                 OutputMode = outputMode,
@@ -1120,6 +948,8 @@ public sealed class LpStoreView : UserControl
             return b.Profit.CompareTo(a.Profit);
         });
 
+        var max=rows.FirstOrDefault()?.ProfitPerLp??0;
+        if(max>0)foreach(var row in rows)row.Share=Math.Max(0,row.ProfitPerLp??0)/max;
         return rows;
     }
 
@@ -1264,13 +1094,13 @@ public sealed class LpStoreView : UserControl
     // ------------------------------------------------------------------
     // 筛选、渲染与详情
     // ------------------------------------------------------------------
-    private void ApplyFilters()
+    private void ApplyFilters(bool resetPage=true)
     {
         long? lpCap = null;
         if (_lpCapCheck.IsChecked == true)
         {
             var raw = (_lpCapBox.Text ?? "").Replace(",", "").Trim();
-            if (!double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsedCap))
+            if (!double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsedCap) || !double.IsFinite(parsedCap) || parsedCap>=long.MaxValue)
             {
                 SetStatus("LP 上限必须是数字。");
                 return;
@@ -1299,7 +1129,29 @@ public sealed class LpStoreView : UserControl
             filtered.Add(row);
         }
 
-        _visibleRows = filtered;
+        if(resetPage)_page=0;
+        var groups=filtered.GroupBy(x=>x.Category).OrderByDescending(g=>g.Count()).ToArray();
+        if(!groups.Any(g=>g.Key==_category))_category="全部";
+        Categories.Children.Clear();
+        foreach(var (key,count) in groups.Select(g=>(g.Key,g.Count())).Prepend(("全部",filtered.Count)))
+        {
+            var button=new RadioButton{Content=$"{key}  {count:N0}",Style=(Style)FindResource("Segment"),
+                GroupName="LpCategory",IsChecked=key==_category};
+            button.Click+=(_,_)=>{_category=key;ApplyFilters();};
+            Categories.Children.Add(button);
+        }
+        if(_category!="全部")filtered.RemoveAll(x=>x.Category!=_category);
+        var prop=typeof(LpOfferComputedRow).GetProperty(_sortKey);
+        object? SortValue(LpOfferComputedRow r)=>_sortKey switch
+        {
+            nameof(r.Profit) when r.MissingPrices.Count!=0 || r.AkCost>0=>null,
+            nameof(r.RatioSortKey)=>r.ProfitPerLp,
+            nameof(r.Cost) when r.CostText=="—"=>null,
+            nameof(r.Income) when r.IncomeText=="—"=>null,
+            _=>prop?.GetValue(r)
+        };
+        var known=filtered.OrderBy(r=>SortValue(r)==null);
+        _visibleRows=(_descending?known.ThenByDescending(SortValue):known.ThenBy(SortValue)).ToList();
         RenderOffers();
     }
 
@@ -1309,9 +1161,17 @@ public sealed class LpStoreView : UserControl
         _suppressEvents = true;
         try
         {
-            _offerGrid.ItemsSource = _visibleRows;
+            var pages=Math.Max(1,(_visibleRows.Count+Size-1)/Size);
+            _page=Math.Clamp(_page,0,pages-1);
+            Prev.IsEnabled=_page>0;
+            Next.IsEnabled=_page<pages-1;
+            PageLabel.Text=$"{_page+1} / {pages}";
+            var page=_visibleRows.Skip(_page*Size).Take(Size).ToArray();
+            _offerGrid.ItemsSource=page;
+            foreach(var col in _offerGrid.Columns)col.SortDirection=col.SortMemberPath!=_sortKey?null:
+                _descending?ListSortDirection.Descending:ListSortDirection.Ascending;
             var toSelect = selectedId.HasValue
-                ? _visibleRows.FirstOrDefault(r => r.OfferId == selectedId.Value)
+                ? page.FirstOrDefault(r => r.OfferId == selectedId.Value)
                 : null;
             if (toSelect is not null)
             {
@@ -1320,9 +1180,8 @@ public sealed class LpStoreView : UserControl
             else
             {
                 _selectedOfferId = null;
-                _selectedItemText.Text = "选择的兑换商品：-";
-                _rateText.Text = "兑换比率：-";
-                _detailText.Text = "";
+                Drawer.Visibility=Visibility.Collapsed;
+                DetailLines.ItemsSource=null;
             }
         }
         finally
@@ -1330,76 +1189,62 @@ public sealed class LpStoreView : UserControl
             _suppressEvents = false;
         }
 
-        if (_offerGrid.SelectedItem is not null)
-            ShowSelectedDetail();
+        if (Drawer.IsVisible)ShowSelectedDetail();
 
-        if (_computedRows.Count > 0)
-            SetStatus($"显示 {_visibleRows.Count} / {_computedRows.Count} 条 LP 报价。");
+        SetStatus($"共 {_visibleRows.Count:N0} 条 · 商店 {_computedRows.Count:N0} 项 · 单击查看详情");
     }
+
+    private sealed record Detail(int TypeId,string Name,string Count,string Unit,string Total,bool? Expense,string Note,bool Header=false);
 
     private void ShowSelectedDetail()
     {
-        if (_offerGrid.SelectedItem is not LpOfferComputedRow row) return;
-
-        _selectedOfferId = row.OfferId;
-        _selectedItemText.Text = $"选择的兑换商品：{row.Name}";
-        if (row.ProfitPerLp.HasValue)
-            _rateText.Text = $"兑换比率：{FormatIsk(row.ProfitPerLp.Value)} ISK/LP";
-        else if (row.AkCost > 0)
-            _rateText.Text = "兑换比率：需要 AK，未计算";
-        else
-            _rateText.Text = "兑换比率：无 LP";
-
-        var sb = new StringBuilder();
-        sb.AppendLine($"合同 #{row.OfferId} ｜ {row.Name} ｜ {row.Kind}");
-        var akSuffix = row.AkCost > 0 ? $" ｜ AK {row.AkCost}" : "";
-        sb.AppendLine($"获得：{row.QuantityLabel} ｜ LP {FormatIsk(row.LpCost)} ｜ ISK {FormatIsk(row.IskCost)}{akSuffix}");
-        sb.AppendLine($"收入 {FormatIsk(row.Income)} ｜ 制造成本 {FormatIsk(row.ManufacturingCost)} ｜ 需求成本 {FormatIsk(row.RequiredCost)} ｜ 利润 {FormatIsk(row.Profit)}");
-
-        if (!string.IsNullOrEmpty(row.ValuationNote))
-            sb.AppendLine($"估值说明：{row.ValuationNote}");
-        if (row.UsedCustomPrice)
-            sb.AppendLine("价格来源说明：包含自定义价格（已优先覆盖本地市场价）。");
-        if (row.MissingPrices.Count > 0)
-            sb.AppendLine($"缺少价格：{string.Join("、", row.MissingPrices.Take(12))}");
-
-        if (row.BlueprintProducts.Count > 0)
+        if(_offerGrid.SelectedItem is not LpOfferComputedRow row)return;
+        _selectedOfferId=row.OfferId;
+        var lines=new List<Detail>();
+        void Add(LpDetailLine item,bool cost)
         {
-            sb.AppendLine();
-            sb.AppendLine("制造产出：");
-            foreach (var item in row.BlueprintProducts)
-            {
-                var customTag = item.IsCustomPrice ? " [自定义价]" : "";
-                sb.AppendLine($"  • {item.Name} ×{item.Quantity} ｜ 单价 {FormatIsk(item.UnitPrice)}{customTag} ｜ 价值 {FormatIsk(item.Total)}");
-            }
+            bool missing=item.UnitPrice<=0;
+            var amount=cost?-item.Total:item.Total;
+            var note=missing?$"{item.Name} · 缺价":$"{item.Name} × {item.Quantity:N0} · {item.UnitPrice:N2} ISK · 合计 {amount:N2} ISK";
+            if(item.IsCustomPrice)note+=" · 自定义价";
+            lines.Add(new(item.TypeId,item.Name,item.Quantity.ToString("N0"),missing?"—":FormatCompact(item.UnitPrice),
+                missing?"—":FormatCompact(amount),missing?null:cost,note));
         }
-
-        if (row.BlueprintMaterials.Count > 0)
+        if(row.BlueprintProducts.Count>0)
+            foreach(var item in row.BlueprintProducts)Add(item,false);
+        else Add(new(row.TypeId,row.Name,row.Quantity,row.Income/Math.Max(1,row.Quantity),row.Income,row.OutputCustom),false);
+        lines.Add(new(0,"LP 商店 ISK","","",FormatCompact(-row.IskCost),true,$"{row.IskCost:N2} ISK"));
+        if(row.AkCost>0)lines.Add(new(0,"额外 AK","","",$"−{row.AkCost:N0}",true,"另需 AK，未折算为 ISK"));
+        foreach(var item in row.RequiredItems)Add(item,true);
+        if(row.BlueprintMaterials.Count>0)
         {
-            sb.AppendLine();
-            sb.AppendLine("制造所需：");
-            foreach (var item in row.BlueprintMaterials)
-            {
-                var customTag = item.IsCustomPrice ? " [自定义价]" : "";
-                sb.AppendLine($"  • {item.Name} ×{item.Quantity} ｜ 单价 {FormatIsk(item.UnitPrice)}{customTag} ｜ 成本 {FormatIsk(item.Total)}");
-            }
+            lines.Add(new(0,$"制造材料 · {row.QuantityLabel}","","","",null,"按兑换流程数汇总",true));
+            foreach(var item in row.BlueprintMaterials)Add(item,true);
         }
+        DetailLines.ItemsSource=lines;
+        CopyFeedback.Text="";
+        var notes=new List<string>();
+        if(row.MissingPrices.Count>0)notes.Add("缺价 · "+string.Join("、",row.MissingPrices));
+        if(row.UsedCustomPrice)notes.Add("包含自定义价格");
+        if(row.ValuationNote.Length>0)notes.Add(row.ValuationNote);
+        notes.Add($"产出按{FindModeOption(row.OutputMode,"buy")} · 材料按{FindModeOption(row.RequiredMode,"sell")} · 税 {row.SalesTax:0.###%} · 经纪费 {row.BrokerFee:0.###%}");
+        notes.Add($"报价 #{row.OfferId} · 近 30 个完整 UTC 日中有记录日期的平均成交量");
+        DetailNotes.Text=string.Join("\n",notes);
+    }
 
-        if (row.RequiredItems.Count > 0)
-        {
-            sb.AppendLine();
-            sb.AppendLine("所需物品：");
-            foreach (var item in row.RequiredItems)
-            {
-                var customTag = item.IsCustomPrice ? " [自定义价]" : "";
-                sb.AppendLine($"  • {item.Name} ×{item.Quantity} ｜ 单价 {FormatIsk(item.UnitPrice)}{customTag} ｜ 成本 {FormatIsk(item.Total)}");
-            }
-        }
+    private void OpenDetail()
+    {
+        if(_offerGrid.SelectedItem==null)return;
+        ShowSelectedDetail();
+        Drawer.Visibility=Visibility.Visible;
+        DetailScroll.ScrollToTop();
+        Dismiss.Focus();
+    }
 
-        sb.AppendLine();
-        sb.AppendLine($"价格口径：获得商品={row.OutputMode}，所需物品={row.RequiredMode}，销售税={row.SalesTax * 100.0:0.000}%，中介费={row.BrokerFee * 100.0:0.000}%");
-
-        _detailText.Text = sb.ToString().TrimEnd();
+    private void CloseDetail()
+    {
+        Drawer.Visibility=Visibility.Collapsed;
+        _offerGrid.Focus();
     }
 
     private void CopyRequirements()
@@ -1433,24 +1278,18 @@ public sealed class LpStoreView : UserControl
         }
     }
 
-    private void ShowHelp()
-    {
-        MessageBox.Show(
-            "本模块使用 ESI 公开 LP 商店接口，不需要额外登录 scope。\n\n" +
-            "1. 左侧选择军团；首次选择会从 ESI 拉取该军团的 LP 商店报价并缓存。\n" +
-            "2. 价格设置可分别选择“获得商品”和“所需物品”的价格口径，以及销售税、中介费。\n" +
-            "3. 蓝图类报价按原版约定把报价中的 quantity 当作流程数：用制造产出的市场价值减去直接制造材料成本，而不是买蓝图本身。\n" +
-            "4. 所需物品按“所需物品”价格口径计算；获得商品按“获得商品”口径计算。按买单买入时加中介费，按卖单出售时扣销售税和中介费。\n" +
-            "5. 默认口径沿用原版：获得商品按买单、所需物品按卖单；可在价格设置中修改。自定义价格会优先于本地市场价参与计算。\n" +
-            "6. 原版中的 LP 余额/军团战斗类型等过滤目前未实现；这里可用 LP 上限过滤报价。\n" +
-            "7. 本地报价会缓存；点“刷新商店”可强制从 ESI 更新。价格来自本地缓存，不自动联网刷新。\n\n" +
-            "原版“所有军团的可兑换物品”和军团搜索/列表汇总尚未完整迁移。",
-            "忠诚点价值说明",
-            MessageBoxButton.OK,
-            MessageBoxImage.Information);
-    }
+    private void ShowHelp()=>MessageBox.Show(
+        "左上选择军团，未缓存的商店会从 ESI 加载。切换产出或材料的买卖单后自动重算。更多设置可调整税费、LP 上限与列。\n\n"+
+        "成本包括兑换 ISK、所需物品与蓝图直接材料。收入已计税费，自定义价优先，买卖单缺失回退均价或调整价。缺价、另需 AK 或不花 LP 时不计算 ISK/LP。\n\n"+
+        "更新成交只处理当前页，蓝图看制造产物。日均按近 30 个完整 UTC 日中有记录的日期计算。少表示日均不足 1 件，不稳表示日均不足一次兑换产量。横线表示缺数据。\n\n"+
+        "最高比率优先取日均能消化一次兑换的正收益商品。缺成交历史时仅列参考值。单击查看详情并复制材料。",
+        "忠诚点商店",MessageBoxButton.OK,MessageBoxImage.Information);
 
-    private void SetStatus(string message) => _footerText.Text = message;
+    private void SetStatus(string message)
+    {
+        _footerText.Text=message;
+        if(Drawer.IsVisible)CopyFeedback.Text=message;
+    }
 
     // ------------------------------------------------------------------
     // 辅助函数
@@ -1500,22 +1339,16 @@ public sealed class LpStoreView : UserControl
     private static string FormatIsk(double value) =>
         value.ToString("#,0.00", CultureInfo.InvariantCulture);
 
-    private static string FormatCompact(double value)
+    private static string FormatCompact(double value)=>Math.Abs(value) switch
     {
-        var sign = value < 0 ? "-" : "";
-        var abs = Math.Abs(value);
-        return $"{sign}{abs.ToString("#,0.00", CultureInfo.InvariantCulture)}";
-    }
+        >=1e9=>$"{value/1e9:0.##}b",>=1e6=>$"{value/1e6:0.##}m",>=1e3=>$"{value/1e3:0.##}k",_=>value.ToString("0.##")
+    };
 
-    private static TextBlock Lbl(string text, Thickness margin) =>
-        new() { Text = text, VerticalAlignment = VerticalAlignment.Center, Margin = margin };
+    internal static string CategoryName(int id)=>id switch
+    {
+        6=>"舰船",7 or 32 or 66=>"装备",8=>"弹药",9=>"蓝图",16=>"技能",18=>"无人机",20=>"植入体",_=>"常用物品"
+    };
 
-    private static Border Spacer(double width) =>
-        new() { Width = width, Height = 1 };
-
-    // ------------------------------------------------------------------
-    // 内部模型（所有 ComboBox 选项均重写 ToString()）
-    // ------------------------------------------------------------------
     private sealed class LpSettings
     {
         public string OutputPriceMode { get; set; } = "buy";
@@ -1544,7 +1377,17 @@ public sealed class LpStoreView : UserControl
     private sealed record TypeMeta(int TypeId, string Name, int CategoryId);
     private sealed record BlueprintItemQty(int TypeId, long Quantity);
     private sealed record LpDetailLine(int TypeId, string Name, long Quantity, double UnitPrice, double Total, bool IsCustomPrice);
-    private sealed record LpCorpGridRow(int CorporationId, string Name, string FactionName, string Ticker);
+    private sealed record LpCorpGridRow(int CorporationId, string Name, string FactionName, string Ticker) : INotifyPropertyChanged
+    {
+        public string Monogram=>Name.Length>0?Name[..1]:"·";
+        public string Rate { get; private set; }="—";
+        public event PropertyChangedEventHandler? PropertyChanged;
+        public void ShowRate(double? rate)
+        {
+            Rate=rate?.ToString("N0")??"—";
+            PropertyChanged?.Invoke(this,new(nameof(Rate)));
+        }
+    }
 
     private sealed class LpOfferComputedRow
     {
@@ -1569,7 +1412,21 @@ public sealed class LpStoreView : UserControl
         public string IncomeText { get; init; } = "";
         public double Profit { get; init; }
         public string ProfitText { get; init; } = "";
-        public bool IsProfit { get; init; }
+        public string Category {get;init;}="";
+        public double Cost=>RequiredCost+ManufacturingCost+IskCost;
+        public string CostText=>RequiredItems.Concat(BlueprintMaterials).Any(i=>i.UnitPrice<=0)?"—":FormatCompact(Cost);
+        public bool Loss=>Profit<0 && MissingPrices.Count==0 && AkCost==0;
+        public int TradedId {get;init;}
+        public long OutputCount {get;init;}
+        public double? Daily {get;init;}
+        public string DailyText=>Daily?.ToString("N0")??"—";
+        public double Share {get;set;}
+        public bool OutputCustom {get;init;}
+        public string Title=>Quantity>1?$"{Name} ×{Quantity:N0}":Name;
+        public string Suffix=>(Quantity>1?$"×{Quantity:N0} ":"")+(Category=="蓝图"?"蓝图":"");
+        public string EmptyMaterials=>RequiredItems.Count==0?"—":"";
+        public string Warning=>MissingPrices.Count>0?"缺价":AkCost>0?"需 AK":Daily<1?"少 · 不稳":Daily<OutputCount?"不稳":"";
+        public string Summary=>$"{Name} · {QuantityLabel} · {Category}\n{(MissingPrices.Count>0?"缺价 "+string.Join("、",MissingPrices):$"成本 {Cost:N2} ISK · 收入 {Income:N2} ISK")}\n单击查看兑换详情";
         public double? ProfitPerLp { get; init; }
         public string RatioText { get; init; } = "";
         public double RatioSortKey { get; init; }

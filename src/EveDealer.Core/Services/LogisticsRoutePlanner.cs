@@ -12,7 +12,10 @@ public sealed record LogisticsHop(int Step,int SystemId,string Name,double? Secu
     };
 }
 
-public sealed record LogisticsRouteSystem(int SystemId,string Name,string English,double? Security);
+public sealed record LogisticsRouteSystem(int SystemId,string Name,string English,double? Security)
+{
+    public string Region { get; init; } = "";
+}
 
 public sealed class LogisticsRouteGraph
 {

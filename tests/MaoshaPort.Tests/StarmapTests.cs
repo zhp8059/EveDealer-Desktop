@@ -219,7 +219,7 @@ internal static class StarmapTests
         AssertEx.Equal("1 小时 17 分", StarmapAnalyzer.FormatWait(76.8));
         AssertEx.Equal("1h 17m", StarmapAnalyzer.FormatWait(76.8, english: true));
         AssertEx.Equal("5 小时 0 分", StarmapAnalyzer.FormatWait(300));
-        AssertEx.Equal("1 小时 60 分", StarmapAnalyzer.FormatWait(119.6));
+        AssertEx.Equal("2 小时 0 分", StarmapAnalyzer.FormatWait(119.6));
         AssertEx.Equal("1:17", StarmapAnalyzer.FormatFatigue(76.8));
         AssertEx.Equal("5:00", StarmapAnalyzer.FormatFatigue(300));
         AssertEx.Equal("0:08", StarmapAnalyzer.FormatFatigue(7.7));

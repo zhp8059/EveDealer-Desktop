@@ -104,6 +104,7 @@ internal sealed class BattleView:UserControl
          "yyyy-MM-dd'T'HH:mmK","yyyy-MM-dd'T'HH:mm:ss.FFFFFFFK"],
         CultureInfo.InvariantCulture,DateTimeStyles.AssumeUniversal|DateTimeStyles.AdjustToUniversal);
     Window? host;
+    BattleReportWindow? reportWindow;
     string Current=>Path.Combine(folder,data!.Id.ToString("N"));
     static Button ActionButton(string label,RoutedEventHandler handler)
     {
@@ -410,6 +411,7 @@ internal sealed class BattleView:UserControl
             RemoveFiles(row.Path);
             if(data!=null && Current==row.Path)
             {
+                reportWindow?.Close();
                 Pause();body.Children.Clear();body.Children.Add(hint);plot=null;RefreshTimeline();data=null;ships.Clear();organizations=[];totals.Clear();
                 list.ItemsSource=null;focus.ItemsSource=null;details.Text=summary.Text="";legend.Children.Clear();stamp.Text=coverage.Text="";coverage.ToolTip=null;panel.IsExpanded=true;reports.IsEnabled=false;
             }
@@ -500,6 +502,7 @@ internal sealed class BattleView:UserControl
             }
             if(!IsLoaded)return;
             Pause();
+            reportWindow?.Close();
             data=snapshot;ships=assets.Names;organizations=assets.Organizations;
             var graph=new BattlePlot{Landmarks=landmarks,ChooseCluster=i=>battlefield.SelectedIndex=i,Sides=sides,Scope=snapshot.Scope,Description=Description,Pick=Pick,Seek=Seek,HeatValue=heat.SelectedIndex==1};
             foreach(int id in snapshot.Scope.Systems)
@@ -712,6 +715,12 @@ internal sealed class BattleView:UserControl
     async Task OpenReports()
     {
         if(plot==null || data==null || host==null || running!=null)return;
+        if(reportWindow is {IsVisible:true} existing)
+        {
+            if(existing.WindowState==WindowState.Minimized)existing.WindowState=WindowState.Normal;
+            existing.Activate();
+            return;
+        }
         Pause();
         if(searchDelay.IsEnabled)Filter();
         var graph=plot;
@@ -741,7 +750,21 @@ internal sealed class BattleView:UserControl
             using(var network=Pictures(true))
             {
                 window.ConfigurePictures(local,network,services.Config.OfflineImages);
-                window.ShowDialog();
+                reportWindow=window;
+                reports.IsEnabled=true;
+                var dashboard=host;
+                try { await window.ShowAlongsideAsync(dashboard); }
+                finally { if(reportWindow==window)reportWindow=null; }
+                if(window.Board.Target==null && window.Board.MoveOrganization==null)return;
+                if(!dashboard.IsLoaded || graph!=plot || running!=null)return;
+                if(!IsLoaded && dashboard is MainWindow main)
+                {
+                    main.NavigateToImmediate("战场复盘");
+                    await Dispatcher.Yield(DispatcherPriority.Loaded);
+                }
+                if(!IsVisible || graph!=plot || running!=null)return;
+                Pause();
+                Window.GetWindow(this)?.Activate();
             }
             if(window.Board.Target is {} loss)
             {

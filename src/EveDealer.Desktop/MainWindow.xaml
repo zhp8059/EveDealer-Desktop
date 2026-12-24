@@ -123,7 +123,7 @@
                             <TreeViewItem Header="物资估价" Tag="appraisal"/>
                             <TreeViewItem Header="合同分析" Tag="contracts"/>
                             <TreeViewItem Header="建筑市场" Tag="structure-market"/>
-                            <TreeViewItem Header="忠诚点价值" Tag="lp-store"/>
+                            <TreeViewItem Header="忠诚点商店" Tag="lp-store"/>
                             <TreeViewItem Header="宏观经济" Tag="macro-economy"/>
                             <TreeViewItem Header="自定义价格" Tag="custom-prices"/>
                         </TreeViewItem>

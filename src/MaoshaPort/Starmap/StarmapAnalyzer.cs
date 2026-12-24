@@ -345,8 +345,9 @@ public static class StarmapAnalyzer
             return minutes.ToString("F1", CultureInfo.InvariantCulture) + (english ? " min" : " 分");
         }
 
-        var hours = (long)Math.Floor(minutes / 60);
-        var remainder = (long)Math.Floor(minutes - hours * 60 + 0.5);
+        var rounded = (long)Math.Floor(minutes + 0.5);
+        var hours = rounded / 60;
+        var remainder = rounded % 60;
         return english ? $"{hours}h {remainder}m" : $"{hours} 小时 {remainder} 分";
     }
 

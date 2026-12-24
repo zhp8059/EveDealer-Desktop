@@ -11,7 +11,8 @@ namespace Dealer.Workbench.Tests;
 public sealed class SystemSuggestionTests
 {
     static readonly SystemCatalog Catalog=new([
-        new(30000142,"吉他","Jita",0.9),
+        new(30000142,"吉他","Jita",0.9){Region="伏尔戈"},
+        new(30000240,"4-HWWF","4-HWWF",-0.47){Region="静寂谷"},
         new(30002187,"艾玛","Amarr",1),
         new(345,"6L78-1","6L78-1",-0.6),
         new(346,"相同名称","Zeta",null),
@@ -67,6 +68,16 @@ public sealed class SystemSuggestionTests
                 Assert.Equal("吉他，  艾玛 ; 6L78-1",box.Text);
                 Assert.Equal(7,box.CaretIndex);
                 Assert.Equal(1,calls);
+                box.Text="艾玛，4hww；吉他";
+                var route=new SystemSuggestions(box,()=>Task.FromResult(Catalog),true,null,null,includeRegion:true);
+                part=SystemSuggestions.Current(box.Text,5,true);
+                box.CaretIndex=5;
+                var stars=Catalog.Find(part.Query);
+                Assert.Equal("4-HWWF · 静寂谷",Assert.Single(stars).Caption);
+                route.Show(part,stars);
+                Assert.True(route.Handle(Key.Enter));
+                Assert.Equal("艾玛，4-HWWF · 静寂谷；吉他",box.Text);
+                Assert.Equal(box.Text.IndexOf('；'),box.CaretIndex);
                 var query=new TextBox{Text="ji"};
                 var mixed=new SystemSuggestions(query,()=>Task.FromResult(Catalog),false,null,null,true);
                 part=SystemSuggestions.Current(query.Text,0,false);

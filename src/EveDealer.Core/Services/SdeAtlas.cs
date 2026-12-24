@@ -6,7 +6,10 @@ using MaoshaPort.Starmap;
 
 namespace EveDealer.Core.Services;
 
-public sealed record SdeAtlas(StarmapResponse Map, JumpShipsResponse Ships);
+public sealed record SdeAtlas(StarmapResponse Map, JumpShipsResponse Ships)
+{
+    internal const double MetersPerLy=9_460_730_472_580_800d;
+}
 
 public sealed partial class SdeImportService
 {
@@ -36,8 +39,7 @@ public sealed partial class SdeImportService
             var (zh,en)=ReadLocalized(row,"name");
             return new(){Zh=zh,En=en};
         }
-        const double Ly = 9460730472580800d;
-        static double Axis(JsonElement p,string key)=>p.GetProperty(key).GetDouble()/Ly;
+        static double Axis(JsonElement p,string key)=>p.GetProperty(key).GetDouble()/SdeAtlas.MetersPerLy;
         var map = new StarmapResponse();
         Read("_sde",(_,r)=>{if(TryGetInt(r,"buildNumber",out int build))map.BuildNumber=build;});
         Read("mapSolarSystems",(id,r)=>

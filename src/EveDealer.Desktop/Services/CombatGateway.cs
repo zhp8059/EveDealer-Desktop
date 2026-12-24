@@ -67,8 +67,14 @@ internal sealed class CcpCombatGateway(DealerDb db) : ICombatGateway
     {
         var current=Atlas();
         if(catalogue==null || catalogue.IsFaulted)
-            catalogue=Task.Run(async ()=>new Dealer.SystemCatalog((await current).Map.Systems.Select(s=>
-                new EveDealer.Core.Services.LogisticsRouteSystem(checked((int)s.Id),s.Name.Resolve(),s.Name.En,s.Security))));
+            catalogue=Task.Run(async ()=>
+            {
+                var data=(await current).Map;
+                var regions=data.Regions.ToDictionary(r=>r.Id,r=>r.Name.Resolve());
+                return new Dealer.SystemCatalog(data.Systems.Select(s=>
+                    new EveDealer.Core.Services.LogisticsRouteSystem(checked((int)s.Id),s.Name.Resolve(),s.Name.En,s.Security)
+                    { Region=regions.GetValueOrDefault(s.RegionId,"") }));
+            });
         return catalogue;
     }
     internal Task<SdeAtlas> Atlas(bool reload=false)
