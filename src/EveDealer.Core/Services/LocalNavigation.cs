@@ -70,17 +70,19 @@ public static class LocalNavigation
             {
                 var ly=Distance(from,next);
                 var fuel=Math.Ceiling(ly*ship.FuelPerLy*(1-0.1*query.Jfc)*(StarmapAnalyzer.IsJumpFreighter(ship)?1-0.1*query.Jf:1));
+                // Both timers decay together. Only waits before departure count towards arrival.
+                result.WaitMinutes+=waitBeforeNext;
+                fatigue=Math.Max(0,fatigue-waitBeforeNext);
                 var factor=1+ly*ship.FatigueMultiplier;
                 var cooldown=Math.Min(30,Math.Max(factor,fatigue/10));
-                fatigue=Math.Min(300,Math.Max(10,fatigue)*factor);
+                var after=Math.Min(300,Math.Max(10,fatigue)*factor);
                 result.Hops.Add(new(){From=from.Id,To=next.Id,DistanceLy=ly,Fuel=fuel,
-                    CooldownMinutes=cooldown,FatigueMinutes=fatigue});
+                    ArrivalMinutes=result.WaitMinutes,FatigueBeforeMinutes=fatigue,
+                    CooldownMinutes=cooldown,FatigueMinutes=after});
                 result.TotalFuel+=fuel;
                 result.TotalLy+=ly;
-                // Only the cooldown before departure delays arrival. Keep full precision across waypoints.
-                result.WaitMinutes+=waitBeforeNext;
                 waitBeforeNext=cooldown;
-                fatigue-=cooldown;
+                fatigue=after;
                 from=next;
             }
         }

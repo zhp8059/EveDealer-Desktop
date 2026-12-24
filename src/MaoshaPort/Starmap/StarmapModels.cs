@@ -143,6 +143,9 @@ public sealed class JumpRouteResponse
 
 public sealed class JumpHop
 {
+    [JsonIgnore] public double ArrivalMinutes { get; set; }
+    [JsonIgnore] public double FatigueBeforeMinutes { get; set; }
+
     [JsonPropertyName("from")]
     public long From { get; set; }
 

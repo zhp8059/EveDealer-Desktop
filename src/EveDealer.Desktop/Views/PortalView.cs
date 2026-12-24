@@ -366,15 +366,17 @@ internal sealed partial class PortalView : UserControl
             Draw(StarmapAnalyzer.GetJumpRouteSystemIds(path));
             HopCount.Text=$"{path.Hops.Count} 跳";
             HopCost.Text=$"{path.TotalLy:F2} ly · {path.TotalFuel:N0} {ship.FuelName.Resolve()}";
-            HopTime.Text=$"总耗时 {StarmapAnalyzer.FormatWait(path.WaitMinutes)}";
-            JumpInfo.ToolTip=$"初始无冷却和疲劳，疲劳距离系数 {ship.FatigueMultiplier:P0}。每跳冷却结束后立即出发，抵达终点后无需再等待。\n燃料按每跳实际距离向上取整，跳货技能按 V 级。未验证诱导与通行条件。";
+            HopTime.Text=$"抵达 {path.WaitMinutes:F1} 分 · 可再跳 {path.WaitMinutes+path.Hops[^1].CooldownMinutes:F1} 分";
+            JumpInfo.ToolTip=$"初始无冷却和疲劳，疲劳距离系数 {ship.FatigueMultiplier:P0}。每跳冷却结束后立即出发。抵达和可再跳均从首跳计时，后者包含末跳冷却。\n悬停逐跳明细可查看起跳前剩余疲劳。\n燃料按每跳实际距离向上取整，跳货技能按 V 级。未验证诱导与通行条件。";
             Hops.ItemsSource=path.Hops.Select(h=>
             {
                 var star=index.SystemsById[h.To];
                 return new { h.To, Security=star.Security.ToString("F1"), Name=star.Name.Resolve(),
                     Ly=h.DistanceLy.ToString("F2"),Fuel=h.Fuel.ToString("N0"),Cooldown=h.CooldownMinutes.ToString("F1"),
                     Fatigue=StarmapAnalyzer.FormatFatigue(h.FatigueMinutes),
-                    Detail=$"{index.SystemsById[h.From].Name.Resolve()} → {star.Name.Resolve()} · {index.RegionName(star.RegionId)}" };
+                    Detail=$"{index.SystemsById[h.From].Name.Resolve()} → {star.Name.Resolve()} · {index.RegionName(star.RegionId)}\n"+
+                        $"累计抵达 {h.ArrivalMinutes:F2} 分 · 本跳冷却 {h.CooldownMinutes:F2} 分\n"+
+                        $"起跳前剩余疲劳 {h.FatigueBeforeMinutes:F2} 分 → 跳后 {h.FatigueMinutes:F2} 分" };
             }).ToArray();
             HopCount.Visibility=HopCost.Visibility=JumpInfo.Visibility=Hops.Visibility=HopHeaders.Visibility=Visibility.Visible;
             JumpReport.Visibility=Visibility.Visible;

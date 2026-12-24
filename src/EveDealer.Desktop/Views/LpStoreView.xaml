@@ -65,23 +65,29 @@
         <StackPanel DockPanel.Dock="Top">
             <Border BorderBrush="{DynamicResource MapLineBrush}" BorderThickness="1" Padding="8,6">
                 <StackPanel>
-                    <WrapPanel VerticalAlignment="Center">
-                        <ComboBox x:Name="_corpGrid" Width="280" AutomationProperties.Name="忠诚点商店军团" ItemTemplate="{StaticResource Corporation}"
+                    <WrapPanel VerticalAlignment="Center" Margin="0,-3,0,0">
+                        <ComboBox x:Name="_factionCombo" Width="155" Margin="0,3,6,0" AutomationProperties.Name="忠诚点商店势力" ToolTip="筛选所属势力"/>
+                        <ComboBox x:Name="_corpGrid" Width="280" Margin="0,3,0,0" AutomationProperties.Name="忠诚点商店军团" ItemTemplate="{StaticResource Corporation}"
                                   TextSearch.TextPath="Name" HorizontalContentAlignment="Stretch" MaxDropDownHeight="360" ScrollViewer.CanContentScroll="True"
                                   ToolTip="军团及本地缓存最高 ISK/LP，未缓存显示横线">
                             <ComboBox.ItemsPanel><ItemsPanelTemplate><VirtualizingStackPanel/></ItemsPanelTemplate></ComboBox.ItemsPanel>
                         </ComboBox>
-                        <Button x:Name="_refreshStoreBtn" Content="刷新商店" Margin="8,0,4,0"/>
-                        <Button x:Name="FetchHistory" Content="更新成交" ToolTip="更新当前页商品在参考星域的成交历史，当日已更新的跳过"/>
-                        <Button x:Name="More" Content="更多设置" Margin="8,0"/>
-                        <Button x:Name="_helpBtn" Content="说明"/>
+                        <Grid Margin="6,3,0,0" Width="122">
+                            <TextBox x:Name="_corpSearchBox" AutomationProperties.Name="搜索军团" ToolTip="按军团中英文名、缩写或编号筛选"/>
+                            <TextBlock Margin="6,0" IsHitTestVisible="False" VerticalAlignment="Center" Foreground="{DynamicResource TextMutedBrush}" Text="搜索军团">
+                                <TextBlock.Style><Style TargetType="TextBlock"><Setter Property="Visibility" Value="Collapsed"/>
+                                    <Style.Triggers><DataTrigger Binding="{Binding ElementName=_corpSearchBox,Path=Text}" Value=""><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers>
+                                </Style></TextBlock.Style>
+                            </TextBlock>
+                        </Grid>
+                        <TextBlock x:Name="_corpCountText" VerticalAlignment="Center" Margin="5,3,0,0" Foreground="{DynamicResource TextMutedBrush}"/>
+                        <StackPanel Orientation="Horizontal" Margin="0,3,0,0">
+                            <Button x:Name="_refreshStoreBtn" Content="刷新商店" Margin="8,0,0,0"/>
+                            <Button x:Name="More" Content="更多设置" Margin="8,0"/>
+                            <Button x:Name="_helpBtn" Content="说明"/>
+                        </StackPanel>
                     </WrapPanel>
                     <WrapPanel x:Name="Settings" Margin="0,5,0,0" Visibility="Collapsed">
-                        <TextBlock Text="势力 " VerticalAlignment="Center"/>
-                        <ComboBox x:Name="_factionCombo" Width="148"/>
-                        <TextBlock Text="  搜索军团 " VerticalAlignment="Center"/>
-                        <TextBox x:Name="_corpSearchBox" Width="116"/>
-                        <TextBlock x:Name="_corpCountText" VerticalAlignment="Center" Margin="4,0,12,0"/>
                         <CheckBox x:Name="_lpCapCheck" Content="LP 上限" VerticalAlignment="Center"/>
                         <TextBox x:Name="_lpCapBox" Width="82" Text="100000" Margin="4,0,6,0"/>
                         <TextBlock Text="产出 " VerticalAlignment="Center"/><ComboBox x:Name="_outputModeCombo" Width="80"/>
@@ -107,6 +113,8 @@
                         <TextBlock Text="    材料  " VerticalAlignment="Center"/>
                         <RadioButton x:Name="CostBuy" Content="买单" Style="{StaticResource Segment}" GroupName="Materials"/>
                         <RadioButton x:Name="CostSell" Content="卖单" Style="{StaticResource Segment}" GroupName="Materials"/>
+                        <TextBlock x:Name="HistoryStatus" DockPanel.Dock="Right" VerticalAlignment="Center" Margin="9,0,0,0"
+                                   Foreground="{DynamicResource TextMutedBrush}" ToolTip="自动更新当前页成交历史，已有有效缓存的商品会跳过" Text="成交自动更新"/>
                         <TextBlock x:Name="_offerStateText" Text="请选择军团" VerticalAlignment="Center" TextAlignment="Right"
                                    TextTrimming="CharacterEllipsis" ToolTip="{Binding Text,RelativeSource={RelativeSource Self}}" Foreground="{DynamicResource TextMutedBrush}"/>
                     </DockPanel>

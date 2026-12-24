@@ -254,6 +254,16 @@ public sealed class CcpDataTests
             Assert.Equal(0,jump.WaitMinutes);
             Assert.Equal(3.8,Math.Round(hop.CooldownMinutes,1));
             Assert.Equal("0:38",StarmapAnalyzer.FormatFatigue(hop.FatigueMinutes));
+
+            // 4-48K1 → N0C-UN → P-FSQE → 0-YMBJ → 4-ABS8, Archon with both skills at V.
+            var four=LocalNavigation.Jump(index,ship,new(){From=30004317,To=30002015,Waypoints=[30001302,30001268,30000857]},default);
+            Assert.Equal(34188,four.TotalFuel);
+            Assert.Equal(new[]{0d,66.74,292.45,270.75},four.Hops.Select(x=>Math.Round(x.FatigueBeforeMinutes,2)));
+            Assert.Equal(new[]{7.42,7.55,29.25,27.08},four.Hops.Select(x=>Math.Round(x.CooldownMinutes,2)));
+            Assert.Equal(new[]{74.16,300d,300,300},four.Hops.Select(x=>Math.Round(x.FatigueMinutes,2)));
+            Assert.Equal(new[]{0d,7.42,14.96,44.21},four.Hops.Select(x=>Math.Round(x.ArrivalMinutes,2)));
+            Assert.Equal(44.21,Math.Round(four.WaitMinutes,2));
+            Assert.Equal(71.28,Math.Round(four.WaitMinutes+four.Hops[^1].CooldownMinutes,2));
             var now=DateTimeOffset.UtcNow;
             int i=(int)route[0],j=(int)route[1];
             var first=gateway.BuildWar(atlas.Map,[new(i,1,1,"contested",1,4),new(j,2,2)],now);

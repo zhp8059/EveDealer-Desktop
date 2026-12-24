@@ -8,6 +8,7 @@ using System.Windows.Controls;
 using System.ComponentModel;
 using System.Net.Http;
 using EveDealer.Core.Configuration;
+using EveDealer.Core.Networking;
 using EveDealer.Core.Models;
 using EveDealer.Desktop.Services;
 using Microsoft.Data.Sqlite;
@@ -48,6 +49,7 @@ public sealed partial class LpStoreView : UserControl
     public LpStoreView(DesktopServices services, IHostNavigator host)
     {
         _services = services;
+        FetchHistoryAsync=services.MarketSync.SyncHistoryAsync;
         _host = host;
 
         _settings = LoadSettings();
@@ -65,8 +67,7 @@ public sealed partial class LpStoreView : UserControl
         LoadNpcData();
         if (!_currentCorpId.HasValue && _corpGrid.Items.Count>0)
         {
-            using var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=_services.Config.DbPath,Mode=SqliteOpenMode.ReadOnly}.ToString());
-            db.Open();
+            using var db=OpenRead(_services);
             using var cmd=db.CreateCommand();
             cmd.CommandText="SELECT corporation_id FROM lp_offers ORDER BY rowid DESC LIMIT 1";
             if(cmd.ExecuteScalar() is long id && _corpRowMap.TryGetValue((int)id,out var cached))
@@ -131,12 +132,17 @@ public sealed partial class LpStoreView : UserControl
         _recalcBtn.Click+=(_,_)=>Recalculate();
         _helpBtn.Click+=(_,_)=>ShowHelp();
         _copyReqBtn.Click+=(_,_)=>CopyRequirements();
-        _factionCombo.SelectionChanged+=(_,_)=>{if(!_suppressEvents)LoadCorps();};
+        _factionCombo.SelectionChanged+=(_,_)=>{
+            if(_suppressEvents)return;
+            if(_corpSearchBox.Text.Length>0)_corpSearchBox.Clear();
+            else LoadCorps();
+        };
         _corpSearchBox.TextChanged+=(_,_)=>{if(!_suppressEvents)LoadCorps();};
         _corpGrid.SelectionChanged+=(_,_)=>{if(!_suppressEvents)OnCorpSelected();};
         _corpGrid.DropDownOpened+=(_,_)=>PreviewRates();
-        _refreshStoreBtn.Click+=async (_,_)=>await RefreshStoreAsync(auto:false);
-        FetchHistory.Click+=async (_,_)=>await RefreshHistory();
+        _refreshStoreBtn.Click+=async (_,_)=>await RefreshStoreAsync();
+        IsVisibleChanged+=(_,_)=>ScheduleHistory();
+        Unloaded+=(_,_)=>_history?.Cancel();
         _lpCapCheck.Click+=(_,_)=>ApplyFilters();
         _lpCapBox.TextChanged+=(_,_)=>{if(_lpCapCheck.IsChecked==true)ApplyFilters();};
         _offerSearchBox.TextChanged+=(_,_)=>ApplyFilters();
@@ -178,39 +184,72 @@ public sealed partial class LpStoreView : UserControl
         }
     }
 
-    private async Task RefreshHistory()
+    private CancellationTokenSource? _history;
+    internal Func<int,int,CancellationToken,Task> FetchHistoryAsync {get;init;}
+
+    private async void ScheduleHistory()
     {
-        if(_currentCorpId is not int corp)return;
+        _history?.Cancel();
+        HistoryStatus.Text="成交自动更新";
+        if(!IsVisible || _host==null || PublicIntel.Testing || _currentCorpId is not int corp || _offerGrid.Items.Count==0)return;
+        using var page=new CancellationTokenSource();
+        _history=page;
+        var token=page.Token;
         var region=GetPriceRegionId();
-        var types=_offerGrid.Items.OfType<LpOfferComputedRow>().Select(r=>r.TradedId).Distinct().ToArray();
-        if(types.Length==0)return;
-        FetchHistory.IsEnabled=false;
         try
         {
+            await Task.Delay(450,token);
+            var types=_offerGrid.Items.OfType<LpOfferComputedRow>().Select(r=>r.TradedId).Where(id=>id>0).Distinct().ToArray();
+            var pending=await Task.Run(()=>{
+                using var db=OpenRead(_services);
+                using var cmd=db.CreateCommand();
+                var ids=BuildInParams(cmd,types);
+                cmd.CommandText=$"SELECT type_id FROM market_history_sync WHERE region_id=$region AND expires>$now AND type_id IN ({ids})";
+                cmd.Parameters.AddWithValue("$region",region);
+                cmd.Parameters.AddWithValue("$now",DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+                using var reader=cmd.ExecuteReader();
+                var missing=types.ToHashSet();
+                while(reader.Read())missing.Remove(reader.GetInt32(0));
+                return missing;
+            },token);
+            token.ThrowIfCancellationRequested();
+            if(pending.Count==0){HistoryStatus.Text="成交已缓存";return;}
+
+            HistoryStatus.Text=$"自动更新成交 · {pending.Count} 项";
             int done=0,failed=0;
-            await _host.RunReadAsync("更新日均成交",async (progress,ct)=>{
-                var fresh=_services.Db.LoadMarketHistoryFreshness(region);
-                var now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-                var pending=types.Where(id=>!fresh.TryGetValue(id,out var state)||state.Expires<=now).ToArray();
-                await Parallel.ForEachAsync(pending,new ParallelOptions{MaxDegreeOfParallelism=2,CancellationToken=ct},async (id,token)=>{
-                    try{await _services.MarketSync.SyncHistoryAsync(region,id,token);}
-                    catch(Exception ex) when(ex is HttpRequestException or InvalidDataException or JsonException){Interlocked.Increment(ref failed);}
+            await _host.RunReadAsync("忠诚点商店 · 自动更新成交",async (progress,ct)=>{
+                using var linked=CancellationTokenSource.CreateLinkedTokenSource(token,ct);
+                await Parallel.ForEachAsync(pending,new ParallelOptions{MaxDegreeOfParallelism=2,CancellationToken=linked.Token},async (id,cancel)=>{
+                    try{await FetchHistoryAsync(region,id,cancel);}
+                    catch(Exception ex) when(ex is HttpRequestException or InvalidDataException or JsonException or EsiHttpException {StatusCode:System.Net.HttpStatusCode.NotFound})
+                    { Interlocked.Increment(ref failed); }
                     var count=Interlocked.Increment(ref done);
-                    progress.Report(($"更新成交 {count} / {pending.Length}",100d*count/pending.Length));
+                    progress.Report(($"更新成交 {count} / {pending.Count}",100d*count/pending.Count));
                 });
             },resourceKey:$"lp-history:{corp}");
-            if(corp==_currentCorpId)
+            token.ThrowIfCancellationRequested();
+            if(done>failed)
             {
-                _offerStateText.Text=$"成交更新 {done-failed} 项 · 失败 {failed} 项";
-                ComputeOffers();
+                var volume=await Task.Run(()=>{
+                    using var db=OpenRead(_services);
+                    return LoadVolume(db,region,pending);
+                },token);
+                token.ThrowIfCancellationRequested();
+                foreach(var row in _computedRows)
+                    if(pending.Contains(row.TradedId))row.UpdateDaily(volume.TryGetValue(row.TradedId,out var daily)?daily:null);
+                ShowBest();
+                if(_sortKey==nameof(LpOfferComputedRow.Daily) && !Drawer.IsVisible)
+                    ApplyFilters(resetPage:false,refreshHistory:false);
             }
+            HistoryStatus.Text=done==pending.Count && failed==0?"成交已更新":$"成交未更新 {pending.Count-done+failed} 项";
         }
-        catch(OperationCanceledException){SetStatus("成交更新已取消");}
+        catch(OperationCanceledException) when(token.IsCancellationRequested){}
         catch(Exception ex) when(ex is not OutOfMemoryException and not AccessViolationException)
         {
-            SetStatus($"成交更新失败 · {ex.Message}");
+            System.Diagnostics.Debug.WriteLine($"成交自动更新失败 {ex.GetType().Name}");
+            if(!token.IsCancellationRequested)HistoryStatus.Text="成交未更新 · 保留缓存";
         }
-        finally{FetchHistory.IsEnabled=true;}
+        finally { if(_history==page)_history=null; }
     }
 
     // Only rank cached stores. Opening the selector must not download every NPC corporation.
@@ -221,8 +260,7 @@ public sealed partial class LpStoreView : UserControl
         try
         {
             var cached=await Task.Run(()=>{
-                using var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=_services.Config.DbPath,Mode=SqliteOpenMode.ReadOnly}.ToString());
-                db.Open();
+                using var db=OpenRead(_services);
                 using var cmd=db.CreateCommand();
                 cmd.CommandText="SELECT DISTINCT corporation_id FROM lp_offers";
                 using var reader=cmd.ExecuteReader();
@@ -485,8 +523,7 @@ public sealed partial class LpStoreView : UserControl
                 return new LpCorpGridRow(
                     c.CorporationId,
                     PreferName(c.NameZh, c.NameEn, $"军团 {c.CorporationId}"),
-                    fName,
-                    c.Ticker ?? "");
+                    fName);
             })
             .OrderBy(r => r.FactionName, StringComparer.OrdinalIgnoreCase)
             .ThenBy(r => r.Name, StringComparer.OrdinalIgnoreCase)
@@ -503,19 +540,18 @@ public sealed partial class LpStoreView : UserControl
             if (selectedCorpId.HasValue && _corpRowMap.TryGetValue(selectedCorpId.Value, out var existing))
             {
                 _corpGrid.SelectedItem = existing;
+                ShowBest();
             }
             else if (selectedCorpId.HasValue && !_corpRowMap.ContainsKey(selectedCorpId.Value))
             {
                 _currentCorpId = null;
                 _revision++;
-                _currentCorpText.Text = "请选择军团";
                 _offers = [];
                 _computedRows = [];
                 _visibleRows = [];
                 _selectedOfferId = null;
                 ApplyFilters();
                 ShowBest();
-                _offerStateText.Text = "尚未选择军团。";
             }
         }
         finally
@@ -523,7 +559,15 @@ public sealed partial class LpStoreView : UserControl
             _suppressEvents = false;
         }
 
-        _corpCountText.Text = $"共 {_corpRowMap.Count} 个军团";
+        _corpCountText.Text = $"{gridRows.Count} 家";
+        _corpGrid.IsEnabled=gridRows.Count>0;
+        _refreshStoreBtn.IsEnabled=_currentCorpId is int id && !_refreshing.Contains(id);
+        if(!_currentCorpId.HasValue)
+        {
+            _currentCorpText.Text=gridRows.Count==0?"未找到匹配军团":"请选择军团";
+            _currentCorpText.ToolTip=null;
+            _offerStateText.Text=gridRows.Count==0?"请调整军团搜索条件":"选择军团后自动读取商店";
+        }
     }
 
     // ------------------------------------------------------------------
@@ -542,9 +586,11 @@ public sealed partial class LpStoreView : UserControl
         _page=0;
         _currentCorpText.Text = row.Name;
         _currentCorpText.ToolTip = row.FactionName;
+        _offers=[];
         _computedRows=[];
         ShowBest();
-        ApplyFilters();
+        if(_offerSearchBox.Text.Length>0)_offerSearchBox.Clear();
+        else ApplyFilters();
 
         try
         {
@@ -563,11 +609,8 @@ public sealed partial class LpStoreView : UserControl
         }
         else
         {
-            _computedRows = [];
-            _visibleRows = [];
-            RenderOffers();
             _offerStateText.Text = "该军团尚未缓存 LP 商店，正在从 ESI 获取...";
-            _ = RefreshStoreAsync(auto: true);
+            _ = RefreshStoreAsync();
         }
     }
 
@@ -579,7 +622,7 @@ public sealed partial class LpStoreView : UserControl
             _offerStateText.Text = $"报价 {offerCount} 条 · 本地 ESI 缓存";
     }
 
-    private async Task RefreshStoreAsync(bool auto)
+    private async Task RefreshStoreAsync()
     {
         if (!_currentCorpId.HasValue)
         {
@@ -620,13 +663,15 @@ public sealed partial class LpStoreView : UserControl
         catch (Exception ex)
         {
             if (_currentCorpId == cid)
+            {
                 _offerStateText.Text = $"刷新失败：{ex.Message}";
-            SetStatus($"刷新 LP 商店失败：{ex.Message}");
+                SetStatus($"刷新 LP 商店失败：{ex.Message}");
+            }
         }
         finally
         {
             _refreshing.Remove(cid);
-            _refreshStoreBtn.IsEnabled=!_currentCorpId.HasValue || !_refreshing.Contains(_currentCorpId.Value);
+            _refreshStoreBtn.IsEnabled=_currentCorpId is int id && !_refreshing.Contains(id);
         }
     }
 
@@ -676,6 +721,13 @@ public sealed partial class LpStoreView : UserControl
         return row==null ? (null,"缺价或无正收益") : (row.ProfitPerLp,row.Name);
     }
 
+    private static SqliteConnection OpenRead(DesktopServices services)
+    {
+        var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=services.Config.DbPath,Mode=SqliteOpenMode.ReadOnly}.ToString());
+        db.Open();
+        return db;
+    }
+
     private static List<LpOfferComputedRow> EvaluateOffers(DesktopServices _services, List<LpOfferRow> offers, LpSettings settings,int regionId)
     {
         var outputMode = NormalizeMode(settings.OutputPriceMode, "buy");
@@ -709,12 +761,7 @@ public sealed partial class LpStoreView : UserControl
         var hubSellMap = new Dictionary<int, double>();
         var hubBuyMap = new Dictionary<int, double>();
 
-        using var conn = new SqliteConnection(new SqliteConnectionStringBuilder
-        {
-            DataSource = _services.Config.DbPath,
-            Mode = SqliteOpenMode.ReadOnly
-        }.ToString());
-        conn.Open();
+        using var conn=OpenRead(_services);
 
         LoadTypeMeta(conn, allIds, typeMeta);
 
@@ -734,20 +781,7 @@ public sealed partial class LpStoreView : UserControl
             LoadTypeMeta(conn, allIds.Where(id => !typeMeta.ContainsKey(id)), typeMeta);
         }
 
-        var volume=new Dictionary<int,double>();
-        foreach(var chunk in allIds.Chunk(500))
-        {
-            using var cmd=conn.CreateCommand();
-            cmd.Parameters.AddWithValue("$region",regionId);
-            var names=BuildInParams(cmd,chunk);
-            cmd.CommandText=$"""
-                SELECT type_id, AVG(volume) FROM market_history WHERE region_id=$region
-                  AND date>=date('now','-30 days') AND date<date('now') AND volume>=0
-                  AND type_id IN ({names}) GROUP BY type_id
-                """;
-            using var reader=cmd.ExecuteReader();
-            while(reader.Read())volume[reader.GetInt32(0)]=reader.GetDouble(1);
-        }
+        var volume=LoadVolume(conn,regionId,allIds);
         LoadMarketPrices(conn, allIds, marketPrices);
         if (outputMode is "sell" or "buy" || requiredMode is "sell" or "buy")
             LoadHubBestPrices(conn, regionId, allIds, hubSellMap, hubBuyMap);
@@ -1032,6 +1066,25 @@ public sealed partial class LpStoreView : UserControl
         }
     }
 
+    private static Dictionary<int,double> LoadVolume(SqliteConnection conn,int regionId,IEnumerable<int> allIds)
+    {
+        var volume=new Dictionary<int,double>();
+        foreach(var chunk in allIds.Chunk(500))
+        {
+            using var cmd=conn.CreateCommand();
+            cmd.Parameters.AddWithValue("$region",regionId);
+            var names=BuildInParams(cmd,chunk);
+            cmd.CommandText=$"""
+                SELECT type_id, AVG(volume) FROM market_history WHERE region_id=$region
+                  AND date>=date('now','-30 days') AND date<date('now') AND volume>=0
+                  AND type_id IN ({names}) GROUP BY type_id
+                """;
+            using var reader=cmd.ExecuteReader();
+            while(reader.Read())volume[reader.GetInt32(0)]=reader.GetDouble(1);
+        }
+        return volume;
+    }
+
     private static void LoadMarketPrices(SqliteConnection conn, IEnumerable<int> ids, Dictionary<int, (double? Avg, double? Adj)> target)
     {
         foreach (var chunk in ids.Where(id => id > 0).Distinct().Chunk(500))
@@ -1094,10 +1147,10 @@ public sealed partial class LpStoreView : UserControl
     // ------------------------------------------------------------------
     // 筛选、渲染与详情
     // ------------------------------------------------------------------
-    private void ApplyFilters(bool resetPage=true)
+    private void ApplyFilters(bool resetPage=true,bool refreshHistory=true)
     {
         long? lpCap = null;
-        if (_lpCapCheck.IsChecked == true)
+        if (_computedRows.Count>0 && _lpCapCheck.IsChecked == true)
         {
             var raw = (_lpCapBox.Text ?? "").Replace(",", "").Trim();
             if (!double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsedCap) || !double.IsFinite(parsedCap) || parsedCap>=long.MaxValue)
@@ -1152,10 +1205,10 @@ public sealed partial class LpStoreView : UserControl
         };
         var known=filtered.OrderBy(r=>SortValue(r)==null);
         _visibleRows=(_descending?known.ThenByDescending(SortValue):known.ThenBy(SortValue)).ToList();
-        RenderOffers();
+        RenderOffers(refreshHistory);
     }
 
-    private void RenderOffers()
+    private void RenderOffers(bool refreshHistory=true)
     {
         var selectedId = _selectedOfferId;
         _suppressEvents = true;
@@ -1190,6 +1243,7 @@ public sealed partial class LpStoreView : UserControl
         }
 
         if (Drawer.IsVisible)ShowSelectedDetail();
+        if(refreshHistory)ScheduleHistory();
 
         SetStatus($"共 {_visibleRows.Count:N0} 条 · 商店 {_computedRows.Count:N0} 项 · 单击查看详情");
     }
@@ -1279,9 +1333,9 @@ public sealed partial class LpStoreView : UserControl
     }
 
     private void ShowHelp()=>MessageBox.Show(
-        "左上选择军团，未缓存的商店会从 ESI 加载。切换产出或材料的买卖单后自动重算。更多设置可调整税费、LP 上限与列。\n\n"+
+        "左上先筛选势力，再选择军团。可按军团中英文名、缩写或编号搜索，未缓存的商店会从 ESI 加载。切换产出或材料的买卖单后自动重算。更多设置可调整税费、LP 上限与列。\n\n"+
         "成本包括兑换 ISK、所需物品与蓝图直接材料。收入已计税费，自定义价优先，买卖单缺失回退均价或调整价。缺价、另需 AK 或不花 LP 时不计算 ISK/LP。\n\n"+
-        "更新成交只处理当前页，蓝图看制造产物。日均按近 30 个完整 UTC 日中有记录的日期计算。少表示日均不足 1 件，不稳表示日均不足一次兑换产量。横线表示缺数据。\n\n"+
+        "成交自动更新，仅处理当前页缺失或已过期的商品，蓝图看制造产物。日均按近 30 个完整 UTC 日中有记录的日期计算。少表示日均不足 1 件，不稳表示日均不足一次兑换产量。横线表示缺数据。\n\n"+
         "最高比率优先取日均能消化一次兑换的正收益商品。缺成交历史时仅列参考值。单击查看详情并复制材料。",
         "忠诚点商店",MessageBoxButton.OK,MessageBoxImage.Information);
 
@@ -1377,8 +1431,12 @@ public sealed partial class LpStoreView : UserControl
     private sealed record TypeMeta(int TypeId, string Name, int CategoryId);
     private sealed record BlueprintItemQty(int TypeId, long Quantity);
     private sealed record LpDetailLine(int TypeId, string Name, long Quantity, double UnitPrice, double Total, bool IsCustomPrice);
-    private sealed record LpCorpGridRow(int CorporationId, string Name, string FactionName, string Ticker) : INotifyPropertyChanged
+    // WPF tracks selected items by hash. Changing a quote or a subscriber must not change the item's identity.
+    private sealed class LpCorpGridRow(int corporationId, string name, string factionName) : INotifyPropertyChanged
     {
+        public int CorporationId {get;}=corporationId;
+        public string Name {get;}=name;
+        public string FactionName {get;}=factionName;
         public string Monogram=>Name.Length>0?Name[..1]:"·";
         public string Rate { get; private set; }="—";
         public event PropertyChangedEventHandler? PropertyChanged;
@@ -1389,7 +1447,7 @@ public sealed partial class LpStoreView : UserControl
         }
     }
 
-    private sealed class LpOfferComputedRow
+    private sealed class LpOfferComputedRow : INotifyPropertyChanged
     {
         public int CorporationId { get; init; }
         public int OfferId { get; init; }
@@ -1418,7 +1476,15 @@ public sealed partial class LpStoreView : UserControl
         public bool Loss=>Profit<0 && MissingPrices.Count==0 && AkCost==0;
         public int TradedId {get;init;}
         public long OutputCount {get;init;}
-        public double? Daily {get;init;}
+        public double? Daily {get;set;}
+        public event PropertyChangedEventHandler? PropertyChanged;
+        public void UpdateDaily(double? value)
+        {
+            if(Daily==value)return;
+            Daily=value;
+            PropertyChanged?.Invoke(this,new(nameof(DailyText)));
+            PropertyChanged?.Invoke(this,new(nameof(Warning)));
+        }
         public string DailyText=>Daily?.ToString("N0")??"—";
         public double Share {get;set;}
         public bool OutputCustom {get;init;}

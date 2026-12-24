@@ -46,6 +46,116 @@ public sealed class DashboardRefreshTests
     });
 
     [Fact]
+    public Task LpStoreSwitchesRatedCorporationsAndFiltersByFaction()=>RunOnSta(async ()=>
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var s=new DesktopServices(dir.FullName);
+            s.Config.OfflineImages=true;
+            s.ExtendedStore.ReplaceSdeExtendedData([],[new(1,"势力甲","A",null,null),new(2,"势力乙","B",null,null)],
+                [new(101,"军团甲","Alpha",1,"A","[]",true,false),new(102,"军团乙","Beta",2,"B","[]",true,false)]);
+            s.ExtendedStore.ReplaceLpOffers(101,[new(101,1,34,1,10,1,0,"[]")]);
+            s.ExtendedStore.ReplaceLpOffers(102,[new(102,2,35,1,10,2,0,"[]")]);
+            s.Db.ReplaceHubOrders(10000002,1,[new(10000002,1,34,true,1000,100,1),new(10000002,2,35,true,2000,100,1)]);
+            var view=new LpStoreView(s,new Host()){FetchHistoryAsync=(_,_,_)=>Task.CompletedTask};
+            var window=new Window{Content=view,Width=1000,Height=640,ShowActivated=false,ShowInTaskbar=false,Opacity=0};
+            try
+            {
+                window.Show();
+                var factions=Field<ComboBox>(view,"_factionCombo");
+                var corps=Field<ComboBox>(view,"_corpGrid");
+                var list=Field<DataGrid>(view,"_offerGrid");
+                var title=Field<TextBlock>(view,"_currentCorpText");
+                var query=Field<TextBox>(view,"_offerSearchBox");
+                var search=Field<TextBox>(view,"_corpSearchBox");
+                object Named(string name)=>corps.Items.Cast<object>().Single(x=>x.GetType().GetProperty("Name")!.GetValue(x)!.Equals(name));
+                int TypeId()=>list.Items.Count==0?0:(int)list.Items[0].GetType().GetProperty("TypeId")!.GetValue(list.Items[0])!;
+                await WaitUntil(()=>TypeId()==35,"加载上次商店");
+                Assert.True(factions.IsVisible && factions.TranslatePoint(new(),view).X<corps.TranslatePoint(new(),view).X);
+                query.Text="不存在的物品";
+                Assert.Empty(list.Items);
+                corps.SelectedItem=Named("军团甲");
+                await WaitUntil(()=>TypeId()==34,"已更新收益的军团切换");
+                Assert.Empty(query.Text);
+                corps.SelectedItem=Named("军团乙");
+                await WaitUntil(()=>TypeId()==35,"回到军团乙");
+                search.Text="Beta";
+                Assert.Single(corps.Items.Cast<object>());
+                factions.SelectedItem=factions.Items.Cast<object>().Single(x=>x.ToString()=="势力甲");
+                Assert.Empty(search.Text);
+                Assert.Single(corps.Items.Cast<object>());
+                Assert.Null(corps.SelectedItem);
+                Assert.Empty(list.Items);
+                corps.SelectedItem=Named("军团甲");
+                await WaitUntil(()=>TypeId()==34,"按所属势力选择");
+                Assert.Equal("军团甲",title.Text);
+                factions.SelectedIndex=0;
+                Assert.Equal(2,corps.Items.Count);
+                Assert.Same(Named("军团甲"),corps.SelectedItem);
+            }
+            finally{window.Close();}
+        }
+        finally{dir.Delete(true);}
+    });
+
+    [Fact]
+    public Task LpHistoryFollowsVisiblePageAndCancelsStaleReads()=>RunOnSta(async ()=>
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var s=new DesktopServices(dir.FullName);
+            s.Config.OfflineImages=true;
+            s.ExtendedStore.ReplaceSdeExtendedData([],[],[new(101,"商店","Alpha",null,"A","[]",true,false)]);
+            var items=Enumerable.Range(1,50).Select(id=>new LpOfferRow(101,id,id==1?34:35,1,10,id,0,"[]")).ToList();
+            items.Add(new(101,51,36,1,10,51,0,"[]"));
+            s.ExtendedStore.ReplaceLpOffers(101,items);
+            const int region=10000002;
+            s.Db.ReplaceHubOrders(region,1,[new(region,1,34,true,1001,100,1),new(region,2,35,true,1001,100,1),new(region,3,36,true,1001,100,1)]);
+            long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            void Save(int id,long expiry)=>s.Db.UpsertMarketHistory(region,id,
+                [new(region,id,DateTime.UtcNow.AddDays(-1).ToString("yyyy-MM-dd"),1,1,1,1,77)],now-90,expiry);
+            Save(34,now+600);
+            Save(35,now-1);
+            var requests=new System.Collections.Concurrent.ConcurrentQueue<int>();
+            var started=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var cancelled=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var view=new LpStoreView(s,new Host()){FetchHistoryAsync=async (rid,id,ct)=>{
+                requests.Enqueue(id);
+                if(id==35 && started.TrySetResult())
+                {
+                    try{await Task.Delay(Timeout.Infinite,ct);}
+                    finally{if(ct.IsCancellationRequested)cancelled.TrySetResult();}
+                }
+                Save(id,now+600);
+            }};
+            var list=Field<DataGrid>(view,"_offerGrid");
+            var state=Field<TextBlock>(view,"HistoryStatus");
+            var window=new Window{Content=view,Width=1000,Height=640,ShowActivated=false,ShowInTaskbar=false,Opacity=0};
+            try
+            {
+                window.Show();
+                await started.Task.WaitAsync(TimeSpan.FromSeconds(6));
+                Assert.Equal(new[]{35},requests.ToArray());
+                Field<Button>(view,"Next").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                await WaitUntil(()=>state.Text=="成交已更新","翻页自动更新");
+                Assert.Equal(new[]{35,36},requests.ToArray());
+                var item=Assert.Single(list.Items.Cast<object>());
+                Assert.Equal("77",item.GetType().GetProperty("DailyText")!.GetValue(item));
+                Field<Button>(view,"Prev").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                await WaitUntil(()=>state.Text=="成交已更新","返回后补过期项");
+                Field<TextBox>(view,"_offerSearchBox").Text="35";
+                await WaitUntil(()=>state.Text=="成交已缓存","筛选后复用有效缓存");
+                Assert.Equal(new[]{35,36,35},requests.ToArray());
+            }
+            finally{window.Close();}
+        }
+        finally{dir.Delete(true);}
+    });
+
+    [Fact]
     public Task LpStoreUsesFullListBeforePagingAndSkipsIncompleteOrThinQuotes()=>RunOnSta(async ()=>
     {
         var dir=Directory.CreateTempSubdirectory();
@@ -62,7 +172,7 @@ public sealed class DashboardRefreshTests
                 new(region,3,34,false,2000,100,1)]);
             var day=DateTime.UtcNow.AddDays(-1).ToString("yyyy-MM-dd");
             foreach(int id in new[]{34,35})s.Db.UpsertMarketHistory(region,id,[new(region,id,day,1,1,1,1,id==34?11:0)]);
-            var view=new LpStoreView(s,new Host());
+            var view=new LpStoreView(s,new Host()){FetchHistoryAsync=(_,_,_)=>Task.CompletedTask};
             var list=Field<DataGrid>(view,"_offerGrid");
             Field<ComboBox>(view,"_corpGrid").SelectedIndex=0;
             var best=Field<TextBlock>(view,"BestValue");
