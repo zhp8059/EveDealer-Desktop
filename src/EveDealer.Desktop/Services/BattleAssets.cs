@@ -83,6 +83,16 @@ internal static class BattleAssets
         return image;
     }
 
+    internal static Task<BitmapImage?> Portrait(string data,long pilot,bool online,CancellationToken ct)
+    {
+        var path=Path.Combine(data,"portraits");
+        if(online)Directory.CreateDirectory(path);
+        return ReadImage(path,pilot,"characters",online,ct);
+    }
+
+    internal static Task<BitmapImage?> ShipRender(string path,int type,bool online,CancellationToken ct)=>
+        ReadImage(path,type,"types",online,ct);
+
     static async Task<BitmapImage?> ReadImage(string path,long id,string kind,bool online,CancellationToken token)
     {
         bool ship=kind=="types";
@@ -104,7 +114,7 @@ internal static class BattleAssets
         BitmapImage? result=null;
         try
         {
-            using var request=new HttpRequestMessage(HttpMethod.Get,$"https://images.evetech.net/{kind}/{id}/{(ship?"render":"logo")}?size=64");
+            using var request=new HttpRequestMessage(HttpMethod.Get,$"https://images.evetech.net/{kind}/{id}/{(ship?"render":kind=="characters"?"portrait":"logo")}?size=64");
             request.Headers.UserAgent.ParseAdd("EveDealer/3.6.0");
             using var response=await Images.SendAsync(request,token);
             response.EnsureSuccessStatusCode();

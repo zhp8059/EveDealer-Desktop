@@ -235,6 +235,7 @@ public partial class MainWindow : Window, IHostNavigator
                 PlanetsView pi => pi.SelectActive,
                 DashboardView dash => dash.RefreshStats,
                 OverviewView overview => overview.SelectActive,
+                PilotHubView hub => hub.SelectActive,
                 ProfilesView profiles => profiles.SelectActive,
                 WealthView wealth => wealth.SelectActive,
                 InventoryView inventory => inventory.SelectActive,
@@ -768,6 +769,10 @@ public partial class MainWindow : Window, IHostNavigator
                 StatusText.Text = "功能模块：资产财富";
                 Schedule(wealth.RefreshData);
                 break;
+            case "pilot-hub":
+                PageHost.Content = GetOrCreateView("pilot-hub", () => new PilotHubView(_services, this));
+                StatusText.Text = "角色管理 · 角色中心";
+                break;
             case "overview":
                 var ov = GetOrCreateView("overview", () => new OverviewView(_services, this));
                 PageHost.Content = ov;
@@ -1004,6 +1009,7 @@ public partial class MainWindow : Window, IHostNavigator
                 {
                     case ContractsView contracts: contracts.RefreshData(); break;
                     case OverviewView overview: overview.RefreshData(); break;
+                    case PilotHubView hub: hub.RefreshData(); break;
                     case InventoryView inventory: inventory.RefreshData(); break;
                     case IndustryJobsView jobs: jobs.RefreshData(); break;
                     case AssetsLocationView locations: locations.RefreshData(); break;

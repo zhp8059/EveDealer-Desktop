@@ -46,9 +46,40 @@ public sealed class IntelHistory(DealerDb db)
             """, [target - 900, target + 900, target]);
     });
 
+    sealed record WarPoint(long Owner, double Progress);
+
     public List<FwSystemFlip> ObserveWar(FwSystemsResponse data)=>WithStore(sql=>
     {
         var now=data.UpdatedAt.ToUnixTimeSeconds();
+        // One bounded observation per five-minute bucket, independent of UI refresh frequency.
+        // Only compare victory points for the same occupier. A capture resets progress.
+        sql("CREATE TABLE IF NOT EXISTS intel_war_progress(bucket INTEGER PRIMARY KEY, observed INTEGER NOT NULL, payload TEXT NOT NULL)",[]);
+        var target=now-86400;
+        var prior=sql("""
+            SELECT payload FROM intel_war_progress
+             WHERE bucket BETWEEN $0 AND $1 AND abs(observed-$2)<=900
+             ORDER BY abs(observed-$2), observed DESC LIMIT 1
+            """,[(target-900)/300,(target+900)/300,target]).FirstOrDefault();
+        var baseline=prior==null?[]:JsonSerializer.Deserialize<Dictionary<long,WarPoint>>(prior)!;
+        var points=new Dictionary<long,WarPoint>(data.Systems.Count);
+        foreach(var s in data.Systems)
+        {
+            s.HasBaseline=false;
+            s.Progress24h=0;
+            if(s.VictoryPointsThreshold<=0 || s.OccupierFactionId<=0 || !double.IsFinite(s.Progress))continue;
+            points[s.System.Id]=new(s.OccupierFactionId,s.Progress);
+            if(baseline.TryGetValue(s.System.Id,out var point) && point.Owner==s.OccupierFactionId)
+            {
+                s.HasBaseline=true;
+                s.Progress24h=Math.Round(s.Progress-point.Progress,2);
+            }
+        }
+        if(points.Count>0)
+            sql("""
+                INSERT INTO intel_war_progress VALUES($0,$1,$2)
+                ON CONFLICT(bucket) DO UPDATE SET observed=$1,payload=$2 WHERE observed<$1
+                """,[now/300,now,JsonSerializer.Serialize(points)]);
+        sql("DELETE FROM intel_war_progress WHERE bucket<$0",[(now-2*86400)/300]);
         var last=sql("SELECT payload FROM intel_occupancy WHERE id=1 AND observed<$0",[now]).FirstOrDefault();
         var previous=last==null?[]:JsonSerializer.Deserialize<Dictionary<long,long>>(last)!;
         foreach(var s in data.Systems)
@@ -60,7 +91,7 @@ public sealed class IntelHistory(DealerDb db)
         sql("INSERT INTO intel_occupancy VALUES(1,$0,$1) ON CONFLICT(id) DO UPDATE SET observed=$0,payload=$1 WHERE observed<$0",
             [now,JsonSerializer.Serialize(data.Systems.ToDictionary(s=>s.System.Id,s=>s.OccupierFactionId))]);
         sql("DELETE FROM intel_flips WHERE observed<$0",[now-7*86400]);
-        return sql("SELECT payload FROM intel_flips ORDER BY observed DESC",[]).Select(s=>JsonSerializer.Deserialize<FwSystemFlip>(s)!).ToList();
+        return sql("SELECT payload FROM intel_flips WHERE observed BETWEEN $0 AND $1 ORDER BY observed DESC",[now-7*86400,now]).Select(s=>JsonSerializer.Deserialize<FwSystemFlip>(s)!).ToList();
     });
 
     public record Change(long SystemId,long Previous,long Current,long Time);

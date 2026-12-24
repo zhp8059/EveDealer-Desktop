@@ -362,6 +362,65 @@ public sealed class DashboardRefreshTests
         public void UpdateRouteBadge(int originRegion, int destRegion) { }
     }
 
+    [Fact]
+    public void MailReadIsOptInAndHasNoWriteScope()
+    {
+        var plain=SettingsView.GetScopesForTier("pilot_read");
+        var mail=SettingsView.GetScopesForTier("pilot_mail");
+        Assert.Equal(["esi-mail.read_mail.v1"],mail.Except(plain));
+        Assert.DoesNotContain("esi-mail.read_mail.v1",SettingsView.GetScopesForTier("all"));
+        Assert.Contains("esi-industry.read_character_mining.v1",plain);
+        Assert.Empty(AppConfig.AuditScopes(mail));
+    }
+
+    [Fact]
+    public Task PilotHubOpensAllTabsOfflineAndPaginatesOnlyPersonalItems() => RunOnSta(async () =>
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var services=new DesktopServices(dir.FullName);
+            var store=services.Characters;
+            store.UpsertCharacter(new(101,"Pilot",9001,"Corp",0,0,"[]",0,0,1),walletSynced:true);
+            store.ReplaceAssets(101,"character",Enumerable.Range(1,51).Select(i=>new EveDealer.Core.Models.AssetRow(101,"character",i,34,55,"station","Hangar",3,false,false)).ToList());
+            store.ReplaceAssets(9001,"corporation",[new(9001,"corporation",88,34,56,"station","CorpSAG1",1,false,false)]);
+            store.ReplaceCharacterOrders(101,true,[new(101,123,34,1,55,false,false,10,5,5,1,"2026-12-01",30,"active")]);
+            services.Db.ReplaceHubOrders(1,1,[new(1,123,34,false,10,5,1),new(1,124,34,false,11,5,1),new(1,125,34,true,8,5,1)]);
+            var shell=new MainWindow(services){SuppressStartupAutomation=true};
+            var hub=new PilotHubView(services,shell);
+            var window=new Window{Content=hub,Width=580,Height=560,Left=-6000,Top=-6000,ShowInTaskbar=false,ShowActivated=false};
+            try
+            {
+                window.Show();
+                var body=Field<ContentControl>(hub,"body");
+                Assert.Equal(14,PilotHubView.Pages.Length);
+                foreach(var tab in PilotHubView.Pages)
+                {
+                    hub.Go(tab);
+                    await WaitUntil(()=>Field<Button>(hub,"fetch").IsEnabled,tab);
+                    Assert.DoesNotContain("失败",Field<TextBlock>(hub,"notice").Text);
+                    Assert.NotNull(body.Content);
+                    window.UpdateLayout();
+                    if(tab!="资产")continue;
+                    var panel=Assert.IsType<DockPanel>(body.Content);
+                    var grid=panel.Children.OfType<DataGrid>().Single();
+                    Assert.Equal(50,grid.Items.Count);
+                    var buttons=panel.Children.OfType<StackPanel>().Single().Children.OfType<WrapPanel>().Last();
+                    buttons.Children.OfType<Button>().Single(b=>Equals(b.Content,"下一页")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    Assert.Single(grid.Items.Cast<object>());
+                }
+                hub.Go("资产");
+                hub.Go("市场订单");
+                await WaitUntil(()=>Field<Button>(hub,"fetch").IsEnabled,"最后页面");
+                var order=Assert.Single(((DockPanel)body.Content).Children.OfType<DataGrid>().Single().Items.Cast<object>());
+                var cells=Assert.IsType<object[]>(order.GetType().GetProperty("Cells")!.GetValue(order));
+                Assert.Equal(11d,cells[4]);
+            }
+            finally{window.Close();shell.Close();}
+        }
+        finally{dir.Delete(true);}
+    });
+
     static Task RunOnSta(Func<Task> body)
     {
         var completion = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);

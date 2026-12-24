@@ -30,6 +30,27 @@ internal interface ICombatGateway
 internal sealed class CcpCombatGateway(DealerDb db) : ICombatGateway
 {
     readonly IntelHistory history=new(db);
+    internal Task<CombatLossIndex.Result> ReadLocalLosses(long[] systems,long[] invasions,DateTimeOffset until,CancellationToken ct)
+        =>Task.Run(()=>
+        {
+            var from=until.AddDays(-1);
+            var periods=systems.Select(id=>new CombatLossIndex.Period(id,[id],from,until)).ToList();
+            int missing=0;
+            foreach(var id in invasions.Distinct())
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    var item=history.Detail(id);
+                    var first=item.EndedAt==null && item.FirstSeenAt<from?from:item.FirstSeenAt;
+                    periods.Add(new(id,item.Systems.Select(s=>s.System.Id).ToArray(),first,item.EndedAt??until));
+                }
+                catch(InvalidDataException){missing++;}
+            }
+            var result=CombatLossIndex.Read(Path.Combine(Path.GetDirectoryName(db.DbPath)!,"battles"),periods,ct);
+            return result with {Skipped=result.Skipped+missing};
+        },ct);
+
     Task<SdeAtlas>? atlas;
     internal void InvalidateAtlas() => atlas=null;
     internal Task<SdeAtlas> Atlas(bool reload=false)
@@ -101,8 +122,25 @@ internal sealed class CcpCombatGateway(DealerDb db) : ICombatGateway
                 Command=g.Count(x=>x.Line=="command"),Rear=g.Count(x=>x.Line=="rear"),Critical=g.Count(x=>x.Progress>=80),
                 Contested=g.Count(x=>x.Contested=="contested"),Captured24h=feed.Flips.Count(x=>x.ToFactionId==g.Key && x.ObservedAt>=result.UpdatedAt.AddDays(-1))});
         }
+        PopulateFronts(result);
         return result;
     }
+
+    internal static void PopulateFronts(FwOverview overview)
+    {
+        if(overview.Fronts.Count!=0)return;
+        var byId=overview.Summary.ToDictionary(s=>s.FactionId);
+        foreach(var (left,right) in new[]{(500001L,500004L),(500002L,500003L)})
+        {
+            if(!byId.TryGetValue(left,out var a) || !byId.TryGetValue(right,out var b))continue;
+            overview.Fronts.Add(new()
+            {
+                AFactionId=left, BFactionId=right, AHeld=a.Held, BHeld=b.Held,
+                AContested=a.Contested, BContested=b.Contested, Flips24h=a.Captured24h+b.Captured24h
+            });
+        }
+    }
+
     public async Task<FwSystemsResponse> FetchSystemsAsync()=>(await War()).Systems;
     public async Task<FwFlipsResponse> FetchFlipsAsync(string range)
     {

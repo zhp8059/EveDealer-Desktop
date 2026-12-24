@@ -91,6 +91,7 @@ internal sealed class BattleView:UserControl
     record StarRow(int Id,string Label);
     record EventRow(Loss Kill,string Text,ImageSource? 图标);
     OrgRow[] organizations=[];
+    bool onlineImages;
     BattleSnapshot? data;
     BattlePlot? plot;
     Dictionary<int,string> ships=[];
@@ -499,7 +500,7 @@ internal sealed class BattleView:UserControl
             }
             if(!IsLoaded)return;
             Pause();
-            data=snapshot;ships=assets.Names;organizations=assets.Organizations;
+            data=snapshot;ships=assets.Names;organizations=assets.Organizations;onlineImages=import;
             var graph=new BattlePlot{Landmarks=landmarks,ChooseCluster=i=>battlefield.SelectedIndex=i,Sides=sides,Scope=snapshot.Scope,Description=Description,Pick=Pick,Seek=Seek,HeatValue=heat.SelectedIndex==1};
             foreach(int id in snapshot.Scope.Systems)
             {
@@ -725,15 +726,42 @@ internal sealed class BattleView:UserControl
         reports.IsEnabled=false;
         try
         {
-            var result=await Task.Run(()=>new BattleReports(slice,sides));
-            if(host!=null && IsLoaded && plot==graph && running==null)
-                new BattleReportWindow(host,result,sides,snapshot.Names,ships,graph.Images,scope).ShowDialog();
+            var (result,groups)=await Task.Run(()=>{
+                var info=BattleReports.GroupInfo(services.Db,graph.Groups.Values);
+                return (new BattleReports(slice,sides,shipGroups:graph.Groups,categories:info.Categories),info.Names);
+            });
+            if(host==null || !IsLoaded || plot!=graph || running!=null || graph.Sides!=sides)return;
+            var window=new BattleReportWindow(host,result,sides,snapshot.Names,ships,graph.Images,scope,groups,
+                graph.Stars.ToDictionary(x=>x.Key,x=>x.Value.Name.Resolve()),
+                organizations.DistinctBy(o=>o.Id).ToDictionary(o=>o.Id,o=>o.Logo));
+            var directory=Current;
+            BattleReportImages Pictures(bool online)=>new(async (key,ct)=>{
+                if(!key.Ship)return await BattleAssets.Portrait(services.Config.DataDirectory,key.Id,online,ct);
+                int type=checked((int)key.Id);
+                var render=await BattleAssets.ShipRender(directory,type,online,ct);
+                ct.ThrowIfCancellationRequested();
+                return render??services.GetIconImage(type);
+            });
+            using(var local=onlineImages?null:Pictures(false))
+            using(var network=Pictures(true))
+            {
+                window.ConfigurePictures(local,network);
+                window.ShowDialog();
+            }
+            if(window.Board.Target is {} loss)
+            {
+                Seek((loss.Time-graph.Scope.From).Ticks/(double)(graph.Scope.To-graph.Scope.From).Ticks);
+                if(graph.CursorUtc<loss.Time)Seek(Math.BitIncrement(slider.Value));
+                Pick(loss.SystemId,loss);
+                graph.FocusLoss();
+            }
+            else if(window.Board.MoveOrganization is {} key)EditSides(false,key);
         }
         catch(Exception ex){MessageBox.Show("无法打开报表 · "+ex.Message);}
         finally{reports.IsEnabled=plot!=null && running==null;}
     }
 
-    void EditSides(bool single)
+    void EditSides(bool single,string? orgKey=null)
     {
         if(data==null || plot==null || running!=null)return;
         Pause();
@@ -842,7 +870,13 @@ internal sealed class BattleView:UserControl
                 }
                 if(selected!=null)groups[next.Side(selected.Key)].SelectedItem=selected;
             }
-            Reload(rows.FirstOrDefault());
+            var chosen=rows.FirstOrDefault(o=>o.Key==orgKey)??rows.FirstOrDefault();
+            Reload(chosen);
+            if(chosen!=null && orgKey!=null)window.ContentRendered+=(_,_)=>{
+                var box=groups[next.Side(chosen.Key)];
+                box.ScrollIntoView(chosen);
+                box.BringIntoView();
+            };
             var pending=new Queue<OrgRow>(rows.Where(o=>o.Logo==null));
             if(pending.Count>0)
             {

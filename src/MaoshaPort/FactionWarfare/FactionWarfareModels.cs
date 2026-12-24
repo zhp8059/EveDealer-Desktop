@@ -192,6 +192,9 @@ public sealed class FwSystem
     [JsonPropertyName("progress")]
     public double Progress { get; set; }
 
+    [JsonPropertyName("has_baseline")]
+    public bool HasBaseline { get; set; }
+
     [JsonPropertyName("progress_24h")]
     public double Progress24h { get; set; }
 

@@ -10,7 +10,8 @@ public sealed class BattleReports
         public HashSet<int> Sides {get;}=[];
         public long Corporation,Alliance;
         public int Participations,Losses,Priced,Finals,UnknownFinals,MissingOut,MissingIn;
-        public decimal Dealt,Taken,Value;
+        public decimal Dealt,Taken,Value,StructureDamage;
+        public bool UnknownTarget;
         public DateTimeOffset First=DateTimeOffset.MaxValue,Last=DateTimeOffset.MinValue;
         long lastMail;
         internal void Count(Loss k,Pilot p,int side,bool victim)
@@ -41,12 +42,44 @@ public sealed class BattleReports
         }
     }
     public Dictionary<long,Totals> People {get;}=[];
+    public Dictionary<(int Side,long Character),Totals> Members {get;}=[];
+    public Dictionary<(int Side,int Group),Totals> Groups {get;}=[];
+    public List<(int Side,Loss Event)> Timeline {get;}=[];
     public Dictionary<(int Side,int Ship),Totals> Fleet {get;}=[];
     public Dictionary<(int Source,int Target),Totals> Damage {get;}=[];
     public Dictionary<int,Totals> Teams {get;}=[];
     public Totals Total {get;}=new();
 
-    public BattleReports(IEnumerable<Loss> events,BattleSides sides,CancellationToken ct=default)
+    public static (Dictionary<int,string> Names,Dictionary<int,int> Categories) GroupInfo(
+        Storage.DealerDb db,IEnumerable<int> ids)
+    {
+        var names=new Dictionary<int,string>();
+        var categories=new Dictionary<int,int>();
+        using var connection=db.OpenConnection();
+        using var cmd=connection.CreateCommand();
+        cmd.CommandText="""
+            SELECT group_id,category_id,COALESCE(NULLIF(name_zh,''),name_en,'')
+              FROM sde_groups WHERE group_id IN (SELECT value FROM json_each($groups))
+            """;
+        cmd.Parameters.AddWithValue("$groups",System.Text.Json.JsonSerializer.Serialize(ids.Distinct().ToArray()));
+        using var reader=cmd.ExecuteReader();
+        while(reader.Read())
+        {
+            int id=reader.GetInt32(0);
+            if(!reader.IsDBNull(1))categories[id]=reader.GetInt32(1);
+            if(reader.GetString(2) is {Length:>0} name)names[id]=name;
+        }
+        return (names,categories);
+    }
+
+    public static decimal? Efficiency(Totals team,Totals other)
+    {
+        var sum=team.Value+other.Value;
+        return sum>0 && team.Priced==team.Losses && other.Priced==other.Losses ? other.Value/sum : null;
+    }
+
+    public BattleReports(IEnumerable<Loss> events,BattleSides sides,CancellationToken ct=default,
+        IReadOnlyDictionary<int,int>? shipGroups=null,IReadOnlyDictionary<int,int>? categories=null)
     {
         static Totals Row<TKey>(Dictionary<TKey,Totals> rows,TKey key) where TKey:notnull
         {
@@ -57,13 +90,22 @@ public sealed class BattleReports
         {
             ct.ThrowIfCancellationRequested();
             var victimSide=sides.Side(k);
+            Timeline.Add((victimSide,k));
+            int category=categories?.GetValueOrDefault(shipGroups?.GetValueOrDefault(k.Victim.Ship)??0)??0;
             void Record(Pilot p,int side,bool victim)
             {
                 Total.Count(k,p,side,victim);
-                Row(Teams,side).Count(k,p,side,victim);
+                var team=Row(Teams,side);
+                team.Count(k,p,side,victim);
+                if(!victim)
+                {
+                    if(!p.DamageKnown || category==0 && p.Damage!=0)team.UnknownTarget=true;
+                    else if(category is 23 or 40 or 46 or 65)team.StructureDamage+=p.Damage;
+                }
                 if(p.Character>0)Row(People,p.Character).Count(k,p,side,victim);
                 else if(!victim)return;
                 Row(Fleet,(side,p.Ship)).Count(k,p,side,victim);
+                if(shipGroups!=null)Row(Groups,(side,shipGroups.GetValueOrDefault(p.Ship))).Count(k,p,side,victim);
             }
             Record(k.Victim,victimSide,true);
             foreach(var p in k.Attackers)
@@ -71,6 +113,23 @@ public sealed class BattleReports
                 int side=p.Character>0?sides.Side(p.Org):-1;
                 Record(p,side,false);
                 Row(Damage,(side,victimSide)).Count(k,p,side,false);
+            }
+        }
+
+        // A pilot normally has a single side. Share the three sets and rebuild only split records.
+        foreach(var (id,pilot) in People)
+            if(pilot.Sides.Count==1)Members[(pilot.Sides.First(),id)]=pilot;
+        if(People.Count==Members.Count)return;
+        foreach(var (side,k) in Timeline)
+        {
+            ct.ThrowIfCancellationRequested();
+            if(k.Victim.Character>0 && People[k.Victim.Character].Sides.Count>1)
+                Row(Members,(side,k.Victim.Character)).Count(k,k.Victim,side,true);
+            foreach(var p in k.Attackers)
+            {
+                if(p.Character<=0 || People[p.Character].Sides.Count==1)continue;
+                int source=sides.Side(p.Org);
+                Row(Members,(source,p.Character)).Count(k,p,source,false);
             }
         }
     }

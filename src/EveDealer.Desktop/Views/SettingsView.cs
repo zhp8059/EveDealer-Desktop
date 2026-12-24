@@ -149,6 +149,8 @@ public sealed class SettingsView : UserControl
     private static readonly ChoiceItem[] ScopeTierChoices =
     [
         new("character", "个人基础（8 项）"),
+        new("pilot_read", "角色中心只读（自定义客户端，含钱包、合同、技能队列、克隆、在线、采矿、LP）"),
+        new("pilot_mail", "角色中心只读 + 读取邮件正文（自定义客户端）"),
         new("personal_plus", "个人全功能（13 项，含行星、声望、合同、建筑市场、钱包）"),
         new("corporation", "授权个人 + 军团数据（推荐，13 项）"),
         new("corp_wallet", "个人 + 军团 + 个人 ISK 钱包"),
@@ -998,6 +1000,11 @@ public sealed class SettingsView : UserControl
         (tier ?? "corporation").Trim().ToLowerInvariant() switch
         {
             "character" => AppConfig.CharacterScopes,
+            "pilot_read" => [..GetScopesForTier("wallet"), "esi-contracts.read_character_contracts.v1",
+                "esi-skills.read_skillqueue.v1", "esi-clones.read_clones.v1", "esi-clones.read_implants.v1",
+                "esi-characters.read_fatigue.v1", "esi-location.read_online.v1", "esi-location.read_ship_type.v1",
+                "esi-characters.read_loyalty.v1", "esi-industry.read_character_mining.v1"],
+            "pilot_mail" => [..GetScopesForTier("pilot_read"), "esi-mail.read_mail.v1"],
             "personal_plus"=>[..AppConfig.CharacterScopes,"esi-wallet.read_character_wallet.v1","esi-planets.manage_planets.v1",
                 "esi-markets.structure_markets.v1","esi-characters.read_standings.v1","esi-contracts.read_character_contracts.v1"],
             "all"=>[..GetScopesForTier("personal_plus"),..AppConfig.CorporationScopes,..ExtendedCorpScopes,"esi-contracts.read_corporation_contracts.v1"],
@@ -1071,7 +1078,10 @@ public sealed class SettingsView : UserControl
     {
         if (ct.IsCancellationRequested || !PrepareLogin(services,owner)) return false;
         var config=services.Config;
-        EveDealer.Core.Auth.SsoAuthService.Options(config.ResolveClientId(),config.ResolveCallbackUrl(),ToolbarLoginScopes(config));
+        var scopes=ToolbarLoginScopes(config);
+        if(scopes.Contains("esi-location.read_online.v1") && config.ResolveClientId()==AppConfig.BuiltinClientId)
+            throw new InvalidDataException("角色中心扩展读取需在设置里使用已登记相应权限的自定义客户端，或切回基础档位。");
+        EveDealer.Core.Auth.SsoAuthService.Options(config.ResolveClientId(),config.ResolveCallbackUrl(),scopes);
         return await Dealer.LoginCertificatePrompt.EnsureAsync(config,owner,ct:ct);
     }
 
@@ -1093,7 +1103,7 @@ public sealed class SettingsView : UserControl
             var choice=((ChoiceItem)tier.SelectedItem).Code;
             info.Text=(GetScopesForTier(choice).Contains("esi-wallet.read_character_wallet.v1")
                 ? "今日净值将包含个人钱包。" : "今日已知净值不含钱包。需要计入现金时请选择含个人 ISK 钱包的档位。") +
-                (choice is "all" or "personal_plus" ? "包含 ESI 行星管理权限，程序仅读取。" : "军团数据还需游戏内对应角色权限。");
+                (choice is "pilot_read" or "pilot_mail" ? "仅支持已登记对应读取权限的自定义客户端。" : choice is "all" or "personal_plus" ? "包含 ESI 行星管理权限，程序仅读取。" : "军团数据还需游戏内对应角色权限。");
         }
         tier.SelectionChanged+=(_,_)=>Hint();Hint();
         var ok=new Button{Content="继续检查证书",IsDefault=true};
@@ -1109,6 +1119,8 @@ public sealed class SettingsView : UserControl
         ok.Click+=(_,_)=>{
             var choice=(ChoiceItem)tier.SelectedItem;
             bool own=custom.IsChecked==true;
+            if(choice.Code is "pilot_read" or "pilot_mail" && (!own || client.Text.Trim()==AppConfig.BuiltinClientId))
+            {info.Text="请选择已登记所需只读权限的自定义客户端，或使用个人基础档位。";return;}
             if(own)try{EveDealer.Core.Auth.SsoAuthService.Options(client.Text.Trim(),callback.Text.Trim(),GetScopesForTier(choice.Code));}
             catch(InvalidDataException ex){info.Text=ex.Message;return;}
             prefs.ScopeTier=choice.Code;prefs.LoginConfigured=true;

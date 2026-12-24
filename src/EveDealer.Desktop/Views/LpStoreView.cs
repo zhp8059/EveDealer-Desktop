@@ -846,7 +846,7 @@ public sealed class LpStoreView : UserControl
 
         try
         {
-            _computedRows = EvaluateOffers(_offers, settings);
+            _computedRows = EvaluateOffers(_services, _offers, settings, GetPriceRegionId());
         }
         catch (Exception ex)
         {
@@ -857,13 +857,22 @@ public sealed class LpStoreView : UserControl
         ApplyFilters();
     }
 
-    private List<LpOfferComputedRow> EvaluateOffers(List<LpOfferRow> offers, LpSettings settings)
+    internal static (double? Rate,string Item) BestRate(DesktopServices services, int corp, long balance, string output, string materials)
+    {
+        var offers = services.ExtendedStore.ListLpOffers(corp)
+            .Where(o=>o.LpCost>0 && o.LpCost<=balance && o.AkCost==0).ToList();
+        if(offers.Count==0) return (null,"缺商店缓存或余额不足");
+        var row=EvaluateOffers(services,offers,new LpSettings{OutputPriceMode=output,RequiredPriceMode=materials},10000002)
+            .FirstOrDefault(x=>x.MissingPrices.Count==0 && x.ProfitPerLp is >0);
+        return row==null ? (null,"缺价或无正收益") : (row.ProfitPerLp,row.Name);
+    }
+
+    private static List<LpOfferComputedRow> EvaluateOffers(DesktopServices _services, List<LpOfferRow> offers, LpSettings settings,int regionId)
     {
         var outputMode = NormalizeMode(settings.OutputPriceMode, "buy");
         var requiredMode = NormalizeMode(settings.RequiredPriceMode, "sell");
         var salesTax = Math.Clamp(settings.SalesTax, 0.0, 1.0);
         var brokerFee = Math.Clamp(settings.BrokerFee, 0.0, 1.0);
-        var regionId = GetPriceRegionId();
 
         // 自定义价格优先
         var customPrices = _services.ExtendedStore.GetCustomPriceMap();

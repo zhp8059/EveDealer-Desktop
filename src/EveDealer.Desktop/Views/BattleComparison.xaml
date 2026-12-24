@@ -1,0 +1,144 @@
+<UserControl x:Class="EveDealer.Desktop.Views.BattleComparison" x:ClassModifier="internal"
+ xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+ xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+ xmlns:local="clr-namespace:EveDealer.Desktop.Views">
+ <UserControl.Resources>
+  <DataTemplate x:Key="Score">
+   <Border Background="#101A26" BorderBrush="{Binding Color}" BorderThickness="0,3,0,0" Padding="10,6" Margin="2">
+    <StackPanel>
+     <TextBlock Foreground="{Binding Color}" Text="{Binding Title}" FontSize="15" FontWeight="Bold" TextTrimming="CharacterEllipsis"/>
+     <TextBlock Foreground="#F3F7FB" Text="{Binding Costs}" TextWrapping="Wrap" Margin="0,4,0,3"/>
+     <Grid Height="4" Background="#344356">
+      <Grid.ColumnDefinitions>
+       <ColumnDefinition Width="{Binding Filled}"/><ColumnDefinition Width="{Binding Remaining}"/>
+      </Grid.ColumnDefinitions>
+      <Border Background="{Binding Color}"/>
+     </Grid>
+     <TextBlock Foreground="#C8DBE4" Text="{Binding Damage}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+    </StackPanel>
+   </Border>
+  </DataTemplate>
+  <DataTemplate x:Key="Entry">
+   <Grid Margin="2,0" ToolTip="{Binding Tip}">
+    <Grid.Style>
+     <Style TargetType="Grid">
+      <Style.Triggers>
+       <DataTrigger Binding="{Binding}" Value="{x:Null}"><Setter Property="Visibility" Value="Hidden"/></DataTrigger>
+      </Style.Triggers>
+     </Style>
+    </Grid.Style>
+    <Border BorderThickness="0,0,0,1" BorderBrush="{DynamicResource BorderBrushMain}" Background="{Binding Tint}"/>
+    <Grid Margin="{Binding Indent}">
+     <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="1.15*" MaxWidth="176"/>
+     </Grid.ColumnDefinitions>
+     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+      <local:BattleThumb Id="{Binding PilotId}" Width="26" Height="26" Margin="2,0" AutomationProperties.Name="角色头像"/>
+      <local:BattleThumb Id="{Binding ShipId}" Ship="True" Preview="{Binding Icon}" Width="26" Height="26" Margin="1,0" AutomationProperties.Name="舰船或组织图标"/>
+     </StackPanel>
+     <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="4,0,0,0">
+      <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+      <TextBlock Text="{Binding Sub}" FontSize="11" TextTrimming="CharacterEllipsis"/>
+     </StackPanel>
+     <StackPanel Grid.Column="2" VerticalAlignment="Center" HorizontalAlignment="Right" Margin="6,0,4,0">
+      <Viewbox HorizontalAlignment="Right" StretchDirection="DownOnly">
+       <TextBlock Text="{Binding Number}" TextAlignment="Right" FontWeight="SemiBold"/>
+      </Viewbox>
+      <TextBlock Text="{Binding More}" FontSize="11" TextAlignment="Right" TextTrimming="CharacterEllipsis"/>
+     </StackPanel>
+     <Grid Grid.Column="1" Grid.ColumnSpan="2" Height="2" VerticalAlignment="Bottom">
+      <Grid.ColumnDefinitions>
+       <ColumnDefinition Width="{Binding Filled}"/><ColumnDefinition Width="{Binding Remaining}"/>
+      </Grid.ColumnDefinitions>
+      <Border Background="{DynamicResource ProgressBrush}"/>
+     </Grid>
+    </Grid>
+   </Grid>
+  </DataTemplate>
+  <Style x:Key="ControlChoice" TargetType="ComboBox" BasedOn="{StaticResource {x:Type ComboBox}}">
+   <Setter Property="Margin" Value="2,2"/><Setter Property="MinWidth" Value="70"/>
+  </Style>
+  <Style TargetType="RadioButton">
+   <Setter Property="Margin" Value="2,1"/>
+   <Setter Property="Template">
+    <Setter.Value>
+     <ControlTemplate TargetType="RadioButton">
+      <Border x:Name="Tab" Background="Transparent" CornerRadius="3" Padding="9,5">
+       <ContentPresenter/>
+      </Border>
+      <ControlTemplate.Triggers>
+       <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Tab" Property="Background" Value="{DynamicResource CardBgBrush}"/></Trigger>
+       <Trigger Property="IsChecked" Value="True">
+        <Setter TargetName="Tab" Property="Background" Value="{DynamicResource AccentBrush}"/>
+        <Setter Property="FontWeight" Value="Bold"/>
+       </Trigger>
+      </ControlTemplate.Triggers>
+     </ControlTemplate>
+    </Setter.Value>
+   </Setter>
+  </Style>
+ </UserControl.Resources>
+ <DockPanel Margin="2">
+  <WrapPanel DockPanel.Dock="Top">
+   <RadioButton x:Name="Involved" Content="参战" IsChecked="True"/>
+   <RadioButton x:Name="Summary" Content="舰队汇总"/>
+   <RadioButton x:Name="Timeline" Content="时间线"/>
+   <RadioButton x:Name="Damage" Content="伤害"/>
+   <RadioButton x:Name="Composition" Content="编成"/>
+   <Button x:Name="Reassign" Content="势力划分" Margin="6,0"/>
+   <Button x:Name="Locate" Content="定位战损" IsEnabled="False"/>
+  </WrapPanel>
+  <UniformGrid DockPanel.Dock="Top" Columns="2">
+   <ContentControl x:Name="ScoreA" ContentTemplate="{StaticResource Score}"/>
+   <ContentControl x:Name="ScoreB" ContentTemplate="{StaticResource Score}"/>
+  </UniformGrid>
+  <UniformGrid DockPanel.Dock="Top" Columns="2">
+   <WrapPanel>
+    <ComboBox x:Name="LeftSide" Style="{StaticResource ControlChoice}" Width="96" AutomationProperties.Name="左侧阵营"/>
+    <ComboBox x:Name="LeftGroup" Style="{StaticResource ControlChoice}" AutomationProperties.Name="左侧分组"/>
+    <ComboBox x:Name="LeftMetric" Style="{StaticResource ControlChoice}" AutomationProperties.Name="左侧指标"/>
+   </WrapPanel>
+   <WrapPanel>
+    <ComboBox x:Name="RightSide" Style="{StaticResource ControlChoice}" Width="96" AutomationProperties.Name="右侧阵营"/>
+    <ComboBox x:Name="RightGroup" Style="{StaticResource ControlChoice}" AutomationProperties.Name="右侧分组"/>
+    <ComboBox x:Name="RightMetric" Style="{StaticResource ControlChoice}" AutomationProperties.Name="右侧指标"/>
+   </WrapPanel>
+  </UniformGrid>
+  <TextBlock DockPanel.Dock="Bottom" x:Name="Detail" TextTrimming="CharacterEllipsis" Margin="4,4,4,1"
+      ToolTip="{Binding Text,RelativeSource={RelativeSource Self}}"/>
+  <Grid>
+   <ListBox x:Name="Rows" Background="{DynamicResource PanelBgBrush}" Foreground="{DynamicResource TextPrimaryBrush}" BorderThickness="0"
+     ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.VerticalScrollBarVisibility="Auto"
+     VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling" ScrollViewer.CanContentScroll="True"
+     AutomationProperties.Name="双栏战报">
+    <ListBox.ItemContainerStyle>
+     <Style TargetType="ListBoxItem">
+      <Setter Property="HorizontalContentAlignment" Value="Stretch"/><Setter Property="Height" Value="43"/>
+      <Setter Property="Padding" Value="0"/><Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
+      <Setter Property="Template">
+       <Setter.Value>
+        <ControlTemplate TargetType="ListBoxItem">
+         <Border Background="{TemplateBinding Background}"><ContentPresenter/></Border>
+        </ControlTemplate>
+       </Setter.Value>
+      </Setter>
+      <Style.Triggers>
+       <Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="{DynamicResource CardBgBrush}"/></Trigger>
+       <Trigger Property="IsSelected" Value="True"><Setter Property="Background" Value="{DynamicResource AccentBrush}"/></Trigger>
+      </Style.Triggers>
+     </Style>
+    </ListBox.ItemContainerStyle>
+    <ListBox.ItemTemplate>
+     <DataTemplate>
+      <UniformGrid Columns="2">
+       <ContentPresenter Content="{Binding A}" ContentTemplate="{StaticResource Entry}"/>
+       <ContentPresenter Content="{Binding B}" ContentTemplate="{StaticResource Entry}"/>
+      </UniformGrid>
+     </DataTemplate>
+    </ListBox.ItemTemplate>
+   </ListBox>
+   <TextBlock x:Name="Empty" Text="当前范围没有匹配记录" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+  </Grid>
+ </DockPanel>
+</UserControl>

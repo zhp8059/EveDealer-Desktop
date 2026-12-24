@@ -4,6 +4,8 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Threading;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using EveDealer.Desktop.Services;
 using EveDealer.Desktop.Views;
 using MaoshaPort.Common;
@@ -159,6 +161,41 @@ public sealed class CombatRefreshTests
         }
         public void Dispose() { }
     }
+
+    [Fact]
+    public Task FrontAndFactionFramesShareBothEdgesAndCenterGutter() => RunOnSta(async () =>
+    {
+        using var lab=new Lab("势力战争");
+        var view=lab.View;
+        view.Tick();
+        await WaitUntil(()=>view.OverviewRenderCount==1,"势力概览");
+        var scroll=((DockPanel)view.Content).Children.OfType<ScrollViewer>().Single(x=>x.Content is StackPanel);
+        var grids=((StackPanel)scroll.Content).Children.OfType<UniformGrid>().ToArray();
+        foreach(var width in new[]{1150,1441,610})
+        {
+            view.Measure(new Size(width,900));
+            view.Arrange(new Rect(0,0,width,900));
+            view.UpdateLayout();
+            Rect Bounds(UniformGrid grid,int n)
+            {
+                var border=Assert.IsType<Border>(grid.Children[n]);
+                Assert.True(border.BorderThickness.Left>0 && border.ActualWidth>0);
+                return border.TransformToAncestor(view).TransformBounds(new Rect(border.RenderSize));
+            }
+            var card=Assert.IsType<StackPanel>(((Border)grids[1].Children[0]).Child);
+            var cells=card.Children.OfType<UniformGrid>().Single();
+            var fields=cells.Children.Cast<Border>().Select(c=>((StackPanel)c.Child).Children.Cast<Viewbox>()
+                .Select(v=>((TextBlock)v.Child).Text).ToArray()).ToArray();
+            Assert.Equal(["前线","争夺","≥80%","24h 夺取","击杀 24h"],fields.Select(x=>x[0]));
+            Assert.StartsWith("+",fields[3][1]);
+            Assert.All(cells.Children.Cast<Border>(),c=>Assert.True(c.ActualWidth>0));
+            var a=Bounds(grids[0],0);
+            var b=Bounds(grids[1],0);
+            Assert.Equal(a.Left,b.Left,2);
+            Assert.Equal(Bounds(grids[0],1).Right,Bounds(grids[1],3).Right,2);
+            if(width>=1000)Assert.Equal(a.Right,Bounds(grids[1],1).Right,2);
+        }
+    });
 
     [Fact]
     public Task Hidden_battle_view_does_not_fetch_then_expired_restore_fetches_and_unchanged_payload_keeps_cards()

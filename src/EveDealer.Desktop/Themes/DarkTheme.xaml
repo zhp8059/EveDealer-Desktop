@@ -4,6 +4,7 @@
     <SolidColorBrush x:Key="AppBgBrush" Color="#0A1018"/>
     <SolidColorBrush x:Key="PanelBgBrush" Color="#101A26"/>
     <SolidColorBrush x:Key="CardBgBrush" Color="#192735"/>
+    <SolidColorBrush x:Key="WarFrameBrush" Color="#5B7D99"/>
     <SolidColorBrush x:Key="BorderBrushMain" Color="#2B4052"/>
     <SolidColorBrush x:Key="TextPrimaryBrush" Color="#e1edf9"/>
     <SolidColorBrush x:Key="TextMutedBrush" Color="#A0B3C5"/>

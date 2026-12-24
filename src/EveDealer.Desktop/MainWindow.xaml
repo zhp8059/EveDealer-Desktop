@@ -136,6 +136,7 @@
                         </TreeViewItem>
 
                         <TreeViewItem Header="角色管理" ItemContainerStyle="{DynamicResource NavTreeItemStyle}" Uid="&#xE77B;" IsExpanded="False">
+                            <TreeViewItem Header="角色中心" Tag="pilot-hub"/>
                             <TreeViewItem Header="角色与军团总览" Tag="overview"/>
                             <TreeViewItem Header="人物档案" Tag="character-profile"/>
                         </TreeViewItem>

@@ -8,22 +8,26 @@ namespace EveDealer.Desktop.Views;
 
 internal sealed class BattleReportWindow:Window
 {
+    internal BattleComparison Board {get;}
     readonly TabControl tabs=new();
     readonly TextBox search=new(){Width=185,Margin=new Thickness(5,0,6,0)};
+    internal readonly Button LoadPictures=new(){Content="加载图像",Margin=new Thickness(0,0,8,0),Visibility=Visibility.Collapsed,
+        ToolTip="当前仅查看本机缓存。点击后在本次窗口中按需从 CCP 图像服务补取缺失的角色头像和舰船图标。"};
     readonly TextBlock count=new(){VerticalAlignment=VerticalAlignment.Center};
-    readonly TextBlock note=new(){TextWrapping=TextWrapping.Wrap,Margin=new Thickness(2,4,2,2)};
-    readonly Dictionary<TabItem,(DataGrid Grid,string Help)> pages=[];
+    readonly TextBlock note=new(){TextTrimming=TextTrimming.CharacterEllipsis,Margin=new Thickness(2,4,2,2)};
+    readonly Dictionary<TabItem,(DataGrid Grid,string Help,Func<Array> Materialize)> pages=[];
     readonly System.Windows.Threading.DispatcherTimer delay=new(){Interval=TimeSpan.FromMilliseconds(180)};
 
     public BattleReportWindow(Window owner,BattleReports report,BattleSides sides,Dictionary<long,string> names,
-        Dictionary<int,string> ships,Dictionary<int,ImageSource> images,string scope)
+        Dictionary<int,string> ships,Dictionary<int,ImageSource> images,string scope,Dictionary<int,string> groups,
+        Dictionary<int,string> stars,Dictionary<long,ImageSource?> logos)
     {
         Owner=owner;
         Title="战场复盘 · 战斗报表";
         WindowStartupLocation=WindowStartupLocation.CenterOwner;
         Width=Math.Min(1250,Math.Max(650,owner.ActualWidth-32));
-        Height=Math.Min(780,Math.Max(440,owner.ActualHeight-44));
-        MinWidth=560;MinHeight=350;
+        Height=Math.Min(780,Math.Max(490,owner.ActualHeight-44));
+        MinWidth=560;MinHeight=460;
         SetResourceReference(BackgroundProperty,"PanelBgBrush");
         SetResourceReference(ForegroundProperty,"TextPrimaryBrush");
         var root=new DockPanel();
@@ -39,15 +43,17 @@ internal sealed class BattleReportWindow:Window
         static decimal? Out(BattleReports.Totals r)=>r.MissingOut>0?null:r.Dealt;
         static decimal? In(BattleReports.Totals r)=>r.MissingIn>0?null:r.Taken;
         var t=report.Total;
-        Top(new TextBlock{Text=scope,TextWrapping=TextWrapping.Wrap});
+        Top(new TextBlock{Text=scope,TextTrimming=TextTrimming.CharacterEllipsis,ToolTip=scope});
         Top(new TextBlock{FontSize=15,FontWeight=FontWeights.SemiBold,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,5,0,8),
             Text=$"{report.People.Count:N0} 人    损失 {t.Losses:N0} 条    已知估值 {(Known(t)?.ToString("N2")??"未知")} ISK（{t.Priced:N0}/{t.Losses:N0}）    已知输出 {t.Dealt:N0}    已知承伤 {t.Taken:N0}"+
             (t.MissingIn+t.MissingOut>0?$"    缺失伤害 {t.MissingIn+t.MissingOut:N0} 条":"")});
         System.Windows.Automation.AutomationProperties.SetName(search,"筛选报表");
-        Top(new WrapPanel{Margin=new Thickness(0,0,0,5),Children={new TextBlock{Text="表内筛选",VerticalAlignment=VerticalAlignment.Center},search,count}});
+        Top(new WrapPanel{Margin=new Thickness(0,0,0,5),Children={new TextBlock{Text="表内筛选",VerticalAlignment=VerticalAlignment.Center},search,LoadPictures,count}});
         DockPanel.SetDock(note,Dock.Bottom);
         root.Children.Add(note);
         root.Children.Add(tabs);
+        Board=new(report,sides,names,ships,images,groups,stars,logos);
+        tabs.Items.Add(new TabItem{Header="阵营对照",Content=Board});
 
         Add("势力总览",report.Teams.OrderBy(x=>x.Key).Select(x=>new{
             势力=Side(x.Key),人数=x.Value.Pilots.Count,损失=x.Value.Losses,已知估值=Known(x.Value),
@@ -59,14 +65,16 @@ internal sealed class BattleReportWindow:Window
             攻击人数=x.Value.Pilots.Count,参与击毁=x.Value.Participations,最后一击=Finals(x.Value),缺伤害=x.Value.MissingOut}),
             "按攻击方与受损方交叉统计，包含同方伤害。输出和承伤分别来自 ESI 报告值。缺数据时显示 —。");
         Add("参战人员",report.People.OrderByDescending(x=>x.Value.Dealt).Select(x=>new{
-            角色=OwnerName(x.Key),势力=string.Join(" / ",x.Value.Sides.Order().Select(Side)),
+            角色=OwnerName(x.Key),舰船=string.Join("、",x.Value.Ships.Order().Select(Ship)),
+            图标ID=x.Value.Ships.Count>0?x.Value.Ships.Min():0,图标=images.GetValueOrDefault(x.Value.Ships.Count>0?x.Value.Ships.Min():0),
+            势力=string.Join(" / ",x.Value.Sides.Order().Select(Side)),
             输出=Out(x.Value),承伤=In(x.Value),参与击毁=x.Value.Participations,最后一击=Finals(x.Value),损失=x.Value.Losses,
-            已知估值=Known(x.Value),舰船=string.Join("、",x.Value.Ships.Order().Select(Ship)),图标=images.GetValueOrDefault(x.Value.Ships.FirstOrDefault()),军团=OwnerName(x.Value.Corporation),
+            已知估值=Known(x.Value),军团=OwnerName(x.Value.Corporation),
             联盟=OwnerName(x.Value.Alliance),首次=x.Value.First,末次=x.Value.Last,角色ID=x.Key}),
             "按角色 ID 去重，含受害者及攻击者。参与击毁按不同邮件计。组织取最后一次记录。无角色 ID 的条目不计入人数。");
         var denominators=report.Fleet.GroupBy(x=>x.Key.Side).ToDictionary(g=>g.Key,g=>g.Sum(x=>(long)x.Value.Pilots.Count));
         Add("舰队编成",report.Fleet.OrderBy(x=>x.Key.Side).ThenByDescending(x=>x.Value.Pilots.Count).Select(x=>new{
-            势力=Side(x.Key.Side),图标=images.GetValueOrDefault(x.Key.Ship),舰船=Ship(x.Key.Ship),人数=x.Value.Pilots.Count,编成占比=denominators[x.Key.Side]>0?(decimal?)x.Value.Pilots.Count/denominators[x.Key.Side]:null,
+            势力=Side(x.Key.Side),图标ID=x.Key.Ship,图标=images.GetValueOrDefault(x.Key.Ship),舰船=Ship(x.Key.Ship),人数=x.Value.Pilots.Count,编成占比=denominators[x.Key.Side]>0?(decimal?)x.Value.Pilots.Count/denominators[x.Key.Side]:null,
             损失=x.Value.Losses,输出=Out(x.Value),承伤=In(x.Value),参与击毁=x.Value.Participations,已知估值=Known(x.Value),已估=x.Value.Priced,类型ID=x.Key.Ship}),
             "同方同船型每名角色只计一次，换船会分列。占比按该方的角色与船型组合计算。无角色 ID 的受害舰仅计损失，无法推算全部在场舰船。");
         search.TextChanged+=(_,_)=>{delay.Stop();delay.Start();};
@@ -77,20 +85,33 @@ internal sealed class BattleReportWindow:Window
         Refresh();
     }
 
+    internal void ConfigurePictures(BattleReportImages? local,BattleReportImages network)
+    {
+        SetValue(BattleThumb.CatalogProperty,local??network);
+        if(local==null)return;
+        LoadPictures.Visibility=Visibility.Visible;
+        LoadPictures.Click+=(_,_)=>{
+            SetValue(BattleThumb.CatalogProperty,network);
+            LoadPictures.IsEnabled=false;
+            LoadPictures.Content="已启用联网补图";
+            LoadPictures.ToolTip="仅当前报表，关闭即停止";
+        };
+    }
+
     void Add<T>(string title,IEnumerable<T> rows,string help)
     {
         var grid=new DataGrid{IsReadOnly=true,CanUserAddRows=false,AutoGenerateColumns=false,
             EnableRowVirtualization=true,EnableColumnVirtualization=true,HeadersVisibility=DataGridHeadersVisibility.Column,
-            ClipboardCopyMode=DataGridClipboardCopyMode.IncludeHeader,ItemsSource=rows.ToArray()};
+            ClipboardCopyMode=DataGridClipboardCopyMode.IncludeHeader};
         VirtualizingPanel.SetVirtualizationMode(grid,VirtualizationMode.Recycling);
         foreach(var p in typeof(T).GetProperties())
         {
             var path=p.Name;
-            if(path=="图标")continue;
-            if(path=="舰船")
+            if(path is "图标" or "图标ID")continue;
+            if(path is "舰船" or "角色")
             {
-                grid.Columns.Add(new DataGridTemplateColumn{Header="舰船",SortMemberPath=path,Width=235,
-                    CellTemplate=ShipCell(path),ClipboardContentBinding=new Binding(path)});
+                grid.Columns.Add(new DataGridTemplateColumn{Header=path,SortMemberPath=path,Width=path=="舰船"?235:165,
+                    CellTemplate=ShipCell(path,path=="舰船"?"图标ID":"角色ID"),ClipboardContentBinding=new Binding(path)});
                 continue;
             }
             string? format=path switch{
@@ -107,17 +128,23 @@ internal sealed class BattleReportWindow:Window
                     "首次" or "末次"=>125,"输出" or "承伤" or "角色ID"=>110,"人数" or "已估" or "损失"=>68,_=>91}});
         }
         var tab=new TabItem{Header=title,Content=grid};
-        pages.Add(tab,(grid,help));tabs.Items.Add(tab);
+        pages.Add(tab,(grid,help,()=>rows.ToArray()));tabs.Items.Add(tab);
     }
 
-    internal static DataTemplate ShipCell(string path)
+    internal static DataTemplate ShipCell(string path,string? idPath=null)
     {
         var panel=new FrameworkElementFactory(typeof(DockPanel));
-        var icon=new FrameworkElementFactory(typeof(Image));
+        var icon=new FrameworkElementFactory(idPath==null?typeof(Image):typeof(BattleThumb));
         icon.SetValue(WidthProperty,20d);
         icon.SetValue(HeightProperty,20d);
         icon.SetValue(MarginProperty,new Thickness(3,0,5,0));
-        icon.SetBinding(Image.SourceProperty,new Binding("图标"));
+        if(idPath==null)icon.SetBinding(Image.SourceProperty,new Binding("图标"));
+        else
+        {
+            icon.SetBinding(BattleThumb.IdProperty,new Binding(idPath));
+            icon.SetValue(BattleThumb.ShipProperty,path=="舰船");
+            if(path=="舰船")icon.SetBinding(BattleThumb.PreviewProperty,new Binding("图标"));
+        }
         panel.AppendChild(icon);
         var label=new FrameworkElementFactory(typeof(TextBlock));
         label.SetValue(VerticalAlignmentProperty,VerticalAlignment.Center);
@@ -132,10 +159,18 @@ internal sealed class BattleReportWindow:Window
     {
         delay.Stop();
         if(tabs.SelectedItem is not TabItem tab)return;
-        var (grid,help)=pages[tab];
         var key=search.Text.Trim();
+        if(tab.Content==Board)
+        {
+            Board.Render(key);
+            count.Text="筛选仅影响明细 · 时间线按 UTC 分钟对齐";
+            note.ToolTip=note.Text="效率为对方损失占两方总损失的比例。参战人数按角色去重，编成按最后记录的组织归类。无角色 ID 的攻击见伤害统计。";
+            return;
+        }
+        var (grid,help,materialize)=pages[tab];
+        grid.ItemsSource??=materialize();
         grid.Items.Filter=key.Length==0?null:row=>row.ToString()!.Contains(key,StringComparison.OrdinalIgnoreCase);
         count.Text=$"{grid.Items.Count:N0} 行 · 可排序，Ctrl+C 复制选中行 · 表内筛选不改变上方总计";
-        note.Text=help;
+        note.ToolTip=note.Text=help;
     }
 }
