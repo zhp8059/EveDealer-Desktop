@@ -6,6 +6,7 @@ using System.Text.Json.Serialization;
 using System.Windows;
 using System.Windows.Controls;
 using System.ComponentModel;
+using System.Net;
 using System.Net.Http;
 using EveDealer.Core.Configuration;
 using EveDealer.Core.Networking;
@@ -185,7 +186,16 @@ public sealed partial class LpStoreView : UserControl
     }
 
     private CancellationTokenSource? _history;
+    // Cache explicit ESI rejections only for this view, without overwriting market history with a zero.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<int,byte> _notTradable=new();
     internal Func<int,int,CancellationToken,Task> FetchHistoryAsync {get;init;}
+
+    private void ApplyMarketExclusions(IEnumerable<LpOfferComputedRow> rows)
+    {
+        if(_notTradable.IsEmpty)return;
+        foreach(var row in rows)
+            if(_notTradable.ContainsKey(row.TradedId))row.UpdateDaily(null,nonMarket:true);
+    }
 
     private async void ScheduleHistory()
     {
@@ -199,7 +209,16 @@ public sealed partial class LpStoreView : UserControl
         try
         {
             await Task.Delay(450,token);
-            var types=_offerGrid.Items.OfType<LpOfferComputedRow>().Select(r=>r.TradedId).Where(id=>id>0).Distinct().ToArray();
+            var rows=_offerGrid.Items.OfType<LpOfferComputedRow>().ToArray();
+            // A previous page may have been cancelled after ESI rejected a type but before the UI refreshed.
+            ApplyMarketExclusions(rows);
+            var types=rows.Where(r=>!r.NonMarket && r.TradedId>0).Select(r=>r.TradedId).Distinct().ToArray();
+            string Summary(string status)
+            {
+                var skipped=rows.Where(r=>r.NonMarket).Select(r=>r.TradedId).Distinct().Count();
+                return skipped==0?status:$"{status} · 跳过 {skipped} 项";
+            }
+            if(types.Length==0){HistoryStatus.Text=Summary("无可查询成交");return;}
             var pending=await Task.Run(()=>{
                 using var db=OpenRead(_services);
                 using var cmd=db.CreateCommand();
@@ -213,22 +232,30 @@ public sealed partial class LpStoreView : UserControl
                 return missing;
             },token);
             token.ThrowIfCancellationRequested();
-            if(pending.Count==0){HistoryStatus.Text="成交已缓存";return;}
+            if(pending.Count==0){HistoryStatus.Text=Summary("成交已缓存");return;}
 
             HistoryStatus.Text=$"自动更新成交 · {pending.Count} 项";
-            int done=0,failed=0;
+            int done=0,failed=0,rejected=0;
             await _host.RunReadAsync("忠诚点商店 · 自动更新成交",async (progress,ct)=>{
                 using var linked=CancellationTokenSource.CreateLinkedTokenSource(token,ct);
                 await Parallel.ForEachAsync(pending,new ParallelOptions{MaxDegreeOfParallelism=2,CancellationToken=linked.Token},async (id,cancel)=>{
                     try{await FetchHistoryAsync(region,id,cancel);}
-                    catch(Exception ex) when(ex is HttpRequestException or InvalidDataException or JsonException or EsiHttpException {StatusCode:System.Net.HttpStatusCode.NotFound})
+                    catch(EsiHttpException ex) when(ex.StatusCode==HttpStatusCode.BadRequest &&
+                        ex.ResponseBody.Contains("Type not tradable on market",StringComparison.OrdinalIgnoreCase))
+                    {
+                        _notTradable.TryAdd(id,0);
+                        Interlocked.Increment(ref rejected);
+                    }
+                    catch(Exception ex) when(ex is HttpRequestException or InvalidDataException or JsonException or
+                        EsiHttpException {StatusCode:HttpStatusCode.BadRequest or HttpStatusCode.NotFound})
                     { Interlocked.Increment(ref failed); }
                     var count=Interlocked.Increment(ref done);
                     progress.Report(($"更新成交 {count} / {pending.Count}",100d*count/pending.Count));
                 });
             },resourceKey:$"lp-history:{corp}");
             token.ThrowIfCancellationRequested();
-            if(done>failed)
+            if(rejected>0)ApplyMarketExclusions(_computedRows);
+            if(done>failed+rejected)
             {
                 var volume=await Task.Run(()=>{
                     using var db=OpenRead(_services);
@@ -236,12 +263,16 @@ public sealed partial class LpStoreView : UserControl
                 },token);
                 token.ThrowIfCancellationRequested();
                 foreach(var row in _computedRows)
-                    if(pending.Contains(row.TradedId))row.UpdateDaily(volume.TryGetValue(row.TradedId,out var daily)?daily:null);
+                    if(!row.NonMarket && pending.Contains(row.TradedId))row.UpdateDaily(volume.TryGetValue(row.TradedId,out var daily)?daily:null);
+            }
+            if(done>failed)
+            {
                 ShowBest();
                 if(_sortKey==nameof(LpOfferComputedRow.Daily) && !Drawer.IsVisible)
                     ApplyFilters(resetPage:false,refreshHistory:false);
             }
-            HistoryStatus.Text=done==pending.Count && failed==0?"成交已更新":$"成交未更新 {pending.Count-done+failed} 项";
+            var incomplete=pending.Count-done+failed;
+            HistoryStatus.Text=Summary(incomplete>0?$"成交未更新 {incomplete} 项":done==rejected?"无可查询成交":"成交已更新");
         }
         catch(OperationCanceledException) when(token.IsCancellationRequested){}
         catch(Exception ex) when(ex is not OutOfMemoryException and not AccessViolationException)
@@ -279,9 +310,12 @@ public sealed partial class LpStoreView : UserControl
         catch(Exception ex) when(ex is not OutOfMemoryException and not AccessViolationException){SetStatus("军团预估比率暂不可用");}
     }
 
-    private static LpOfferComputedRow? Top(List<LpOfferComputedRow> rows)=>
-        rows.FirstOrDefault(r=>r.ProfitPerLp>0 && r.Daily>=r.OutputCount)
-        ?? rows.FirstOrDefault(r=>r.ProfitPerLp>0 && r.Daily==null);
+    private LpOfferComputedRow? Top(List<LpOfferComputedRow> rows)
+    {
+        bool Eligible(LpOfferComputedRow r)=>!r.NonMarket && r.ProfitPerLp>0 && !_notTradable.ContainsKey(r.TradedId);
+        return rows.FirstOrDefault(r=>Eligible(r) && r.Daily>=r.OutputCount)
+            ?? rows.FirstOrDefault(r=>Eligible(r) && r.Daily==null);
+    }
 
     private void ShowBest()
     {
@@ -702,6 +736,7 @@ public sealed partial class LpStoreView : UserControl
             var computed=await Task.Run(()=>EvaluateOffers(_services,offers,settings,region));
             if(revision!=_revision)return;
             _computedRows=computed;
+            ApplyMarketExclusions(computed);
             ShowBest();
             ApplyFilters(resetPage:false);
         }
@@ -717,7 +752,7 @@ public sealed partial class LpStoreView : UserControl
             .Where(o=>o.LpCost>0 && o.LpCost<=balance && o.AkCost==0).ToList();
         if(offers.Count==0) return (null,"缺商店缓存或余额不足");
         var row=EvaluateOffers(services,offers,new LpSettings{OutputPriceMode=output,RequiredPriceMode=materials},10000002)
-            .FirstOrDefault(x=>x.MissingPrices.Count==0 && x.ProfitPerLp is >0);
+            .FirstOrDefault(x=>!x.NonMarket && x.MissingPrices.Count==0 && x.ProfitPerLp is >0);
         return row==null ? (null,"缺价或无正收益") : (row.ProfitPerLp,row.Name);
     }
 
@@ -921,6 +956,8 @@ public sealed partial class LpStoreView : UserControl
             var profit = income - manufacturingCost - requiredCost - iskCost;
             var product=prodLines.FirstOrDefault();
             var tradedId=product?.TypeId??offer.TypeId;
+            // A blueprint can have no market group while its manufactured product is tradable.
+            var nonMarket=typeMeta.TryGetValue(tradedId,out var output) && !output.Marketable;
             double? profitPerLp = missing.Count==0 && lpCost>0 && akCost==0 ? profit/lpCost : null;
             var ratioText = profitPerLp.HasValue
                 ? profitPerLp.Value.ToString("N0")
@@ -936,7 +973,7 @@ public sealed partial class LpStoreView : UserControl
                 Name = TypeName(offer.TypeId),
                 Category = CategoryName(offerMeta?.CategoryId??0),
                 TradedId=tradedId, OutputCount=product?.Quantity??quantity,
-                Daily=volume.TryGetValue(tradedId,out var daily)?daily:null,
+                NonMarket=nonMarket, Daily=!nonMarket && volume.TryGetValue(tradedId,out var daily)?daily:null,
                 Kind = kind,
                 Quantity = quantity,
                 QuantityLabel = quantityLabel,
@@ -1003,14 +1040,14 @@ public sealed partial class LpStoreView : UserControl
             cmd.CommandText = $"""
                 SELECT t.type_id,
                        COALESCE(NULLIF(t.name_zh, ''), NULLIF(t.name_en, ''), '物品 ' || t.type_id),
-                       COALESCE(g.category_id, 0)
+                       COALESCE(g.category_id, 0), t.published=1 AND t.market_group_id>0
                 FROM sde_types t
                 LEFT JOIN sde_groups g ON g.group_id = t.group_id
                 WHERE t.type_id IN ({string.Join(",", names)});
                 """;
             using var r = cmd.ExecuteReader();
             while (r.Read())
-                target[r.GetInt32(0)] = new TypeMeta(r.GetInt32(0), r.GetString(1), r.GetInt32(2));
+                target[r.GetInt32(0)] = new TypeMeta(r.GetInt32(0), r.GetString(1), r.GetInt32(2), !r.IsDBNull(3) && r.GetBoolean(3));
         }
     }
 
@@ -1335,7 +1372,7 @@ public sealed partial class LpStoreView : UserControl
     private void ShowHelp()=>MessageBox.Show(
         "左上先筛选势力，再选择军团。可按军团中英文名、缩写或编号搜索，未缓存的商店会从 ESI 加载。切换产出或材料的买卖单后自动重算。更多设置可调整税费、LP 上限与列。\n\n"+
         "成本包括兑换 ISK、所需物品与蓝图直接材料。收入已计税费，自定义价优先，买卖单缺失回退均价或调整价。缺价、另需 AK 或不花 LP 时不计算 ISK/LP。\n\n"+
-        "成交自动更新，仅处理当前页缺失或已过期的商品，蓝图看制造产物。日均按近 30 个完整 UTC 日中有记录的日期计算。少表示日均不足 1 件，不稳表示日均不足一次兑换产量。横线表示缺数据。\n\n"+
+        "成交自动更新，仅处理当前页缺失或已过期的商品，蓝图看制造产物。不可在市场交易的物品会跳过，不计入最高收益推荐。日均按近 30 个完整 UTC 日中有记录的日期计算。少表示日均不足 1 件，不稳表示日均不足一次兑换产量。横线表示缺数据。\n\n"+
         "最高比率优先取日均能消化一次兑换的正收益商品。缺成交历史时仅列参考值。单击查看详情并复制材料。",
         "忠诚点商店",MessageBoxButton.OK,MessageBoxImage.Information);
 
@@ -1428,7 +1465,7 @@ public sealed partial class LpStoreView : UserControl
         public override string ToString() => Label;
     }
 
-    private sealed record TypeMeta(int TypeId, string Name, int CategoryId);
+    private sealed record TypeMeta(int TypeId, string Name, int CategoryId, bool Marketable);
     private sealed record BlueprintItemQty(int TypeId, long Quantity);
     private sealed record LpDetailLine(int TypeId, string Name, long Quantity, double UnitPrice, double Total, bool IsCustomPrice);
     // WPF tracks selected items by hash. Changing a quote or a subscriber must not change the item's identity.
@@ -1476,16 +1513,18 @@ public sealed partial class LpStoreView : UserControl
         public bool Loss=>Profit<0 && MissingPrices.Count==0 && AkCost==0;
         public int TradedId {get;init;}
         public long OutputCount {get;init;}
+        public bool NonMarket {get;set;}
         public double? Daily {get;set;}
         public event PropertyChangedEventHandler? PropertyChanged;
-        public void UpdateDaily(double? value)
+        public void UpdateDaily(double? value,bool nonMarket=false)
         {
-            if(Daily==value)return;
+            if(Daily==value && NonMarket==nonMarket)return;
+            NonMarket=nonMarket;
             Daily=value;
             PropertyChanged?.Invoke(this,new(nameof(DailyText)));
             PropertyChanged?.Invoke(this,new(nameof(Warning)));
         }
-        public string DailyText=>Daily?.ToString("N0")??"—";
+        public string DailyText=>NonMarket?"不可交易":Daily?.ToString("N0")??"—";
         public double Share {get;set;}
         public bool OutputCustom {get;init;}
         public string Title=>Quantity>1?$"{Name} ×{Quantity:N0}":Name;

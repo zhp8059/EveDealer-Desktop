@@ -100,6 +100,62 @@ public sealed class DashboardRefreshTests
     });
 
     [Fact]
+    public Task LpHistorySkipsNonMarketOutputsAndIsolatesEsi400()=>RunOnSta(async ()=>
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var s=new DesktopServices(dir.FullName);
+            s.Config.OfflineImages=true;
+            s.Db.ReplaceSdeData("test",[new(1,9,"蓝图","Blueprint"),new(2,6,"物品","Item")],
+                [new(91175,1,"坚毅者级蓝图","BP",1,1,true,null),new(91174,2,"坚毅者级","Ship",1,1,true,2350),
+                 new(101,2,"未上架","Unlisted",1,1,true,null),new(102,2,"未发布","Hidden",1,1,false,1),
+                 new(103,2,"市场拒绝","Rejected",1,1,true,1),new(104,2,"参数错误","Other",1,1,true,1)],[],[]);
+            s.IndustryStore.ReplaceSdeIndustryData([new(91175,"manufacturing",10,1)],[],[new(91175,"manufacturing",91174,1,null)],[],[]);
+            s.ExtendedStore.ReplaceSdeExtendedData([],[],[new(100,"Nexus FreeNet","Nexus FreeNet",null,"A","[]",true,false)]);
+            s.ExtendedStore.ReplaceLpOffers(100,new[]{101,102,103,104,91175,103}.Select((id,i)=>new LpOfferRow(100,i+1,id,1,0,0,0,"[]")).ToList());
+            const int region=10000002;
+            var day=DateTime.UtcNow.AddDays(-1).ToString("yyyy-MM-dd");
+            s.Db.UpsertMarketHistory(region,104,[new(region,104,day,1,1,1,1,12)]);
+            var calls=new System.Collections.Concurrent.ConcurrentQueue<int>();
+            var view=new LpStoreView(s,new Host()){FetchHistoryAsync=(rid,id,ct)=>{
+                calls.Enqueue(id);
+                if(id==103)throw new EveDealer.Core.Networking.EsiHttpException(System.Net.HttpStatusCode.BadRequest,"HTTP 400",
+                    """{"error":"Type not tradable on market!"}""");
+                if(id==104)throw new EveDealer.Core.Networking.EsiHttpException(System.Net.HttpStatusCode.BadRequest,"HTTP 400",
+                    """{"error":"Invalid parameter"}""");
+                var now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                s.Db.UpsertMarketHistory(rid,id,[new(rid,id,day,1,1,1,1,77)],now,now+600);
+                return Task.CompletedTask;
+            }};
+            var list=Field<DataGrid>(view,"_offerGrid");
+            var state=Field<TextBlock>(view,"HistoryStatus");
+            var window=new Window{Content=view,Width=1000,Height=640,ShowActivated=false,ShowInTaskbar=false,Opacity=0};
+            string[] Daily(int id)=>list.Items.Cast<object>().Where(x=>(int)x.GetType().GetProperty("TypeId")!.GetValue(x)! == id)
+                .Select(x=>(string)x.GetType().GetProperty("DailyText")!.GetValue(x)!).ToArray();
+            try
+            {
+                window.Show();
+                await WaitUntil(()=>state.Text.Contains("未更新"),"成交完成且保留失败项");
+                Assert.Equal(new[]{103,104,91174},calls.Order().ToArray());
+                Assert.Equal(new[]{"77"},Daily(91175));
+                Assert.Equal(new[]{"不可交易"},Daily(101));
+                Assert.Equal(new[]{"不可交易"},Daily(102));
+                Assert.Equal(new[]{"不可交易","不可交易"},Daily(103));
+                Assert.Equal(new[]{"12"},Daily(104));
+                Field<TextBox>(view,"_offerSearchBox").Text="市场拒绝";
+                await WaitUntil(()=>state.Text.Contains("跳过"),"仅有不可交易商品");
+                Assert.Equal(3,calls.Count);
+                Field<TextBox>(view,"_offerSearchBox").Clear();
+                await WaitUntil(()=>calls.Count>=4 && state.Text.Contains("未更新"),"普通错误允许重试");
+                Assert.Equal(new[]{103,104,104,91174},calls.Order().ToArray());
+            }
+            finally{window.Close();}
+        }
+        finally{dir.Delete(true);}
+    });
+
+    [Fact]
     public Task LpHistoryFollowsVisiblePageAndCancelsStaleReads()=>RunOnSta(async ()=>
     {
         var dir=Directory.CreateTempSubdirectory();

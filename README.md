@@ -8,6 +8,10 @@ EVE Online 的非官方 Windows 桌面辅助工具，使用 C# / .NET 10 / WPF�
 - **安全问题**：请按 [SECURITY.md](SECURITY.md) 私下报告，切勿公开令牌、个人数据库或真实角色隐私。
 - 从 [EveDealer-Desktop-Releases](https://github.com/zhp8059/EveDealer-Desktop-Releases/releases) 下载 Windows x64 自包含运行包、SHA-256 校验文件与更新说明。
 
+## 3.6.0-preview.84（预览版）
+
+- 忠诚点商店自动更新成交时跳过不可交易的物品。ESI 对某个物品返回不可交易时，该行显示「不可交易」，其余物品继续更新。蓝图按制造成品判断，其他查询失败会保留已有记录。
+
 ## 3.6.0-preview.83（预览版）
 
 - 忠诚点商店顶部依次选择势力和军团，可以搜索军团名称、缩写或编号。修复收益变化后无法切换军团的问题。切换军团时清除上家商店的商品关键词和分类。
