@@ -75,6 +75,7 @@ internal sealed class CombatEmblems
         return image;
     }
 
+    internal static BitmapSource? Faction(long id)=>Local.Value.GetValueOrDefault(id);
     internal Task<BitmapSource?> Load(CombatLogo key,bool allowNetwork)
     {
         if(!key.Alliance && Local.Value.TryGetValue(key.Id,out var image))return Task.FromResult<BitmapSource?>(image);

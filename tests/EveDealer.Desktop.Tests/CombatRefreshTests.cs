@@ -163,6 +163,55 @@ public sealed class CombatRefreshTests
     }
 
     [Fact]
+    public Task AutomatedSamplesRetryFailedSourcesAndRespectCache() => RunOnSta(async () =>
+    {
+        using var lab=new Lab("势力战争");
+        var feed=lab.Gateway;
+        feed.Offline=true;
+        await MainWindow.SampleIntelAsync(feed);
+        feed.Offline=false;
+        await MainWindow.SampleIntelAsync(feed);
+        Assert.Equal((1,2,1),(feed.SystemCalls,feed.InsurgencyCalls,feed.IncursionCalls));
+        lab.Now=lab.Now.AddMinutes(10);
+        await MainWindow.SampleIntelAsync(feed);
+        Assert.Equal((2,3,2),(feed.SystemCalls,feed.InsurgencyCalls,feed.IncursionCalls));
+    });
+
+    [Fact]
+    public void PreviousCacheRequiresSameOccupierCampaignAndComparableTime()
+    {
+        var now=DateTimeOffset.UtcNow;
+        FwSystemsResponse War(long occupier,double progress)=>new(){UpdatedAt=now,
+            Systems=[new(){System=new(){Id=7},OccupierFactionId=occupier,VictoryPointsThreshold=100,Progress=progress}]};
+        var current=War(1,35);
+        var prior=War(2,20);
+        prior.UpdatedAt=now.AddDays(-1);
+        CcpCombatGateway.UsePrevious(current,prior);
+        Assert.False(current.Systems[0].HasBaseline);
+        prior.Systems[0].OccupierFactionId=1;
+        CcpCombatGateway.UsePrevious(current,prior);
+        Assert.True(current.Systems[0].HasBaseline);
+        Assert.Equal(15,current.Systems[0].Progress24h);
+        FwInsurgencyResponse Raid(long campaign,double pct)=>new(){UpdatedAt=now,
+            Campaigns=[new(){CampaignId=campaign,Systems=[new(){System=new(){Id=7},CorruptionPct=pct,SuppressionPct=50-pct}]}]};
+        var raid=Raid(1,20);
+        var old=Raid(2,35);
+        var star=raid.Campaigns[0].Systems[0];
+        old.UpdatedAt=now.AddDays(-1);
+        CcpCombatGateway.UsePrevious(raid,old);
+        Assert.False(star.HasBaseline);
+        old.Campaigns[0].CampaignId=1;
+        old.UpdatedAt=now.AddHours(-20);
+        CcpCombatGateway.UsePrevious(raid,old);
+        Assert.False(star.HasBaseline);
+        old.UpdatedAt=now.AddDays(-1);
+        CcpCombatGateway.UsePrevious(raid,old);
+        Assert.True(star.HasBaseline);
+        Assert.Equal(-15,star.Corruption24h);
+        Assert.Equal(15,star.Suppression24h);
+    }
+
+    [Fact]
     public Task FrontAndFactionFramesShareBothEdgesAndCenterGutter() => RunOnSta(async () =>
     {
         using var lab=new Lab("势力战争");

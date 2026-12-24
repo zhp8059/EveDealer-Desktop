@@ -260,6 +260,14 @@ public sealed class CcpDataTests
             var entry=new CcpCombatGateway.Invasion(1,500019,true,[j],0.5,i,"mobilizing","Incursion");
             var invasion=Assert.Single(gateway.BuildIncursions(atlas.Map,[entry],now).Items);
             Assert.Equal(2,(await gateway.FetchDetailAsync(invasion.Id)).Systems.Count);
+            var change=entry with {state="withdrawing",has_boss=false};
+            gateway.BuildIncursions(atlas.Map,[change],now.AddMinutes(2));
+            gateway.BuildIncursions(atlas.Map,[change],now.AddMinutes(2));
+            var detail=await gateway.FetchDetailAsync(invasion.Id);
+            Assert.Equal(now,detail.BossSeenAt);
+            Assert.Equal(now,detail.MobilizingAt);
+            Assert.Equal(now.AddMinutes(2),detail.WithdrawingAt);
+            Assert.Equal(2,detail.History.Count);
             gateway.BuildIncursions(atlas.Map,[],later);
             var history=new IntelHistory(db);
             Assert.Equal(invasion.Id,Assert.Single(history.History(null).Items).Id);

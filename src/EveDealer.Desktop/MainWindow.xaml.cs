@@ -58,6 +58,7 @@ public partial class MainWindow : Window, IHostNavigator
         DarkThemeCheck.IsChecked = _services.Config.DarkTheme;
         CompactRowsCheck.IsChecked = _services.Config.CompactRows;
         RefreshCharactersDropdown();
+        observations.Tick+=SampleIntel;
         Loaded += (_,_) => { if(!SuppressStartupAutomation)CheckIntel(); };
         UpdateRouteBadge(_services.Config.DefaultOriginRegion, _services.Config.DefaultDestinationRegion);
 
@@ -124,6 +125,13 @@ public partial class MainWindow : Window, IHostNavigator
         return created;
     }
 
+    internal void ShowStar(long id)
+    {
+        const string key="星图与跳跃";
+        NavigateToImmediate(key);
+        if(_viewCache.GetValueOrDefault(key) is PortalView portal)portal.FocusStar(id);
+    }
+
     private readonly Dictionary<string,Window> _floating = new();
     private readonly Dictionary<string, Size> _floatingSizes = new();
     private static string WindowKey(string route) => route is "refining" or "smelting" ? "appraisal" : route;
@@ -131,6 +139,7 @@ public partial class MainWindow : Window, IHostNavigator
     protected override void OnClosed(EventArgs e)
     {
         _closing = true;
+        observations.Stop();
         _updateCheck.Cancel();
         _membership?.Cancel();
         foreach (var op in _operations.ToArray()) op.Cancel.Cancel();

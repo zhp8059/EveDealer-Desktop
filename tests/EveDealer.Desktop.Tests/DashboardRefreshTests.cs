@@ -16,6 +16,18 @@ namespace EveDealer.Desktop.Tests;
 public sealed class DashboardRefreshTests
 {
     [Fact]
+    public void CorporationProjectRowKeepsUnknownRewardSeparateFromZero()
+    {
+        var now=DateTimeOffset.UtcNow;
+        var item=new EveDealer.Core.Services.CorporationProjects.Item(Guid.NewGuid(),"示例","Active",new(0,1),
+            new(3130,0),new("Soldier of Fortune",now.AddDays(180).AddHours(10),null));
+        var row=EveDealer.Desktop.Views.CorpProjectsView.Format(item,now);
+        Assert.Equal(("雇佣兵","0 / 1","0","180 天 10 时","进行中"),(row.Career,row.Quantity,row.Remaining,row.Expiry,row.State));
+        var unknown=EveDealer.Desktop.Views.CorpProjectsView.Format(item with {reward=null,details=null},now);
+        Assert.Equal(("—","—","—"),(unknown.Remaining,unknown.Initial,unknown.Expiry));
+    }
+
+    [Fact]
     public void FreshAndLegacyConfigsDefaultToLightWithoutOverwritingDark()
     {
         var dir=Directory.CreateTempSubdirectory();
@@ -368,11 +380,11 @@ public sealed class DashboardRefreshTests
     [InlineData("corporation",13,false,false)]
     [InlineData("pilot_read",18,false,false)]
     [InlineData("pilot_mail",19,false,true)]
-    [InlineData("all",21,true,false)]
+    [InlineData("all",23,true,false)]
     [InlineData("personal_full",21,false,false)]
     [InlineData("personal_full_mail",22,false,true)]
-    [InlineData("combined",29,true,false)]
-    [InlineData("combined_mail",30,true,true)]
+    [InlineData("combined",31,true,false)]
+    [InlineData("combined_mail",32,true,true)]
     public void MergedLoginTiersRetainExplicitConsentAndLegacySets(string tier,int count,bool corp,bool mail)
     {
         var dir=Directory.CreateTempSubdirectory();
@@ -392,7 +404,8 @@ public sealed class DashboardRefreshTests
                 var registered=MaoshaPort.Auth.EveSsoDefaults.EnabledScopes.Except(["publicData"]).Concat([
                     "esi-characters.read_fatigue.v1", "esi-characters.read_loyalty.v1", "esi-clones.read_clones.v1",
                     "esi-clones.read_implants.v1", "esi-industry.read_character_mining.v1", "esi-location.read_online.v1",
-                    "esi-location.read_ship_type.v1", "esi-mail.read_mail.v1", "esi-skills.read_skillqueue.v1"]);
+                    "esi-location.read_ship_type.v1", "esi-mail.read_mail.v1", "esi-skills.read_skillqueue.v1",
+                    "esi-corporations.read_projects.v1","esi-corporations.read_freelance_jobs.v1"]);
                 Assert.Equal(registered.Order(StringComparer.Ordinal),scopes.Order(StringComparer.Ordinal));
                 Assert.Empty(SettingsView.GetScopesForTier("all").Except(scopes));
                 Assert.Empty(SettingsView.GetScopesForTier("pilot_mail").Except(scopes));

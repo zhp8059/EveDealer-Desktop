@@ -149,9 +149,9 @@ public sealed class SettingsView : UserControl
     private static readonly ChoiceItem[] ScopeTierChoices =
     [
         new("character","个人基础（8 项）"),
-        new("all","个人 + 军团（原 21 项，兼容原客户端）"),
+        new("all","个人 + 军团（23 项，含军团项目和自由职业）"),
         new("personal_full","个人 + 角色中心（21 项，含钱包、技能队列、克隆、采矿、LP）"),
-        new("combined","个人 + 军团 + 角色中心（29 项，含军团钱包和月矿）")
+        new("combined","个人 + 军团 + 角色中心（31 项，含军团项目和自由职业）")
     ];
 
     // Keep an existing narrow grant intact until its owner explicitly chooses another tier.
@@ -1070,7 +1070,8 @@ public sealed class SettingsView : UserControl
             "pilot_mail" => [..GetScopesForTier("pilot_read"), "esi-mail.read_mail.v1"],
             "personal_plus"=>[..AppConfig.CharacterScopes,"esi-wallet.read_character_wallet.v1","esi-planets.manage_planets.v1",
                 "esi-markets.structure_markets.v1","esi-characters.read_standings.v1","esi-contracts.read_character_contracts.v1"],
-            "all"=>[..GetScopesForTier("personal_plus"),..AppConfig.CorporationScopes,..ExtendedCorpScopes,"esi-contracts.read_corporation_contracts.v1"],
+            "all"=>[..GetScopesForTier("personal_plus"),..AppConfig.CorporationScopes,..ExtendedCorpScopes,"esi-contracts.read_corporation_contracts.v1",
+                EveDealer.Core.Services.CorporationProjects.ProjectsScope,EveDealer.Core.Services.CorporationProjects.FreelanceScope],
             "corp_wallet" => [.. AppConfig.CharacterScopes, .. AppConfig.CorporationScopes, "esi-wallet.read_character_wallet.v1"],
             "wallet" => [.. AppConfig.CharacterScopes, "esi-wallet.read_character_wallet.v1"],
             "corporation_extended" => [.. AppConfig.CharacterScopes, .. AppConfig.CorporationScopes, .. ExtendedCorpScopes],

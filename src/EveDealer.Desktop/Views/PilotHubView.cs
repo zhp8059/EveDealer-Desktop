@@ -136,7 +136,7 @@ internal sealed partial class PilotHubView : UserControl
         finally{if(pending==cts){pending=null;fetch.IsEnabled=true;}}
     }
 
-    static TextBlock Text(string text,double size=13,string brush="TextPrimaryBrush")
+    internal static TextBlock Text(string text,double size=13,string brush="TextPrimaryBrush")
     {
         var t=new TextBlock{Text=text,FontSize=size,TextWrapping=TextWrapping.Wrap,VerticalAlignment=VerticalAlignment.Center,Margin=new(5,3,5,3)};
         t.SetResourceReference(TextBlock.ForegroundProperty,brush);
@@ -149,7 +149,7 @@ internal sealed partial class PilotHubView : UserControl
         b.Click+=(_,_)=>action();
         return b;
     }
-    static Border Card(UIElement content,double width=double.NaN)
+    internal static Border Card(UIElement content,double width=double.NaN)
     {
         var card=new Border{Child=content,Width=width,Padding=new(7),Margin=new(4),CornerRadius=new(6),BorderThickness=new(1)};
         card.SetValue(TextBlock.TextAlignmentProperty,TextAlignment.Center);

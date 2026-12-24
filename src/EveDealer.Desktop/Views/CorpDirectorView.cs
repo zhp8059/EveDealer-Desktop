@@ -4,6 +4,8 @@ using System.Text.Json.Serialization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
+using System.Windows.Controls.Primitives;
+using EveDealer.Core.Services;
 using EveDealer.Core.Models;
 using EveDealer.Core.Networking;
 using CorporationRead = EveDealer.Core.Services.CorporationRead;
@@ -12,16 +14,13 @@ using Microsoft.Data.Sqlite;
 
 namespace EveDealer.Desktop.Views;
 
-/// <summary>
-/// 严格 1:1 复刻原版 EVE-Dealer 2.5.0「军团管理 → 军团总监」页面（desktop/dealer_ui/corp_director.py + app/dealer/corp.py）。
-/// </summary>
 public sealed class CorpDirectorView : UserControl
 {
     private const string MiningScope = "esi-industry.read_corporation_mining.v1";
     private const string WalletScope = "esi-wallet.read_corporation_wallets.v1";
     private const int DefaultFuelBlockTypeId = 4051;
 
-    private static readonly string[] ExtraScopes = [MiningScope, WalletScope];
+    private static readonly string[] ExtraScopes = [MiningScope, WalletScope, CorporationProjects.ProjectsScope, CorporationProjects.FreelanceScope];
 
     private static readonly (int TypeId, string FallbackName)[] FuelBlockDefinitions =
     [
@@ -34,6 +33,8 @@ public sealed class CorpDirectorView : UserControl
     private readonly DesktopServices _services;
     private readonly PilotDataView _departments, _corpContracts;
     private readonly IHostNavigator _host;
+    private readonly CorpProjectsView _projects;
+    private readonly UniformGrid _metrics = new() { Columns = 4 };
 
     // 顶部栏控件
     private readonly ComboBox _corpCombo = new() { Width = 280, VerticalAlignment = VerticalAlignment.Center };
@@ -126,11 +127,14 @@ public sealed class CorpDirectorView : UserControl
         _corpContracts = new(_services, Core.Services.PilotReads.Resource.CorpContracts, () => _viewerCharacterId, () => _corpId);
         tabs.Items.Add(new TabItem { Header = "机库与钱包部门", Content = _departments });
         tabs.Items.Add(new TabItem { Header = "军团合同", Content = _corpContracts });
+        _projects = new(_services, () => (_viewerCharacterId, _corpId,
+            _viewerScopes.Contains(CorporationProjects.ProjectsScope), _viewerScopes.Contains(CorporationProjects.FreelanceScope)));
+        tabs.Items.Add(new TabItem { Header = "军团项目", Content = _projects });
         tabs.Items.Add(BuildExtraTab());
         Grid.SetRow(tabs, 2);
         root.Children.Add(tabs);
 
-        BusinessWorkspace.Band(root, topBar, _overviewText);
+        BusinessWorkspace.Band(root, topBar, _overviewText, _metrics);
         Content = root;
 
         InitWalletDivisions();
@@ -166,9 +170,7 @@ public sealed class CorpDirectorView : UserControl
         _refreshCorpButton.SetResourceReference(FrameworkElement.StyleProperty, "PrimaryButtonStyle");
         bar.Children.Add(_refreshCorpButton);
 
-        var hint = MakeLabel("（项目 / 蓝图 / 库存 / 建筑）", new Thickness(8, 0, 0, 0));
-        hint.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
-        bar.Children.Add(hint);
+        _refreshCorpButton.ToolTip = "刷新工业任务、蓝图、库存和建筑。查看军团项目时也会刷新项目与自由职业。";
 
         return bar;
     }
@@ -198,6 +200,7 @@ public sealed class CorpDirectorView : UserControl
 
         AddTextColumn(_facilityGrid, "设施", nameof(FacilitySummaryVm.FacilityName), new DataGridLength(260), _leftCellStyle);
         AddTextColumn(_facilityGrid, "项目", nameof(FacilitySummaryVm.Jobs), new DataGridLength(65), _rightCellStyle, "N0");
+        Meter(_facilityGrid, "任务占比", nameof(FacilitySummaryVm.Share));
         AddTextColumn(_facilityGrid, "总流程", nameof(FacilitySummaryVm.Runs), new DataGridLength(80), _rightCellStyle, "N0");
         AddTextColumn(_facilityGrid, "活动", nameof(FacilitySummaryVm.Activities), new DataGridLength(180), _leftCellStyle);
         AddTextColumn(_facilityGrid, "状态", nameof(FacilitySummaryVm.Statuses), new DataGridLength(1, DataGridLengthUnitType.Star), _leftCellStyle);
@@ -267,6 +270,7 @@ public sealed class CorpDirectorView : UserControl
         AddTextColumn(_structureGrid, "燃料到期", nameof(StructureRowVm.FuelExpiresDisplay), new DataGridLength(125), _leftCellStyle);
         AddTextColumn(_structureGrid, "剩余", nameof(StructureRowVm.RemainingText), new DataGridLength(92), _rightCellStyle);
         AddTextColumn(_structureGrid, "在线服务", nameof(StructureRowVm.ServicesRatio), new DataGridLength(78), _centerCellStyle);
+        Meter(_structureGrid, "服务在线率", nameof(StructureRowVm.OnlinePercent));
         AddTextColumn(_structureGrid, "燃料/天", nameof(StructureRowVm.FuelPerDayDisplay), new DataGridLength(90), _rightCellStyle);
         AddTextColumn(_structureGrid, "费用/天", nameof(StructureRowVm.CostPerDayDisplay), new DataGridLength(1, DataGridLengthUnitType.Star), _rightCellStyle);
 
@@ -406,6 +410,7 @@ public sealed class CorpDirectorView : UserControl
 
         AddTextColumn(_walletBalanceGrid, "分区", nameof(WalletBalanceVm.Division), new DataGridLength(190), _centerCellStyle);
         AddTextColumn(_walletBalanceGrid, "余额", nameof(WalletBalanceVm.BalanceDisplay), new DataGridLength(195), _rightCellStyle);
+        Meter(_walletBalanceGrid, "正余额占比", nameof(WalletBalanceVm.Share));
         Grid.SetRow(_walletBalanceGrid, 3);
         root.Children.Add(_walletBalanceGrid);
 
@@ -446,7 +451,7 @@ public sealed class CorpDirectorView : UserControl
             TextWrapping = TextWrapping.Wrap,
             LineHeight = 22,
             Text =
-                "选择「个人 + 军团」或「个人 + 军团 + 角色中心」可读取月矿、军团钱包和军团合同。更换档位后请重新登录。\n\n" +
+                "选择「个人 + 军团」或「个人 + 军团 + 角色中心」可读取月矿、军团钱包、合同、军团项目和自由职业。更换档位后请重新登录。\n\n" +
                 "月矿页会读取提取周期、观察者及各观察者的开采明细；钱包页会读取分区余额、指定分区的日志和交易。" +
                 "军团职位/角色权限仍然有效，缺少军职或只读权限时会提示。"
         };
@@ -557,11 +562,13 @@ public sealed class CorpDirectorView : UserControl
                 _viewerCharacterId = null;
                 _viewerScopes.Clear();
                 _viewerCombo.Items.Clear();
+                _overviewText.Visibility = Visibility.Visible;
                 _overviewText.Text = "当前角色无可用军团。请刷新角色资料或手动选择军团。";
                 ClearAllViews();
                 InitWalletDivisions();
                 _departments.EnsurePilot();
                 _corpContracts.EnsurePilot();
+                _projects.EnsurePilot();
                 UpdateScopeHints();
                 return;
             }
@@ -580,6 +587,8 @@ public sealed class CorpDirectorView : UserControl
         }
         catch (Exception ex)
         {
+            _metrics.Children.Clear();
+            _overviewText.Visibility = Visibility.Visible;
             _overviewText.Text = $"读取军团/燃料列表失败：{ex.Message}";
         }
         finally
@@ -711,6 +720,7 @@ public sealed class CorpDirectorView : UserControl
         }
         _departments.EnsurePilot();
         _corpContracts.EnsurePilot();
+        _projects.EnsurePilot();
         UpdateScopeHints();
     }
 
@@ -736,10 +746,12 @@ public sealed class CorpDirectorView : UserControl
             _extraStateText.Text =
                 $"当前读取角色只有部分扩展 scope：月矿={(haveMining ? "有" : "无")}，钱包={(haveWallet ? "有" : "无")}。";
         }
+        _extraStateText.Text += $"\n军团项目 {(_viewerScopes.Contains(CorporationProjects.ProjectsScope) ? "已授权" : "未授权")} · 自由职业 {(_viewerScopes.Contains(CorporationProjects.FreelanceScope) ? "已授权" : "未授权")}";
     }
 
     private void ClearAllViews()
     {
+        _metrics.Children.Clear();
         _jobsSummaryText.Text = "";
         _facilityGrid.ItemsSource = null;
         _jobGrid.ItemsSource = null;
@@ -774,16 +786,47 @@ public sealed class CorpDirectorView : UserControl
 
         var cid = _corpId.Value;
         var corpName = _corpById.TryGetValue(cid, out var c) ? c.Name : cid.ToString(CultureInfo.InvariantCulture);
-        var jobsCount = _services.Characters.GetIndustryJobs(cid, "corporation").Count;
-        var bpCount = _services.Characters.GetBlueprints(cid, "corporation").Count;
-        var assetCount = _services.Characters.GetAssets(cid, "corporation").Count;
-        var structCount = _services.ExtendedStore.ListCorpStructures(cid).Count;
-        var times=_services.Characters.SnapshotTimes();
-        string Module(string module,int count)=>times.TryGetValue((cid,"corp."+module),out var ts)
-            ? $"{count}（{FormatTimestamp(ts)}）" : count==0?"未同步":$"{count}（时间未知）";
+        _metrics.Children.Clear();
+        using var conn = OpenReadOnly();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT (SELECT count(*) FROM industry_jobs WHERE owner_type='corporation' AND owner_id=$id),
+                   (SELECT count(*) FROM blueprints WHERE owner_type='corporation' AND owner_id=$id),
+                   (SELECT count(*) FROM assets WHERE owner_type='corporation' AND owner_id=$id),
+                   (SELECT count(*) FROM corp_structures WHERE corporation_id=$id)
+            """;
+        cmd.Parameters.AddWithValue("$id",cid);
+        using var counts = cmd.ExecuteReader();
+        counts.Read();
+        var times = _services.Characters.SnapshotTimes();
+        _overviewText.Visibility = Visibility.Collapsed;
+        void Metric(string label, string module)
+        {
+            var count = counts.GetInt64(_metrics.Children.Count);
+            var stamped = times.TryGetValue((cid,"corp."+module),out var ts);
+            var value = stamped || count>0 || module=="structures" ? count.ToString("N0") : "—";
+            var panel = new StackPanel();
+            panel.Children.Add(PilotHubView.Text(label,12,"TextMutedBrush"));
+            panel.Children.Add(PilotHubView.Text(value,17));
+            var card = PilotHubView.Card(panel);
+            card.ToolTip = $"{corpName} · {label} · " + (stamped ? FormatTimestamp(ts) : value=="—" ? "未同步" : "本地记录，时间未知");
+            _metrics.Children.Add(card);
+        }
+        Metric("工业任务","jobs");
+        Metric("蓝图","blueprints");
+        Metric("库存条目","assets");
+        Metric("建筑记录","structures");
+    }
 
-        _overviewText.Text =
-            $"军团：{corpName} ｜ 工业项目 {Module("jobs",jobsCount)} ｜ 蓝图 {Module("blueprints",bpCount)} ｜ 库存 {Module("assets",assetCount)} ｜ 建筑 {structCount}";
+    private static void Meter(DataGrid grid,string label,string path)
+    {
+        var bar = new FrameworkElementFactory(typeof(ProgressBar));
+        bar.SetValue(HeightProperty,6d);
+        bar.SetValue(MarginProperty,new Thickness(9,0,9,0));
+        bar.SetValue(VerticalAlignmentProperty,VerticalAlignment.Center);
+        bar.SetResourceReference(ProgressBar.ForegroundProperty,"ProgressBrush");
+        bar.SetBinding(ProgressBar.ValueProperty,new Binding(path){Mode=BindingMode.OneWay});
+        grid.Columns.Add(new DataGridTemplateColumn { Header=label, Width=new(124), SortMemberPath=path, CellTemplate=new(){VisualTree=bar} });
     }
 
     private void LoadJobs()
@@ -874,6 +917,7 @@ public sealed class CorpDirectorView : UserControl
             .Select(g => new FacilitySummaryVm(
                 g.Name,
                 g.Jobs,
+                g.Jobs * 100d / Math.Max(jobRows.Count,1),
                 g.Runs,
                 string.Join("、", g.Acts.OrderByDescending(kv => kv.Value).Select(kv => $"{kv.Key}×{kv.Value}")),
                 string.Join("、", g.Sts.OrderByDescending(kv => kv.Value).Select(kv => $"{kv.Key}×{kv.Value}"))))
@@ -1201,10 +1245,13 @@ public sealed class CorpDirectorView : UserControl
             return;
         }
 
-        var balances = _services.ExtendedStore.ListCorpWalletBalances(_corpId.Value)
+        var snapshot = _services.ExtendedStore.ListCorpWalletBalances(_corpId.Value);
+        var total = snapshot.Sum(b=>Math.Max(b.Balance,0));
+        var balances = snapshot
             .OrderBy(b => b.Division)
             .Select(b => new WalletBalanceVm(b.Division is >=1 and <=7
-                ? _walletDivisionCombo.Items[b.Division-1].ToString()! : b.Division.ToString(), b.Balance, FormatIsk(b.Balance)))
+                ? _walletDivisionCombo.Items[b.Division-1].ToString()! : b.Division.ToString(), b.Balance, FormatIsk(b.Balance),
+                total>0 ? Math.Max(b.Balance,0) * 100d / total : 0))
             .ToList();
         _walletBalanceGrid.ItemsSource = balances;
 
@@ -1268,6 +1315,7 @@ public sealed class CorpDirectorView : UserControl
         var charId = _viewerCharacterId.Value;
         CorpDirectorSyncResult? syncResult = null;
 
+        if (_projects.IsVisible) _ = _projects.Reload();
         _refreshCorpButton.IsEnabled = false;
         try
         {
@@ -1859,6 +1907,7 @@ public sealed class CorpDirectorView : UserControl
     private sealed record FacilitySummaryVm(
         string FacilityName,
         int Jobs,
+        double Share,
         int Runs,
         string Activities,
         string Statuses);
@@ -1895,7 +1944,10 @@ public sealed class CorpDirectorView : UserControl
         string CostPerDayDisplay,
         string FuelTypeName,
         double FuelUnitPrice,
-        List<StructureServiceItem> Services);
+        List<StructureServiceItem> Services)
+    {
+        public double OnlinePercent => ServiceCount>0 ? OnlineServiceCount * 100d / ServiceCount : 0;
+    }
 
     private sealed record MiningExtractionVm(
         string StructureName,
@@ -1917,7 +1969,8 @@ public sealed class CorpDirectorView : UserControl
     private sealed record WalletBalanceVm(
         string Division,
         double Balance,
-        string BalanceDisplay);
+        string BalanceDisplay,
+        double Share);
 
     private sealed record WalletJournalVm(
         string DateDisplay,

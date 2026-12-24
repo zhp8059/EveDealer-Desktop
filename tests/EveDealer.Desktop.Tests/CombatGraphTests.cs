@@ -71,7 +71,12 @@ public sealed class CombatGraphTests
                     new BattleSnapshot(1,id,new([1,2],now.AddHours(-1),now.AddHours(2)),"local",rows,0,[],[]));
             }
             Write(K(1,1,null),K(2,2,null),K(3,1,10,60),K(4,2,20,-1));
-            Write(K(1,1,200),K(2,2,null),K(5,1,0));
+            Write(K(1,1,200) with {Attackers=[pilot with {FinalBlow=true}]},K(2,2,null),
+                K(5,1,0) with {Attackers=[new Pilot(0,1000007,0,1,1,true)]});
+            var detail=new CombatLossIndex.Breakdown();
+            CombatLossIndex.Read(dir.FullName,[new(9,[1,2],now,now.AddHours(1))],default,detail);
+            Assert.Equal(new CombatLossIndex.Bucket(3,1,1,2,200),detail.Total);
+            Assert.Equal(detail.Total,Assert.Single(detail.Hours).Value);
             var totals=CombatLossIndex.Read(dir.FullName,[new(1,[1],now,now.AddHours(1)),
                 new(9,[1,2],now,now.AddHours(1)),new(7,[7],now,now.AddHours(1))],default);
             Assert.Equal(0,totals.Skipped);

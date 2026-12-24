@@ -11,10 +11,38 @@ internal static class CombatLossIndex
     internal readonly record struct Total(int Count,int Priced,decimal Value);
     internal sealed record Result(Dictionary<long,Total> Totals,int Skipped);
     // Skip pilots, fitting and positions, which can dominate snapshot allocations.
-    sealed record Row(long Id,DateTimeOffset Time,int SystemId,decimal? Value);
-    sealed record Report(int Version,Guid Id,Row[] Kills);
+    internal enum Cause { Unknown,Npc,Pvp }
+    internal readonly record struct Bucket(int Count,int Npc,int Pvp,int Priced,decimal Value)
+    {
+        internal Bucket Add(Cause cause,decimal? value)=>new(Count+1,Npc+(cause==Cause.Npc?1:0),
+            Pvp+(cause==Cause.Pvp?1:0),Priced+(value.HasValue?1:0),Value+value.GetValueOrDefault());
+    }
+    internal sealed class Breakdown(DateTimeOffset? since=null)
+    {
+        internal readonly Dictionary<long,Bucket> Systems=[];
+        internal readonly SortedDictionary<DateTimeOffset,Bucket> Hours=[];
+        internal Bucket Total,Recent;
+        internal void Add(long system,DateTimeOffset at,Cause cause,decimal? price)
+        {
+            var hour=new DateTimeOffset(at.UtcDateTime.Date.AddHours(at.UtcDateTime.Hour));
+            if(since==null || at>=since)
+            {
+                Systems[system]=Systems.GetValueOrDefault(system).Add(cause,price);
+                Recent=Recent.Add(cause,price);
+            }
+            Hours[hour]=Hours.GetValueOrDefault(hour).Add(cause,price);
+            Total=Total.Add(cause,price);
+        }
+    }
+    record Row(long Id,DateTimeOffset Time,int SystemId,decimal? Value)
+    {
+        internal Cause Cause;
+    }
+    readonly record struct Actor(long Character,long Corporation,bool? FinalBlow);
+    sealed record DetailRow(long Id,DateTimeOffset Time,int SystemId,decimal? Value,Actor[]? Attackers):Row(Id,Time,SystemId,Value);
+    sealed record Report<T>(int Version,Guid Id,T[] Kills);
 
-    internal static Result Read(string directory,IEnumerable<Period> periods,CancellationToken token)
+    internal static Result Read(string directory,IEnumerable<Period> periods,CancellationToken token,Breakdown? detail=null)
     {
         var windows=periods.SelectMany(w=>w.Systems.Distinct().Select(id=>(id,w))).ToLookup(x=>x.id,x=>x.w);
         var totals=new Dictionary<long,Total>();
@@ -32,7 +60,13 @@ internal static class CombatLossIndex
                 var path=Path.Combine(dir,"loss.gz");
                 var scope=BattleSnapshot.ReadScope(path);
                 if(!scope.Systems.Any(s=>windows[s].Any(w=>w.From<scope.To && w.Until>=scope.From)))continue;
-                var report=BattleSnapshot.Read<Report>(path,token);
+                Report<Row> report;
+                if(detail==null)report=BattleSnapshot.Read<Report<Row>>(path,token);
+                else
+                {
+                    var withHits=BattleSnapshot.Read<Report<DetailRow>>(path,token);
+                    report=new(withHits.Version,withHits.Id,withHits.Kills);
+                }
                 if(report.Version!=1 || report.Id!=id || report.Kills is null || report.Kills.Length>BattleImport.Limit ||
                     report.Kills.Any(k=>k is null || k.Id<=0 || k.Value<0 || !scope.Includes(k.SystemId,k.Time)))
                 {skipped++;continue;}
@@ -43,7 +77,13 @@ internal static class CombatLossIndex
                     {
                         if(existing.Value!=null || loss.Value==null || existing.Time!=loss.Time || existing.SystemId!=loss.SystemId)continue;
                     }
-                    seen[loss.Id]=loss;
+                    if(loss is DetailRow row)
+                    {
+                        var last=row.Attackers?.FirstOrDefault(a=>a.FinalBlow==true)??default;
+                        var cause=last.Character>0?Cause.Pvp:last.Corporation is >=1000000 and <2000000?Cause.Npc:Cause.Unknown;
+                        seen[loss.Id]=new(loss.Id,loss.Time,loss.SystemId,loss.Value){Cause=cause};
+                    }
+                    else seen[loss.Id]=loss;
                 }
             }
             catch(Exception e)when(e is IOException or InvalidDataException or JsonException or ArgumentException or UnauthorizedAccessException)
@@ -54,6 +94,7 @@ internal static class CombatLossIndex
         foreach(var loss in seen.Values)
         {
             token.ThrowIfCancellationRequested();
+            detail?.Add(loss.SystemId,loss.Time,loss.Cause,loss.Value);
             foreach(var window in windows[loss.SystemId])
             {
                 if(loss.Time<window.From || loss.Time>=window.Until)continue;

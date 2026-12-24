@@ -30,6 +30,15 @@ internal interface ICombatGateway
 internal sealed class CcpCombatGateway(DealerDb db) : ICombatGateway
 {
     readonly IntelHistory history=new(db);
+    internal Task<(CombatLossIndex.Breakdown Data,int Skipped)> ReadIncursionLosses(IncursionDetail item,DateTimeOffset until,CancellationToken ct)
+        =>Task.Run(()=>
+        {
+            var detail=new CombatLossIndex.Breakdown(item.EndedAt==null?until.AddDays(-1):null);
+            CombatLossIndex.Period window=new(item.Id,item.Systems.Select(s=>s.System.Id).ToArray(),item.FirstSeenAt,item.EndedAt??until);
+            var result=CombatLossIndex.Read(Path.Combine(Path.GetDirectoryName(db.DbPath)!,"battles"),[window],ct,detail);
+            return (detail,result.Skipped);
+        },ct);
+
     internal Task<CombatLossIndex.Result> ReadLocalLosses(long[] systems,long[] invasions,DateTimeOffset until,CancellationToken ct)
         =>Task.Run(()=>
         {
@@ -94,8 +103,51 @@ internal sealed class CcpCombatGateway(DealerDb db) : ICombatGateway
         var rows=await PublicIntel.Read<Occupation[]>("fw/systems");
         var time=PublicIntel.Cached<Occupation[]>("fw/systems")!.Time;
         var data=await Atlas();
-        return await Task.Run(()=>BuildWar(data.Map,rows,time));
+        await Prime<FwSystemsResponse>("fw_systems");
+        var previous=Cached<FwSystemsResponse>("fw_systems")??Cached<WarFeed>("ccp_war")?.Systems;
+        return await Task.Run(()=>
+        {
+            var feed=BuildWar(data.Map,rows,time);
+            UsePrevious(feed.Systems,previous);
+            return feed;
+        });
     });
+
+    // A retained public cache can survive a database rebuild. Never use a different occupier or campaign.
+    static bool Yesterday(DateTimeOffset now,DateTimeOffset previous)=>
+        Math.Abs((now-previous).TotalMinutes-1440)<=15;
+
+    internal static void UsePrevious(FwSystemsResponse current,FwSystemsResponse? old)
+    {
+        if(old==null || !Yesterday(current.UpdatedAt,old.UpdatedAt))return;
+        var prior=old.Systems.Where(x=>x.VictoryPointsThreshold>0 && x.OccupierFactionId>0)
+            .ToLookup(x=>(x.System.Id,x.OccupierFactionId));
+        foreach(var x in current.Systems.Where(s=>!s.HasBaseline && s.VictoryPointsThreshold>0))
+        {
+            var points=prior[(x.System.Id,x.OccupierFactionId)];
+            if(points.Count()!=1)continue;
+            x.Progress24h=Math.Round(x.Progress-points.First().Progress,2);
+            x.HasBaseline=true;
+        }
+    }
+
+    internal static void UsePrevious(FwInsurgencyResponse current,FwInsurgencyResponse? old)
+    {
+        if(old==null || !Yesterday(current.UpdatedAt,old.UpdatedAt))return;
+        foreach(var campaign in current.Campaigns)
+        {
+            var prior=old.Campaigns.Where(c=>c.CampaignId==campaign.CampaignId).SelectMany(c=>c.Systems).ToLookup(x=>x.System.Id);
+            foreach(var x in campaign.Systems.Where(s=>!s.HasBaseline))
+            {
+                var points=prior[x.System.Id];
+                if(points.Count()!=1)continue;
+                var then=points.First();
+                x.Corruption24h=Math.Round(x.CorruptionPct-then.CorruptionPct,2);
+                x.Suppression24h=Math.Round(x.SuppressionPct-then.SuppressionPct,2);
+                x.HasBaseline=true;
+            }
+        }
+    }
 
     internal WarFeed BuildWar(StarmapResponse data,Occupation[] rows,DateTimeOffset time)
     {
@@ -187,6 +239,7 @@ internal sealed class CcpCombatGateway(DealerDb db) : ICombatGateway
                 System.Diagnostics.Trace.WriteLine(ex.Message);
             }
             var result = await Task.Run(() => WarzoneInsurgency.Observe(history, raw, fetched, map));
+            UsePrevious(result,Cached<FwInsurgencyResponse>("fw_insurgency"));
             var ttl = response.Headers.CacheControl?.MaxAge ?? TimeSpan.FromMinutes(3);
             result.CacheUntil = fetched + (ttl > TimeSpan.FromMinutes(1) ? ttl : TimeSpan.FromMinutes(1));
             failures = 0;
@@ -221,7 +274,7 @@ internal sealed class CcpCombatGateway(DealerDb db) : ICombatGateway
                 Constellation=new(){Id=s.ConstellationId,Name=index.ConstellationsById.GetValueOrDefault(s.ConstellationId)?.Name??new()},
                 Region=new(){Id=s.RegionId,Name=index.RegionsById.GetValueOrDefault(s.RegionId)?.Name??new()}};
             foreach(var n in r.infested_solar_systems.Append(s.Id).Distinct().Select(Star))
-                item.Systems.Add(new(){System=new(){Id=n.Id,Name=n.Name,Security=n.Security,ConstellationId=n.ConstellationId,RegionId=n.RegionId},Staging=n.Id==s.Id});
+                item.Systems.Add(new(){System=new(){Id=n.Id,Name=n.Name,Security=n.Security,ConstellationId=n.ConstellationId,RegionId=n.RegionId},Staging=n.Id==s.Id,Sov=ObservedClaim(claims,n.Id,time)});
             item.Sov=ObservedClaim(claims,s.Id,time);
             item.InfestedCount=item.Systems.Count;
             items.Add(item);

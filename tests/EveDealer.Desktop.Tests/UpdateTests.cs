@@ -226,7 +226,7 @@ public class UpdateTests
         Assert.False(MainWindow.IntelMember(98598862,1));
         Assert.False(MainWindow.IntelMember(1,99003581));
         var full=SettingsView.GetScopesForTier("all");
-        Assert.Equal(21,full.Distinct().Count());
+        Assert.Equal(23,full.Distinct().Count());
         Assert.Empty(AppConfig.AuditScopes(full));
         Assert.Single(AppConfig.AuditScopes(["esi-mail.send_mail.v1"]));
         Assert.All(Enum.GetValues<PilotReads.Resource>(),r=>Assert.Contains(PilotReads.Required(r),full));

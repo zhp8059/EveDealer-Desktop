@@ -133,10 +133,13 @@ public sealed class EsiClient : IEsiClient
         }
     }
 
+    internal Task<EsiResponse> GetDatedAsync(string path,Dictionary<string,string>? query,string? token,CancellationToken ct)
+        =>SendAsync(path,query,null,token,2,ct,dated:true);
+
     async Task<EsiResponse> SendAsync(string path,Dictionary<string,string>? query,string? json,
-        string? bearerToken,int maxRetries,CancellationToken ct)
+        string? bearerToken,int maxRetries,CancellationToken ct,bool dated=false)
     {
-        var url=BuildUrl(path,query);
+        var url=BuildUrl(path,query,dated);
         path=path.Trim('/');
         var method=json==null?HttpMethod.Get:HttpMethod.Post;
         for(int attempt=0;;attempt++)
@@ -146,6 +149,7 @@ public sealed class EsiClient : IEsiClient
             try
             {
                 using var req=new HttpRequestMessage(method,url);
+                if(dated)req.Headers.Add("X-Compatibility-Date","2026-08-18");
                 if(json!=null)req.Content=new StringContent(json,System.Text.Encoding.UTF8,"application/json");
                 if(!string.IsNullOrWhiteSpace(bearerToken))
                     req.Headers.Authorization=new AuthenticationHeaderValue("Bearer",bearerToken);
@@ -175,22 +179,22 @@ public sealed class EsiClient : IEsiClient
         JsonSerializer.Deserialize<T>(json, JsonOpts)
         ?? throw new InvalidDataException($"Unable to deserialize JSON into {typeof(T).Name}.");
 
-    private static string BuildUrl(string path, Dictionary<string, string>? query)
+    private static string BuildUrl(string path, Dictionary<string, string>? query,bool dated)
     {
         if (string.IsNullOrWhiteSpace(path) || path.StartsWith("//") || path.Contains('\\') ||
             path.Contains(':') || path.Contains('#') || path.Any(char.IsControl))
             throw new ArgumentException("ESI 仅接受站内路径。", nameof(path));
-        var basePath = $"{AppConfig.EsiBaseUrl}/{path.TrimStart('/')}";
+        var root=dated?"https://esi.evetech.net":AppConfig.EsiBaseUrl;
+        var basePath = $"{root}/{path.TrimStart('/')}";
 
-        var merged = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-        {
-            ["datasource"] = AppConfig.Datasource
-        };
+        var merged = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if(!dated)merged["datasource"]=AppConfig.Datasource;
         if (query is not null)
         {
             foreach (var kv in query) merged[kv.Key] = kv.Value;
         }
 
+        if(merged.Count==0)return basePath;
         var qs = string.Join("&", merged.Select(kv =>
             $"{Uri.EscapeDataString(kv.Key)}={Uri.EscapeDataString(kv.Value)}"));
         return basePath.Contains('?') ? $"{basePath}&{qs}" : $"{basePath}?{qs}";

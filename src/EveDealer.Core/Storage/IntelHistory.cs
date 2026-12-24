@@ -118,13 +118,32 @@ public sealed class IntelHistory(DealerDb db)
     {
         var active=sql("SELECT payload FROM intel_incursions WHERE ended IS NULL",[])
             .Select(s=>JsonSerializer.Deserialize<IncursionDetail>(s)!).ToDictionary(s=>s.Staging.Id);
-        foreach(var item in items)
+        for(int i=0;i<items.Count;i++)
         {
+            var item=items[i];
             active.Remove(item.Staging.Id,out var old);
+            if(old!=null && old.UpdatedAt>=time){items[i]=old;continue;}
             item.UpdatedAt=time;
             item.FirstSeenAt=old?.FirstSeenAt??time;
-            if(old!=null && item.Sov.AllianceId==0 && item.Sov.FactionId==0)item.Sov=old.Sov;
-            item.BossSeenAt=old?.BossSeenAt??(item.HasBoss?time:null);
+            item.SpawnObserved=old?.SpawnObserved??false;
+            item.MobilizingAt=old?.MobilizingAt??(item.State=="mobilizing"?time:null);
+            item.WithdrawingAt=old?.WithdrawingAt??(item.State=="withdrawing"?time:null);
+            item.BossSeenAt=old?.BossSeenAt??(old?.HasBoss==true?old.UpdatedAt:item.HasBoss?time:null);
+            if(old!=null)
+            {
+                item.History=old.History;
+                if(item.History.Count==0)
+                    item.History.Add(new(){ObservedAt=old.UpdatedAt,Influence=old.Influence,HasBoss=old.HasBoss,State=old.State});
+                if(item.Sov.AllianceId==0 && item.Sov.FactionId==0)item.Sov=old.Sov;
+                foreach(var star in item.Systems)
+                    if(star.Sov.AllianceId==0 && star.Sov.FactionId==0 && old.Systems.FirstOrDefault(s=>s.System.Id==star.System.Id) is {} previous)
+                        star.Sov=previous.Sov;
+            }
+            var point=new IncursionHistoryPoint{ObservedAt=time,Influence=item.Influence,State=item.State,HasBoss=item.HasBoss};
+            if(item.History.Count>=2 && item.History[^1].ObservedAt.ToUnixTimeSeconds()/300==time.ToUnixTimeSeconds()/300
+                && item.History[^1].State==point.State && item.History[^1].HasBoss==point.HasBoss)item.History[^1]=point;
+            else item.History.Add(point);
+            if(item.History.Count>4096)item.History.RemoveRange(1,item.History.Count-4096);
             if(old==null)
                 item.Id=long.Parse(sql("INSERT INTO intel_incursions(staging,payload) VALUES($0,'') RETURNING CAST(id AS TEXT)",[item.Staging.Id]).Single());
             else item.Id=old.Id;

@@ -200,6 +200,7 @@ internal sealed partial class PortalView : UserControl
                 var previous = map;
                 var atlas = await api.Atlas();
                 if (map == previous && map?.Data != atlas.Map) ApplyAtlas(atlas);
+                if(pendingStar is long id)FocusStar(id);
             }
             catch(Exception ex) { Origin.Text = "快照不可用"; status.Text = ex.Message; }
         };
@@ -283,6 +284,15 @@ internal sealed partial class PortalView : UserControl
         finally { trigger.IsEnabled = true; }
     }
 
+    long? pendingStar;
+    internal void FocusStar(long id)
+    {
+        if(map==null){pendingStar=id;return;}
+        pendingStar=null;
+        Modes.SelectedIndex=0;
+        Query.Text=id.ToString();
+        Search();
+    }
     private void Search()
     {
         if(map == null) return;

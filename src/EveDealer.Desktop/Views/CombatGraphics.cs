@@ -69,7 +69,7 @@ internal sealed partial class CombatView
             if(war!=null)ShowWar(war);
             if(currentOverview!=null)Overview(currentOverview);
             if(liveInvasions!=null)ShowIncursions(liveInvasions);
-            if(historyStart!=null && history!=null)ShowHistory(history,historyStart);
+            if(history!=null)ShowHistory(history,historyStart);
         }
         catch(OperationCanceledException){reportStatus.Text="已取消，保留原统计";}
         catch(Exception e){reportStatus.Text="统计失败";reportStatus.ToolTip=PublicIntel.DisplayError(e);}
@@ -99,12 +99,12 @@ internal sealed partial class CombatView
 
     void DockDetails()
     {
-        if(route=="叛乱")return;
-        var right=route=="势力战争" && ActualWidth>=1260 && allColumns.IsChecked!=true;
-        DockPanel.SetDock(extra,right?Dock.Right:Dock.Bottom);
-        extra.Width=right?335:double.NaN;
-        extra.Height=right?double.NaN:Math.Clamp(ActualHeight*.21,64,155);
-        extra.Margin=new Thickness(right?7:0,5,0,0);
+        if(route!="势力战争")return;
+        bool wide=ActualWidth>=1100;
+        DockPanel.SetDock(capturePanel,wide?Dock.Right:Dock.Bottom);
+        capturePanel.Width=wide?Math.Clamp(ActualWidth*.22,296,380):double.NaN;
+        capturePanel.MaxHeight=wide?double.PositiveInfinity:Math.Clamp(ActualHeight*.21,84,192);
+        capturePanel.Margin=wide?new(6,3,3,3):new(3);
     }
 
     static void Highlight(Button button,bool selected)
@@ -277,14 +277,18 @@ internal sealed partial class CombatView
     {
         var box=Card($"{Security(item.Staging.Security):0.0}   {item.Staging.Name.Resolve()}",body,logo:logo);
         var influence=Math.Clamp(item.Influence,0,1);
-        var step=Array.IndexOf(ActiveStates,item.State);
-        box.Children.Add(Heading("影响力",FormatInfluence(influence),MaoshaPort.Incursion.IncursionInsights.StateLabel(item.State)));
-        box.Children.Add(Segments(8,(1-influence,Cyan,"剩余比例"),(influence,Red,"萨沙影响力")));
-        box.Children.Add(Segments(4,ActiveStates.Select((stage,i)=>(1d,i<=step?Cyan:Muted,
-            MaoshaPort.Incursion.IncursionInsights.StateLabel(stage))).ToArray()));
+        var meter=Label(FormatInfluence(influence),24,"SignalBrush");
+        var state=Label(MaoshaPort.Incursion.IncursionInsights.StateLabel(item.State),15);
+        state.Foreground=StageInk(item.State);
+        var line=new DockPanel();
+        DockPanel.SetDock(state,Dock.Right);
+        line.Children.Add(state);
+        line.Children.Add(meter);
+        box.Children.Add(line);
+        box.Children.Add(Segments(5,(influence,Cyan,"影响力"),(1-influence,Red,"未达比例")));
         var loss=item.Losses24h;
-        box.Children.Add(new TextBlock{Text=$"24h 损失 {(KillCount(item.Id,loss.Count)?.ToString("N0")??"—")}    ISK {(KnownValue(item.Id,loss.Value)?.ToString("N0")??"—")}",
-            FontSize=13,TextWrapping=TextWrapping.Wrap,ToolTip="缺少战报或估值时显示 —"});
+        box.Children.Add(Metrics(("损失 24h",KillCount(item.Id,loss.Count)?.ToString("N0")??"—"),
+            ("ISK 24h",KnownValue(item.Id,loss.Value)?.ToString("N0")??"—")));
         box.ToolTip=$"本机首次观测 {item.FirstSeenAt.LocalDateTime:g}   ·   单击查看受影响星系";
         return box;
     }
@@ -323,11 +327,11 @@ internal sealed partial class CombatView
                 case "占领者":
                 case "拥有者":
                     var faction=new DockPanel{Margin=new Thickness(3,0,0,0)};
-                    var stripe=new Border{Width=3,Height=15,VerticalAlignment=VerticalAlignment.Center};
-                    stripe.SetBinding(Border.BackgroundProperty,new Binding(key){Converter=Palette.Instance});
+                    var badgeIcon=new Image{Height=19,Width=19};
+                    badgeIcon.SetBinding(Image.SourceProperty,new Binding(key){Converter=Palette.Instance,ConverterParameter="icon"});
+                    faction.Children.Add(new Border{Background=BadgeInk,CornerRadius=new(3),VerticalAlignment=VerticalAlignment.Center,Child=badgeIcon});
                     Bind("{0}");
                     text.SetBinding(FrameworkElement.ToolTipProperty,new Binding(key));
-                    faction.Children.Add(stripe);
                     faction.Children.Add(text);
                     return faction;
                 case "星系":
@@ -394,11 +398,11 @@ internal sealed partial class CombatView
                 default:
                     var change=key.Contains("变化");
                     Bind(change?"{0:+0.##;-0.##;0}":"{0:N0}");
-                    text.TextAlignment=TextAlignment.Right;
+                    text.TextAlignment=TextAlignment.Center;
                     if(change)
                     {
                         var colored=new Style(typeof(TextBlock));
-                        foreach(var (sign,resource) in new[]{(1,"PositiveBrush"),(-1,"DangerBrush")})
+                        foreach(var (sign,resource) in new[]{(1,key=="变化24h"?"DangerBrush":"PositiveBrush"),(-1,key=="变化24h"?"PositiveBrush":"DangerBrush")})
                         {
                             var trigger=new DataTrigger{Binding=new Binding(key){Converter=Palette.Instance,ConverterParameter="sign"},Value=sign};
                             trigger.Setters.Add(new Setter(TextBlock.ForegroundProperty,new DynamicResourceExtension(resource)));
@@ -420,6 +424,11 @@ internal sealed partial class CombatView
         static readonly Brush[] Sides=[FactionBrush(500001),FactionBrush(500002),FactionBrush(500003),FactionBrush(500004)];
         public object Convert(object? value,Type type,object? parameter,CultureInfo culture)=>value switch
         {
+            string name when parameter is "icon"=>CombatEmblems.Faction(name switch
+            {
+                "加达里合众国"=>500001,"米玛塔尔共和国"=>500002,"艾玛帝国"=>500003,"盖伦特联邦"=>500004,
+                "天使企业联合体"=>500011,"古斯塔斯海盗"=>500010,_=>0
+            })??DependencyProperty.UnsetValue,
             double s when parameter is "sign"=>Math.Sign(s),
             double s=>s>=.5?High:s>0?Low:Null,
             "前线" or "可夺取"=>Null,"指挥" or "争夺中"=>Low,"已夺取"=>High,"后方"=>Grey,
