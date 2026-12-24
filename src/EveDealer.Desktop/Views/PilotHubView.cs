@@ -38,7 +38,7 @@ internal sealed partial class PilotHubView : UserControl
         fetch=ButtonOf("读取本页",()=>LoadPage(true));
         picker.SelectionChanged+=(_,_)=>{ if(!binding && picker.SelectedItem is Choice item) { pilot=item.Id; LoadPage(); } };
         foreach(var tab in Pages) tabs.Children.Add(ButtonOf(tab,()=>Go(tab)));
-        var controls=new WrapPanel{Children={Text("角色中心",18,"SignalBrush"),picker,fetch,
+        var controls=new WrapPanel{Children={picker,fetch,
             ButtonOf("＋ 添加角色",async ()=>await host.LoginEveAsync(Window.GetWindow(this)??host))}};
         var root=new DockPanel{Margin=new(6)};
         foreach(UIElement element in new UIElement[]{controls,tabs,notice})

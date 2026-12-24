@@ -387,7 +387,10 @@ public sealed class DashboardRefreshTests
             store.ReplaceCharacterOrders(101,true,[new(101,123,34,1,55,false,false,10,5,5,1,"2026-12-01",30,"active")]);
             services.Db.ReplaceHubOrders(1,1,[new(1,123,34,false,10,5,1),new(1,124,34,false,11,5,1),new(1,125,34,true,8,5,1)]);
             var shell=new MainWindow(services){SuppressStartupAutomation=true};
-            var hub=new PilotHubView(services,shell);
+            shell.NavigateToImmediate("pilot-hub");
+            var hub=Assert.IsType<PilotHubView>(shell.PageHost.Content);
+            Assert.IsType<BusinessWorkspace>(hub.Content);
+            shell.PageHost.Content=null;
             var window=new Window{Content=hub,Width=580,Height=560,Left=-6000,Top=-6000,ShowInTaskbar=false,ShowActivated=false};
             try
             {
