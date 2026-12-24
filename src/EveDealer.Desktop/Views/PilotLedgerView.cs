@@ -312,7 +312,7 @@ internal sealed class PilotLedgerView : UserControl
             filters.Children.Add(i==0?kind:item);
             Show();
         }
-        Dealer.SystemSuggestions.Attach(search,services.Portal.Systems,accepted:Show,mixed:true);
+        if(services!=null)Dealer.SystemSuggestions.Attach(search,services.Portal.Systems,accepted:Show,mixed:true);
         search.KeyDown+=(_,e)=>{if(e.Key==Key.Enter)Show();};
         body.Children.Add(Row(Tabs(["流水","交易"],Set),filters,search,ButtonOf("搜索",Show),ButtonOf("清空",()=>
         {

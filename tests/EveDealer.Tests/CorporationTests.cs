@@ -411,7 +411,11 @@ public sealed class CorporationTests
             esi.Paths.Clear();
             using var cts=new CancellationTokenSource();
             esi.Stop=cts;
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(()=>service.SyncPilotsAsync([],progress,cts.Token));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(()=>service.SyncPilotsAsync([],progress,cts.Token)
+                .WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.True(cts.IsCancellationRequested);
+            Assert.Contains("/characters/7/assets/",esi.Paths);
+            Assert.Contains("/characters/8/assets/",esi.Paths);
             Assert.DoesNotContain("/characters/9/",esi.Paths);
             esi.Stop=null;
             esi.Recover=true;
@@ -609,7 +613,14 @@ public sealed class CorporationTests
                 if(path!=$"/characters/{id}/" && bearerToken!=$"pilot-{id}")throw new Exception("wrong pilot");
                 if(path.EndsWith("/assets/"))
                 {
-                    if(id==8){Stop?.Cancel();ct.ThrowIfCancellationRequested();}
+                    // Both workers must be in flight before cancelling, or the faster one can legitimately start pilot 9.
+                    if(Stop!=null && id is 7 or 8)
+                    {
+                        bool both;
+                        lock(Paths)both=Paths.Contains(id==7?"/characters/8/assets/":"/characters/7/assets/");
+                        if(both)Stop.Cancel();
+                        return new TaskCompletionSource<EsiResponse>().Task.WaitAsync(ct);
+                    }
                     if(!Recover && id is 3 or 4)throw new HttpRequestException("test",null,id==3?
                         System.Net.HttpStatusCode.TooManyRequests:System.Net.HttpStatusCode.ServiceUnavailable);
                     if(!Recover && id==5)return Task.FromResult(new EsiResponse(System.Net.HttpStatusCode.OK,"[]",null,null,null,null,null));
