@@ -34,7 +34,8 @@ internal partial class BattleComparison : UserControl
     readonly Dictionary<long,ImageSource?> logos;
     readonly int[] available;
     string query="";
-    bool changing;
+    bool changing,preferRight;
+    Entry[] leftEntries=[],rightEntries=[];
     Entry? selected;
     internal Loss? Target {get;private set;}
     internal string? MoveOrganization {get;private set;}
@@ -65,32 +66,35 @@ internal partial class BattleComparison : UserControl
                 changing=false;
                 Render(changed:box);
             };
-        foreach(var list in new[]{LeftRows,RightRows})
-            list.SelectionChanged+=(_,_)=>{
-                if(list.SelectedItem is not Entry entry)return;
-                (list==LeftRows?RightRows:LeftRows).SelectedItem=null;
-                SelectEntry(entry);
-            };
-        Rows.SelectionChanged+=(_,_)=>{
-            if(Rows.SelectedItem is Pair p)SelectEntry(p.A??p.B);
-        };
+        Rows.SelectionChanged+=(_,_)=>SelectPair();
         Rows.PreviewKeyDown+=(_,e)=>{
-            if(Rows.SelectedItem is not Pair row)return;
+            if(Rows.SelectedItem is not Pair)return;
             if(e.Key==Key.Enter){Jump();e.Handled=true;}
-            if(e.Key is Key.Left or Key.Right){SelectEntry(e.Key==Key.Left?row.A??row.B:row.B??row.A);e.Handled=true;}
+            if(e.Key is Key.Left or Key.Right)
+            {
+                preferRight=e.Key==Key.Right;
+                SelectPair();
+                e.Handled=true;
+            }
         };
         Rows.PreviewMouseLeftButtonDown+=(_,e)=>{
-            if(e.OriginalSource is FrameworkElement{DataContext:Entry row})
-            {
-                if(ItemsControl.ContainerFromElement(Rows,(DependencyObject)e.OriginalSource) is ListBoxItem item)
-                    item.IsSelected=true;
-                SelectEntry(row);
-                if(e.ClickCount==2 && row.Event!=null){e.Handled=true;Jump();}
-            }
+            if(e.OriginalSource is not DependencyObject hit ||
+                ItemsControl.ContainerFromElement(Rows,hit) is not ListBoxItem {Content:Pair pair} item)return;
+            if(hit is not FrameworkElement{DataContext:Entry row}){e.Handled=true;return;}
+            preferRight=ReferenceEquals(row,pair.B);
+            if(item.IsSelected)SelectEntry(row);
+            else item.IsSelected=true;
+            if(e.ClickCount==2 && row.Event!=null){e.Handled=true;Jump();}
         };
         Locate.Click+=(_,_)=>Jump();
         Reassign.Click+=(_,_)=>{MoveOrganization=selected?.Org??"";Window.GetWindow(this)?.Close();};
         ChangeMode();
+    }
+
+    void SelectPair()
+    {
+        var pair=Rows.SelectedItem as Pair;
+        SelectEntry(preferRight?pair?.B??pair?.A:pair?.A??pair?.B);
     }
 
     void SelectEntry(Entry? e)
@@ -99,8 +103,8 @@ internal partial class BattleComparison : UserControl
         Locate.IsEnabled=e?.Event!=null;
         Reassign.Content=e?.Org!=null?"改派所选组织":"势力划分";
         Detail.Text=e?.Tip??(Timeline.IsChecked==true?"按 UTC 秒排序，仅同秒并排 · 双击战损定位 3D，左右键切换同秒记录。":
-            Summary.IsChecked==true?"两栏独立滚动 · 损失只列有战损的舰型，伤害只列有攻击记录的舰型，参战列出全部。":
-            "两栏独立滚动 · 选择行查看详情 · 红底表示有战损 · 缺价时不计算效率。");
+            Summary.IsChecked==true?"两栏同步滚动 · 损失只列有战损的舰型，伤害只列有攻击记录的舰型，参战列出全部。":
+            "两栏同步滚动 · 点击左右记录查看详情 · 红底表示有战损 · 缺价时不计算效率。");
     }
 
     void Jump()
@@ -226,6 +230,12 @@ internal partial class BattleComparison : UserControl
         }
     }
 
+    static IEnumerable<Pair> Pairs(IReadOnlyList<Entry> left,IReadOnlyList<Entry> right)
+    {
+        for(int i=0;i<Math.Max(left.Count,right.Count);i++)
+            yield return new(i<left.Count?left[i]:null,i<right.Count?right[i]:null);
+    }
+
     // Timeline is sorted on import. Use two small, reusable buckets for one UTC second.
     IEnumerable<Pair> Events(int a,int b)
     {
@@ -238,7 +248,7 @@ internal partial class BattleComparison : UserControl
             long at=k.Time.ToUnixTimeSeconds();
             if(at!=second)
             {
-                foreach(var pair in Pairs())yield return pair;
+                foreach(var pair in Pairs(left,right))yield return pair;
                 left.Clear();
                 right.Clear();
                 second=at;
@@ -253,27 +263,17 @@ internal partial class BattleComparison : UserControl
             (side==a?left:right).Add(new Entry(who,$"{ship} · {system}",$"{utc:MM-dd HH:mm:ss}",amount+" ISK",
                 icons.GetValueOrDefault(p.Ship),tip,Event:k,Org:p.Org!=""?p.Org:null,PilotId:p.Character,ShipId:p.Ship));
         }
-        foreach(var pair in Pairs())yield return pair;
-
-        IEnumerable<Pair> Pairs()
-        {
-            for(int i=0;i<Math.Max(left.Count,right.Count);i++)
-                yield return new(i<left.Count?left[i]:null,i<right.Count?right[i]:null);
-        }
+        foreach(var pair in Pairs(left,right))yield return pair;
     }
 
     internal void Render(string? search=null,ComboBox? changed=null)
     {
+        preferRight=false;
+        Rows.SelectedIndex=-1;
+        SelectEntry(null);
         if(search==query)
         {
-            // The outer details tab was closed. Restore the top without rebuilding every entry.
-            foreach(var list in new[]{Rows,LeftRows,RightRows})
-            {
-                if(list.Items.Count==0)continue;
-                list.SelectedIndex=-1;
-                list.ScrollIntoView(list.Items[0]);
-            }
-            SelectEntry(null);
+            if(Rows.Items.Count>0)Rows.ScrollIntoView(Rows.Items[0]);
             return;
         }
         if(search!=null)query=search;
@@ -285,34 +285,27 @@ internal partial class BattleComparison : UserControl
             ScoreB.Content=b>=0?Header(b,a):null;
         }
         bool timeline=Timeline.IsChecked==true;
-        Rows.Visibility=timeline?Visibility.Visible:Visibility.Collapsed;
-        Independent.Visibility=timeline?Visibility.Collapsed:Visibility.Visible;
         if(timeline)
         {
-            LeftRows.ItemsSource=RightRows.ItemsSource=null;
-            Reset(Rows,Events(a,b).ToArray());
+            leftEntries=rightEntries=[];
+            Rows.ItemsSource=Events(a,b).ToArray();
         }
         else
         {
-            Rows.ItemsSource=null;
             if(changed!=RightGroup && changed!=RightMetric)
-                SetSide(a,LeftRows,LeftGroup,LeftMetric,EmptyLeft);
+                leftEntries=Entries(a,LeftGroup.SelectedIndex,LeftMetric.SelectedIndex).ToArray();
             if(changed!=LeftGroup && changed!=LeftMetric)
-                SetSide(b,RightRows,RightGroup,RightMetric,EmptyRight);
+                rightEntries=Entries(b,RightGroup.SelectedIndex,RightMetric.SelectedIndex).ToArray();
+            Rows.ItemsSource=Pairs(leftEntries,rightEntries).ToArray();
         }
+        if(Rows.Items.Count>0)Rows.ScrollIntoView(Rows.Items[0]);
         Empty.Visibility=timeline && Rows.Items.Count==0?Visibility.Visible:Visibility.Collapsed;
-        SelectEntry((LeftRows.SelectedItem??RightRows.SelectedItem) as Entry);
+        ShowEmpty(a,leftEntries,LeftMetric,EmptyLeft);
+        ShowEmpty(b,rightEntries,RightMetric,EmptyRight);
 
-        static void Reset(ListBox list,Array rows)
+        void ShowEmpty(int side,Entry[] entries,ComboBox metric,TextBlock empty)
         {
-            list.SelectedIndex=-1;
-            list.ItemsSource=rows;
-            if(rows.Length>0)list.ScrollIntoView(list.Items[0]);
-        }
-        void SetSide(int side,ListBox list,ComboBox group,ComboBox metric,TextBlock empty)
-        {
-            Reset(list,Entries(side,group.SelectedIndex,metric.SelectedIndex).ToArray());
-            empty.Visibility=list.Items.Count==0?Visibility.Visible:Visibility.Collapsed;
+            empty.Visibility=!timeline && entries.Length==0?Visibility.Visible:Visibility.Collapsed;
             empty.Text=side<0?"没有可对照的阵营":query.Length!=0?"本方无匹配记录":
                 Summary.IsChecked!=true?"本方无角色记录":metric.SelectedIndex==0?"本方无战损，可切换到“参战”":
                 metric.SelectedIndex==1?"本方无攻击记录":"本方无舰型记录";

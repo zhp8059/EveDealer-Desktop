@@ -15,6 +15,12 @@ public sealed record CorporationRead(string Label,string Scope,string Role)
     public static readonly CorporationRead Mining=new("军团月矿","esi-industry.read_corporation_mining.v1","空间站管理员");
     public static readonly IReadOnlyList<CorporationRead> All=[Structures,Assets,Prints,Jobs,Wallet,Mining];
 
+    public static readonly CorporationRead Divisions=new("机库与钱包部门",PilotReads.Required(PilotReads.Resource.Divisions),"总监");
+    public static readonly CorporationRead Contracts=new("军团合同",PilotReads.Required(PilotReads.Resource.CorpContracts),"合同经理");
+    public static readonly CorporationRead Projects=new("军团项目",CorporationProjects.ProjectsScope,"项目读取权限");
+    public static readonly CorporationRead Freelance=new("自由职业",CorporationProjects.FreelanceScope,"自由职业读取权限");
+    public static readonly IReadOnlyList<CorporationRead> Full=[..All,Divisions,Contracts,Projects,Freelance];
+
     public static bool IsRoleDenied(EsiHttpException ex)=>ex.StatusCode==HttpStatusCode.Forbidden &&
         ex.ResponseBody.Contains("required role",StringComparison.OrdinalIgnoreCase);
 

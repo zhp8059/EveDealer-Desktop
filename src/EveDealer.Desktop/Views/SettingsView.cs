@@ -202,7 +202,7 @@ public sealed class SettingsView : UserControl
     private readonly ComboBox _productPriceSourceBox = new() { Width = 145, Margin = new Thickness(0, 0, 12, 0) };
     private readonly TextBox _salesTaxBox = new() { Width = 70, Margin = new Thickness(0, 0, 12, 0) };
     private readonly TextBox _brokerFeeBox = new() { Width = 70, Margin = new Thickness(0, 0, 12, 0) };
-    private readonly CheckBox _autoSyncCheck = new() { Content = "启动检查 SDE，同步吉他、伊甸币、所有已登录角色及今日净值", VerticalAlignment = VerticalAlignment.Center };
+    private readonly CheckBox _autoSyncCheck = new() { Content = "启动检查 SDE，同步吉他、伊甸币、已登录角色、军团数据及今日净值", VerticalAlignment = VerticalAlignment.Center };
     private readonly TextBlock _marketInfo = new() { Margin = new Thickness(0, 6, 0, 12), TextWrapping = TextWrapping.Wrap };
 
     // Tab 3: 工业与发明
@@ -747,7 +747,7 @@ public sealed class SettingsView : UserControl
         var s = _services.Db.GetStats(_services.LastDbCheck);
         var sb = new StringBuilder();
         sb.AppendLine($"数据库状态：{s.QuickCheck}");
-        sb.AppendLine($"启动检查 SDE，同步行情、已登录角色及今日净值：{(_prefs.AutoSyncOnStartup ? "已开启" : "已关闭")}");
+        sb.AppendLine($"启动检查 SDE，同步行情、已登录角色、军团数据及今日净值：{(_prefs.AutoSyncOnStartup ? "已开启" : "已关闭")}");
         sb.AppendLine($"全服参考价：{s.GlobalPricesCount:N0} 条   |   历史记录：{s.MarketHistoryCount:N0} 条");
         sb.AppendLine();
         sb.AppendLine("各枢纽订单同步状态：");
@@ -987,6 +987,7 @@ public sealed class SettingsView : UserControl
             return;
 
         _services.Db.DeleteToken(row.CharacterId);
+        _services.Corporations.SignOut(row.CharacterId);
         if(_host is MainWindow shell)shell.RefreshCharactersDropdown();
         _cacheInfo.Text = $"已移除角色 {row.CharacterName}";
         RefreshStats();

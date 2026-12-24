@@ -107,6 +107,7 @@
     </Setter.Value></Setter>
   </Style>
   <Style x:Key="EmptyLabel" TargetType="TextBlock" BasedOn="{StaticResource {x:Type TextBlock}}">
+   <Setter Property="IsHitTestVisible" Value="False"/>
    <Setter Property="Margin" Value="5"/>
    <Setter Property="TextWrapping" Value="Wrap"/>
    <Setter Property="HorizontalAlignment" Value="Center"/>
@@ -143,26 +144,20 @@
   <TextBlock DockPanel.Dock="Bottom" x:Name="Detail" TextTrimming="CharacterEllipsis" Margin="4,4,4,1"
       ToolTip="{Binding Text,RelativeSource={RelativeSource Self}}"/>
   <Grid>
-   <UniformGrid x:Name="Independent" Columns="2">
-    <Grid Margin="0,0,2,0">
-     <ListBox x:Name="LeftRows" Style="{StaticResource ReportRows}" ItemTemplate="{StaticResource Entry}" AutomationProperties.Name="左侧战报明细"/>
-     <TextBlock x:Name="EmptyLeft" Style="{StaticResource EmptyLabel}"/>
-    </Grid>
-    <Grid Margin="2,0,0,0">
-     <ListBox x:Name="RightRows" Style="{StaticResource ReportRows}" ItemTemplate="{StaticResource Entry}" AutomationProperties.Name="右侧战报明细"/>
-     <TextBlock x:Name="EmptyRight" Style="{StaticResource EmptyLabel}"/>
-    </Grid>
-   </UniformGrid>
-   <ListBox x:Name="Rows" Style="{StaticResource ReportRows}" AutomationProperties.Name="UTC 战损时间线">
+   <ListBox x:Name="Rows" Style="{StaticResource ReportRows}" AutomationProperties.Name="双栏阵营对照明细">
     <ListBox.ItemTemplate>
      <DataTemplate>
-      <UniformGrid Columns="2">
+      <UniformGrid Columns="2" Background="Transparent">
        <ContentPresenter Content="{Binding A}" ContentTemplate="{StaticResource Entry}"/>
        <ContentPresenter Content="{Binding B}" ContentTemplate="{StaticResource Entry}"/>
       </UniformGrid>
      </DataTemplate>
     </ListBox.ItemTemplate>
    </ListBox>
+   <UniformGrid Columns="2" IsHitTestVisible="False">
+    <TextBlock x:Name="EmptyLeft" Style="{StaticResource EmptyLabel}"/>
+    <TextBlock x:Name="EmptyRight" Style="{StaticResource EmptyLabel}"/>
+   </UniformGrid>
    <TextBlock x:Name="Empty" Style="{StaticResource EmptyLabel}" Text="当前范围没有匹配的战损"/>
   </Grid>
  </DockPanel>

@@ -80,19 +80,21 @@ public partial class MainWindow : Window, IHostNavigator
 
     internal bool SuppressStartupAutomation { get; set; }
 
+    private bool _startupSyncStarted;
     internal async Task<bool> TryRunStartupMarketSyncAsync()
     {
         if (SuppressStartupAutomation || _closing || !StartupMarketSync.ReadAutoSyncPreference(_services.Config.DataDirectory))
             return false;
-        if (_operations.Any(op => op.Startup || op.Exclusive)) return false;
-        await RunWorkAsync("启动自动同步行情、角色与今日净值", async (p, ct) =>
+        if (_startupSyncStarted || _operations.Any(op => op.Startup || op.Exclusive)) return false;
+        _startupSyncStarted=true;
+        await RunWorkAsync("启动自动同步行情、角色、军团与今日净值", async (p, ct) =>
         {
             var app=Application.Current as App;
             await Task.Run(() => StartupMarketSync.RunStartupAsync(_services.MarketSync, _services.Sde,
                 _services.Db, _services.Config.DataDirectory, p, ct,
                 (quotes,stage,token) => {
                     _startupPrices=quotes;
-                    return _services.CharacterSync.SyncSignedInAsync(_services.Extended,null,quotes,stage,token);
+                    return _services.CharacterSync.SyncSignedInAsync(_services.Extended,null,quotes,stage,token,_services.Corporations);
                 },stage=>app?.RecordStage(stage)), ct);
         }, refreshSnapshots: true, startup:true);
         return true;

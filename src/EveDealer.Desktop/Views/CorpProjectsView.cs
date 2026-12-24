@@ -89,17 +89,21 @@ internal sealed class CorpProjectsView:UserControl
     internal void EnsurePilot(bool refresh=true)
     {
         var current=identity();
-        if(current==bound)return;
+        var snapshot=services.Corporations.Find(current.Corporation,current.Viewer);
+        var currentProjects=current.Projects?snapshot?.Projects:null;
+        var currentFreelance=current.Freelance?snapshot?.Freelance:null;
+        if(current==bound && currentProjects==lists[0] && currentFreelance==lists[1])return;
         pending?.Cancel();
         bound=current;
-        lists[0]=lists[1]=null;
-        messages[0]=messages[1]="";
+        lists[0]=currentProjects;
+        lists[1]=currentFreelance;
+        for(int i=0;i<2;i++)messages[i]=lists[i]==null?"":"本次会话快照";
         details.Clear();
         grid.ItemsSource=null;
         page.Text=status.Text="";
         index=0;
         UpdateBar();
-        if(refresh&&IsLoaded)_=Reload();
+        if(refresh&&IsLoaded){if(lists[tab]==null)_=Reload();else _=ShowPage();}
     }
     void Filter(int selected,bool current)
     {
@@ -153,7 +157,7 @@ internal sealed class CorpProjectsView:UserControl
                 }
                 try
                 {
-                    var items=await api.ListAsync(corp,n==1,token,read.Token);
+                    var items=await services.Corporations.ProjectsAsync(corp,viewer,n==1,token,read.Token);
                     if(check!=identity() || read.IsCancellationRequested)return;
                     lists[n]=items;
                     messages[n]=$"更新于 {DateTime.Now:MM-dd HH:mm:ss}";
@@ -161,7 +165,11 @@ internal sealed class CorpProjectsView:UserControl
                 }
                 catch(Exception ex)when(!read.IsCancellationRequested)
                 {
-                    if(ex is EsiHttpException http && (int)http.StatusCode is 401 or 403)lists[n]=null;
+                    if(ex is EsiHttpException http && (int)http.StatusCode is 401 or 403)
+                    {
+                        lists[n]=null;
+                        services.Corporations.Forget(corp,viewer,n==0?CorporationRead.Projects:CorporationRead.Freelance);
+                    }
                     messages[n]=Error(ex)+(lists[n]==null?"":" 已保留本次会话的列表。");
                 }
             }

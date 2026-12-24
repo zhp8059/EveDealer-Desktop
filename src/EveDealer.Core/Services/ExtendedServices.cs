@@ -43,8 +43,7 @@ public sealed class ExtendedServices
     public Task<List<EsiMiningExtractionDto>> SyncExtractionsAsync(long corp,string token,CancellationToken ct)=>
         _chars.RefreshAsync(corp,"corp.mining",async ()=>
         {
-            var resp=await _esi.GetAsync($"/corporation/{corp}/mining/extractions/",bearerToken:token,ct:ct).ConfigureAwait(false);
-            var dtos=EsiClient.Deserialize<List<EsiMiningExtractionDto>>(resp.Body);
+            var dtos=await CharacterSyncService.ReadPagesAsync<EsiMiningExtractionDto>(_esi,$"/corporation/{corp}/mining/extractions/",token,ct);
             var rows=dtos.Select(m=>new CorpMiningExtractionRow(corp,m.StructureId,m.MoonId,
                 m.ExtractionStartTime??"",m.ChunkArrivalTime??"",m.NaturalDecayTime??"")).ToList();
             ct.ThrowIfCancellationRequested();
@@ -127,7 +126,8 @@ public sealed class ExtendedServices
         long characterId,
         long corporationId,
         IProgress<(string Message, double Percent)>? progress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        CorporationSession? session = null, ISet<string>? completed = null)
     {
         ct.ThrowIfCancellationRequested();
         if(corporationId<=0 || !_chars.ListCharacters(characterId).Any(c=>c.CorporationId==corporationId))
@@ -135,6 +135,8 @@ public sealed class ExtendedServices
         var accessToken = await _sso.GetValidAccessTokenAsync(characterId, ct);
 
         var scopes=_chars.GrantedScopes(characterId);
+        var modules=session==null?CorporationRead.All:CorporationRead.Full;
+        var succeeded=new System.Collections.Concurrent.ConcurrentBag<string>();
         var failures=new System.Collections.Concurrent.ConcurrentDictionary<CorporationRead,string>();
         var denied=new System.Collections.Concurrent.ConcurrentBag<CorporationRead>();
         int structuresCount=0,jobsCount=0,walletCount=0,miningCount=0,updated=0;
@@ -145,11 +147,15 @@ public sealed class ExtendedServices
         async Task Read(CorporationRead item,Func<Task> action)
         {
             ct.ThrowIfCancellationRequested();
-            if(!scopes.Contains(item.Scope))return;
-            try {await action();Interlocked.Increment(ref updated);}
+            if(!scopes.Contains(item.Scope) || completed?.Contains(item.Scope)==true)return;
+            try {await action();succeeded.Add(item.Scope);Interlocked.Increment(ref updated);}
             catch(EsiHttpException ex) when((int)ex.StatusCode is 420 or 429){stop.Cancel();throw;}
-            catch(EsiHttpException ex) when(CorporationRead.IsRoleDenied(ex)){denied.Add(item);}
-            catch(EsiHttpException ex){failures[item]=item.Failure(ex);}
+            catch(EsiHttpException ex)
+            {
+                if((int)ex.StatusCode is 401 or 403)session?.Forget(corporationId,characterId,item);
+                if(CorporationRead.IsRoleDenied(ex))denied.Add(item);
+                else failures[item]=item.Failure(ex);
+            }
             catch(Exception ex) when(!ct.IsCancellationRequested){failures[item]=$"{item.Label}读取失败（{ex.GetType().Name}）";}
         }
 
@@ -157,8 +163,8 @@ public sealed class ExtendedServices
         await Task.WhenAll(
             Read(CorporationRead.Structures, async () =>
             {
-                var resp = await _esi.GetAsync($"/corporations/{corporationId}/structures/", bearerToken: accessToken, ct: ct);
-                var dtos = EsiClient.Deserialize<List<EsiCorpStructureDto>>(resp.Body);
+                var dtos=await CharacterSyncService.ReadPagesAsync<EsiCorpStructureDto>(_esi,
+                    $"/corporations/{corporationId}/structures/",accessToken,ct);
                 var rows = dtos.Select(s => new CorpStructureRow(
                     s.StructureId,
                     corporationId,
@@ -195,21 +201,39 @@ public sealed class ExtendedServices
         if (placesChanged && !await CharacterSyncService.ResolvePlacesAsync(_esi,_chars,corporationId,true,accessToken,ct))
             throw new InvalidOperationException("ESI 限流，已停止读取后续军团数据。请稍后重试。");
 
-        progress?.Report(("正在同步军团钱包余额与月矿...", 75));
+        progress?.Report(("正在同步军团钱包、月矿和部门…",65));
         await Task.WhenAll(
-            Read(CorporationRead.Wallet,async ()=>{walletCount=await SyncWalletAsync(corporationId,accessToken,ct);}),
-            Read(CorporationRead.Mining,async ()=>{miningCount=(await SyncExtractionsAsync(corporationId,accessToken,ct)).Count;}));
+            Read(CorporationRead.Wallet,async ()=>{
+                walletCount=await SyncWalletAsync(corporationId,accessToken,ct);
+                if(session!=null)await session.WalletAsync(corporationId,characterId,accessToken,null,ct);
+            }),
+            Read(CorporationRead.Mining,async ()=>{
+                var cycles=await SyncExtractionsAsync(corporationId,accessToken,ct);
+                miningCount=cycles.Count;
+                if(session!=null && (await session.MiningAsync(corporationId,characterId,accessToken,cycles,ct)).Errors.Count>0)
+                    throw new InvalidDataException("部分月矿观察者明细未更新");
+            }));
 
+        if(session!=null)
+        {
+            progress?.Report(("正在同步军团部门、合同、项目与自由职业…",85));
+            await Task.WhenAll(
+                Read(CorporationRead.Divisions,()=>session.DivisionsAsync(corporationId,characterId,accessToken,ct)),
+                Read(CorporationRead.Contracts,()=>session.ContractsAsync(corporationId,characterId,accessToken,ct)),
+                Read(CorporationRead.Projects,()=>session.ProjectsAsync(corporationId,characterId,false,accessToken,ct)),
+                Read(CorporationRead.Freelance,()=>session.ProjectsAsync(corporationId,characterId,true,accessToken,ct)));
+        }
         ct.ThrowIfCancellationRequested();
+        completed?.UnionWith(succeeded);
         var warnings=new List<string>();
-        foreach(var group in CorporationRead.All.Where(denied.Contains).GroupBy(item=>item.Role))
+        foreach(var group in modules.Where(denied.Contains).GroupBy(item=>item.Role))
             warnings.Add($"{string.Join("、",group.Select(item=>item.Label))}需要「{group.Key}」职位。");
         if(!denied.IsEmpty)warnings.Add("请在「读取角色」切换至具备相应职位的成员。重新登录不会授予军团职位。");
-        var missing=CorporationRead.All.Where(item=>!scopes.Contains(item.Scope)).Select(item=>item.Label).ToArray();
+        var missing=modules.Where(item=>!scopes.Contains(item.Scope) && completed?.Contains(item.Scope)!=true).Select(item=>item.Label).ToArray();
         if(missing.Length>0)warnings.Add($"未授权，已跳过 {string.Join("、",missing)}。需要时再调整授权并登录。");
-        foreach(var item in CorporationRead.All)
+        foreach(var item in modules)
             if(failures.TryGetValue(item,out var warning))warnings.Add(warning);
-        progress?.Report(($"军团数据已更新 {updated}/{CorporationRead.All.Count} 项",100));
+        progress?.Report(($"军团数据已更新 {updated}/{modules.Count} 项",100));
         return new CorpDirectorSyncResult(corporationId,structuresCount,jobsCount,walletCount,miningCount,warnings)
             {Updated=updated};
     }

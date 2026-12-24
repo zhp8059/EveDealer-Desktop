@@ -51,14 +51,16 @@ public sealed class CharacterSyncService
     }
 
     public async Task<string> SyncSignedInAsync(ExtendedServices extended, long? login, Task pricesReady,
-        IProgress<(string Message,double Percent)> progress, CancellationToken ct)
+        IProgress<(string Message,double Percent)> progress, CancellationToken ct, CorporationSession? corporations=null)
     {
         ct.ThrowIfCancellationRequested();
         var pilots = _db.ListPilots(signedInOnly:true).Where(p => login == null || p.CharacterId == login).ToList();
         if (pilots.Count == 0) return "";
         var notes = new List<string>();
         var (done,total) = await SyncGroupAsync(pilots, notes, progress, pricesReady, ct);
-        var jobs = await SyncIndustryAsync(extended,login,ct,corporateOnly:true);
+        var jobs = login==null && corporations!=null
+            ? await corporations.RefreshAllAsync(progress,ct)
+            : await SyncIndustryAsync(extended,login,ct,corporateOnly:true);
         var message = $"角色同步 {done}/{total} · 今日净值" + (notes.Count == 0 ? "已更新" : $" · {notes.Count} 项提示 · {notes[0]}");
         return jobs.Length == 0 ? message : message + " · " + jobs;
     }

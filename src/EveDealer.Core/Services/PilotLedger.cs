@@ -85,24 +85,34 @@ public sealed class PilotLedger(IEsiClient esi)
 
     public async Task<List<Trade>> Transactions(long id,string token,CancellationToken ct)
     {
-        var result=new List<Trade>();
+        var result=await ReadTransactionsAsync<Trade>(esi,$"/characters/{id}/wallet/transactions/",token,ct,
+            t=>t.date!=default && t.type_id>0 && t.quantity>0 && t.location_id>0 && t.unit_price>0 && t.client_id>0 ? t.transaction_id : 0);
+        result.RemoveAll(t=>!t.is_personal);
+        return result;
+    }
+
+    internal static async Task<List<T>> ReadTransactionsAsync<T>(IEsiClient esi,string path,string token,CancellationToken ct,Func<T,long> validatedId)
+    {
+        var result=new List<T>();
         var seen=new HashSet<long>();
         long before=long.MaxValue;
         for(int page=0;page<10000;page++)
         {
             ct.ThrowIfCancellationRequested();
             Dictionary<string,string>? query=page==0?null:new(){{"from_id",before.ToString(CultureInfo.InvariantCulture)}};
-            var res=await esi.GetAsync($"/characters/{id}/wallet/transactions/",query,token,ct:ct);
-            var rows=EsiClient.Deserialize<Trade[]>(res.Body);
+            var res=await esi.GetAsync(path,query,token,ct:ct);
+            var rows=EsiClient.Deserialize<T[]>(res.Body);
             if(rows.Length==0)return result;
+            long next=before;
             foreach(var t in rows)
             {
-                if(t==null || t.transaction_id<=0 || t.transaction_id>=before || t.date==default || t.type_id<=0 ||
-                    t.quantity<=0 || t.location_id<=0 || t.unit_price<=0 || t.client_id<=0 || !seen.Add(t.transaction_id))
+                var id=t==null?0:validatedId(t);
+                if(id<=0 || id>=before || !seen.Add(id))
                     throw new InvalidDataException("交易记录不完整或游标重复");
-                if(t.is_personal)result.Add(t);
+                next=Math.Min(next,id);
             }
-            before=rows.Min(t=>t.transaction_id);
+            result.AddRange(rows);
+            before=next;
         }
         throw new InvalidDataException("交易记录页数异常");
     }

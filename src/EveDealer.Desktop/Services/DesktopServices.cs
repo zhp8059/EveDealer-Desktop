@@ -32,6 +32,7 @@ public sealed class DesktopServices : IDisposable
     internal event Action? HangarsChanged;
     internal void NotifyHangarsChanged()=>HangarsChanged?.Invoke();
     public ExtendedServices Extended { get; }
+    internal CorporationSession Corporations { get; }
 
     sealed class IconCacheEntry(int typeId,BitmapImage? image)
     {
@@ -83,6 +84,7 @@ public sealed class DesktopServices : IDisposable
         Sso = new SsoAuthService(Config, Db);
         CharacterSync = new CharacterSyncService(Esi, Sso, Db, Characters);
         Extended = new ExtendedServices(Esi, Sso, ExtendedStore, Characters);
+        Corporations = new(Db,Characters,CharacterSync,Esi,Extended);
     }
 
     public BitmapImage? GetIconImage(int typeId)
