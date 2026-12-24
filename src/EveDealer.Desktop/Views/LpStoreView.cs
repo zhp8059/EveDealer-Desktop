@@ -27,8 +27,7 @@ public sealed partial class LpStoreView : UserControl
     private readonly HashSet<int> _refreshing=[];
     private int? _currentCorpId;
     private int? _selectedOfferId;
-    private readonly Dictionary<int, string> _factionNameById = new();
-    private readonly Dictionary<int, LpCorpGridRow> _corpRowMap = new();
+    private List<LpCorpGridRow> _corporations = [];
     private readonly Dictionary<int, DateTime> _refreshedAt = new();
     private List<LpOfferRow> _offers = [];
     private List<LpOfferComputedRow> _computedRows = [];
@@ -59,7 +58,6 @@ public sealed partial class LpStoreView : UserControl
         ApplySettingsToControls();
         UpdatePriceRegionLabel();
         WireEvents();
-        RefreshData();
     }
 
     public void RefreshData()
@@ -71,7 +69,7 @@ public sealed partial class LpStoreView : UserControl
             using var db=OpenRead(_services);
             using var cmd=db.CreateCommand();
             cmd.CommandText="SELECT corporation_id FROM lp_offers ORDER BY rowid DESC LIMIT 1";
-            if(cmd.ExecuteScalar() is long id && _corpRowMap.TryGetValue((int)id,out var cached))
+            if(cmd.ExecuteScalar() is long id && _corpGrid.Items.OfType<LpCorpGridRow>().FirstOrDefault(c=>c.CorporationId==id) is {} cached)
             {
                 _corpGrid.SelectedItem=cached;
                 return;
@@ -190,11 +188,17 @@ public sealed partial class LpStoreView : UserControl
     private readonly System.Collections.Concurrent.ConcurrentDictionary<int,byte> _notTradable=new();
     internal Func<int,int,CancellationToken,Task> FetchHistoryAsync {get;init;}
 
-    private void ApplyMarketExclusions(IEnumerable<LpOfferComputedRow> rows)
+    private bool ApplyMarketExclusions(IEnumerable<LpOfferComputedRow> rows)
     {
-        if(_notTradable.IsEmpty)return;
+        if(_notTradable.IsEmpty)return false;
+        bool changed=false;
         foreach(var row in rows)
-            if(_notTradable.ContainsKey(row.TradedId))row.UpdateDaily(null,nonMarket:true);
+            if(!row.NonMarket && _notTradable.ContainsKey(row.TradedId))
+            {
+                row.UpdateDaily(null,nonMarket:true);
+                changed=true;
+            }
+        return changed;
     }
 
     private async void ScheduleHistory()
@@ -211,28 +215,49 @@ public sealed partial class LpStoreView : UserControl
             await Task.Delay(450,token);
             var rows=_offerGrid.Items.OfType<LpOfferComputedRow>().ToArray();
             // A previous page may have been cancelled after ESI rejected a type but before the UI refreshed.
-            ApplyMarketExclusions(rows);
+            var changed=ApplyMarketExclusions(_computedRows);
             var types=rows.Where(r=>!r.NonMarket && r.TradedId>0).Select(r=>r.TradedId).Distinct().ToArray();
             string Summary(string status)
             {
                 var skipped=rows.Where(r=>r.NonMarket).Select(r=>r.TradedId).Distinct().Count();
                 return skipped==0?status:$"{status} · 跳过 {skipped} 项";
             }
-            if(types.Length==0){HistoryStatus.Text=Summary("无可查询成交");return;}
-            var pending=await Task.Run(()=>{
+            void DisplayChanges()
+            {
+                if(!changed)return;
+                ShowBest();
+                if(_sortKey==nameof(LpOfferComputedRow.Daily) && !Drawer.IsVisible)
+                    ApplyFilters(resetPage:false,refreshHistory:false);
+            }
+            void ApplyVolumes(HashSet<int> ids,Dictionary<int,double> volume)
+            {
+                foreach(var row in _computedRows)
+                {
+                    if(row.NonMarket || !ids.Contains(row.TradedId))continue;
+                    double? value=volume.TryGetValue(row.TradedId,out var daily)?daily:null;
+                    if(row.Daily==value)continue;
+                    row.UpdateDaily(value);
+                    changed=true;
+                }
+            }
+            if(types.Length==0){DisplayChanges();HistoryStatus.Text=Summary("无可查询成交");return;}
+            var (pending,cached,volumes)=await Task.Run(()=>{
                 using var db=OpenRead(_services);
                 using var cmd=db.CreateCommand();
                 var ids=BuildInParams(cmd,types);
                 cmd.CommandText=$"SELECT type_id FROM market_history_sync WHERE region_id=$region AND expires>$now AND type_id IN ({ids})";
                 cmd.Parameters.AddWithValue("$region",region);
                 cmd.Parameters.AddWithValue("$now",DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-                using var reader=cmd.ExecuteReader();
-                var missing=types.ToHashSet();
-                while(reader.Read())missing.Remove(reader.GetInt32(0));
-                return missing;
+                var valid=new HashSet<int>();
+                using(var reader=cmd.ExecuteReader())
+                    while(reader.Read())valid.Add(reader.GetInt32(0));
+                // A cancelled batch may already have committed some of its results.
+                return (types.Except(valid).ToHashSet(),valid,LoadVolume(db,region,valid));
             },token);
             token.ThrowIfCancellationRequested();
-            if(pending.Count==0){HistoryStatus.Text=Summary("成交已缓存");return;}
+            if(cached.Count>0)ApplyVolumes(cached,volumes);
+            if(pending.Count==0){DisplayChanges();HistoryStatus.Text=Summary("成交已缓存");return;}
+            if(changed)ShowBest();
 
             HistoryStatus.Text=$"自动更新成交 · {pending.Count} 项";
             int done=0,failed=0,rejected=0;
@@ -247,14 +272,15 @@ public sealed partial class LpStoreView : UserControl
                         Interlocked.Increment(ref rejected);
                     }
                     catch(Exception ex) when(ex is HttpRequestException or InvalidDataException or JsonException or
-                        EsiHttpException {StatusCode:HttpStatusCode.BadRequest or HttpStatusCode.NotFound})
+                        EsiHttpException {StatusCode:HttpStatusCode.BadRequest or HttpStatusCode.NotFound} ||
+                        ex is OperationCanceledException && !cancel.IsCancellationRequested)
                     { Interlocked.Increment(ref failed); }
                     var count=Interlocked.Increment(ref done);
                     progress.Report(($"更新成交 {count} / {pending.Count}",100d*count/pending.Count));
                 });
             },resourceKey:$"lp-history:{corp}");
             token.ThrowIfCancellationRequested();
-            if(rejected>0)ApplyMarketExclusions(_computedRows);
+            if(rejected>0)changed|=ApplyMarketExclusions(_computedRows);
             if(done>failed+rejected)
             {
                 var volume=await Task.Run(()=>{
@@ -262,15 +288,9 @@ public sealed partial class LpStoreView : UserControl
                     return LoadVolume(db,region,pending);
                 },token);
                 token.ThrowIfCancellationRequested();
-                foreach(var row in _computedRows)
-                    if(!row.NonMarket && pending.Contains(row.TradedId))row.UpdateDaily(volume.TryGetValue(row.TradedId,out var daily)?daily:null);
+                ApplyVolumes(pending,volume);
             }
-            if(done>failed)
-            {
-                ShowBest();
-                if(_sortKey==nameof(LpOfferComputedRow.Daily) && !Drawer.IsVisible)
-                    ApplyFilters(resetPage:false,refreshHistory:false);
-            }
+            DisplayChanges();
             var incomplete=pending.Count-done+failed;
             HistoryStatus.Text=Summary(incomplete>0?$"成交未更新 {incomplete} 项":done==rejected?"无可查询成交":"成交已更新");
         }
@@ -299,7 +319,7 @@ public sealed partial class LpStoreView : UserControl
                 while(reader.Read())result.Add(reader.GetInt32(0));
                 return result;
             });
-            foreach(var corp in _corpRowMap.Values.Where(x=>cached.Contains(x.CorporationId)).ToArray())
+            foreach(var corp in _corpGrid.Items.OfType<LpCorpGridRow>().Where(x=>cached.Contains(x.CorporationId)).ToArray())
             {
                 if(!_corpGrid.IsDropDownOpen || revision!=_revision)return;
                 if(corp.Rate!="—")continue;
@@ -431,7 +451,7 @@ public sealed partial class LpStoreView : UserControl
 
         _settings = parsed;
         SyncModes();
-        foreach(var corp in _corpRowMap.Values)corp.ShowRate(null);
+        foreach(var corp in _corporations)corp.ShowRate(null);
         try
         {
             SaveSettings(_settings);
@@ -474,12 +494,12 @@ public sealed partial class LpStoreView : UserControl
             return;
         }
 
-        _factionNameById.Clear();
-        foreach (var f in allFactions)
-        {
-            var fname = PreferName(f.NameZh, f.NameEn, $"势力 {f.FactionId}");
-            _factionNameById[f.FactionId] = fname;
-        }
+        var factionNames=allFactions.ToDictionary(f=>f.FactionId,f=>PreferName(f.NameZh,f.NameEn,$"势力 {f.FactionId}"));
+        _corporations=allCorps.Select(c=>new LpCorpGridRow(c,
+                c.FactionId is int id ? factionNames.GetValueOrDefault(id,"") : ""))
+            .OrderBy(r=>r.FactionName,StringComparer.OrdinalIgnoreCase)
+            .ThenBy(r=>r.Name,StringComparer.OrdinalIgnoreCase)
+            .ToList();
 
         var presentFactionIds = allCorps
             .Where(c => c.FactionId.HasValue)
@@ -494,7 +514,7 @@ public sealed partial class LpStoreView : UserControl
         foreach (var f in allFactions)
         {
             if (!presentFactionIds.Contains(f.FactionId)) continue;
-            var label = _factionNameById[f.FactionId];
+            var label = factionNames[f.FactionId];
             if (!usedLabels.Add(label))
                 label = $"{label} ({f.FactionId})";
             options.Add(new FactionOption(f.FactionId, false, label));
@@ -535,48 +555,18 @@ public sealed partial class LpStoreView : UserControl
         var factionOpt = _factionCombo.SelectedItem as FactionOption;
         var query = (_corpSearchBox.Text ?? "").Trim();
 
-        IReadOnlyList<SdeNpcCorpRow> rawRows;
-        try
-        {
-            int? queryFactionId = factionOpt is null || factionOpt.IsNoFaction ? null : factionOpt.FactionId;
-            rawRows = _services.ExtendedStore.ListLpCorporations(queryFactionId, query);
-        }
-        catch (Exception ex)
-        {
-            MessageBox.Show(ex.Message, "军团列表", MessageBoxButton.OK, MessageBoxImage.Warning);
-            return;
-        }
-
-        if (factionOpt is { IsNoFaction: true })
-            rawRows = rawRows.Where(c => !c.FactionId.HasValue).ToList();
-
-        var gridRows = rawRows
-            .Select(c =>
-            {
-                var fName = c.FactionId.HasValue && _factionNameById.TryGetValue(c.FactionId.Value, out var fn) ? fn : "";
-                return new LpCorpGridRow(
-                    c.CorporationId,
-                    PreferName(c.NameZh, c.NameEn, $"军团 {c.CorporationId}"),
-                    fName);
-            })
-            .OrderBy(r => r.FactionName, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(r => r.Name, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
-        _corpRowMap.Clear();
-        foreach (var r in gridRows)
-            _corpRowMap[r.CorporationId] = r;
+        var gridRows = _corporations.Where(row=>row.Matches(factionOpt,query)).ToList();
 
         _suppressEvents = true;
         try
         {
             _corpGrid.ItemsSource = gridRows;
-            if (selectedCorpId.HasValue && _corpRowMap.TryGetValue(selectedCorpId.Value, out var existing))
+            if (selectedCorpId.HasValue && gridRows.FirstOrDefault(c=>c.CorporationId==selectedCorpId) is {} existing)
             {
                 _corpGrid.SelectedItem = existing;
                 ShowBest();
             }
-            else if (selectedCorpId.HasValue && !_corpRowMap.ContainsKey(selectedCorpId.Value))
+            else if (selectedCorpId.HasValue)
             {
                 _currentCorpId = null;
                 _revision++;
@@ -816,7 +806,6 @@ public sealed partial class LpStoreView : UserControl
             LoadTypeMeta(conn, allIds.Where(id => !typeMeta.ContainsKey(id)), typeMeta);
         }
 
-        var volume=LoadVolume(conn,regionId,allIds);
         LoadMarketPrices(conn, allIds, marketPrices);
         if (outputMode is "sell" or "buy" || requiredMode is "sell" or "buy")
             LoadHubBestPrices(conn, regionId, allIds, hubSellMap, hubBuyMap);
@@ -973,7 +962,7 @@ public sealed partial class LpStoreView : UserControl
                 Name = TypeName(offer.TypeId),
                 Category = CategoryName(offerMeta?.CategoryId??0),
                 TradedId=tradedId, OutputCount=product?.Quantity??quantity,
-                NonMarket=nonMarket, Daily=!nonMarket && volume.TryGetValue(tradedId,out var daily)?daily:null,
+                NonMarket=nonMarket,
                 Kind = kind,
                 Quantity = quantity,
                 QuantityLabel = quantityLabel,
@@ -1008,6 +997,10 @@ public sealed partial class LpStoreView : UserControl
                 BrokerFee = brokerFee
             });
         }
+
+        var volume=LoadVolume(conn,regionId,rows.Where(r=>!r.NonMarket).Select(r=>r.TradedId).Distinct());
+        foreach(var row in rows)
+            if(volume.TryGetValue(row.TradedId,out var daily))row.Daily=daily;
 
         // 排序规则对齐 lp.py：有 ISK/LP 比率者在前按降序，无比率者在后按利润降序
         rows.Sort((a, b) =>
@@ -1469,11 +1462,20 @@ public sealed partial class LpStoreView : UserControl
     private sealed record BlueprintItemQty(int TypeId, long Quantity);
     private sealed record LpDetailLine(int TypeId, string Name, long Quantity, double UnitPrice, double Total, bool IsCustomPrice);
     // WPF tracks selected items by hash. Changing a quote or a subscriber must not change the item's identity.
-    private sealed class LpCorpGridRow(int corporationId, string name, string factionName) : INotifyPropertyChanged
+    private sealed class LpCorpGridRow(SdeNpcCorpRow corp, string factionName) : INotifyPropertyChanged
     {
-        public int CorporationId {get;}=corporationId;
-        public string Name {get;}=name;
+        public int CorporationId => corp.CorporationId;
+        public string Name {get;}=PreferName(corp.NameZh,corp.NameEn,$"军团 {corp.CorporationId}");
         public string FactionName {get;}=factionName;
+        public bool Matches(FactionOption? faction,string query)
+        {
+            if(faction?.FactionId is int id && (faction.IsNoFaction ? corp.FactionId.HasValue : corp.FactionId!=id))
+                return false;
+            return query.Length==0 || corp.NameZh.Contains(query,StringComparison.OrdinalIgnoreCase)
+                || corp.NameEn.Contains(query,StringComparison.OrdinalIgnoreCase)
+                || corp.Ticker.Contains(query,StringComparison.OrdinalIgnoreCase)
+                || CorporationId.ToString(CultureInfo.InvariantCulture)==query;
+        }
         public string Monogram=>Name.Length>0?Name[..1]:"·";
         public string Rate { get; private set; }="—";
         public event PropertyChangedEventHandler? PropertyChanged;

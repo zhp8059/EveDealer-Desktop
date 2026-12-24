@@ -46,6 +46,43 @@ public sealed class DashboardRefreshTests
     });
 
     [Fact]
+    public Task LpNavigationRefreshesTheSearchIndexAndPreservesFilters()=>RunOnSta(async ()=>
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var s=new DesktopServices(dir.FullName);
+            s.Config.OfflineImages=true;
+            var corp=new SdeNpcCorpRow(101,"军团甲","Alpha",null,"XYZ","[]",true,false);
+            s.ExtendedStore.ReplaceSdeExtendedData([],[],[corp]);
+            var shell=new MainWindow(s){SuppressStartupAutomation=true,Opacity=0,ShowInTaskbar=false,ShowActivated=false};
+            try
+            {
+                shell.Show();
+                shell.NavigateTo("lp-store");
+                var view=Assert.IsType<LpStoreView>(shell.PageHost.Content);
+                var corps=Field<ComboBox>(view,"_corpGrid");
+                await WaitUntil(()=>corps.Items.Count==1,"导航加载军团");
+                var first=corps.Items[0];
+                Field<ComboBox>(view,"_factionCombo").SelectedIndex=1;
+                var search=Field<TextBox>(view,"_corpSearchBox");
+                search.Text="xyz";
+                Assert.Same(first,Assert.Single(corps.Items.Cast<object>()));
+                search.Text="10";
+                Assert.Empty(corps.Items);
+                search.Text="军团";
+                Assert.Same(first,Assert.Single(corps.Items.Cast<object>()));
+                s.ExtendedStore.ReplaceSdeExtendedData([],[],[corp,corp with {CorporationId=102,NameZh="军团乙"}]);
+                shell.NavigateToImmediate("lp-store");
+                Assert.Equal("军团",search.Text);
+                Assert.Equal(2,corps.Items.Count);
+            }
+            finally{shell.Close();}
+        }
+        finally{dir.Delete(true);}
+    });
+
+    [Fact]
     public Task LpStoreSwitchesRatedCorporationsAndFiltersByFaction()=>RunOnSta(async ()=>
     {
         var dir=Directory.CreateTempSubdirectory();
@@ -59,6 +96,7 @@ public sealed class DashboardRefreshTests
             s.ExtendedStore.ReplaceLpOffers(102,[new(102,2,35,1,10,2,0,"[]")]);
             s.Db.ReplaceHubOrders(10000002,1,[new(10000002,1,34,true,1000,100,1),new(10000002,2,35,true,2000,100,1)]);
             var view=new LpStoreView(s,new Host()){FetchHistoryAsync=(_,_,_)=>Task.CompletedTask};
+            view.RefreshData();
             var window=new Window{Content=view,Width=1000,Height=640,ShowActivated=false,ShowInTaskbar=false,Opacity=0};
             try
             {
@@ -80,7 +118,11 @@ public sealed class DashboardRefreshTests
                 Assert.Empty(query.Text);
                 corps.SelectedItem=Named("军团乙");
                 await WaitUntil(()=>TypeId()==35,"回到军团乙");
-                search.Text="Beta";
+                search.Text="  bEtA ";
+                Assert.Same(Named("军团乙"),corps.SelectedItem);
+                search.Text="102";
+                Assert.Single(corps.Items.Cast<object>());
+                search.Text="B";
                 Assert.Single(corps.Items.Cast<object>());
                 factions.SelectedItem=factions.Items.Cast<object>().Single(x=>x.ToString()=="势力甲");
                 Assert.Empty(search.Text);
@@ -113,7 +155,7 @@ public sealed class DashboardRefreshTests
                  new(103,2,"市场拒绝","Rejected",1,1,true,1),new(104,2,"参数错误","Other",1,1,true,1)],[],[]);
             s.IndustryStore.ReplaceSdeIndustryData([new(91175,"manufacturing",10,1)],[],[new(91175,"manufacturing",91174,1,null)],[],[]);
             s.ExtendedStore.ReplaceSdeExtendedData([],[],[new(100,"Nexus FreeNet","Nexus FreeNet",null,"A","[]",true,false)]);
-            s.ExtendedStore.ReplaceLpOffers(100,new[]{101,102,103,104,91175,103}.Select((id,i)=>new LpOfferRow(100,i+1,id,1,0,0,0,"[]")).ToList());
+            s.ExtendedStore.ReplaceLpOffers(100,new[]{101,102,103,104,91175,103,105}.Select((id,i)=>new LpOfferRow(100,i+1,id,1,0,0,0,"[]")).ToList());
             const int region=10000002;
             var day=DateTime.UtcNow.AddDays(-1).ToString("yyyy-MM-dd");
             s.Db.UpsertMarketHistory(region,104,[new(region,104,day,1,1,1,1,12)]);
@@ -122,12 +164,14 @@ public sealed class DashboardRefreshTests
                 calls.Enqueue(id);
                 if(id==103)throw new EveDealer.Core.Networking.EsiHttpException(System.Net.HttpStatusCode.BadRequest,"HTTP 400",
                     """{"error":"Type not tradable on market!"}""");
+                if(id==105)throw new TaskCanceledException("HTTP timeout");
                 if(id==104)throw new EveDealer.Core.Networking.EsiHttpException(System.Net.HttpStatusCode.BadRequest,"HTTP 400",
                     """{"error":"Invalid parameter"}""");
                 var now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
                 s.Db.UpsertMarketHistory(rid,id,[new(rid,id,day,1,1,1,1,77)],now,now+600);
                 return Task.CompletedTask;
             }};
+            view.RefreshData();
             var list=Field<DataGrid>(view,"_offerGrid");
             var state=Field<TextBlock>(view,"HistoryStatus");
             var window=new Window{Content=view,Width=1000,Height=640,ShowActivated=false,ShowInTaskbar=false,Opacity=0};
@@ -137,7 +181,7 @@ public sealed class DashboardRefreshTests
             {
                 window.Show();
                 await WaitUntil(()=>state.Text.Contains("未更新"),"成交完成且保留失败项");
-                Assert.Equal(new[]{103,104,91174},calls.Order().ToArray());
+                Assert.Equal(new[]{103,104,105,91174},calls.Order().ToArray());
                 Assert.Equal(new[]{"77"},Daily(91175));
                 Assert.Equal(new[]{"不可交易"},Daily(101));
                 Assert.Equal(new[]{"不可交易"},Daily(102));
@@ -145,10 +189,55 @@ public sealed class DashboardRefreshTests
                 Assert.Equal(new[]{"12"},Daily(104));
                 Field<TextBox>(view,"_offerSearchBox").Text="市场拒绝";
                 await WaitUntil(()=>state.Text.Contains("跳过"),"仅有不可交易商品");
-                Assert.Equal(3,calls.Count);
+                Assert.Equal(4,calls.Count);
                 Field<TextBox>(view,"_offerSearchBox").Clear();
-                await WaitUntil(()=>calls.Count>=4 && state.Text.Contains("未更新"),"普通错误允许重试");
-                Assert.Equal(new[]{103,104,104,91174},calls.Order().ToArray());
+                await WaitUntil(()=>calls.Count>=6 && state.Text.Contains("未更新"),"普通错误允许重试");
+                Assert.Equal(new[]{103,104,104,105,105,91174},calls.Order().ToArray());
+            }
+            finally{window.Close();}
+        }
+        finally{dir.Delete(true);}
+    });
+
+    [Fact]
+    public Task LpHistoryReconcilesCompletedItemsAfterFilteringMidBatch()=>RunOnSta(async ()=>
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var s=new DesktopServices(dir.FullName);
+            s.Config.OfflineImages=true;
+            s.ExtendedStore.ReplaceSdeExtendedData([],[],[new(101,"商店","Alpha",null,"A","[]",true,false)]);
+            s.ExtendedStore.ReplaceLpOffers(101,[new(101,1,34,1,10,0,0,"[]"),new(101,2,35,1,10,0,0,"[]")]);
+            const int region=10000002;
+            s.Db.ReplaceHubOrders(region,1,[new(region,1,34,true,2000,100,1),new(region,2,35,true,1000,100,1)]);
+            var day=DateTime.UtcNow.AddDays(-1).ToString("yyyy-MM-dd");
+            s.Db.UpsertMarketHistory(region,34,[new(region,34,day,1,1,1,1,77)]);
+            int calls=0;
+            var saved=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var view=new LpStoreView(s,new Host()){FetchHistoryAsync=async (rid,id,ct)=>{
+                if(id==35){await Task.Delay(Timeout.Infinite,ct);return;}
+                Interlocked.Increment(ref calls);
+                var now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                s.Db.UpsertMarketHistory(rid,id,[new(rid,id,day,1,1,1,1,0)],now,now+600);
+                saved.TrySetResult();
+            }};
+            view.RefreshData();
+            var list=Field<DataGrid>(view,"_offerGrid");
+            var best=Field<TextBlock>(view,"BestItem");
+            var state=Field<TextBlock>(view,"HistoryStatus");
+            var window=new Window{Content=view,Width=1000,Height=640,ShowActivated=false,ShowInTaskbar=false,Opacity=0};
+            try
+            {
+                window.Show();
+                await saved.Task.WaitAsync(TimeSpan.FromSeconds(6));
+                Assert.Contains("34",best.Text);
+                Field<TextBox>(view,"_offerSearchBox").Text="34";
+                await WaitUntil(()=>state.Text=="成交已缓存","筛选保留已同步商品");
+                var row=Assert.Single(list.Items.Cast<object>());
+                Assert.Equal("0",row.GetType().GetProperty("DailyText")!.GetValue(row));
+                Assert.Contains("35",best.Text);
+                Assert.Equal(1,calls);
             }
             finally{window.Close();}
         }
@@ -186,6 +275,7 @@ public sealed class DashboardRefreshTests
                 }
                 Save(id,now+600);
             }};
+            view.RefreshData();
             var list=Field<DataGrid>(view,"_offerGrid");
             var state=Field<TextBlock>(view,"HistoryStatus");
             var window=new Window{Content=view,Width=1000,Height=640,ShowActivated=false,ShowInTaskbar=false,Opacity=0};
@@ -229,6 +319,7 @@ public sealed class DashboardRefreshTests
             var day=DateTime.UtcNow.AddDays(-1).ToString("yyyy-MM-dd");
             foreach(int id in new[]{34,35})s.Db.UpsertMarketHistory(region,id,[new(region,id,day,1,1,1,1,id==34?11:0)]);
             var view=new LpStoreView(s,new Host()){FetchHistoryAsync=(_,_,_)=>Task.CompletedTask};
+            view.RefreshData();
             var list=Field<DataGrid>(view,"_offerGrid");
             Field<ComboBox>(view,"_corpGrid").SelectedIndex=0;
             var best=Field<TextBlock>(view,"BestValue");
