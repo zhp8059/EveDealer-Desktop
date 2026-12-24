@@ -108,6 +108,8 @@ internal sealed partial class PortalView : UserControl
     }
 
     private IReadOnlyList<long> currentPath = [];
+    private IReadOnlyList<long> gatePath = [];
+    private string gateCaption = "";
     private StarSystem? selected;
     private FwSystemsResponse? warData;
     private IncursionSystemsResponse? raidData;
@@ -139,7 +141,8 @@ internal sealed partial class PortalView : UserControl
         Jdc.SelectedIndex = Jfc.SelectedIndex = 5;
         ShowRange.Click += (_,_) => UpdateRange();
         Start.TextChanged += (_,_) => UpdateRange();
-        foreach(var box in new[]{Start,End,Waypoints,Avoid})box.TextChanged+=(_,_)=>RefreshJump();
+        foreach(var box in new[]{Start,End,Waypoints,Avoid})box.TextChanged+=(_,_)=>{ ClearGatePath(); RefreshJump(); };
+        Prefer.SelectionChanged+=(_,_)=>ClearGatePath();
         Ships.SelectionChanged += (_,_) => { UpdateRange(); RefreshJump(); };
         Jdc.SelectionChanged += (_,_) => { UpdateRange(); RefreshJump(); };
         Jfc.SelectionChanged += (_,_) => RefreshJump();
@@ -148,7 +151,7 @@ internal sealed partial class PortalView : UserControl
             if(Hops.SelectedValue is long id && map!.SystemsById.TryGetValue(id,out var star))Inspect(star,true);
         };
         UpdateRange();
-        Modes.SelectionChanged += (_,_) =>
+        Modes.SelectionChanged += (_,e) =>
         {
             UpdateRange();
             Browse.Visibility = Modes.SelectedIndex == 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -156,6 +159,11 @@ internal sealed partial class PortalView : UserControl
             JumpOptions.Visibility = ShowRange.Visibility = Modes.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
             Prefer.Visibility = Plan.Visibility = Modes.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
             if(Modes.SelectedIndex==2){Results.Visibility=Visibility.Collapsed;status.Text="";}
+            else if(e.RemovedItems.Contains(Modes.Items[2]))
+            {
+                Draw(gatePath);
+                if(gatePath.Count>0){Results.Visibility=Visibility.Visible;status.Text=gateCaption;}
+            }
         };
         Swap.Click += (_,_) => (Start.Text,End.Text) = (End.Text,Start.Text);
         SetStart.Click += (_,_) => Start.Text = SystemLabel(map!,selected!);
@@ -166,7 +174,7 @@ internal sealed partial class PortalView : UserControl
             Dealer.SystemSuggestions.Attach(box,api.Systems,multiple:box==Waypoints || box==Avoid,includeRegion:true);
         FindStar.Click += (_,_) => Search();
         Query.KeyDown += (_,e) => { if(e.Key == Key.Enter) Search(); };
-        ResetMap.Click += (_,_) => { Camera.RenderTransform = Transform.Identity; ClearSelection(); Draw([]); Results.Visibility = Visibility.Collapsed; status.Text = ""; RefreshJump(); };
+        ResetMap.Click += (_,_) => { Camera.RenderTransform = Transform.Identity; ClearSelection(); gatePath=[]; Draw([]); Results.Visibility = Visibility.Collapsed; status.Text = ""; RefreshJump(); };
         RefreshMap.Click += async (_,_) => await Request(RefreshMap, "重读 SDE",async ct=>ApplyAtlas(await api.Atlas(true).WaitAsync(ct)));
         Plan.Click += async (_,_) => await Request(Plan, "计算路线", Calculate);
         foreach(var option in new[]{Spatial,Flat,Security,Region})
@@ -327,17 +335,27 @@ internal sealed partial class PortalView : UserControl
     private long Resolve(string value)=>MatchSystem(map!,value)?.Id
         ?? throw new InvalidDataException($"请核对星系全名、星域或 ID「{value}」。");
 
+    private void ClearGatePath()
+    {
+        if(gatePath.Count==0)return;
+        gatePath=[];
+        Results.Visibility=Visibility.Collapsed;
+        status.Text="";
+        if(Modes.SelectedIndex!=2)Draw([]);
+    }
+
     private async Task Calculate(CancellationToken ct)
     {
         if(map==null) ApplyAtlas(await api.Atlas().WaitAsync(ct));
         var index=map!;
+        var inputs=(Start.Text,End.Text,Waypoints.Text,Avoid.Text,Prefer.SelectedIndex);
         var from = Resolve(Start.Text);
         var to = Resolve(End.Text);
         var via = ListIds(Waypoints);
         var avoid = ListIds(Avoid);
         var prefer=(string)((ComboBoxItem)Prefer.SelectedItem).Tag;
         var gates=await Task.Run(()=>LocalNavigation.Gates(index,from,to,via,avoid,prefer,ct),ct);
-        if (index != map || Modes.SelectedIndex!=1) return;
+        if (index != map || Modes.SelectedIndex!=1 || inputs!=(Start.Text,End.Text,Waypoints.Text,Avoid.Text,Prefer.SelectedIndex)) return;
         ShowPath(gates,$"本地星门路线 · {gates.Count-1} 跳");
     }
 
@@ -700,6 +718,7 @@ internal sealed partial class PortalView : UserControl
         UpdateRange();
         RefreshJump();
         step?.Invoke("星图 · 绑定表格");
+        gatePath=[];
         Draw([]);
         grid.ItemsSource = null;
         Results.Visibility = Visibility.Collapsed;
@@ -708,9 +727,11 @@ internal sealed partial class PortalView : UserControl
 
     private void ShowStars(IEnumerable<StarSystem> stars, string caption, IReadOnlyList<long>? path = null)
     {
-        Draw(path ?? []);
+        gatePath=path ?? [];
+        Draw(gatePath);
         Rows(stars.Select((s,i) => new { 星系=s.Name.Resolve(), 安等=Math.Round(s.Security,2), 英文=s.Name.En, ID=s.Id, 序号 = i+1,
             星域=map!.RegionName(s.RegionId), 相邻星系=map.GetNeighbourIds(s.Id).Count }),caption);
+        gateCaption=status.Text;
     }
 
     private void ShowPath(IReadOnlyList<long> ids,string caption)
@@ -973,10 +994,19 @@ internal sealed partial class PortalView : UserControl
                 Inspect(map!.SystemsById[gates.Systems[0]],false);
                 ShowRange.IsChecked = true;
                 Modes.SelectedIndex = 2;
-                if(Reach.Source == null || !RangeText.Text.Contains("范围内")) throw new InvalidDataException("跳跃射程未绘制");
+                if(Reach.Source is not DrawingImage { Drawing: DrawingGroup reach } ||
+                    !reach.Children.OfType<GeometryDrawing>().Any(g=>g.Geometry is StreamGeometry rings && !rings.IsEmpty()) ||
+                    ShowRange.ToolTip is not string hint || !hint.StartsWith("范围内 "))
+                    throw new InvalidDataException("跳跃射程未绘制");
                 Modes.SelectedIndex = 1;
-                if(Reach.Source != null || Planner.Visibility != Visibility.Visible || currentPath.Count != gates.Systems.Count || Marker.Visibility != Visibility.Visible)
+                if(Reach.Source != null || Planner.Visibility != Visibility.Visible || !currentPath.SequenceEqual(gates.Systems) ||
+                    Marker.Visibility != Visibility.Visible || !Results.IsVisible || !status.Text.Contains("样本路线"))
                     throw new InvalidDataException("路线面板或标记异常");
+                Modes.SelectedIndex=2;
+                Avoid.Text="吉他";
+                Modes.SelectedIndex=1;
+                if(currentPath.Count!=0 || Results.IsVisible)throw new InvalidDataException("改动避开列表后仍显示旧星门路线");
+                Avoid.Clear();
                 break;
         }
         if(grid.Items.Count==0)throw new InvalidDataException(route+" 样本为空");
