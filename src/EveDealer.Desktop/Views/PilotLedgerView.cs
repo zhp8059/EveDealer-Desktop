@@ -289,7 +289,7 @@ internal sealed class PilotLedgerView : UserControl
             if(mode==0)
             {
                 var list=book.Flows.Where(f=>Pass(category,f.Row.Category)&&Pass(kind,f.Row.Kind)&&
-                    (Match(f.Pilot)||Match(f.First)||Match(f.Second)||Match(f.System)||Match(f.Row.Kind)||Match(f.Note))).ToArray();
+                    (Match(f.Pilot)||Match(f.First)||Match(f.Second)||Match(f.System)||Match(f.Row.Kind)||Match(f.Row.ref_type)||Match(f.Row.Category)||Match(f.Note))).ToArray();
                 details.Children.Add(Label($"流水  {list.Length:N0} 笔 · 已知净额  {Amount(Known(list.Select(f=>f.Change)))} ISK",Muted));
                 details.Children.Add(FlowGrid(list));
             }
@@ -315,17 +315,27 @@ internal sealed class PilotLedgerView : UserControl
         }
         if(services!=null)Dealer.SystemSuggestions.Attach(search,services.Portal.Systems,accepted:Show,mixed:true);
         search.KeyDown+=(_,e)=>{if(e.Key==Key.Enter)Show();};
-        body.Children.Add(Row(Tabs(["流水","交易"],Set),filters,search,ButtonOf("搜索",Show),ButtonOf("清空",()=>
+        var modes=Tabs(["流水","交易"],Set);
+        modes.Margin=new(0);
+        var toolbar=Row(modes,filters,search,ButtonOf("搜索",Show),ButtonOf("清空",()=>
         {
             search.Clear();
             foreach(ComboBox box in filters.Children)box.SelectedIndex=0;
             Show();
-        })));
+        }));
+        foreach(var control in modes.Children.Cast<Control>().Concat(new[]{category,kind,direction,item}).Concat(toolbar.Children.OfType<Control>()))
+        {
+            control.Margin=new(2);
+            control.MinHeight=30;
+            control.VerticalAlignment=VerticalAlignment.Center;
+            control.VerticalContentAlignment=VerticalAlignment.Center;
+        }
+        body.Children.Add(toolbar);
         body.Children.Add(details);
         Set(0);
     }
     static DataGrid FlowGrid(Flow[] rows)=>Table(rows,("时间 UTC","Time",154,"yyyy-MM-dd HH:mm:ss"),("角色","Pilot",127,null),
-        ("分类","Row.Category",70,null),("类型","Row.Kind",124,null),("金额","Change",135,"N2"),("余额","Row.balance",148,"N2"),
+        ("分类","Row.Category",70,null),("类型","Row.Kind",162,null),("金额","Change",135,"N2"),("余额","Row.balance",148,"N2"),
         ("关联方一","First",130,null),("关联方二","Second",130,null),("星系","System",98,null),("说明","Note",520,null));
 
     static void Totals(StackPanel panel,Flow[] rows)
@@ -342,7 +352,7 @@ internal sealed class PilotLedgerView : UserControl
     static string ColorOf(string key)=>key switch
     {
         "税费" or "冰矿"=>Negative, "市场" or "卫星矿"=>"ProgressBrush", "转账" or "矿石"=>Signal,
-        "刷怪" or "赏金"=>Positive, "任务" or "ESS"=>"#AB75CC", "合同"=>"#D98432", "工业"=>"#799AE5", _=>Muted
+        "刷怪" or "赏金"=>Positive, "任务" or "ESS 托管转账"=>"#AB75CC", "合同"=>"#D98432", "工业"=>"#799AE5", _=>Muted
     };
     static WrapPanel Legend(IEnumerable<(string Name,decimal? Value)> values)
     {
@@ -381,12 +391,12 @@ internal sealed class PilotLedgerView : UserControl
             content.Children.Add(Label(all.Length==0?"当前没有可用记录。":$"首条可用记录  {all[^1].Time:yyyy-MM-dd HH:mm} UTC",Muted));
             if(ratting)
             {
-                var bounty=rows.Where(r=>r.Row.Kind=="赏金").ToArray();
+                var bounty=rows.Where(r=>r.Row.IsBounty).ToArray();
                 var kills=bounty.Select(f=>f.Row.Kills()).ToArray();
                 var missing=kills.Count(n=>!n.HasValue);
                 content.Children.Add(Row(Metric("实际入账 · ISK",Amount(Known(rows.Select(f=>f.Change))),Positive),
                     Metric("到账赏金",Amount(Known(bounty.Select(f=>f.Change)))),
-                    Metric("ESS",Amount(Known(rows.Where(f=>f.Row.Kind=="ESS").Select(f=>f.Change)))),
+                    Metric("ESS",Amount(Known(rows.Where(f=>f.Row.ref_type=="ess_escrow_transfer").Select(f=>f.Change)))),
                     Metric("军团税（已披露）",Amount(Known(bounty.Select(f=>f.Row.tax))),Negative),
                     Metric("赏金结算",bounty.Length.ToString("N0")),
                     Metric("可识别击杀",missing==kills.Length?"—":kills.Sum()?.ToString("N0")+(missing==0?"":"（部分）")),

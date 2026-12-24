@@ -14,7 +14,7 @@ public partial class MainWindow
     bool sampling;
     async void SampleIntel(object? sender,EventArgs args)
     {
-        if(sampling || _closing || !IntelVisible || SuppressStartupAutomation || !IsLoaded)return;
+        if(sampling || _awaitingUpdate || _closing || !IntelVisible || SuppressStartupAutomation || !IsLoaded)return;
         sampling=true;
         try { await SampleIntelAsync(_services.Portal); }
         finally { sampling=false; }
@@ -60,7 +60,7 @@ public partial class MainWindow
 
     async void CheckIntel(bool force=false)
     {
-        if(_closing || SuppressStartupAutomation)return;
+        if(_closing || _awaitingUpdate || SuppressStartupAutomation)return;
         long[] pilots;
         try { pilots=_services.Db.ListPilots(signedInOnly:true).Select(p=>p.CharacterId).ToArray(); }
         catch(Microsoft.Data.Sqlite.SqliteException){pilots=[];}
@@ -108,7 +108,7 @@ public partial class MainWindow
         foreach(var dashboard in _viewCache.Values.OfType<DashboardView>())dashboard.ShowIntel(allowed);
         if(allowed)
         {
-            if(!SuppressStartupAutomation && !_closing && !Services.PublicIntel.Testing)
+            if(!SuppressStartupAutomation && !_awaitingUpdate && !_closing && !Services.PublicIntel.Testing)
             {
                 StartupSovereignty??=UniverseView.RefreshSovereignty(_services);
                 if(IsLoaded && !observations.IsEnabled)

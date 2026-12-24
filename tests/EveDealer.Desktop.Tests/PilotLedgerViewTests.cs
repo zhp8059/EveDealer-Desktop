@@ -52,6 +52,11 @@ public sealed class PilotLedgerViewTests
             {
                 case "钱包":
                     Assert.Equal(2,Children<DataGrid>(page).Single().Items.Count);
+                    var toolbar=Children<WrapPanel>(page).Single(p=>p.Children.OfType<TextBox>().Any());
+                    var controls=Children<Control>(toolbar).Where(x=>x is ComboBox or TextBox or Button).ToArray();
+                    Assert.Equal(7,controls.Length);
+                    var centers=controls.Select(c=>c.TranslatePoint(new Point(0,c.ActualHeight/2),toolbar).Y).ToArray();
+                    Assert.InRange(centers.Max()-centers.Min(),0,1);
                     Click("1 年");
                     Click("交易");
                     Assert.Single(Children<DataGrid>(page).Single().Items.Cast<object>());

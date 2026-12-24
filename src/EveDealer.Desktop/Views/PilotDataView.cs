@@ -10,7 +10,7 @@ using static EveDealer.Core.Services.PilotReads;
 namespace EveDealer.Desktop.Views;
 
 // Switching readers cancels pending work and only binds snapshots for the new identity.
-internal sealed class PilotDataView:UserControl
+internal sealed partial class PilotDataView:UserControl
 {
     readonly DesktopServices services;
     readonly Func<long?> pilot;
@@ -57,7 +57,7 @@ internal sealed class PilotDataView:UserControl
             bar.Children.Add(structure);
             structure.TextChanged+=(_,_)=>Reset();
         }
-        bar.Children.Add(refresh);
+        if(source!=Resource.PersonalContracts)bar.Children.Add(refresh);
         refresh.Click+=async(_,_)=>await Read("列表");
         foreach(var key in source switch{Resource.PersonalContracts or Resource.CorpContracts=>new[]{"合同物品","拍卖出价"},
                  Resource.Colony=>new[]{"设施与路线"},_=>Array.Empty<string>()})
@@ -66,24 +66,28 @@ internal sealed class PilotDataView:UserControl
             button.Click+=async(_,_)=>await Read(key);
             actions.Add(button);bar.Children.Add(button);
         }
-        if(source==Resource.CorpContracts)
+        if(source is Resource.CorpContracts or Resource.PersonalContracts)
         {
-            contractStatus=new ComboBox{MinWidth=118,Margin=new(6,0,0,0),ToolTip="按军团合同状态筛选",
-                ItemsSource=new[]{"全部状态"},SelectedIndex=0};
-            System.Windows.Automation.AutomationProperties.SetName(contractStatus,"军团合同状态");
-            contractStatus.SelectionChanged+=(_,_)=>Filter();
-            bar.Children.Add(new TextBlock{Text="  状态",VerticalAlignment=VerticalAlignment.Center});
-            bar.Children.Add(contractStatus);
+            contractStatus=new ComboBox{MinWidth=118,Margin=new(6,0,0,0),
+                ToolTip="请关注包含已过期的未决合同、交付逾期和待本方结算。出价者按需读取拍卖记录。",
+                ItemsSource=new[]{"全部状态","未决","正在进行","已结束","请关注","出价者"},SelectedIndex=0};
+            System.Windows.Automation.AutomationProperties.SetName(contractStatus,source==Resource.CorpContracts?"军团合同状态":"个人合同状态");
+            contractStatus.SelectionChanged+=(_,_)=>FindBids();
+            contractType=new ComboBox{MinWidth=108,Margin=new(6,0,0,0),ItemsSource=new[]{"全部类型"},SelectedIndex=0};
+            contractType.SelectionChanged+=(_,_)=>Filter();
+            bar.Children.Add(contractType);
+            bar.Children.Add(new StackPanel{Orientation=Orientation.Horizontal,Children={new TextBlock{Text="  状态",VerticalAlignment=VerticalAlignment.Center},contractStatus}});
+            DockPanel.SetDock(bidderNote,Dock.Top);
             contractCount=new TextBlock{VerticalAlignment=VerticalAlignment.Center,Margin=new(6,0,0,0)};
             bar.Children.Add(contractCount);
         }
-        bar.Children.Add(new TextBlock{Text="  筛选 ",VerticalAlignment=VerticalAlignment.Center});
-        bar.Children.Add(search);
+        bar.Children.Add(new StackPanel{Orientation=Orientation.Horizontal,Children={new TextBlock{Text="  筛选 ",VerticalAlignment=VerticalAlignment.Center},search}});
         if(source is Resource.PersonalContracts or Resource.CorpContracts)
             Dealer.SystemSuggestions.Attach(search,s.Portal.Systems,mixed:true);
         search.TextChanged+=(_,_)=>Filter();
         DockPanel.SetDock(bar,Dock.Top);root.Children.Add(bar);
         DockPanel.SetDock(note,Dock.Top);root.Children.Add(note);
+        if(contractStatus!=null)root.Children.Add(bidderNote);
         grid.SelectionChanged+=(_,_)=>{details.Visibility=Visibility.Collapsed;details.Items.Clear();};
         if(actions.Count>0)
         {
@@ -103,8 +107,16 @@ internal sealed class PilotDataView:UserControl
         Grid.SetRow(details,1);details.Height=188;
         split.Children.Add(grid);split.Children.Add(details);root.Children.Add(split);
         Content=root;
-        Loaded+=(_,_)=>EnsurePilot();
-        Unloaded+=(_,_)=>request?.Cancel();
+        Loaded+=(_,_)=>{EnsurePilot();if(contractStatus?.SelectedItem as string=="请关注")Filter();};
+        Unloaded+=(_,_)=>
+        {
+            request?.Cancel();
+            if(lookingUpBids!=null)
+            {
+                lookingUpBids.Cancel();
+                bidderNote.Text="出价核对已取消，请重新选择“出价者”。";
+            }
+        };
         Reset();
     }
 
@@ -128,65 +140,64 @@ internal sealed class PilotDataView:UserControl
             DivisionNames?.Invoke(divisions);
         }
         else if(data is CorporationSession.ContractsData contracts)
-            BindRows(ContractRows(contracts.Items,contracts.Names,org,id));
+            BindRows(CorpRows(contracts.Items,contracts.Names,org,id));
         applied=data;
         note.Text=source==Resource.Divisions?"军团部门 · 本次会话快照":"军团合同 · 双击合同或按 Enter 查看物品";
     }
     static IEnumerable DepartmentRows(Divisions div)=>
         Enumerable.Range(1,7).Select(i=>new{部门=i,机库=div.HangarName(i),钱包=div.WalletName(i)}).ToArray();
 
-    static IEnumerable ContractRows(List<Contract> list,Dictionary<long,string> parties,long? org,long id)
-    {
-        var who=org??id;
-        string Label(long key)=>Entity(parties,key);
-        return list.OrderByDescending(x=>x.date_issued).Select(x=>new{合同ID=x.contract_id,标题=x.title,
-            关系=string.Join("、",new[]{(org.HasValue?x.for_corporation&&x.issuer_corporation_id==who:x.issuer_id==who)?"发布":null,x.acceptor_id==who?"接受":null,x.assignee_id==who?"指派":null}.OfType<string>()),
-            类型=x.type switch{"auction"=>"拍卖","courier"=>"快递","item_exchange"=>"物品交换","loan"=>"贷款",_=>x.type},状态=Status(x.status),
-            发布人=Label(x.issuer_id),发布军团=Label(x.issuer_corporation_id),接受者=Label(x.acceptor_id),指派人=Label(x.assignee_id),起点=Label(x.start_location_id),终点=Label(x.end_location_id),
-            标价ISK=x.price,奖励ISK=x.reward,保证金ISK=x.collateral,一口价ISK=x.buyout,发布时间=x.date_issued.LocalDateTime,到期=x.date_expired.LocalDateTime,
-            发布人ID=x.issuer_id,发布军团ID=x.issuer_corporation_id,接受者ID=x.acceptor_id,指派人ID=x.assignee_id,起点ID=x.start_location_id,终点ID=x.end_location_id}).ToArray();
-    }
     internal void EnsurePilot(){if(bound!=(pilot(),corp?.Invoke()))Reset();}
     internal void Reset()
     {
         applied=null;
+        lookingUpBids?.Cancel();
+        bids.Clear();
+        bidderNote.Visibility=Visibility.Collapsed;
         request?.Cancel();
         var next=(pilot(),corp?.Invoke());
         if(bound!=next)
         {
             bound=next;
             grid.ItemsSource=null;
-            if(contractStatus!=null){contractStatus.ItemsSource=new[]{"全部状态"};contractStatus.SelectedIndex=0;}
+            if(contractStatus!=null)
+            {
+                contractStatus.SelectedIndex=0;
+                contractType!.ItemsSource=new[]{"全部类型"};
+                contractType.SelectedIndex=0;
+            }
             search.Clear();
             structure.Clear();
         }
         grid.ItemsSource=null;details.Items.Clear();details.Visibility=Visibility.Collapsed;
         if(contractCount!=null)contractCount.Text="";
         note.Text=source==Resource.Market?"输入玩家建筑 ID，按物品、买卖方向和价格汇总剩余量与深度。需有建筑市场访问权限。":
+            contractStatus!=null?"按读取角色的权限显示合同。合同时间使用 UTC，提醒由期限及结算状态判断。":
             "读取当前角色获准查阅的数据，所有时间为本机时间。";
     }
     internal void BindRows(IEnumerable rows)
     {
-        if(contractStatus!=null)
+        if(contractType!=null && rows is ContractRow[] contracts)
         {
-            var selected=contractStatus.SelectedItem as string;
+            var selected=contractType.SelectedItem as string;
             grid.ItemsSource=null;
-            var options=rows.Cast<object>().Select(ContractStatus).Distinct().Order().Prepend("全部状态").ToArray();
-            contractStatus.ItemsSource=options;
-            contractStatus.SelectedIndex=Math.Max(0,Array.IndexOf(options,selected));
+            var types=contracts.Select(x=>x.类型).Distinct().Order().Prepend("全部类型").ToArray();
+            contractType.ItemsSource=types;
+            contractType.SelectedIndex=Math.Max(0,Array.IndexOf(types,selected));
         }
         grid.ItemsSource=rows;
-        Filter();
+        if(contractStatus!=null)FindBids();else Filter();
     }
-    static string ContractStatus(object row)=>row.GetType().GetProperty("状态")?.GetValue(row) as string??"未知";
     void Filter()
     {
         if(grid.ItemsSource==null)return;
         string key=search.Text.Trim();
         var view=CollectionViewSource.GetDefaultView(grid.ItemsSource);
         var state=contractStatus is {SelectedIndex:>0}?contractStatus.SelectedItem as string:null;
-        view.Filter=key.Length==0 && state==null?null:x=>
-            (state==null || ContractStatus(x)==state) && (key.Length==0 || x.ToString()?.Contains(key,StringComparison.OrdinalIgnoreCase)==true);
+        var type=contractType is {SelectedIndex:>0}?contractType.SelectedItem as string:null;
+        view.Filter=key.Length==0 && state==null && type==null?null:x=>
+            (x is not ContractRow row || (row.Matches(state,bids) && (type==null || row.类型==type))) &&
+            (key.Length==0 || x.ToString()?.Contains(key,StringComparison.OrdinalIgnoreCase)==true);
         if(contractCount!=null && grid.ItemsSource is ICollection rows)contractCount.Text=$"{grid.Items.Count:N0} / {rows.Count:N0} 条";
     }
     void Detail(string title,IEnumerable values)
@@ -202,14 +213,14 @@ internal sealed class PilotDataView:UserControl
     internal static async Task<string> Token(DesktopServices s,long id,Resource source,CancellationToken ct)
     {
         var saved=s.Db.GetToken(id);
-        if(saved==null || !saved.Scopes.Split(' ').Contains(Required(source)))
+        if(saved==null || saved.NeedsRelogin || !saved.Scopes.Split(' ').Contains(Required(source)))
             throw new InvalidOperationException("缺少 "+Required(source)+"。请在设置中选择对应档位并重新登录。");
         return await s.Sso.GetValidAccessTokenAsync(id,ct);
     }
     internal Task ReadDivisions()=>Read("列表");
     static string Entity(Dictionary<long,string> names,long key)=>key<=0?"—":names.GetValueOrDefault(key,key>int.MaxValue?$"建筑 #{key}":$"#{key}");
     internal static string Status(string value)=>value switch{
-        "outstanding"=>"待接受","in_progress"=>"进行中","finished"=>"已完成","finished_issuer"=>"发布方已完成",
+        "outstanding"=>"未决","in_progress"=>"正在进行","finished"=>"已完成","finished_issuer"=>"发布方已完成",
         "finished_contractor"=>"承接方已完成","cancelled"=>"已取消","rejected"=>"已拒绝","failed"=>"失败",
         "deleted"=>"已删除","reversed"=>"已撤回",_=>value};
     async Task Read(string action)
@@ -223,7 +234,8 @@ internal sealed class PilotDataView:UserControl
         refresh.IsEnabled=grid.IsEnabled=false;foreach(var b in actions)b.IsEnabled=false;
         try
         {
-            var id=identity.Pilot??throw new InvalidOperationException("请先登录并选择角色。");
+            var id=(source==Resource.PersonalContracts?(grid.SelectedItem as ContractRow)?.Readers[0]:identity.Pilot)
+                ??throw new InvalidOperationException(source==Resource.PersonalContracts?"请先选择合同。":"请先登录并选择角色。");
             if(corp!=null && identity.Corp==null)throw new InvalidOperationException("请先选择军团和读取角色。");
             var detail=action!="列表";
             long chosen=detail?Selected(source==Resource.Colony?"行星ID":"合同ID"):0;
@@ -260,18 +272,9 @@ internal sealed class PilotDataView:UserControl
                         }
                         else
                         {
-                            if(org is long corporation)
-                            {
-                                var data=await services.Corporations.ContractsAsync(corporation,id,token,ct);
-                                rows=ContractRows(data.Items,data.Names,org,id);
-                            }
-                            else
-                            {
-                                var list=await api.Contracts(id,null,token,ct);
-                                var structures=services.Db.GetToken(id)?.Scopes.Split(' ').Contains("esi-universe.read_structures.v1")==true;
-                                var parties=await api.ResolveNames(services.Characters,list.SelectMany(x=>new[]{x.issuer_id,x.issuer_corporation_id,x.acceptor_id,x.assignee_id,x.start_location_id,x.end_location_id}),ct,structures?token:null);
-                                rows=ContractRows(list,parties,null,id);
-                            }
+                            if(org is not long corporation)throw new InvalidOperationException("个人合同请在角色中心读取。");
+                            var data=await services.Corporations.ContractsAsync(corporation,id,token,ct);
+                            rows=CorpRows(data.Items,data.Names,corporation,id);
                             info="双击合同或按 Enter 查看物品";
                         }
                         break;

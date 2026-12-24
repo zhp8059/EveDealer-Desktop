@@ -22,6 +22,17 @@ internal sealed partial class PilotHubView : UserControl
     string page = "总览";
     long? pilot;
     bool binding;
+    // Keep at most one set of private pages for the current reader selection.
+    readonly Dictionary<string,(object View,string Note)> saved=new();
+    (long Id,string Name,string Scopes)[] readers=[];
+    long? savedPilot;
+    internal void ClearPrivatePages()
+    {
+        saved.Clear();
+        pending?.Cancel();
+        body.Content=null;
+        if(IsLoaded)LoadPage();
+    }
     record Choice(long? Id,string Name) { public override string ToString()=>Name; }
     record Person(CharacterProfileRecord Profile,string Scopes,PilotBriefing Info)
     {
@@ -95,6 +106,13 @@ internal sealed partial class PilotHubView : UserControl
             picker.ItemsSource=choices;
             picker.SelectedItem=choices.FirstOrDefault(x=>x.Id==selected)??choices[0];
             binding=false;
+            var current=users.Select(u=>(u.Id,u.Name,u.Scopes)).ToArray();
+            if(savedPilot!=selected || !readers.SequenceEqual(current))
+            {
+                saved.Clear();
+                savedPilot=selected;
+                readers=current;
+            }
             if(selected!=null && users.Count==0){pilot=null;LoadPage();return;}
             if(users.Count==0)
             {
@@ -102,10 +120,17 @@ internal sealed partial class PilotHubView : UserControl
                 body.Content=null;
                 return;
             }
+            if(!online && saved.TryGetValue(tab,out var previous))
+            {
+                body.Content=previous.View;
+                notice.Text=previous.Note;
+                return;
+            }
             if(Ledger(tab))
             {
                 notice.Text="按需读取已授权角色，切换页面时停止请求。";
                 body.Content=new PilotLedgerView(s,selected,tab);
+                saved[tab]=(body.Content,notice.Text);
                 return;
             }
             Action render=await Task.Run(async ()=>
@@ -130,6 +155,8 @@ internal sealed partial class PilotHubView : UserControl
                 (missing.Length>0?$" · 部分角色缺少权限（{string.Join("、",missing)}），可在设置中选择含角色中心的档位重新授权。":"")+
                 (failed.Length>0?$" · 部分读取失败（{string.Join("、",failed)}），请重试。":"");
             render();
+            if(!cached && tab is not ("总览" or "技能") && body.Content!=null)
+                saved[tab]=(body.Content,notice.Text);
         }
         catch(OperationCanceledException) when(ct.IsCancellationRequested){}
         catch(Exception e){if(!ct.IsCancellationRequested)notice.Text="读取失败 · "+PublicIntel.DisplayError(e);}

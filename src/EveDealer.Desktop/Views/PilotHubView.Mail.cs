@@ -97,6 +97,14 @@ internal sealed partial class PilotHubView
                 heading.Text=$"{e.From}   ·   {e.Mail.subject}   ·   {When(e.Mail.timestamp)} UTC";
                 loaded=true;
             }
+            catch(OperationCanceledException) when(ct.IsCancellationRequested)
+            {
+                if(reading==cts && ReferenceEquals(list.SelectedItem,e))
+                {
+                    list.SelectedItem=null;
+                    heading.Text="正文读取已取消，重新选择邮件即可读取。";
+                }
+            }
             catch(Exception) {if(!ct.IsCancellationRequested)heading.Text="正文读取失败，请检查该角色的邮件只读授权。";}
             finally{if(reading==cts)reading=null;}
         };

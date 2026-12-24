@@ -65,6 +65,12 @@ public sealed class PilotTests
         e.Path="/corporations/2/contracts/10/bids/";
         e.Json="""[{"bid_id":42,"amount":1234.56}]""";
         Assert.Equal(1234.56m,Assert.Single(await api.Bids(1,2,10,"sample",default)).amount);
+        e.Pages=2;
+        e.Next="""[{"bid_id":43,"bidder_id":1,"amount":1500}]""";
+        Assert.Equal(1,(await api.Bids(1,2,10,"sample",default))[1].bidder_id);
+        e.Path="/characters/1/contracts/10/bids/";
+        e.Pages=null;
+        Assert.Equal(42,Assert.Single(await api.Bids(1,null,10,"sample",default)).bid_id);
         e.Path="/characters/1/contracts/10/items/";
         e.Json="""[{"record_id":5,"type_id":34,"quantity":5000000000,"is_included":true}]""";
         Assert.Equal(5000000000,Assert.Single(await api.Items(1,null,10,"sample",default)).quantity);

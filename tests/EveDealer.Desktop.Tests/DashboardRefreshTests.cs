@@ -444,6 +444,76 @@ public sealed class DashboardRefreshTests
     }
 
     [Fact]
+    public void ContractRolesAndDeadlinesRemainSeparateFromTheEsiStatus()
+    {
+        var now=DateTimeOffset.UtcNow;
+        var c=new EveDealer.Core.Services.PilotReads.Contract(12,"courier","in_progress","货物",101,9001,
+            false,102,0,100,null,null,null,now.AddDays(-5),now.AddDays(-3),0,0,now.AddDays(-2),3);
+        Assert.Equal("正在进行",c.Stage);
+        Assert.Empty(c.Reminder(now,true,false));
+        Assert.Equal("交付逾期",c.Reminder(now.AddDays(1),true,false));
+        Assert.Empty((c with {date_accepted=null}).Reminder(now.AddDays(5),true,false));
+        Assert.Empty((c with {status="finished"}).Reminder(now,true,true));
+        Assert.Empty((c with {status="finished_issuer"}).Reminder(now,true,false));
+        Assert.Equal("承接方待结算",(c with {status="finished_issuer"}).Reminder(now,false,true));
+        Assert.Equal("发布方待结算",(c with {status="finished_contractor"}).Reminder(now,true,false));
+        var auction=c with {type="auction",status="outstanding"};
+        var row=Assert.Single(PilotDataView.ContractRows([(101,"A",auction),(102,"B",auction)],new(),null));
+        Assert.Equal("A、B",row.关联角色);
+        Assert.Equal(new[]{101L,102L},row.Readers);
+        Assert.True(row.Matches("出价者",new HashSet<long>{12}));
+        Assert.False(row.Matches("出价者",new HashSet<long>{1}));
+        Assert.True(row.Matches("请关注",new HashSet<long>()));
+    }
+
+    [Theory]
+    [InlineData("offline")]
+    [InlineData("none")]
+    [InlineData("decline")]
+    [InlineData("restart")]
+    [InlineData("close")]
+    public Task UpdateDecisionPrecedesEveryStartupRead(string outcome)=>RunOnSta(async ()=>
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var services=new DesktopServices(dir.FullName);
+            var window=new MainWindow(services);
+            var result=new TaskCompletionSource<ReleaseUpdate?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var choice=new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int checks=0,prompts=0,syncs=0;
+            Task Start()=>window.StartAfterUpdateAsync(ct=>{checks++;return result.Task.WaitAsync(ct);},
+                release=>{prompts++;return choice.Task;},()=>{syncs++;return Task.CompletedTask;});
+            var task=Start();
+            await Start();
+            Assert.False(window.TopBar.IsEnabled);
+            Assert.False(window.WorkspaceArea.IsEnabled);
+            Assert.False(await window.TryRunStartupMarketSyncAsync());
+            Assert.Null(window.StartupSovereignty);
+            Assert.Equal(0,syncs);
+            if(outcome=="close")window.Close();
+            else if(outcome=="offline")result.SetException(new IOException());
+            else if(outcome=="none")result.SetResult(null);
+            else
+            {
+                result.SetResult(new("3.6.0-preview.99",new Uri("https://github.com/"),10,""));
+                await WaitUntil(()=>prompts==1,"更新提示");
+                Assert.False(window.TopBar.IsEnabled);
+                Assert.Equal(0,syncs);
+                Assert.False(await window.TryRunStartupMarketSyncAsync());
+                choice.SetResult(outcome=="restart");
+            }
+            await task.WaitAsync(TimeSpan.FromSeconds(5));
+            await Start();
+            Assert.Equal(1,checks);
+            Assert.Equal(outcome is "decline" or "restart"?1:0,prompts);
+            Assert.Equal(outcome is "restart" or "close"?0:1,syncs);
+            if(outcome!="close"){Assert.True(window.WorkspaceArea.IsEnabled);window.Close();}
+        }
+        finally{dir.Delete(true);}
+    });
+
+    [Fact]
     public Task CorporationContractStatusCombinesWithSearchAndResetsOnSwitch() => RunOnSta(() =>
     {
         var dir=Directory.CreateTempSubdirectory();
@@ -452,28 +522,37 @@ public sealed class DashboardRefreshTests
             using var services=new DesktopServices(dir.FullName);
             long corp=9001;
             var view=new PilotDataView(services,EveDealer.Core.Services.PilotReads.Resource.CorpContracts,()=>101,()=>corp);
-            var rows=new[]{new{标题="吉他",状态=PilotDataView.Status("outstanding")},
-                new{标题="已完成 吉他",状态="待接受"},new{标题="吉他",状态="已完成"},new{标题="艾玛",状态="已完成"}};
+            var now=DateTimeOffset.UtcNow;
+            var one=new EveDealer.Core.Services.PilotReads.Contract(1,"item_exchange","outstanding","吉他",101,corp,
+                true,0,0,100,null,null,null,now,now.AddDays(1),0,0);
+            var two=one with {contract_id=2,title="已结束 吉他",date_expired=now.AddHours(-1)};
+            var three=two with {contract_id=3,status="finished"};
+            var four=three with {contract_id=4,title="艾玛",status="cancelled"};
+            var rows=PilotDataView.ContractRows(new[]{one,two,three,four}.Select(c=>(101L,"Pilot",c)),new(),corp);
             view.BindRows(rows);
             var status=Field<ComboBox>(view,"contractStatus");
             var search=Field<TextBox>(view,"search");
             var grid=Field<DataGrid>(view,"grid");
             Assert.Equal("全部状态",status.SelectedItem);
-            Assert.Equal(3,status.Items.Count);
-            status.SelectedItem="已完成";
+            Assert.Equal(new[]{"全部状态","未决","正在进行","已结束","请关注","出价者"},status.Items.Cast<string>());
+            status.SelectedItem="请关注";
+            Assert.Same(rows[1],Assert.Single(grid.Items.Cast<object>()));
+            Assert.Equal("已过期",rows[1].提醒);
+            status.SelectedItem="已结束";
             Assert.Equal(2,grid.Items.Count);
             search.Text="吉他";
             Assert.Same(rows[2],Assert.Single(grid.Items.Cast<object>()));
             Assert.Equal("1 / 4 条",Field<TextBlock>(view,"contractCount").Text);
             view.BindRows(rows[..3]);
-            Assert.Equal("已完成",status.SelectedItem);
+            Assert.Equal("已结束",status.SelectedItem);
             view.BindRows(rows[..2]);
-            Assert.Equal("全部状态",status.SelectedItem);
+            Assert.Equal("已结束",status.SelectedItem);
+            Assert.Empty(grid.Items);
+            status.SelectedItem="未决";
             Assert.Equal(2,grid.Items.Count);
-            status.SelectedItem="待接受";
             corp++;
             view.EnsurePilot();
-            Assert.Single(status.Items.Cast<object>());
+            Assert.Equal("全部状态",status.SelectedItem);
             Assert.Empty(grid.Items.Cast<object>());
             Assert.Empty(search.Text);
         }
@@ -566,6 +645,7 @@ public sealed class DashboardRefreshTests
                 picker.SelectedIndex=0;
                 Assert.Equal(15,PilotHubView.Pages.Length);
                 Assert.Contains("NPC 声望",PilotHubView.Pages);
+                var saved=new Dictionary<string,object>();
                 foreach(var tab in PilotHubView.Pages)
                 {
                     hub.Go(tab);
@@ -573,6 +653,7 @@ public sealed class DashboardRefreshTests
                     Assert.DoesNotContain("失败",Field<TextBlock>(hub,"notice").Text);
                     Assert.NotNull(body.Content);
                     window.UpdateLayout();
+                    if(tab is "植入体" or "钱包" or "刷怪报表" or "账单" or "采矿记录" or "合同" or "忠诚点" or "NPC 声望" or "邮件")saved[tab]=body.Content;
                     if(tab!="资产")continue;
                     var panel=Assert.IsType<DockPanel>(body.Content);
                     var grid=panel.Children.OfType<DataGrid>().Single();
@@ -581,6 +662,16 @@ public sealed class DashboardRefreshTests
                     buttons.Children.OfType<Button>().Single(b=>Equals(b.Content,"下一页")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                     Assert.Single(grid.Items.Cast<object>());
                 }
+                foreach(var (tab,original) in saved)
+                {
+                    hub.Go(tab);
+                    await WaitUntil(()=>Field<Button>(hub,"fetch").IsEnabled,tab);
+                    Assert.Same(original,body.Content);
+                }
+                picker.SelectedIndex=1;
+                await WaitUntil(()=>Field<Button>(hub,"fetch").IsEnabled,"角色切换");
+                Assert.NotSame(saved["邮件"],body.Content);
+                picker.SelectedIndex=0;
                 hub.Go("资产");
                 hub.Go("市场订单");
                 await WaitUntil(()=>Field<Button>(hub,"fetch").IsEnabled,"最后页面");

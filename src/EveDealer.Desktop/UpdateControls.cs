@@ -7,34 +7,43 @@ namespace EveDealer.Desktop;
 public partial class MainWindow
 {
     private readonly CancellationTokenSource _updateCheck=new();
-    private ReleaseUpdate? _pendingUpdate;
+    private bool _startupStarted, _awaitingUpdate;
 
-    private async Task CheckStartupUpdate()
+    internal async Task StartAfterUpdateAsync(Func<CancellationToken,Task<ReleaseUpdate?>> check,
+        Func<ReleaseUpdate,Task<bool>> offer,Func<Task> sync)
     {
-        if(SuppressStartupAutomation || _closing)return;
+        if(_startupStarted || SuppressStartupAutomation || _closing)return;
+        _startupStarted=_awaitingUpdate=true;
+        TopBar.IsEnabled=WorkspaceArea.IsEnabled=UpdateButton.IsEnabled=false;
+        var previous=TaskLabel.Text;
+        TaskLabel.Text="正在检查更新，数据同步已暂停…";
         try
         {
-            var release=await ReleaseUpdate.Check(_updateCheck.Token);
-            if(release==null || _closing || _updateCheck.IsCancellationRequested)return;
-            UpdateButton.Content="新版本 "+release.Version;
-            UpdateButton.ToolTip="查看并安装 GitHub 发布的新版本";
-            UpdateButton.Visibility=Visibility.Visible;
-            _pendingUpdate=release;
-            await OfferPendingUpdate();
+            ReleaseUpdate? release;
+            try {release=await check(_updateCheck.Token);}
+            catch(OperationCanceledException) when(_closing){return;}
+            catch(Exception ex){UpdateButton.ToolTip=ex.Message;release=null;}
+            if(_closing)return;
+            TaskLabel.Text=previous;
+            if(release!=null)
+            {
+                UpdateButton.Content="新版本 "+release.Version;
+                UpdateButton.ToolTip="查看并安装 GitHub 发布的新版本";
+                UpdateButton.Visibility=Visibility.Visible;
+                TaskLabel.Text="发现新版本，等待选择，数据同步已暂停。";
+                if(await offer(release))return;
+            }
         }
-        catch(OperationCanceledException) when(_updateCheck.IsCancellationRequested){}
-        catch(Exception ex){UpdateButton.ToolTip=ex.Message;}
-    }
-
-    private async Task OfferPendingUpdate()
-    {
-        if(_pendingUpdate is not {} release || _closing || !IsActive || WindowState==WindowState.Minimized || _operations.Count!=0)return;
-        _pendingUpdate=null;
-        await UpdateAsync(false,release);
+        finally
+        {
+            _awaitingUpdate=false;
+            if(!_closing)TopBar.IsEnabled=WorkspaceArea.IsEnabled=UpdateButton.IsEnabled=true;
+        }
+        if(!_closing)await sync();
     }
 
     private async void OnCheckUpdate(object sender,RoutedEventArgs e)=>await UpdateAsync(false);
-    internal async Task UpdateAsync(bool rollback,ReleaseUpdate? detected=null)
+    internal async Task<bool> UpdateAsync(bool rollback,ReleaseUpdate? detected=null)
     {
         var ticket=Guid.NewGuid();
         string stage=Installer.Stage(Installer.Current,ticket);
@@ -43,8 +52,6 @@ public partial class MainWindow
         {
             await RunTaskAsync(rollback?"回滚":"检查更新",async (progress,ct)=>
             {
-                _pendingUpdate=null;
-                _updateCheck.Cancel();
                 string hash;
                 string? version=null;
                 if(rollback)
@@ -67,6 +74,7 @@ public partial class MainWindow
                         (Installer.SingleFile
                             ? "是否从 GitHub 下载并更新？\n\n校验 SHA-256 和程序版本后将自动退出并重启。启动成功后清理旧版程序，保留本地数据。请先保存工作并另行备份。"
                             : "当前从开发目录运行。是否打开 GitHub 发布页下载单文件运行包？");
+                    if(_awaitingUpdate)prompt+="\n\n数据同步已暂停。选择“否”将继续启动同步。";
                     if(MessageBox.Show(this,prompt,"发现新版本",MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)!=MessageBoxResult.Yes)
                     {progress.Report(("暂不更新",0));return;}
                     if(!Installer.SingleFile)
@@ -94,5 +102,6 @@ public partial class MainWindow
                 catch(IOException){}catch(UnauthorizedAccessException){}
             }
         }
+        return restart;
     }
 }

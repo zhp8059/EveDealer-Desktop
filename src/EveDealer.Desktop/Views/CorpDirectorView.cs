@@ -1214,7 +1214,7 @@ public sealed class CorpDirectorView : UserControl
 
         var journalRows = journal.Select(j => new WalletJournalVm(
             FormatWhen(ParseIsoUtc(j.Date)),
-            j.RefType ?? "",
+            PilotLedger.Describe(j.RefType).Kind,
             FormatIsk(j.Amount),
             FormatIsk(j.Balance),
             Truncate(j.Description ?? "", 80))).ToList();

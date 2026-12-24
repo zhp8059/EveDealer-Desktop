@@ -988,7 +988,7 @@ public sealed class SettingsView : UserControl
 
         _services.Db.DeleteToken(row.CharacterId);
         _services.Corporations.SignOut(row.CharacterId);
-        if(_host is MainWindow shell)shell.RefreshCharactersDropdown();
+        if(_host is MainWindow shell){shell.RefreshCharactersDropdown();shell.ClearPilotPages();}
         _cacheInfo.Text = $"已移除角色 {row.CharacterName}";
         RefreshStats();
     }

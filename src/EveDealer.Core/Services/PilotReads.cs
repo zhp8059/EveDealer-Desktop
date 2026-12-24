@@ -7,7 +7,27 @@ public sealed class PilotReads(IEsiClient esi)
 {
     public record Contract(long contract_id,string type,string status,string? title,long issuer_id,long issuer_corporation_id,
         bool for_corporation,long acceptor_id,long assignee_id,decimal? price,decimal? reward,decimal? collateral,decimal? buyout,
-        DateTimeOffset date_issued,DateTimeOffset date_expired,long start_location_id,long end_location_id);
+        DateTimeOffset date_issued,DateTimeOffset date_expired,long start_location_id,long end_location_id,
+        DateTimeOffset? date_accepted=null,int? days_to_complete=null)
+    {
+        public string Stage=>status switch
+        {
+            "outstanding"=>"未决", "in_progress"=>"正在进行",
+            "finished" or "finished_issuer" or "finished_contractor" or "cancelled" or "rejected" or "failed" or "deleted" or "reversed"=>"已结束",
+            _=>"未知"
+        };
+
+        // ESI keeps overdue deliveries in progress. The listing deadline only applies before acceptance.
+        public string Reminder(DateTimeOffset now,bool issuer,bool contractor)=>status switch
+        {
+            "outstanding" when date_expired!=default && date_expired<=now=>"已过期",
+            "in_progress" when type=="courier" && date_accepted is {} start && days_to_complete is >0 &&
+                (now-start).TotalDays>=days_to_complete.Value=>"交付逾期",
+            "finished_issuer" when contractor=>"承接方待结算",
+            "finished_contractor" when issuer=>"发布方待结算",
+            _=>""
+        };
+    }
     public record Item(long record_id,int type_id,long quantity,bool is_included,bool is_singleton,int? raw_quantity);
     public record Bid(long bid_id,long bidder_id,decimal amount,DateTimeOffset date_bid);
     public record Standing(long from_id,string from_type,decimal standing);

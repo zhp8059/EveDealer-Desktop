@@ -9,6 +9,19 @@ namespace EveDealer.Tests;
 
 public sealed class PilotLedgerTests
 {
+    [Theory]
+    [InlineData("researching_time_productivity","工业","时间效率研究")]
+    [InlineData("researching_material_productivity","工业","材料效率研究")]
+    [InlineData("player_trading","市场","玩家交易")]
+    [InlineData("bounty_prizes","刷怪","赏金")]
+    [InlineData("ess_escrow_transfer","刷怪","ESS 托管转账")]
+    [InlineData("contract_deposit_refund","合同","保证金退款")]
+    [InlineData("future_reference","其他","future_reference")]
+    public void WalletReferenceNamesRetainUnknownCodes(string code,string category,string kind)
+    {
+        Assert.Equal((category,kind),Describe(code));
+    }
+
     sealed class Fake(Func<string,Dictionary<string,string>?,string?,EsiResponse> serve) : IEsiClient
     {
         public HttpClient RawHttpClient=>throw new NotSupportedException();

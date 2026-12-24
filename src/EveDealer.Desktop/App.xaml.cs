@@ -120,7 +120,7 @@ public partial class App : Application
         [
             "home", "定向扫描", "萨沙入侵", "势力战争", "叛乱", "星图与跳跃", "战场复盘", "工业系数", "主权", "物品", "蓝图计算", "blueprint-library", "instances", "研究模拟", "生产规划",
             "batch", "工业项目", "refining", "smelting", "planets", "routes", "product-analysis", "利润排行",
-            "价格对比", "appraisal", "contracts", "pilot-contracts", "structure-market", "lp-store", "macro-economy", "custom-prices",
+            "价格对比", "appraisal", "contracts", "structure-market", "lp-store", "macro-economy", "custom-prices",
             "库存", "locations", "asset-wealth", "pilot-hub", "overview", "corp-director",
             "maintenance", "设置", "secretary"
         ];

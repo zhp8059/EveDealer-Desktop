@@ -59,7 +59,6 @@ public partial class MainWindow : Window, IHostNavigator
         CompactRowsCheck.IsChecked = _services.Config.CompactRows;
         RefreshCharactersDropdown();
         observations.Tick+=SampleIntel;
-        Loaded += (_,_) => { if(!SuppressStartupAutomation)CheckIntel(); };
         UpdateRouteBadge(_services.Config.DefaultOriginRegion, _services.Config.DefaultDestinationRegion);
 
         CharacterCombo.SelectionChanged+=(_,_)=>{
@@ -68,25 +67,29 @@ public partial class MainWindow : Window, IHostNavigator
         _isInitializing = false;
         SelectNavByTag("home");
         NavigateTo("home", recordHistory: false, selectTreeItem: false, immediate: false);
-        Activated += async (_, _) =>
+        Activated += (_, _) =>
         {
             if (checkAgain && !checking) RefreshDbStatus();
             if (_snapshotRefreshPending) RefreshViews(true);
-            await OfferPendingUpdate();
         };
-        Loaded += async (_, _) => await CheckStartupUpdate();
-        Loaded += async (_, _) => { if (!await TryRunStartupMarketSyncAsync()) RefreshDbStatus(); };
+        Loaded += async (_, _) =>
+        {
+            if(SuppressStartupAutomation){RefreshDbStatus();return;}
+            await StartAfterUpdateAsync(ReleaseUpdate.Check,release=>UpdateAsync(false,release),async ()=>
+            {
+                CheckIntel();
+                if(!await TryRunStartupMarketSyncAsync())RefreshDbStatus();
+            });
+        };
     }
 
     internal bool SuppressStartupAutomation { get; set; }
 
-    private bool _startupSyncStarted;
     internal async Task<bool> TryRunStartupMarketSyncAsync()
     {
         if (SuppressStartupAutomation || _closing || !StartupMarketSync.ReadAutoSyncPreference(_services.Config.DataDirectory))
             return false;
-        if (_startupSyncStarted || _operations.Any(op => op.Startup || op.Exclusive)) return false;
-        _startupSyncStarted=true;
+        if (_awaitingUpdate || _operations.Any(op => op.Startup || op.Exclusive)) return false;
         await RunWorkAsync("启动自动同步行情、角色、军团与今日净值", async (p, ct) =>
         {
             var app=Application.Current as App;
@@ -236,6 +239,11 @@ public partial class MainWindow : Window, IHostNavigator
         if(old!=ActiveCharacterId)CharacterChanged();
     }
 
+    internal void ClearPilotPages()
+    {
+        if(_viewCache.GetValueOrDefault("pilot-hub") is PilotHubView hub)hub.ClearPrivatePages();
+    }
+
     private void CharacterChanged()
     {
         foreach (var (route, view) in _viewCache.ToArray())
@@ -377,6 +385,7 @@ public partial class MainWindow : Window, IHostNavigator
 
     private void OnWindowKeyDown(object sender, KeyEventArgs e)
     {
+        if (_awaitingUpdate) return;
         if (narrow && e.Key == Key.B && Keyboard.Modifiers == ModifierKeys.Control)
         {
             if (!e.IsRepeat) ToggleNavigation(sender, e);
@@ -478,6 +487,7 @@ public partial class MainWindow : Window, IHostNavigator
             var rec = await Task.Run(() => _services.Sso.LoginInteractiveAsync(scopes, ct),ct);
             app?.RecordStage("login sync begin");
             RefreshCharactersDropdown(rec.CharacterId);
+            ClearPilotPages();
             p.Report(($"已登录 {rec.CharacterName} · 正在同步角色与今日净值", 35));
             var result = await Task.Run(async () =>
             {
@@ -572,6 +582,12 @@ public partial class MainWindow : Window, IHostNavigator
 
     private void NavigateTo(string routeKey, bool recordHistory, bool selectTreeItem = true, bool immediate = false)
     {
+        if(routeKey=="pilot-contracts")
+        {
+            NavigateTo("pilot-hub",recordHistory,selectTreeItem,immediate:true);
+            if(_viewCache.GetValueOrDefault("pilot-hub") is PilotHubView hub)hub.Go("合同");
+            return;
+        }
         if (routeKey=="character-profile")routeKey="pilot-hub";
         if (Restricted(routeKey) && !IntelVisible){SelectNavByTag(_currentRoute??"home");return;}
         if (_floating.TryGetValue(WindowKey(routeKey), out var floating))
@@ -730,13 +746,12 @@ public partial class MainWindow : Window, IHostNavigator
                 StatusText.Text = "市场交易：价格对比";
                 Schedule(priceCmp.RefreshData);
                 break;
-            case "pilot-contracts":
             case "structure-market":
                 var personal = GetOrCreateView(routeKey, () => new PilotDataView(_services,
-                    routeKey=="pilot-contracts"?PilotReads.Resource.PersonalContracts:PilotReads.Resource.Market, () => ActiveCharacterId));
+                    PilotReads.Resource.Market, () => ActiveCharacterId));
                 personal.EnsurePilot();
                 PageHost.Content = personal;
-                StatusText.Text = routeKey=="pilot-contracts"?"市场交易 · 个人合同":"市场交易 · 建筑市场";
+                StatusText.Text = "市场交易 · 建筑市场";
                 break;
             case "contracts":
                 var contracts = GetOrCreateView("contracts", () => new ContractsView(_services, this));
@@ -975,7 +990,6 @@ public partial class MainWindow : Window, IHostNavigator
             if (_operations.Count == 0) CancelTaskButton.IsEnabled = false;
             if (started && !_closing) RefreshAfterTask(refreshSnapshots, startup, login);
         }
-        if (_pendingUpdate != null) await OfferPendingUpdate();
     }
 
     private void OnCancelTask(object sender, RoutedEventArgs e)

@@ -90,7 +90,9 @@ internal sealed partial class PilotHubView
             count.Text=$"{filtered.Count:N0} 条   {current+1} / {pages}"+(locations?$"   已知 {filtered.Sum(x=>x.Value):N0} ISK":"");
         }
         CancellationTokenSource? filtering=null;
-        root.Unloaded+=(_,_)=>filtering?.Cancel();
+        bool resumeFilter=false;
+        root.Unloaded+=(_,_)=>{resumeFilter=filtering!=null;filtering?.Cancel();};
+        root.Loaded+=(_,_)=>{if(resumeFilter){resumeFilter=false;Filter();}};
         async void Filter()
         {
             filtering?.Cancel();
