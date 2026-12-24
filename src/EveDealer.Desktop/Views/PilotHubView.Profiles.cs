@@ -84,6 +84,14 @@ internal sealed partial class PilotHubView
         return ()=>
         {
             var cards=new WrapPanel();
+            cards.Loaded+=(_,_)=>cards.SetValue(BattleThumb.CatalogProperty,
+                new BattleReportImages(async (key,token)=>
+                    await EveDealer.Desktop.Services.BattleAssets.Portrait(s.Config.DataDirectory,key.Id,
+                        !s.Config.OfflineImages && !shell.SuppressStartupAutomation,token)){MaxConcurrent=4});
+            cards.Unloaded+=(_,_)=>{
+                (cards.GetValue(BattleThumb.CatalogProperty) as BattleReportImages)?.Dispose();
+                cards.ClearValue(BattleThumb.CatalogProperty);
+            };
             var top=new WrapPanel();
             foreach(var (title,value) in new[]{
                 ("角色",people.Count.ToString()),($"在线 · 已知 {people.Count(x=>x.Info.Status!=null)} 人",people.Any(x=>x.Info.Status!=null)?people.Count(x=>x.Info.Status?.online==true).ToString():"未知"),
@@ -95,7 +103,7 @@ internal sealed partial class PilotHubView
                 var i=u.Info;
                 var head=new StackPanel{Children={Text($"{u.Name}  ·  {i.Status?.online switch{true=>"在线",false=>"离线",_=>"状态未知"}}",16,"SignalBrush"),Text(u.Profile.CorporationName)}};
                 var header=new DockPanel();
-                if(u.Portrait!=null)header.Children.Add(new Image{Source=u.Portrait,Width=50,Height=50});
+                header.Children.Add(new BattleThumb{Id=u.Id,Width=50,Height=50,Margin=new(4),ToolTip=u.Name});
                 header.Children.Add(head);
                 var wallet=Known(u,"wallet")?u.Profile.WalletBalance.ToString("N2"):"未知";
                 var state=Known(u,"jobs")?$"{jobs[u.Id].Count(j=>State(j)=="进行中")} 进行中 · {jobs[u.Id].Count(j=>State(j)=="可交付")} 可交付":"未知";

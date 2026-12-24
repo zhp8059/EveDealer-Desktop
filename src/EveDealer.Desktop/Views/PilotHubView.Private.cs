@@ -11,7 +11,7 @@ internal sealed partial class PilotHubView
     {
         if(!online)
             return ()=>body.Content=Card(Text(tab switch{
-                "邮件"=>"点击“读取本页”查看已授权的邮件。需要专门的邮件只读档位，正文只在选中后读取。草稿和标记仅在本地使用。",
+                "邮件"=>"点击“读取本页”查看已授权的邮件。需要在角色中心档位勾选邮件正文，正文只在选中后读取。草稿和标记仅在本地使用。",
                 "合同"=>"读取个人合同后可按方向、类型和状态查看。合同物品与竞价详情仍可从市场交易中的个人合同打开。",
                 _=>"读取角色忠诚点后，使用本机 LP 商店缓存和市场价格估算兑换收益。"},15));
         IEnumerable<long> Keys(Person u)=>tab switch
@@ -84,7 +84,7 @@ internal sealed partial class PilotHubView
             var direction=group.Any(x=>x.User.Id==c.issuer_id)?"发出":group.Any(x=>x.User.Id==c.assignee_id || x.User.Id==c.acceptor_id)?"收到":"相关";
             var owner=string.Join("、",group.Select(x=>x.User.Name));
             var state=active?"进行中":"历史";
-            rows.Add(new(state,type,$"{owner} {c.title} {c.contract_id} {Name(c.issuer_id)} {Name(c.assignee_id)} {Name(c.start_location_id)} {direction}",
+            rows.Add(new(state,type,$"{owner} {c.title} {c.contract_id} {Name(c.issuer_id)} {Name(c.assignee_id)} {Name(c.start_location_id)} {Name(c.end_location_id)} {direction}",
                 [type,c.title??"—",direction,c.status,owner,Name(c.issuer_id),Name(c.assignee_id),c.price,c.reward,c.collateral,Name(c.start_location_id),Name(c.end_location_id),When(c.date_expired),c.contract_id]));
         }
         return ()=>Table($"已读取 {users.Count(x=>x.Info.Contracts!=null)}/{users.Count} 人   ·   进行中 {rows.Count(r=>r.A=="进行中")}   ·   历史 {rows.Count(r=>r.A=="历史")}   ·   搜索“发出”或“收到”可筛选方向",

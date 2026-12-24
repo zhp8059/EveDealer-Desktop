@@ -52,10 +52,20 @@ internal sealed class CcpCombatGateway(DealerDb db) : ICombatGateway
         },ct);
 
     Task<SdeAtlas>? atlas;
-    internal void InvalidateAtlas() => atlas=null;
+    Task<Dealer.SystemCatalog>? catalogue;
+    internal void InvalidateAtlas() { atlas=null; catalogue=null; }
+    internal Task<Dealer.SystemCatalog> Systems()
+    {
+        var current=Atlas();
+        if(catalogue==null || catalogue.IsFaulted)
+            catalogue=Task.Run(async ()=>new Dealer.SystemCatalog((await current).Map.Systems.Select(s=>
+                new EveDealer.Core.Services.LogisticsRouteSystem(checked((int)s.Id),s.Name.Resolve(),s.Name.En,s.Security))));
+        return catalogue;
+    }
     internal Task<SdeAtlas> Atlas(bool reload=false)
     {
-        if(reload || atlas==null || atlas.IsFaulted)
+        if(reload)InvalidateAtlas();
+        if(atlas==null || atlas.IsFaulted)
             atlas=Task.Run(()=>
             {
                 var json=db.GetSdeMeta("ccp_atlas");

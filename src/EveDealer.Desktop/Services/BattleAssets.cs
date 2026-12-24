@@ -11,8 +11,8 @@ namespace EveDealer.Desktop.Services;
 internal static class BattleAssets
 {
     record Owner(long id,string name);
-    static readonly HttpClient Images=new(new SocketsHttpHandler{UseCookies=false,AllowAutoRedirect=false,MaxConnectionsPerServer=2})
-        {Timeout=TimeSpan.FromSeconds(10),MaxResponseContentBufferSize=256*1024};
+    static readonly HttpClient Images=new(new SocketsHttpHandler{UseCookies=false,AllowAutoRedirect=false,MaxConnectionsPerServer=4,PooledConnectionLifetime=TimeSpan.FromMinutes(10)})
+        {Timeout=TimeSpan.FromSeconds(6),MaxResponseContentBufferSize=256*1024};
 
     internal static async Task Names(IEsiClient esi,CharacterStore store,BattleSnapshot data,CancellationToken ct)
     {
@@ -83,60 +83,138 @@ internal static class BattleAssets
         return image;
     }
 
-    internal static Task<BitmapImage?> Portrait(string data,long pilot,bool online,CancellationToken ct)
+    static readonly PublicImages Cache=new(Images);
+    internal sealed class PublicImages(HttpClient client)
     {
-        var path=Path.Combine(data,"portraits");
-        if(online)Directory.CreateDirectory(path);
-        return ReadImage(path,pilot,"characters",online,ct);
-    }
+        const int Limit=256*1024;
+        readonly SemaphoreSlim lanes=new(4);
+        readonly record struct Id(string File,string Kind);
+        sealed class Job
+        {
+            internal readonly CancellationTokenSource Stop=new();
+            internal Task<BitmapImage?> Result=null!;
+            internal int Waiters;
+        }
+        readonly object gate=new();
+        readonly Dictionary<(Id,bool Online),Job> jobs=[];
+        readonly Dictionary<Id,BitmapImage> recent=[];
+        readonly Queue<Id> order=[];
 
-    internal static Task<BitmapImage?> ShipRender(string path,int type,bool online,CancellationToken ct)=>
-        ReadImage(path,type,"types",online,ct);
+        // Do not allow a cache-only request to start or join an online download.
+        internal async Task<BitmapImage?> Get(string path,long id,string kind,bool online,CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            if(id<=0 || kind is not ("characters" or "types" or "alliances" or "corporations"))return null;
+            string file=Path.Combine(path,(kind=="types"?id:-id).ToString(System.Globalization.CultureInfo.InvariantCulture)+".img");
+            var key=new Id(file,kind);
+            Job job;
+            lock(gate)
+            {
+                if(recent.TryGetValue(key,out var hit))return hit;
+                if(!jobs.TryGetValue((key,online),out job!))
+                {
+                    jobs[(key,online)]=job=new();
+                    job.Result=Read(file,id,kind,online,job.Stop.Token);
+                }
+                job.Waiters++;
+            }
+            try
+            {
+                var result=await job.Result.WaitAsync(ct).ConfigureAwait(false);
+                if(result!=null)lock(gate)
+                {
+                    if(recent.TryAdd(key,result))
+                    {
+                        order.Enqueue(key);
+                        if(order.Count>256)recent.Remove(order.Dequeue());
+                    }
+                }
+                return result;
+            }
+            finally
+            {
+                bool last;
+                lock(gate)
+                {
+                    last=--job.Waiters==0;
+                    if(last)jobs.Remove((key,online));
+                }
+                if(last)
+                {
+                    if(!job.Result.IsCompleted)job.Stop.Cancel();
+                    job.Stop.Dispose();
+                }
+            }
+        }
 
-    static async Task<BitmapImage?> ReadImage(string path,long id,string kind,bool online,CancellationToken token)
-    {
-        bool ship=kind=="types";
-        string file=Path.Combine(path,(ship?id:-id)+".img");
         static bool Recoverable(Exception e)=>e is IOException or InvalidDataException or UnauthorizedAccessException or
             HttpRequestException or OperationCanceledException or NotSupportedException or FormatException or ArgumentException or
             System.Runtime.InteropServices.COMException;
-        try
+
+        async Task<BitmapImage?> Read(string file,long id,string kind,bool online,CancellationToken token)
         {
-            if(File.Exists(file))
-            {
-                if(File.GetAttributes(file).HasFlag(FileAttributes.ReparsePoint))return null;
-                if(new FileInfo(file).Length is >0 and <=256*1024)
-                    return Decode(await File.ReadAllBytesAsync(file,token));
-            }
-        }
-        catch(Exception e) when(!token.IsCancellationRequested && Recoverable(e)){}
-        if(!online)return null;
-        BitmapImage? result=null;
-        try
-        {
-            using var request=new HttpRequestMessage(HttpMethod.Get,$"https://images.evetech.net/{kind}/{id}/{(ship?"render":kind=="characters"?"portrait":"logo")}?size=64");
-            request.Headers.UserAgent.ParseAdd("EveDealer/3.6.0");
-            using var response=await Images.SendAsync(request,token);
-            response.EnsureSuccessStatusCode();
-            var bytes=await response.Content.ReadAsByteArrayAsync(token);
-            result=Decode(bytes);
-            // Only replace a damaged cache entry once the new image has decoded.
-            string temp=file+"."+Guid.NewGuid().ToString("N")+".tmp";
             try
             {
-                await File.WriteAllBytesAsync(temp,bytes,token);
-                File.Move(temp,file,true);
+                if(File.Exists(file))
+                {
+                    if(File.GetAttributes(file).HasFlag(FileAttributes.ReparsePoint))return null;
+                    if(new FileInfo(file).Length is >0 and <=Limit)
+                        return Decode(await File.ReadAllBytesAsync(file,token).ConfigureAwait(false));
+                }
             }
-            finally {File.Delete(temp);}
+            catch(Exception e) when(!token.IsCancellationRequested && Recoverable(e)){}
+            if(!online)return null;
+            await lanes.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                var variant=kind switch{"types"=>"render","characters"=>"portrait",_=>"logo"};
+                using var request=new HttpRequestMessage(HttpMethod.Get,FormattableString.Invariant(
+                    $"https://images.evetech.net/{kind}/{id}/{variant}?size=64"));
+                request.Headers.UserAgent.ParseAdd("EveDealer/3.6.0");
+                using var response=await client.SendAsync(request,token).ConfigureAwait(false);
+                if(!response.IsSuccessStatusCode)return null;
+                var bytes=await response.Content.ReadAsByteArrayAsync(token).ConfigureAwait(false);
+                if(bytes.Length is 0 or >Limit)return null;
+                var image=Decode(bytes);
+                // A read-only data directory must not prevent showing a valid response.
+                try
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+                    var temp=file+"."+Guid.NewGuid().ToString("N")+".tmp";
+                    try
+                    {
+                        await File.WriteAllBytesAsync(temp,bytes,token).ConfigureAwait(false);
+                        File.Move(temp,file,true);
+                    }
+                    finally {File.Delete(temp);}
+                }
+                catch(Exception e) when(!token.IsCancellationRequested && Recoverable(e)){}
+                return image;
+            }
+            catch(Exception e) when(!token.IsCancellationRequested && Recoverable(e)){return null;}
+            finally {lanes.Release();}
         }
-        catch(Exception e) when(!token.IsCancellationRequested && Recoverable(e)){}
-        return result;
+    }
+
+    internal static Task<BitmapImage?> Portrait(string data,long pilot,bool online,CancellationToken ct)=>
+        Cache.Get(Path.Combine(data,"portraits"),pilot,"characters",online,ct);
+
+    internal static async Task<BitmapImage?> ShipRender(string path,int type,bool online,CancellationToken ct)
+    {
+        // Preserve old snapshots, deduplicate new renders across reports.
+        if(Guid.TryParseExact(Path.GetFileName(path),"N",out _) && Path.GetDirectoryName(path) is {} parent)
+        {
+            var legacy=await Cache.Get(path,type,"types",false,ct);
+            if(legacy!=null)return legacy;
+            path=Path.Combine(parent,"shared-ships");
+        }
+        return await Cache.Get(path,type,"types",online,ct);
     }
 
     internal static Task LoadLogos(Organization[] entries,string path,bool online,CancellationToken ct)=>
         Parallel.ForEachAsync(entries,new ParallelOptions{CancellationToken=ct,MaxDegreeOfParallelism=2},async (org,token)=>
         {
-            org.Logo??=await ReadImage(path,org.Id,org.Alliance?"alliances":"corporations",online,token);
+            org.Logo??=await Cache.Get(path,org.Id,org.Alliance?"alliances":"corporations",online,token);
         });
 
     internal static async Task<(Dictionary<int,string> Names,Dictionary<int,ImageSource> Icons,Dictionary<int,int> Groups,Organization[] Organizations)> Ships(
@@ -151,12 +229,13 @@ internal static class BattleAssets
         {
             if(online)await Names(services.Esi,services.Characters,snapshot,ct);
             var rows=Organizations(snapshot);
-            await LoadLogos(online?rows.Take(32).ToArray():rows,path,online,ct);
+            var download=online && !services.Config.OfflineImages;
+            await LoadLogos(download?rows.Take(32).ToArray():rows,path,download,ct);
             return rows;
         }
         var organizations=ReadOrganizations();
         var ships=Parallel.ForEachAsync(types.Take(256),new ParallelOptions{CancellationToken=ct,MaxDegreeOfParallelism=2},async (id,token)=>{
-            var bmp=await ReadImage(path,id,"types",online,token)??services.GetIconImage(id);
+            var bmp=await ShipRender(path,id,false,token)??services.GetIconImage(id);
             if(bmp!=null)lock(images)images[id]=bmp;
         });
         await Task.WhenAll(organizations,ships);

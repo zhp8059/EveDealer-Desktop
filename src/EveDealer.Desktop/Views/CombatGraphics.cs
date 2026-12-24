@@ -273,7 +273,7 @@ internal sealed partial class CombatView
         return panel;
     }
 
-    StackPanel InvasionPanel(IncursionSummary item,string body,string? logo)
+    StackPanel InvasionPanel(IncursionSummary item,string body,CombatLogo logo)
     {
         var box=Card($"{Security(item.Staging.Security):0.0}   {item.Staging.Name.Resolve()}",body,logo:logo);
         var influence=Math.Clamp(item.Influence,0,1);
@@ -375,7 +375,7 @@ internal sealed partial class CombatView
                         panel.Children.Add(icon);
                         text.SetBinding(TextBlock.TextProperty,new MultiBinding
                         {
-                            StringFormat="{0} / 5\n{1:0.#}%",Bindings={new Binding(key.Replace("百分比","等级")),new Binding(key)}
+                            StringFormat="{0} / 5\n{1:0.##}%",Bindings={new Binding(key.Replace("百分比","等级")),new Binding(key)}
                         });
                         text.FontSize=12;
                         panel.Children.Add(text);

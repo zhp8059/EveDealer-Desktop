@@ -91,7 +91,6 @@ internal sealed class BattleView:UserControl
     record StarRow(int Id,string Label);
     record EventRow(Loss Kill,string Text,ImageSource? 图标);
     OrgRow[] organizations=[];
-    bool onlineImages;
     BattleSnapshot? data;
     BattlePlot? plot;
     Dictionary<int,string> ships=[];
@@ -117,6 +116,7 @@ internal sealed class BattleView:UserControl
     {
         this.services=services;
         folder=Path.Combine(services.Config.DataDirectory,"battles");
+        Dealer.SystemSuggestions.Attach(systems,services.Portal.Systems,multiple:true);
         var root=new DockPanel{Margin=new Thickness(8)};
         void Dock(UIElement e,Dock place=System.Windows.Controls.Dock.Top){DockPanel.SetDock(e,place);root.Children.Add(e);}
         cancel.Click+=(_,_)=>running?.Cancel();
@@ -124,7 +124,7 @@ internal sealed class BattleView:UserControl
         list.SetResourceReference(BackgroundProperty,"PanelBgBrush");
         list.SetResourceReference(ForegroundProperty,"TextPrimaryBrush");
         var head=new WrapPanel{Children={new TextBlock{Text="战场复盘  ",FontSize=19,FontWeight=FontWeights.Bold},saved,
-            ActionButton("离线打开",async (_,_)=>await Run(false)),ActionButton("删除快照",(_,_)=>Delete()),cancel}};
+            ActionButton("打开快照",async (_,_)=>await Run(false)),ActionButton("删除快照",(_,_)=>Delete()),cancel}};
         System.Windows.Automation.AutomationProperties.SetName(saved,"离线战报，战斗时间、星系与文件大小");
         saved.SelectionChanged+=(_,_)=>saved.ToolTip=(saved.SelectedItem as FileRow)?.Label;
         head.Children.Add(reports);
@@ -449,7 +449,7 @@ internal sealed class BattleView:UserControl
                     if(report.Scope.Systems.Any(id=>!atlas.Map.Systems.Any(s=>s.Id==id)))
                         throw new InvalidDataException("战报星系在本地星图中不存在，请先更新 SDE。");
                 }
-                var ids=report?.Scope.Systems??systems.Text.Split([',','，',';','；','\n'],StringSplitOptions.RemoveEmptyEntries)
+                var ids=report?.Scope.Systems??systems.Text.Split(Dealer.SystemSuggestions.Separators.ToCharArray(),StringSplitOptions.RemoveEmptyEntries|StringSplitOptions.TrimEntries)
                     .Select(key=>checked((int)(IndustrySystemPicker.Match(atlas.Map.Systems,key)?.Id??throw new ArgumentException("无法匹配星系 "+key))))
                     .Distinct().Order().ToArray();
                 var scope=report?.Scope??new BattleScope(ids,ParseUtc(start.Text),ParseUtc(end.Text));
@@ -500,7 +500,7 @@ internal sealed class BattleView:UserControl
             }
             if(!IsLoaded)return;
             Pause();
-            data=snapshot;ships=assets.Names;organizations=assets.Organizations;onlineImages=import;
+            data=snapshot;ships=assets.Names;organizations=assets.Organizations;
             var graph=new BattlePlot{Landmarks=landmarks,ChooseCluster=i=>battlefield.SelectedIndex=i,Sides=sides,Scope=snapshot.Scope,Description=Description,Pick=Pick,Seek=Seek,HeatValue=heat.SelectedIndex==1};
             foreach(int id in snapshot.Scope.Systems)
             {
@@ -732,20 +732,18 @@ internal sealed class BattleView:UserControl
             });
             if(host==null || !IsLoaded || plot!=graph || running!=null || graph.Sides!=sides)return;
             var window=new BattleReportWindow(host,result,sides,snapshot.Names,ships,graph.Images,scope,groups,
-                graph.Stars.ToDictionary(x=>x.Key,x=>x.Value.Name.Resolve()),
+                graph.Stars,
                 organizations.DistinctBy(o=>o.Id).ToDictionary(o=>o.Id,o=>o.Logo));
             var directory=Current;
             BattleReportImages Pictures(bool online)=>new(async (key,ct)=>{
                 if(!key.Ship)return await BattleAssets.Portrait(services.Config.DataDirectory,key.Id,online,ct);
                 int type=checked((int)key.Id);
-                var render=await BattleAssets.ShipRender(directory,type,online,ct);
-                ct.ThrowIfCancellationRequested();
-                return render??services.GetIconImage(type);
-            });
-            using(var local=onlineImages?null:Pictures(false))
+                return services.GetIconImage(type)??await BattleAssets.ShipRender(directory,type,online,ct);
+            }){MaxConcurrent=4};
+            using(var local=Pictures(false))
             using(var network=Pictures(true))
             {
-                window.ConfigurePictures(local,network);
+                window.ConfigurePictures(local,network,services.Config.OfflineImages);
                 window.ShowDialog();
             }
             if(window.Board.Target is {} loss)
@@ -878,7 +876,7 @@ internal sealed class BattleView:UserControl
                 box.BringIntoView();
             };
             var pending=new Queue<OrgRow>(rows.Where(o=>o.Logo==null));
-            if(pending.Count>0)
+            if(pending.Count>0 && !services.Config.OfflineImages)
             {
                 var directory=Current;
                 var stop=new CancellationTokenSource();
@@ -921,7 +919,7 @@ internal sealed class BattleView:UserControl
                 repair.Click+=async (_,_)=>await FillMissing();
                 tools.Children.Add(repair);
             }
-            var help=Label("打开时从 CCP 自动补齐图标。联盟优先，未加入联盟的按军团归类。括号内为参战人数。左右移动后点击保存，单条改派优先。");
+            var help=Label((services.Config.OfflineImages?"图像离线模式。":"打开时从 CCP 自动补齐图标。")+"联盟优先，未加入联盟的按军团归类。括号内为参战人数。左右移动后点击保存，单条改派优先。");
             DockPanel.SetDock(help,Dock.Top);root.Children.Add(help);
         }
         if(!single){DockPanel.SetDock(assignment,Dock.Top);root.Children.Add(assignment);}

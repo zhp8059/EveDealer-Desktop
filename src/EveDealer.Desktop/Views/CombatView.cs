@@ -1,10 +1,10 @@
 using System.IO;
+using System.Net.Http;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Input;
 using System.Windows.Data;
-using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -182,6 +182,14 @@ internal sealed partial class CombatView : UserControl
             reset.Visibility = Visibility.Collapsed;
             matches.SetResourceReference(TextBlock.ForegroundProperty,"SignalBrush");
             System.Windows.Automation.AutomationProperties.SetName(search,"筛选星系");
+            Dealer.SystemSuggestions.Attach(search,()=>
+            {
+                var selected=rebellion?.Campaigns.ElementAtOrDefault(campaign.SelectedIndex);
+                var systems=war!=null?war.Systems.Select(x=>x.System):
+                    (rebellion?.Campaigns??[]).Where(c=>selected==null || c==selected).SelectMany(c=>c.Systems).Select(x=>x.System);
+                return Task.FromResult(new Dealer.SystemCatalog(systems.Select(s=>
+                    new EveDealer.Core.Services.LogisticsRouteSystem(checked((int)s.Id),s.Name.Resolve(),s.Name.En,s.Security))));
+            });
             PreviewKeyDown += (_,e) =>
             {
                 if (e.Key==Key.F && Keyboard.Modifiers==ModifierKeys.Control)
@@ -190,11 +198,9 @@ internal sealed partial class CombatView : UserControl
                     search.SelectAll();
                     e.Handled=true;
                 }
-                else if (e.Key==Key.Escape && search.IsKeyboardFocusWithin && search.Text.Length>0)
-                {
-                    search.Clear();
-                    e.Handled=true;
-                }
+            };
+            search.KeyDown+=(_,e)=>{
+                if(e.Key==Key.Escape && search.Text.Length>0){search.Clear();e.Handled=true;}
             };
             search.TextChanged+=(_,_)=>Filter();
             line.SelectionChanged+=(_,_)=>Filter();
@@ -411,34 +417,46 @@ internal sealed partial class CombatView : UserControl
     static string F(long id)=>id switch
     {
         500001=>"加达里合众国", 500002=>"米玛塔尔共和国", 500003=>"艾玛帝国",
-        500004=>"盖伦特联邦", 500010=>"古斯塔斯海盗", 500011=>"天使企业联合体",
+        500004=>"盖伦特联邦", 500010=>"古斯塔斯海盗", 500011=>"天使企业联合体", 500019=>"萨沙共和国",
         <=0=>"—", _=>Services.PublicIntel.FactionName(id)
     };
     static string English(long id)=>id switch
     {
         500001 => "Caldari State", 500002 => "Minmatar Republic", 500003 => "Amarr Empire",
-        500004 => "Gallente Federation", 500010 => "Guristas Pirates", 500011 => "Angel Cartel",
+        500004 => "Gallente Federation", 500010 => "Guristas Pirates", 500011 => "Angel Cartel", 500019 => "Sansha’s Nation",
         _ => Services.PublicIntel.FactionName(id)
     };
-    static string Logo(long id)=>$"https://images.evetech.net/corporations/{id}/logo?size=64";
-    StackPanel Card(string title,string text,double? pct=null,string? logo=null)
+    static CombatLogo Logo(long id)=>new(id);
+    StackPanel Card(string title,string text,CombatLogo logo)
     {
         var box=new StackPanel{Margin=new(7)};
         var head=new StackPanel{Orientation=Orientation.Horizontal};
-        if(runtime.LoadLogos && logo!=null)
+        var badge=new Border{Width=30,Height=30,Background=BadgeInk,CornerRadius=new(4),Margin=new(0,0,6,0),
+            Child=new TextBlock{Text=logo.Alliance?"盟":"势",HorizontalAlignment=HorizontalAlignment.Center,
+                VerticalAlignment=VerticalAlignment.Center,Foreground=Brushes.White,FontWeight=FontWeights.Bold}};
+        var hint=logo.Alliance?$"联盟 #{logo.Id}":F(logo.Id);
+        badge.ToolTip=hint;
+        head.Children.Add(badge);
+        async Task LoadBadge()
         {
-            var image=new Image{Width=28,Height=28,Margin=new(0,0,6,0)};
-            image.ImageFailed+=(_,e)=>{e.Handled=true;image.Source=null;};
-            image.Source=new BitmapImage(new Uri(logo));
-            head.Children.Add(image);
+            if(badge.Child is Image)return;
+            System.Windows.Media.Imaging.BitmapSource? image;
+            try{image=await CombatEmblems.Shared.Load(logo,runtime.LoadLogos && !PublicIntel.Testing);}
+            catch(Exception ex){System.Diagnostics.Trace.WriteLine(ex.Message);image=null;}
+            if(image==null){badge.ToolTip=hint+" · 暂未获取徽标";return;}
+            var visual=new Image{Source=image,Width=28,Height=28};
+            System.Windows.Automation.AutomationProperties.SetName(visual,hint);
+            badge.Child=visual;
+            badge.ToolTip=hint;
         }
+        _=LoadBadge();
+        if(badge.Child is not Image)box.Tag=(Action)(()=>_=LoadBadge());
         head.Children.Add(new TextBlock{Text=title,FontWeight=FontWeights.Bold,FontSize=15,VerticalAlignment=VerticalAlignment.Center});
         box.Children.Add(head);
         box.Children.Add(new TextBlock{Text=text,Margin=new(0,4,0,4),TextWrapping=TextWrapping.Wrap});
-        if(pct!=null) Bar(box,pct.Value);
         return box;
     }
-    static void Bar(StackPanel box,double pct)=>box.Children.Add(new ProgressBar{Value=Math.Clamp(pct,0,100),Height=5,Foreground=Brushes.Turquoise});
+    static readonly Brush BadgeInk=Paint("#132331");
     internal async Task<string> VerifyPublicAsync()
     {
         await Refresh();
@@ -502,9 +520,13 @@ internal sealed partial class CombatView : UserControl
                 var result = errors.Count > 0 ? "刷新失败 · " + errors[0].Replace("fw_insurgency · ", "") +
                     (rebellion == null ? "" : " · 保留上次快照") :
                     rebellion?.Campaigns.Count == 0 ? "当前没有战役" : "24h 变化按本机记录计算，— 表示缺少基线";
-                status.Text = errors.Count==0 && rebellion?.Campaigns.Count>0 ? $"{stamp} · {rebellion.Campaigns.Count} 场 / {rebellion.Campaigns.Sum(c=>c.Systems.Count)} 条 · 24h 缺基线显示 —" : $"{stamp}  ·  {result}";
+                var total=rebellion?.Campaigns.Sum(c=>c.Systems.Count)??0;
+                var baseline=rebellion?.Campaigns.Sum(c=>c.Systems.Count(x=>x.HasBaseline))??0;
+                status.Text = errors.Count==0 && rebellion?.Campaigns.Count>0 ?
+                    $"{stamp} · {rebellion.Campaigns.Count} 场 / {total} 星系 · 24h 基线 {baseline}/{total}"+(baseline<total?"（缺失显示 —）":"")
+                    : $"{stamp}  ·  {result}";
                 status.ToolTip = $"CCP 战区  ·  {stamp}  ·  {result}";
-                grid.ToolTip = "24h 变化单位为百分点，— 表示没有同一战役与星系的本机基线。";
+                grid.ToolTip = "24h 变化单位为百分点。仅比较同一战役、同一星系在 24 小时前 ±15 分钟的本机快照，缺失显示 —。";
                 return;
             }
             if(route=="势力战争")grid.ToolTip="24h 变化为同占领方的进度差（百分点），本机缺基线显示 —。击杀仅计已导入的本机战报。";
@@ -542,18 +564,22 @@ internal sealed partial class CombatView : UserControl
         extra.ItemsSource=data.Flips.Select(x=>new
         {
             本机观测=x.ObservedAt.LocalDateTime.ToString("MM-dd HH:mm"),
-            夺取星系=$"{x.System?.Security:0.0}  {x.System?.Name.Resolve()}\n{x.System?.Region.Resolve()}",
+            夺取星系=$"{(x.System==null?"—":GameFormat.FormatSecurity(x.System.Security))}  {x.System?.Name.Resolve()}\n{x.System?.Region.Resolve()}",
             占领变更=$"{F(x.FromFactionId)}\n→ {F(x.ToFactionId)}"
         }).ToList();
         extra.RowHeight=46;
         DockDetails();
     }
 
+    internal static string CampaignLine(string? observed,bool hasWarMap)
+        =>!string.IsNullOrEmpty(observed)?LineLabel(observed):hasWarMap?"战区外":"—";
+
     async Task LoadCampaignLines()
     {
         try
         {
             var systems = await gateway.Read("fw_systems", gateway.FetchSystemsAsync);
+            if(systems.Systems.Count==0)throw new InvalidDataException("ESI 未返回战区星系。");
             campaignLines = systems.Systems.ToDictionary(s => s.System.Id);
             line.IsEnabled = true;
             line.ToolTip = "按 ESI 常规战区和本地星门推算，外围星系不分线";
@@ -561,7 +587,7 @@ internal sealed partial class CombatView : UserControl
         }
         catch (Exception ex)
         {
-            line.ToolTip = "战线暂不可用 · " + DisplayError(ex);
+            line.ToolTip = (campaignLines.Count==0?"战线暂不可用 · ":"战线沿用上次快照 · ") + DisplayError(ex);
             if (campaignLines.Count == 0) { line.SelectedIndex = 0; line.IsEnabled = false; }
         }
     }
@@ -574,7 +600,7 @@ internal sealed partial class CombatView : UserControl
     internal static (string Target,string Peak) CampaignProgress(string name,int completed,int goal,double? peak)
     {
         string target=goal>0?$"{completed}/{goal}（{ThresholdPercent(completed,goal):0.#}%）":"目标未公布";
-        return ($"{name}达标 {target}",peak.HasValue?$"单星系最高 {peak:0.##}%":"暂无星系数据");
+        return ($"{name} 5 级 {target}",peak.HasValue?$"单星系最高 {peak:0.##}%":"暂无星系数据");
     }
 
     void Campaigns(FwInsurgencyResponse data)
@@ -598,17 +624,19 @@ internal sealed partial class CombatView : UserControl
             {
                 var o=c.Origin;
                 var panel=Card($"{F(group.Key)}   {English(group.Key)}",
-                    $"{group.Count()} 场战役 / {ids} 星系    ·    {CampaignState(c.State)}  {c.StartAt.LocalDateTime:MM-dd HH:mm}\n"+
-                    $"{o.Security:0.0}   {o.Name.Resolve()}  ·  {o.Region.Resolve()}   /   {c.Systems.Count} 星系",null,Logo(group.Key));
+                    $"{CampaignState(c.State)}    ·    {c.StartAt.LocalDateTime:MM-dd HH:mm} 开始    ·    {c.Systems.Count} 星系\n"+
+                    $"起源  {Security(o.Security):0.0}   {o.Name.Resolve()}  ·  {o.Region.Resolve()}",Logo(group.Key));
                 panel.Margin=new Thickness(3);
-                void Meter(string label,int completed,int target,double? peak,Brush color)
+                void Meter(string label,int completed,int target,Func<FwCampaignSystem,double> get,Brush color)
                 {
+                    var top=c.Systems.MaxBy(get);
+                    double? peak=top==null?null:get(top);
                     var (goal,highest)=CampaignProgress(label,completed,target,peak);
                     var row=new System.Windows.Controls.Primitives.UniformGrid{Columns=2,Margin=new(0,2,0,2)};
                     void Add(string text,double? value,string hint)
                     {
                         var cell=new StackPanel{ToolTip=hint,Margin=new(0,0,8,0)};
-                        cell.Children.Add(new TextBlock{Text=text,Margin=new(0,0,0,2)});
+                        cell.Children.Add(new TextBlock{Text=text,Margin=new(0,0,0,2),TextWrapping=TextWrapping.Wrap});
                         if(value.HasValue)
                         {
                             var bar=new ProgressBar{Value=value.Value,Height=6,Foreground=color};
@@ -618,11 +646,12 @@ internal sealed partial class CombatView : UserControl
                         row.Children.Add(cell);
                     }
                     Add(goal,target>0?ThresholdPercent(completed,target):null,"达到第 5 级的星系数 / 战役目标");
-                    Add(highest,peak,"本战役所有星系中最高的"+label+"百分比");
+                    var peakText=top==null?highest:$"{label}最高 {peak:0.##}% · {top.System.Name.Resolve()}";
+                    Add(peakText,peak,top==null?highest:$"{top.System.Name.En} · {highest}");
                     panel.Children.Add(row);
                 }
-                Meter("腐蚀",c.Corrupted,c.CorruptionThreshold,c.Systems.Max(x=>(double?)x.CorruptionPct),Brushes.MediumSeaGreen);
-                Meter("镇压",c.Suppressed,c.SuppressionThreshold,c.Systems.Max(x=>(double?)x.SuppressionPct),Brushes.DeepSkyBlue);
+                Meter("腐蚀",c.Corrupted,c.CorruptionThreshold,x=>x.CorruptionPct,Brushes.MediumSeaGreen);
+                Meter("镇压",c.Suppressed,c.SuppressionThreshold,x=>x.SuppressionPct,Brushes.DeepSkyBlue);
                 var position = data.Campaigns.IndexOf(c);
                 var b=Btn("",()=>campaign.SelectedIndex=position);
                 b.HorizontalContentAlignment=HorizontalAlignment.Stretch;
@@ -630,7 +659,7 @@ internal sealed partial class CombatView : UserControl
                 b.Tag=position;
                 b.Content=panel;
                 StretchCard(b);
-                b.ToolTip=$"战役 #{c.CampaignId}   {c.State}   {o.Name.En}";
+                b.ToolTip=$"战役 #{c.CampaignId}   {c.State}   {o.Name.En}\n本势力共 {group.Count()} 场战役 / {ids} 星系，左侧为 5 级星系数与目标，右侧为本场最高进度。";
                 cards.Children.Add(b);
             }
         }
@@ -678,7 +707,7 @@ internal sealed partial class CombatView : UserControl
         {
             if(x.OccupierFactionId>0)return F(x.OccupierFactionId);
             if(Warzone(x) is {OccupierFactionId:>0} w)return F(w.OccupierFactionId)+"（ESI）";
-            return x.System.Security>=.45?"高安 · 无战区占领":"未提供";
+            return campaignLines.Count>0 && Warzone(x)==null?"无战区占领":"未提供";
         }
         static string Level(int stage) => stage.ToString();
         var selected=rebellion.Campaigns.ElementAtOrDefault(campaign.SelectedIndex);
@@ -690,7 +719,7 @@ internal sealed partial class CombatView : UserControl
                 return new
             {
                 星系 = x.System.Name.Resolve(), 安等 = Security(x.System.Security),
-                战线 = string.IsNullOrEmpty(Line(x))?(line.IsEnabled?"战区外":"—"):LineLabel(Line(x)),
+                战线 = CampaignLine(Line(x),campaignLines.Count>0),
                 战役 = c.Origin.Name.Resolve(), 状态=CampaignState(c.State), 占领者=Occupier(x), 腐蚀百分比 = x.CorruptionPct, 镇压百分比 = x.SuppressionPct,
                 腐蚀等级 = Level(x.CorruptionState), 镇压等级 = Level(x.SuppressionState),
                 腐蚀变化24h = x.HasBaseline ? x.Corruption24h : (double?)null,
@@ -750,24 +779,37 @@ internal sealed partial class CombatView : UserControl
             var button=Btn("",()=>_=Detail(x.Id));
             button.HorizontalContentAlignment=HorizontalAlignment.Stretch;
             cards.Children.Add(button);
-            void Render(string name,string? logo)
+            var current=PublicIntel.Cached<Map>("sovereignty/systems")?.Value.solar_systems
+                .FirstOrDefault(s=>s.solar_system_id==x.Staging.Id)?.claim;
+            var owner=current?.alliance is {} alliance?new IncursionSovereignty{AllianceId=alliance.alliance_id}:
+                current?.faction is {} npc?new IncursionSovereignty{FactionId=npc.faction_id}:
+                current?.unclaimed==true?new IncursionSovereignty():x.Sov;
+            string name=ObservedName(owner)??(current?.unclaimed==true?"无主权":"暂无主权快照");
+            var emblem=owner.AllianceId>0?new CombatLogo(owner.AllianceId,true):Logo(owner.FactionId>0?owner.FactionId:500019);
+            string Body()=>$"{x.Constellation.Name.Resolve()} / {x.Region.Name.Resolve()}    ·    {name}\n"+
+                $"{x.InfestedCount} 星系  ·  持续 {FormatDuration(x,runtime.Clock())}  {(x.HasBoss?"◆ 母舰":"")}";
+            var box=InvasionPanel(x,Body(),emblem);
+            button.Content=box;
+            StretchCard(button);
+            var body=(TextBlock)box.Children[1];
+            incursionClockRefreshers[x.Id]=()=>
             {
-                string Body()=>$"{x.Constellation.Name.Resolve()} / {x.Region.Name.Resolve()}    ·    {name}\n"+
-                    $"{x.InfestedCount} 星系  ·  持续 {FormatDuration(x,runtime.Clock())}  {(x.HasBoss?"◆ 母舰":"")}";
-                var box=InvasionPanel(x,Body(),logo);
-                button.Content=box;
-                StretchCard(button);
-                if(box.Children.Count>1 && box.Children[1] is TextBlock body)incursionClockRefreshers[x.Id]=()=>body.Text=Body();
-            }
-            Render(ObservedName(x.Sov)??"正在核对主权…",null);
-            if(runtime.LoadLogos && !PublicIntel.Testing)_=Resolve();
+                body.Text=Body();
+                if(box.Tag is Action retry)retry();
+            };
+            if(owner.AllianceId>0 && runtime.LoadLogos && !PublicIntel.Testing)_=Resolve();
             async Task Resolve()
             {
-                try{var s=await Sovereignty(x.Staging.Id);if(version==cardVersion)Render(s.Name=="未知"?ObservedName(x.Sov)??"暂无主权快照":s.Name,s.Logo);}
+                try
+                {
+                    var identity=await gateway.ReadDefault<Identity>($"alliances/{owner.AllianceId}");
+                    if(version!=cardVersion)return;
+                    name=$"{identity.name} [{identity.ticker}]";
+                    body.Text=Body();
+                }
                 catch(Exception e){button.ToolTip=DisplayError(e);}
             }
         }
-
     }
     static string? ObservedName(IncursionSovereignty sov)
     {
@@ -783,8 +825,28 @@ internal sealed partial class CombatView : UserControl
         if(at!=null && observed!=null)return "观测 · "+observed;
         if(runtime.LoadLogos && !PublicIntel.Testing)
         {
-            var (name,_)=await Sovereignty(system,at);
-            if(name!="未知")return name;
+            if(at==null)
+            {
+                var claim=PublicIntel.Cached<Map>("sovereignty/systems")?.Value.solar_systems
+                    .FirstOrDefault(s=>s.solar_system_id==system)?.claim;
+                if(claim?.alliance is {} alliance)
+                {
+                    try
+                    {
+                        var identity=await gateway.ReadDefault<Identity>($"alliances/{alliance.alliance_id}");
+                        return $"{identity.name} [{identity.ticker}]";
+                    }
+                    catch(Exception e) when(e is HttpRequestException or OperationCanceledException or JsonException or IOException)
+                    {return $"联盟 #{alliance.alliance_id}";}
+                }
+                if(claim?.faction is {} npc)return F(npc.faction_id);
+                if(claim?.unclaimed==true)return "无主权";
+            }
+            else
+            {
+                var (name,_)=await Sovereignty(system,at);
+                if(name!="未知")return name;
+            }
         }
         return observed==null?(at!=null?"未留主权记录":"暂无主权快照"):"观测 · "+observed;
     }
@@ -829,7 +891,7 @@ internal sealed partial class CombatView : UserControl
         try
         {
             var data=await gateway.Read("incursion_detail:"+id,()=>gateway.FetchDetailAsync(id));
-            var rows=await Task.WhenAll(data.Systems.Select(async x=>new{编号=id,星系=x.System.Name.Resolve(),安等=x.System.Security,集结=x.Staging,当前主权=(await Sovereignty(x.System.Id)).Name}));
+            var rows=await Task.WhenAll(data.Systems.Select(async x=>new{编号=id,星系=x.System.Name.Resolve(),安等=x.System.Security,集结=x.Staging,当前主权=await OwnerLabel(x.System.Id,new(),null)}));
             if(version==detailVersion)
             {
                 extra.ItemsSource=rows;

@@ -20,6 +20,7 @@ public sealed class LogisticsRouteGraph
     readonly Dictionary<int,List<int>> _gates=new();
 
     public int SystemCount=>_systems.Count;
+    public IEnumerable<LogisticsRouteSystem> Systems=>_systems.Select(s=>new LogisticsRouteSystem(s.Key,s.Value.Name,s.Value.English,s.Value.Security));
 
     public static LogisticsRouteGraph From(IEnumerable<LogisticsRouteSystem> systems,IEnumerable<(int From,int To)> gates)
     {

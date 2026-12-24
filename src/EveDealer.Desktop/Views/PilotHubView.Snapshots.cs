@@ -31,6 +31,8 @@ internal sealed partial class PilotHubView
                 Content=locations?new ScrollViewer{Content=extra,MaxHeight=106,VerticalScrollBarVisibility=ScrollBarVisibility.Auto}:extra});
         }
         var search=Search("名称、角色或地点");
+        if(page is "资产" or "蓝图" or "工业" or "市场订单" or "合同")
+            Dealer.SystemSuggestions.Attach(search,s.Portal.Systems,mixed:true);
         var a=Options(first);
         var b=Options(second);
         var count=Text("");

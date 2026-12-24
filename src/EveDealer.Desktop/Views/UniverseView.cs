@@ -61,6 +61,7 @@ internal sealed class UniverseView : UserControl
         bar.Children.Add(new TextBlock{Text=sovereignty?"主权":"工业系数",FontSize=20,FontWeight=FontWeights.Bold,Margin=new Thickness(0,0,16,0)});
         bar.Children.Add(new TextBlock{Text=sovereignty?"星系 / 联盟":"搜索星系",VerticalAlignment=VerticalAlignment.Center});
         bar.Children.Add(search);
+        Dealer.SystemSuggestions.Attach(search,services.Portal.Systems,enabled:()=>!sovereignty||party.SelectedIndex<=0,mixed:true);
         filter.ItemsSource=sovereignty?new[]{"全部","增强","变更"}:new[]{"全部","00","低安","高安"};
         filter.SelectedIndex=0;
         filter.ToolTip=sovereignty?"主权状态":"安全等级 · 00 为零安，低安大于 0 且小于 0.45，高安从 0.45 起";

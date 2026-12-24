@@ -20,7 +20,7 @@ internal sealed class BattleReportWindow:Window
 
     public BattleReportWindow(Window owner,BattleReports report,BattleSides sides,Dictionary<long,string> names,
         Dictionary<int,string> ships,Dictionary<int,ImageSource> images,string scope,Dictionary<int,string> groups,
-        Dictionary<int,string> stars,Dictionary<long,ImageSource?> logos)
+        Dictionary<int,MaoshaPort.Starmap.StarSystem> stars,Dictionary<long,ImageSource?> logos)
     {
         Owner=owner;
         Title="战场复盘 · 战斗报表";
@@ -38,21 +38,26 @@ internal sealed class BattleReportWindow:Window
         string Side(int i)=>i<0?"无角色 ID":sides.Labels[i];
         string OwnerName(long id)=>id<=0?"—":names.GetValueOrDefault(id,"#"+id);
         string Ship(int id)=>id>0?ships.GetValueOrDefault(id,"#"+id):"未提供船型";
-        static decimal? Known(BattleReports.Totals r)=>r.Priced>0?r.Value:null;
+        static decimal? Known(BattleReports.Totals r)=>r.Losses==0 || r.Priced>0?r.Value:null;
         static int? Finals(BattleReports.Totals r)=>r.UnknownFinals>0?null:r.Finals;
         static decimal? Out(BattleReports.Totals r)=>r.MissingOut>0?null:r.Dealt;
         static decimal? In(BattleReports.Totals r)=>r.MissingIn>0?null:r.Taken;
         var t=report.Total;
         Top(new TextBlock{Text=scope,TextTrimming=TextTrimming.CharacterEllipsis,ToolTip=scope});
         Top(new TextBlock{FontSize=15,FontWeight=FontWeights.SemiBold,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,5,0,8),
-            Text=$"{report.People.Count:N0} 人    损失 {t.Losses:N0} 条    已知估值 {(Known(t)?.ToString("N2")??"未知")} ISK（{t.Priced:N0}/{t.Losses:N0}）    已知输出 {t.Dealt:N0}    已知承伤 {t.Taken:N0}"+
+            Text=$"{report.People.Count:N0} 人    损失 {t.Losses:N0} 条    已知估值 {(Known(t)?.ToString("N2")??"未知")} ISK（{t.Priced:N0}/{t.Losses:N0}）    输出 {BattleComparison.Output(t)}"+
+            (report.Teams.TryGetValue(-1,out var anonymous)?$"（含无角色 ID {BattleComparison.Output(anonymous)}）":"")+
+            $"    承伤 {BattleComparison.Taken(t)}"+
             (t.MissingIn+t.MissingOut>0?$"    缺失伤害 {t.MissingIn+t.MissingOut:N0} 条":"")});
         System.Windows.Automation.AutomationProperties.SetName(search,"筛选报表");
         Top(new WrapPanel{Margin=new Thickness(0,0,0,5),Children={new TextBlock{Text="表内筛选",VerticalAlignment=VerticalAlignment.Center},search,LoadPictures,count}});
         DockPanel.SetDock(note,Dock.Bottom);
         root.Children.Add(note);
         root.Children.Add(tabs);
-        Board=new(report,sides,names,ships,images,groups,stars,logos);
+        Board=new(report,sides,names,ships,images,groups,stars.ToDictionary(x=>x.Key,x=>x.Value.Name.Resolve()),logos);
+        Dealer.SystemSuggestions.Attach(search,()=>Task.FromResult(new Dealer.SystemCatalog(stars.Select(x=>
+            new LogisticsRouteSystem(x.Key,x.Value.Name.Resolve(),x.Value.Name.En,x.Value.Security)))),
+            enabled:()=>tabs.SelectedIndex==0 && Board.Timeline.IsChecked==true,mixed:true);
         tabs.Items.Add(new TabItem{Header="阵营对照",Content=Board});
 
         Add("势力总览",report.Teams.OrderBy(x=>x.Key).Select(x=>new{
@@ -69,8 +74,8 @@ internal sealed class BattleReportWindow:Window
             图标ID=x.Value.Ships.Count>0?x.Value.Ships.Min():0,图标=images.GetValueOrDefault(x.Value.Ships.Count>0?x.Value.Ships.Min():0),
             势力=string.Join(" / ",x.Value.Sides.Order().Select(Side)),
             输出=Out(x.Value),承伤=In(x.Value),参与击毁=x.Value.Participations,最后一击=Finals(x.Value),损失=x.Value.Losses,
-            已知估值=Known(x.Value),军团=OwnerName(x.Value.Corporation),
-            联盟=OwnerName(x.Value.Alliance),首次=x.Value.First,末次=x.Value.Last,角色ID=x.Key}),
+            已知估值=Known(x.Value),已估=x.Value.Priced,军团=OwnerName(x.Value.Corporation),
+            联盟=OwnerName(x.Value.Alliance),首次=x.Value.First.UtcDateTime,末次=x.Value.Last.UtcDateTime,角色ID=x.Key}),
             "按角色 ID 去重，含受害者及攻击者。参与击毁按不同邮件计。组织取最后一次记录。无角色 ID 的条目不计入人数。");
         var denominators=report.Fleet.GroupBy(x=>x.Key.Side).ToDictionary(g=>g.Key,g=>g.Sum(x=>(long)x.Value.Pilots.Count));
         Add("舰队编成",report.Fleet.OrderBy(x=>x.Key.Side).ThenByDescending(x=>x.Value.Pilots.Count).Select(x=>new{
@@ -85,17 +90,24 @@ internal sealed class BattleReportWindow:Window
         Refresh();
     }
 
-    internal void ConfigurePictures(BattleReportImages? local,BattleReportImages network)
+    internal void ConfigurePictures(BattleReportImages? local,BattleReportImages network,bool offline=false)
     {
-        SetValue(BattleThumb.CatalogProperty,local??network);
-        if(local==null)return;
+        var onlyLocal=new CheckBox{Content="图像离线",IsChecked=offline && local!=null,IsEnabled=local!=null,
+            VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(3,0,8,0),
+            ToolTip="仅当前报表。勾选后停止联网补图，只使用已有缓存和本地图标。默认模式可在设置中调整。"};
+        if(LoadPictures.Parent is Panel panel)panel.Children.Insert(panel.Children.IndexOf(LoadPictures),onlyLocal);
         LoadPictures.Visibility=Visibility.Visible;
-        LoadPictures.Click+=(_,_)=>{
-            SetValue(BattleThumb.CatalogProperty,network);
-            LoadPictures.IsEnabled=false;
-            LoadPictures.Content="已启用联网补图";
-            LoadPictures.ToolTip="仅当前报表，关闭即停止";
-        };
+        void Apply()
+        {
+            bool fromDisk=onlyLocal.IsChecked==true;
+            SetValue(BattleThumb.CatalogProperty,fromDisk?local:network);
+            LoadPictures.Content=fromDisk?"重读本地图像":"重试缺图";
+            LoadPictures.ToolTip=fromDisk?"重新检查本地缓存。取消勾选可从 CCP 补图。":
+                "自动补齐可见角色头像和舰图。只向 CCP 图像服务发送公开数字 ID，关闭报表即停止。";
+        }
+        onlyLocal.Click+=(_,_)=>Apply();
+        LoadPictures.Click+=(_,_)=>((BattleReportImages)GetValue(BattleThumb.CatalogProperty)).Retry();
+        Apply();
     }
 
     void Add<T>(string title,IEnumerable<T> rows,string help)
@@ -163,13 +175,14 @@ internal sealed class BattleReportWindow:Window
         if(tab.Content==Board)
         {
             Board.Render(key);
-            count.Text="筛选仅影响明细 · 时间线按 UTC 分钟对齐";
+            count.Text="筛选仅影响明细 · 时间线仅同秒并排";
             note.ToolTip=note.Text="效率为对方损失占两方总损失的比例。参战人数按角色去重，编成按最后记录的组织归类。无角色 ID 的攻击见伤害统计。";
             return;
         }
         var (grid,help,materialize)=pages[tab];
         grid.ItemsSource??=materialize();
         grid.Items.Filter=key.Length==0?null:row=>row.ToString()!.Contains(key,StringComparison.OrdinalIgnoreCase);
+        if(grid.Items.Count>0)grid.ScrollIntoView(grid.Items[0]);
         count.Text=$"{grid.Items.Count:N0} 行 · 可排序，Ctrl+C 复制选中行 · 表内筛选不改变上方总计";
         note.ToolTip=note.Text=help;
     }

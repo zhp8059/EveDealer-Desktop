@@ -362,6 +362,45 @@ public sealed class DashboardRefreshTests
         public void UpdateRouteBadge(int originRegion, int destRegion) { }
     }
 
+    [Theory]
+    [InlineData("character",8,false,false)]
+    [InlineData("unknown",8,false,false)]
+    [InlineData("corporation",13,false,false)]
+    [InlineData("pilot_read",18,false,false)]
+    [InlineData("pilot_mail",19,false,true)]
+    [InlineData("all",21,true,false)]
+    [InlineData("personal_full",21,false,false)]
+    [InlineData("personal_full_mail",22,false,true)]
+    [InlineData("combined",29,true,false)]
+    [InlineData("combined_mail",30,true,true)]
+    public void MergedLoginTiersRetainExplicitConsentAndLegacySets(string tier,int count,bool corp,bool mail)
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            var config=new AppConfig{DataDirectory=dir.FullName};
+            File.WriteAllText(Path.Combine(dir.FullName,"settings-prefs.json"),System.Text.Json.JsonSerializer.Serialize(new {ScopeTier=tier}));
+            var scopes=SettingsView.ToolbarLoginScopes(config);
+            Assert.Equal(count,scopes.Distinct().Count());
+            Assert.Equal(count,scopes.Count);
+            Assert.Empty(AppConfig.AuditScopes(scopes));
+            Assert.Equal(mail,scopes.Contains("esi-mail.read_mail.v1"));
+            Assert.Equal(corp,scopes.Contains("esi-contracts.read_corporation_contracts.v1"));
+            if(tier=="combined_mail")
+            {
+                // The registered set also includes publicData. A registration does not grant mail by default.
+                var registered=MaoshaPort.Auth.EveSsoDefaults.EnabledScopes.Except(["publicData"]).Concat([
+                    "esi-characters.read_fatigue.v1", "esi-characters.read_loyalty.v1", "esi-clones.read_clones.v1",
+                    "esi-clones.read_implants.v1", "esi-industry.read_character_mining.v1", "esi-location.read_online.v1",
+                    "esi-location.read_ship_type.v1", "esi-mail.read_mail.v1", "esi-skills.read_skillqueue.v1"]);
+                Assert.Equal(registered.Order(StringComparer.Ordinal),scopes.Order(StringComparer.Ordinal));
+                Assert.Empty(SettingsView.GetScopesForTier("all").Except(scopes));
+                Assert.Empty(SettingsView.GetScopesForTier("pilot_mail").Except(scopes));
+            }
+        }
+        finally{dir.Delete(true);}
+    }
+
     [Fact]
     public void MailReadIsOptInAndHasNoWriteScope()
     {

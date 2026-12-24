@@ -861,6 +861,7 @@ public sealed class TradeView : UserControl
         }
         var origin = Field("起点", "", 130); var destination = Field("终点", "", 130);
         var avoid = Field("避让", "", 150); avoid.ToolTip = "星系全名或 ID，支持中英文逗号、顿号、分号分隔。";
+        Dealer.SystemSuggestions.Route(origin,destination,avoid,graph.Systems);
         var fee = Field("每跳 ISK", "0", 80);
         var strategy = new ComboBox { ItemsSource = new[] { "最少跳数", "高安优先" }, SelectedIndex = 0, Width = 110, Margin = new Thickness(6, 0, 6, 0) };
         strategy.ToolTip = "高安优先先减少经过的非高安/未知星系，再比较跳数；高安按静态安全等级 0.45–1 判断。";

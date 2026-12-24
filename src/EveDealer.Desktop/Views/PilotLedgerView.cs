@@ -267,7 +267,7 @@ internal sealed class PilotLedgerView : UserControl
         });
         var details=new StackPanel();
         var mode=0;
-        var search=new TextBox{Width=176,Margin=new(3),ToolTip="搜索角色、物品、类型、交易方或说明"};
+        var search=new TextBox{Width=176,Margin=new(3),ToolTip="搜索星系、角色、物品、类型、交易方或说明"};
         var filters=new WrapPanel();
         ComboBox Options(IEnumerable<string> values,string hint)
         {
@@ -288,7 +288,7 @@ internal sealed class PilotLedgerView : UserControl
             if(mode==0)
             {
                 var list=book.Flows.Where(f=>Pass(category,f.Row.Category)&&Pass(kind,f.Row.Kind)&&
-                    (Match(f.Pilot)||Match(f.First)||Match(f.Second)||Match(f.Row.Kind)||Match(f.Note))).ToArray();
+                    (Match(f.Pilot)||Match(f.First)||Match(f.Second)||Match(f.System)||Match(f.Row.Kind)||Match(f.Note))).ToArray();
                 details.Children.Add(Label($"流水  {list.Length:N0} 笔 · 已知净额  {Amount(Known(list.Select(f=>f.Change)))} ISK",Muted));
                 details.Children.Add(FlowGrid(list));
             }
@@ -312,6 +312,7 @@ internal sealed class PilotLedgerView : UserControl
             filters.Children.Add(i==0?kind:item);
             Show();
         }
+        Dealer.SystemSuggestions.Attach(search,services.Portal.Systems,accepted:Show,mixed:true);
         search.KeyDown+=(_,e)=>{if(e.Key==Key.Enter)Show();};
         body.Children.Add(Row(Tabs(["流水","交易"],Set),filters,search,ButtonOf("搜索",Show),ButtonOf("清空",()=>
         {

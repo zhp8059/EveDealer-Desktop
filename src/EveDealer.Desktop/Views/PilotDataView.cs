@@ -68,6 +68,8 @@ internal sealed class PilotDataView:UserControl
         }
         bar.Children.Add(new TextBlock{Text="  筛选 ",VerticalAlignment=VerticalAlignment.Center});
         bar.Children.Add(search);
+        if(source is Resource.PersonalContracts or Resource.CorpContracts)
+            Dealer.SystemSuggestions.Attach(search,s.Portal.Systems,mixed:true);
         search.TextChanged+=(_,_)=>Filter();
         DockPanel.SetDock(bar,Dock.Top);root.Children.Add(bar);
         DockPanel.SetDock(note,Dock.Top);root.Children.Add(note);

@@ -129,10 +129,12 @@ internal class Operations
         return ids;
     }
 
+    internal IEnumerable<LogisticsRouteSystem> Systems=>systems.Select(s=>new LogisticsRouteSystem(s.Key,s.Value.Name,s.Value.English,s.Value.Security));
+
     internal List<Hop> Route(string origin,string destination,bool preferHigh=false,HashSet<int>? avoid=null)
     {
         var graph=LogisticsRouteGraph.From(
-            systems.Select(system=>new LogisticsRouteSystem(system.Key,system.Value.Name,system.Value.English,system.Value.Security)),
+            Systems,
             gates.SelectMany(pair=>pair.Value.Select(to=>(pair.Key,to))));
         return graph.Route(origin,destination,preferHigh,avoid).Select(hop=>new Hop(hop.Step,hop.SystemId,hop.Name,hop.Security)).ToList();
     }
@@ -181,6 +183,7 @@ public partial class Shell
         var to=Field("终点","艾玛");
         var cost=Field("每跳 ISK","0");
         var avoid=Field("避让（逗号分隔）","");
+        SystemSuggestions.Route(from,to,avoid,data.Systems);
         avoid.Width=185;
         avoid.ToolTip="输入星系全名或 ID，支持中英文逗号、顿号和分号。";
         var skip=new Button{Content="避让选中",IsEnabled=false,Padding=new Thickness(6)};

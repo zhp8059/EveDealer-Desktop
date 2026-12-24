@@ -15,6 +15,7 @@ public sealed class AppConfig
     public string DataDirectory { get; set; } = "data";
     public bool DarkTheme { get; set; } = false;
     public bool CompactRows { get; set; } = false;
+    public bool OfflineImages { get; set; }
     public int DefaultOriginRegion { get; set; } = 10000002;      // Jita
     public int DefaultDestinationRegion { get; set; } = 10000043; // Amarr
 

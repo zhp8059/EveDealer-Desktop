@@ -51,62 +51,140 @@ public sealed class BattleComparisonTests
         Assert.Equal(1,report.Members[(2,1)].Losses);
         Assert.Null(BattleReports.Efficiency(report.Teams[1],report.Teams[2]));
         Assert.True(report.Teams[1].UnknownTarget);
+        Assert.Equal("已知 80",BattleComparison.Output(report.Teams[1]));
+        Assert.Equal("未知",BattleComparison.Output(report.Fleet[(1,100)]));
+        events[0]=events[0] with {Victim=events[0].Victim with {DamageKnown=false},
+            Attackers=[new(2,22,0,200,0,DamageKnown:false)]};
+        report=Read(sides,events);
+        Assert.False(report.Teams[2].UnknownTarget);
+        Assert.Equal("已知 40",BattleComparison.Output(report.Teams[2]));
+        Assert.Equal("未知",BattleComparison.Taken(report.Members[(2,1)]));
+        Assert.Equal("已知 120",BattleComparison.Taken(report.Teams[2]));
     }
 
     [Fact]
-    public Task BoardFiltersDrillsAndPairsOnlyTheSameUtcMinute()=>OnSta(()=>{
+    public Task BoardFiltersDrillsAndPairsOnlyTheSameUtcSecond()=>OnSta(()=>{
         var sides=Sides();
         var board=new BattleComparison(Read(sides,Records()),sides,new(){{1,"阿甲"},{2,"乙乙"},{101,"联盟甲"}},
             new(){{100,"飞船"},{101,"飞船二"}},[],new(){{10,"护卫舰"}},new(){{42,"星域"}},[]);
         BattleComparison.Pair Pair(int i)=>(BattleComparison.Pair)board.Rows.Items[i];
+        BattleComparison.Entry Left(int i)=>(BattleComparison.Entry)board.LeftRows.Items[i];
+        BattleComparison.Entry Right(int i)=>(BattleComparison.Entry)board.RightRows.Items[i];
         void Layout(double width)
         {
             board.Measure(new Size(width,570));
             board.Arrange(new Rect(0,0,width,570));
             board.UpdateLayout();
-            Assert.True(board.Rows.ActualHeight>0);
+            Assert.True(board.LeftRows.ActualHeight>0);
         }
         Layout(980);
-        Assert.Equal("阿甲",Pair(0).A!.Name);
-        Assert.Equal(1,Pair(0).A!.PilotId);
-        Assert.Equal(100,Pair(0).A!.ShipId);
-        Assert.Equal("乙乙",Pair(0).B!.Name);
+        Assert.Equal("阿甲",Left(0).Name);
+        Assert.Equal(1,Left(0).PilotId);
+        Assert.Equal(100,Left(0).ShipId);
+        Assert.Equal("乙乙",Right(0).Name);
         Assert.True(VirtualizingPanel.GetIsVirtualizing(board.Rows));
+        Assert.True(VirtualizingPanel.GetIsVirtualizing(board.LeftRows));
+        Assert.True(VirtualizingPanel.GetIsVirtualizing(board.RightRows));
         board.Summary.IsChecked=true;
+        Assert.Single(board.LeftRows.Items.Cast<BattleComparison.Entry>());
+        Assert.Equal("400",Left(0).Number);
+        board.LeftMetric.SelectedIndex=2;
+        Assert.Equal(2,board.LeftRows.Items.Count);
+        Assert.Contains(board.LeftRows.Items.Cast<BattleComparison.Entry>(),r=>r.ShipId==101 && r.Sub=="无战损");
         board.LeftGroup.SelectedIndex=1;
         board.LeftMetric.SelectedIndex=1;
         Layout(520);
-        Assert.Equal("护卫舰",Pair(0).A!.Name);
-        Assert.Equal(0,Pair(0).A!.ShipId);
-        Assert.Equal(300,Pair(0).B!.ShipId);
-        Assert.Equal("160",Pair(0).A!.Number);
+        Assert.Equal("护卫舰",Left(0).Name);
+        Assert.Equal(0,Left(0).ShipId);
+        Assert.Equal(300,Right(0).ShipId);
+        Assert.Equal("160",Left(0).Number);
         Assert.Equal(0,board.RightGroup.SelectedIndex);
         Assert.Equal(0,board.RightMetric.SelectedIndex);
         board.Timeline.IsChecked=true;
-        Assert.Equal(3,board.Rows.Items.Count);
+        Assert.Equal(4,board.Rows.Items.Count);
         Assert.Equal(1,Pair(0).A!.Event!.Id);
-        Assert.Equal(2,Pair(0).B!.Event!.Id);
-        Assert.Equal(2,Pair(0).B!.PilotId);
-        Assert.Equal(200,Pair(0).B!.ShipId);
-        Assert.Null(Pair(1).B);
-        Assert.Null(Pair(2).A);
-        board.Rows.SelectedIndex=2;
+        Assert.Null(Pair(0).B);
+        Assert.Null(Pair(1).A);
+        Assert.Equal(2,Pair(1).B!.Event!.Id);
+        Assert.Equal(2,Pair(1).B!.PilotId);
+        Assert.Equal(200,Pair(1).B!.ShipId);
+        Assert.Null(Pair(2).B);
+        Assert.Null(Pair(3).A);
+        board.Rows.SelectedIndex=1;
         Assert.True(board.Locate.IsEnabled);
+        board.Locate.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Assert.Equal(2,board.Target!.Id);
         board.Composition.IsChecked=true;
         board.LeftGroup.SelectedIndex=2;
-        Assert.Equal("联盟甲",Pair(0).A!.Name);
-        Assert.Equal("联盟 #101",Pair(1).A!.Org);
-        Assert.Equal("阿甲",Pair(2).A!.Name);
-        Assert.Equal(100,Pair(2).A!.ShipId);
+        Assert.Equal("联盟甲",Left(0).Name);
+        Assert.Equal("联盟 #101",Left(1).Org);
+        Assert.Equal("阿甲",Left(2).Name);
+        Assert.Equal(100,Left(2).ShipId);
         board.Damage.IsChecked=true;
         board.LeftSide.SelectedIndex=1;
         Assert.Equal(0,board.RightSide.SelectedIndex);
         board.Render("阿甲");
-        Assert.Null(Pair(0).A);
-        Assert.Contains("160",Pair(0).B!.Number);
-        Assert.Equal(100,Pair(0).B!.ShipId);
+        Assert.Empty(board.LeftRows.Items);
+        Assert.Equal(Visibility.Visible,board.EmptyLeft.Visibility);
+        Assert.Contains("160",Right(0).Number);
+        Assert.Equal(100,Right(0).ShipId);
         board.Render("无此角色");
-        Assert.Empty(board.Rows.Items);
+        Assert.Empty(board.RightRows.Items);
+    });
+
+    [Fact]
+    public Task SameSecondBurstsAreLosslessAcrossTimeZonesAndFilters()=>OnSta(()=>{
+        var sides=Sides();
+        var (a,b)=(Records()[0],Records()[1]);
+        var start=DateTimeOffset.UnixEpoch.AddHours(13);
+        var events=Enumerable.Range(1,750).Select(i=>a with{Id=i,Time=start.AddSeconds(12)})
+            .Concat(Enumerable.Range(751,60).Select(i=>b with{Id=i,Time=start.AddSeconds(12).ToOffset(TimeSpan.FromHours(8))}))
+            .Append(b with {Id=811,Time=start.AddSeconds(1)})
+            .Append(a with {Id=812,Time=start.AddSeconds(33)}).Reverse().ToArray();
+        var board=new BattleComparison(Read(sides,events),sides,[],[],[],[],[],[]);
+        board.Timeline.IsChecked=true;
+        var rows=board.Rows.Items.Cast<BattleComparison.Pair>().ToArray();
+        Assert.Equal(752,rows.Length);
+        Assert.Equal(811,rows[0].B!.Event!.Id);
+        Assert.Null(rows[0].A);
+        Assert.Equal(1,rows[1].A!.Event!.Id);
+        Assert.Equal(751,rows[1].B!.Event!.Id);
+        Assert.Equal(rows[1].A!.Number,rows[1].B!.Number);
+        Assert.Contains("13:00:12",rows[1].A!.Number);
+        Assert.Equal(812,rows[^1].A!.Event!.Id);
+        Assert.Equal(812,rows.SelectMany(row=>new[]{row.A,row.B}).Where(r=>r!=null).Select(r=>r!.Event!.Id).Distinct().Count());
+        board.Render("邮件 #810");
+        var only=Assert.Single(board.Rows.Items.Cast<BattleComparison.Pair>());
+        Assert.Null(only.A);
+        Assert.Equal(810,only.B!.Event!.Id);
+    });
+
+    [Fact]
+    public Task UnevenFleetsKeepIndependentPositionsAndSeparateUnpricedLosses()=>OnSta(()=>{
+        var sides=Sides();
+        var (a,b)=(Records()[0],Records()[1]);
+        var events=Enumerable.Range(1,130).Select(i=>a with{Id=i,Victim=a.Victim with{Ship=1500+i},Value=i==1?null:i-2})
+            .Append(b with{Id=131}).ToArray();
+        var board=new BattleComparison(Read(sides,events),sides,[],[],[],[],[],[]);
+        board.Summary.IsChecked=true;
+        board.Measure(new Size(740,510));board.Arrange(new Rect(0,0,740,510));board.UpdateLayout();
+        var left=board.LeftRows.Items.Cast<BattleComparison.Entry>().ToArray();
+        Assert.Equal(130,left.Length);
+        Assert.Equal("128",left[0].Number);
+        Assert.Equal("未知",left.Single(r=>r.ShipId==1501).Number);
+        Assert.Equal("0",left.Single(r=>r.ShipId==1502).Number);
+        board.LeftRows.ScrollIntoView(left[^1]);
+        board.UpdateLayout();
+        Assert.NotNull(board.LeftRows.ItemContainerGenerator.ContainerFromIndex(129));
+        Assert.NotNull(board.RightRows.ItemContainerGenerator.ContainerFromIndex(0));
+        board.Render("#1630");
+        board.UpdateLayout();
+        Assert.NotNull(board.LeftRows.ItemContainerGenerator.ContainerFromIndex(0));
+        Assert.Empty(board.RightRows.Items);
+        board.Render("");
+        board.UpdateLayout();
+        Assert.NotNull(board.LeftRows.ItemContainerGenerator.ContainerFromIndex(0));
+        Assert.NotNull(board.RightRows.ItemContainerGenerator.ContainerFromIndex(0));
     });
 
     [Fact]

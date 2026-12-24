@@ -155,6 +155,11 @@ internal sealed partial class PortalView : UserControl
         SetStart.Click += (_,_) => Start.Text = selected!.Id.ToString();
         SetEnd.Click += (_,_) => End.Text = selected!.Id.ToString();
         CloseInfo.Click += (_,_) => ClearSelection();
+        Dealer.SystemSuggestions.Attach(Query,api.Systems,accepted:Search);
+        Dealer.SystemSuggestions.Attach(Start,api.Systems);
+        Dealer.SystemSuggestions.Attach(End,api.Systems);
+        Dealer.SystemSuggestions.Attach(Waypoints,api.Systems,multiple:true);
+        Dealer.SystemSuggestions.Attach(Avoid,api.Systems,multiple:true);
         FindStar.Click += (_,_) => Search();
         Query.KeyDown += (_,e) => { if(e.Key == Key.Enter) Search(); };
         ResetMap.Click += (_,_) => { Camera.RenderTransform = Transform.Identity; ClearSelection(); Draw([]); Results.Visibility = Visibility.Collapsed; status.Text = ""; };
@@ -302,7 +307,7 @@ internal sealed partial class PortalView : UserControl
     {
         if(map==null) ApplyAtlas(await api.Atlas().WaitAsync(ct));
         var index=map!;
-        long[] ListIds(TextBox box) => box.Text.Split([',','，','、'],StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(Resolve).ToArray();
+        long[] ListIds(TextBox box) => box.Text.Split(Dealer.SystemSuggestions.Separators.ToCharArray(),StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(Resolve).ToArray();
         var from = Resolve(Start.Text);
         var to = Resolve(End.Text);
         var via = ListIds(Waypoints);

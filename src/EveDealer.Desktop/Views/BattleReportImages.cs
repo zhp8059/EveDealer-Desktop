@@ -9,28 +9,49 @@ namespace EveDealer.Desktop.Views;
 internal sealed class BattleReportImages(Func<BattleReportImages.Key,CancellationToken,Task<ImageSource?>> fetch) : DispatcherObject, IDisposable
 {
     internal readonly record struct Key(long Id,bool Ship);
-    sealed class Request
+    sealed class Request(Key key)
     {
+        public readonly Key Key=key;
         public readonly HashSet<BattleThumb> Targets=[];
         public CancellationTokenSource? Stop;
+        public LinkedListNode<Request>? Node;
     }
     readonly Dictionary<Key,Request> pending=[];
-    readonly Dictionary<Key,ImageSource?> cache=[];
+    readonly LinkedList<Request> waiting=[];
+    readonly Dictionary<Key,ImageSource> cache=[];
     readonly Queue<Key> order=[];
     int active;
     bool scheduled,disposed;
+    internal int MaxConcurrent {get;init;}=2;
+
+    internal void Retry()
+    {
+        if(disposed)return;
+        foreach(var request in pending.Values)
+            if(request.Stop==null && request.Node==null)request.Node=waiting.AddLast(request);
+        Schedule();
+    }
 
     internal void Attach(Key key,BattleThumb target)
     {
         if(disposed || key.Id<=0)return;
         if(cache.TryGetValue(key,out var image))
         {
-            if(image!=null)target.Source=image;
+            target.Source=image;
             return;
         }
-        if(!pending.TryGetValue(key,out var request))pending.Add(key,request=new());
+        if(!pending.TryGetValue(key,out var request))
+        {
+            pending.Add(key,request=new(key));
+            request.Node=waiting.AddLast(request);
+        }
         request.Targets.Add(target);
-        if(scheduled || active>=2)return;
+        Schedule();
+    }
+
+    void Schedule()
+    {
+        if(scheduled || active>=MaxConcurrent || waiting.Count==0)return;
         scheduled=true;
         Dispatcher.InvokeAsync(Pump,DispatcherPriority.Background);
     }
@@ -41,19 +62,21 @@ internal sealed class BattleReportImages(Func<BattleReportImages.Key,Cancellatio
         request.Targets.Remove(target);
         if(request.Targets.Count!=0)return;
         pending.Remove(key);
+        if(request.Node!=null)waiting.Remove(request.Node);
         request.Stop?.Cancel();
     }
 
     void Pump()
     {
         scheduled=false;
-        while(!disposed && active<2)
+        while(!disposed && active<MaxConcurrent && waiting.First is {} node)
         {
-            var (key,request)=pending.FirstOrDefault(p=>p.Value.Stop==null);
-            if(request==null)return;
+            waiting.RemoveFirst();
+            var request=node.Value;
+            request.Node=null;
             request.Stop=new();
             active++;
-            _=Load(key,request,request.Stop);
+            _=Load(request.Key,request,request.Stop);
         }
     }
 
@@ -70,15 +93,17 @@ internal sealed class BattleReportImages(Func<BattleReportImages.Key,Cancellatio
         finally
         {
             active--;
+            request.Stop=null;
             stop.Dispose();
         }
-        if(!disposed && !token.IsCancellationRequested)
+        // Keep failed visible targets retryable. Never cache a null result.
+        if(image!=null && !disposed && !token.IsCancellationRequested && pending.GetValueOrDefault(key)==request)
         {
             pending.Remove(key);
             if(cache.Count>=128)cache.Remove(order.Dequeue());
             cache[key]=image;
             order.Enqueue(key);
-            if(image!=null)foreach(var target in request.Targets)target.Source=image;
+            foreach(var target in request.Targets)target.Source=image;
         }
         Pump();
     }
@@ -87,7 +112,7 @@ internal sealed class BattleReportImages(Func<BattleReportImages.Key,Cancellatio
     {
         disposed=true;
         foreach(var request in pending.Values)request.Stop?.Cancel();
-        pending.Clear();cache.Clear();order.Clear();
+        pending.Clear();waiting.Clear();cache.Clear();order.Clear();
     }
 }
 
@@ -106,12 +131,41 @@ internal sealed class BattleThumb : Image
     BattleReportImages? current;
     BattleReportImages.Key key;
     bool mounted;
+    ScrollViewer? viewport;
+    bool inView;
 
     public BattleThumb()
     {
         Visibility=Visibility.Collapsed;
-        Loaded+=(_,_)=>{mounted=true;Refresh();};
-        Unloaded+=(_,_)=>{mounted=false;Release();};
+        Loaded+=(_,_)=>{
+            if(mounted)return;
+            mounted=true;
+            for(DependencyObject? parent=VisualTreeHelper.GetParent(this);parent!=null;parent=VisualTreeHelper.GetParent(parent))
+                if(parent is ScrollViewer viewer){viewport=viewer;viewer.ScrollChanged+=Scrolled;break;}
+            Refresh();
+        };
+        IsVisibleChanged+=(_,_)=>{if(mounted)Refresh();};
+        Unloaded+=(_,_)=>{
+            mounted=false;
+            if(viewport!=null)viewport.ScrollChanged-=Scrolled;
+            viewport=null;
+            Release();
+        };
+    }
+
+    bool VisibleInPanel()
+    {
+        if(!mounted)return false;
+        if(PresentationSource.FromVisual(this)==null)return true;
+        if(!IsVisible)return false;
+        if(viewport==null || !viewport.IsAncestorOf(this))return true;
+        var bounds=TransformToAncestor(viewport).TransformBounds(new Rect(RenderSize));
+        return bounds.IntersectsWith(new Rect(viewport.RenderSize));
+    }
+
+    void Scrolled(object sender,ScrollChangedEventArgs e)
+    {
+        if(VisibleInPanel()!=inView)Refresh();
     }
     static DrawingImage Stub(string geometry)
     {
@@ -135,7 +189,8 @@ internal sealed class BattleThumb : Image
         Release();
         Visibility=Id>0 || Preview!=null ? Visibility.Visible : Visibility.Collapsed;
         Source=Preview??(Id>0?Ship?ShipStub:PilotStub:null);
-        if(!mounted || Id<=0 || Preview!=null)return;
+        inView=VisibleInPanel();
+        if(!inView || Id<=0 || Preview!=null)return;
         current=(BattleReportImages?)GetValue(CatalogProperty);
         key=new(Id,Ship);
         current?.Attach(key,this);

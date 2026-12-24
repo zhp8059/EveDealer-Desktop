@@ -190,6 +190,7 @@ public sealed class AssetsLocationView : UserControl
 
     private void WireEvents()
     {
+        Dealer.SystemSuggestions.Attach(_queryBox,_services.Portal.Systems,accepted:ApplyFilter,mixed:true);
         _queryBox.KeyDown += (_, e) =>
         {
             if (e.Key == Key.Enter)

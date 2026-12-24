@@ -23,6 +23,7 @@ internal sealed class IndustrySystemPicker : WrapPanel
         var input=new ComboBox { Width=151,IsEditable=true,IsTextSearchEnabled=false,ToolTip="输入星系中英文全名或 ID，读取本地工业系数" };
         input.SetResourceReference(Control.TemplateProperty,"EditableList");
         System.Windows.Automation.AutomationProperties.SetName(input,"星系名称或 ID");
+        Dealer.SystemSuggestions.Attach(this,input,services.Portal.Systems);
         var status=new TextBlock{Margin=new Thickness(8,4,0,2),TextWrapping=TextWrapping.Wrap};
         var save=new Button{Content="保存星系"};
         var remove=new Button{Content="删除星系"};
@@ -76,7 +77,7 @@ internal sealed class IndustrySystemPicker : WrapPanel
         }
         Unloaded+=(_,_)=>revision++;
         input.AddHandler(TextBox.TextChangedEvent,new TextChangedEventHandler(async (_,_)=>await Lookup(false)));
-        input.PreviewKeyDown+=async (_,e)=>{if(e.Key==Key.Enter){e.Handled=true;await Lookup(false);}};
+        input.KeyDown+=async (_,e)=>{if(e.Key==Key.Enter){e.Handled=true;await Lookup(false);}};
         if(activity!=null)activity.SelectionChanged+=async (_,_)=>await Lookup(false);
         save.Click+=async (_,_)=>await Lookup(true);
         remove.Click+=(_,_)=>{

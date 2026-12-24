@@ -9,7 +9,7 @@ public sealed class BattleReports
         public HashSet<int> Ships {get;}=[];
         public HashSet<int> Sides {get;}=[];
         public long Corporation,Alliance;
-        public int Participations,Losses,Priced,Finals,UnknownFinals,MissingOut,MissingIn;
+        public int Participations,Losses,Priced,Finals,UnknownFinals,KnownOut,MissingOut,MissingIn;
         public decimal Dealt,Taken,Value,StructureDamage;
         public bool UnknownTarget;
         public DateTimeOffset First=DateTimeOffset.MaxValue,Last=DateTimeOffset.MinValue;
@@ -35,7 +35,7 @@ public sealed class BattleReports
             else
             {
                 if(lastMail!=k.Id){lastMail=k.Id;Participations++;}
-                if(p.DamageKnown)Dealt+=p.Damage;else MissingOut++;
+                if(p.DamageKnown){KnownOut++;Dealt+=p.Damage;}else MissingOut++;
                 if(p.FinalBlow==true)Finals++;
                 if(p.FinalBlow==null)UnknownFinals++;
             }
@@ -86,10 +86,16 @@ public sealed class BattleReports
             if(!rows.TryGetValue(key,out var row))rows.Add(key,row=new());
             return row;
         }
+        bool ordered=true;
         foreach(var k in events)
         {
             ct.ThrowIfCancellationRequested();
             var victimSide=sides.Side(k);
+            if(ordered && Timeline.Count!=0)
+            {
+                var prev=Timeline[^1].Event;
+                ordered=prev.Time<k.Time || prev.Time==k.Time && prev.Id<=k.Id;
+            }
             Timeline.Add((victimSide,k));
             int category=categories?.GetValueOrDefault(shipGroups?.GetValueOrDefault(k.Victim.Ship)??0)??0;
             void Record(Pilot p,int side,bool victim)
@@ -99,13 +105,17 @@ public sealed class BattleReports
                 team.Count(k,p,side,victim);
                 if(!victim)
                 {
-                    if(!p.DamageKnown || category==0 && p.Damage!=0)team.UnknownTarget=true;
-                    else if(category is 23 or 40 or 46 or 65)team.StructureDamage+=p.Damage;
+                    if(category is 23 or 40 or 46 or 65)
+                    {
+                        if(p.DamageKnown)team.StructureDamage+=p.Damage;
+                        else team.UnknownTarget=true;
+                    }
+                    else if(category==0 && (!p.DamageKnown || p.Damage!=0))team.UnknownTarget=true;
                 }
                 if(p.Character>0)Row(People,p.Character).Count(k,p,side,victim);
                 else if(!victim)return;
                 Row(Fleet,(side,p.Ship)).Count(k,p,side,victim);
-                if(shipGroups!=null)Row(Groups,(side,shipGroups.GetValueOrDefault(p.Ship))).Count(k,p,side,victim);
+                Row(Groups,(side,shipGroups?.GetValueOrDefault(p.Ship)??0)).Count(k,p,side,victim);
             }
             Record(k.Victim,victimSide,true);
             foreach(var p in k.Attackers)
@@ -115,6 +125,9 @@ public sealed class BattleReports
                 Row(Damage,(side,victimSide)).Count(k,p,side,false);
             }
         }
+
+        if(!ordered)Timeline.Sort(static (x,y)=>x.Event.Time==y.Event.Time
+            ?x.Event.Id.CompareTo(y.Event.Id):x.Event.Time.CompareTo(y.Event.Time));
 
         // A pilot normally has a single side. Share the three sets and rebuild only split records.
         foreach(var (id,pilot) in People)

@@ -27,7 +27,6 @@ internal sealed partial class PilotHubView : UserControl
     {
         public long Id=>Profile.CharacterId;
         public string Name=>Profile.Name;
-        public ImageSource? Portrait;
     }
 
     internal PilotHubView(DesktopServices services, MainWindow host)
@@ -115,9 +114,6 @@ internal sealed partial class PilotHubView : UserControl
                 if(online && !cached)
                     await Parallel.ForEachAsync(users,new ParallelOptions{MaxDegreeOfParallelism=3,CancellationToken=ct},
                         async (u,c)=>await u.Info.Read(s.Esi,u.Id,u.Scopes,()=>s.Sso.GetValidAccessTokenAsync(u.Id,c),tab,c,before));
-                if(tab=="总览")
-                    await Parallel.ForEachAsync(users,new ParallelOptions{MaxDegreeOfParallelism=2,CancellationToken=ct},
-                        async (u,c)=>u.Portrait=await BattleAssets.Portrait(s.Config.DataDirectory,u.Id,online,c));
                 ct.ThrowIfCancellationRequested();
                 return tab switch
                 {
@@ -132,7 +128,7 @@ internal sealed partial class PilotHubView : UserControl
             notice.Text=cached ? "个人快照 · 使用顶部“刷新数据”同步 ESI，缺价不计入估值。" :
                 !online ? "本地快照 · 点击“读取本页”更新扩展信息，未读取的项目标为未知。" :
                 $"读取时间 {DateTime.UtcNow:HH:mm:ss} UTC"+
-                (missing.Length>0?$" · 部分角色缺少权限（{string.Join("、",missing)}），可在设置中选择角色中心只读档位重新授权。":"")+
+                (missing.Length>0?$" · 部分角色缺少权限（{string.Join("、",missing)}），可在设置中选择含角色中心的档位重新授权。":"")+
                 (failed.Length>0?$" · 部分读取失败（{string.Join("、",failed)}），请重试。":"");
             render();
         }

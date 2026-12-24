@@ -446,7 +446,7 @@ public sealed class CorpDirectorView : UserControl
             TextWrapping = TextWrapping.Wrap,
             LineHeight = 22,
             Text =
-                "选择「个人 + 军团 + 月矿与军团钱包」可读取月矿和钱包。需要军团合同请选「个人和军团全功能」。更换档位后请重新登录。\n\n" +
+                "选择「个人 + 军团」或「个人 + 军团 + 角色中心」可读取月矿、军团钱包和军团合同。更换档位后请重新登录。\n\n" +
                 "月矿页会读取提取周期、观察者及各观察者的开采明细；钱包页会读取分区余额、指定分区的日志和交易。" +
                 "军团职位/角色权限仍然有效，缺少军职或只读权限时会提示。"
         };
@@ -725,7 +725,7 @@ public sealed class CorpDirectorView : UserControl
         if (!haveMining && !haveWallet)
         {
             _extraStateText.Text =
-                "当前读取角色没有月矿/军团钱包扩展 scope。请在设置里选择月矿与军团钱包或全功能档位重新登录。";
+                "当前读取角色没有月矿/军团钱包扩展 scope。请在设置里选择含军团的档位重新登录。";
         }
         else if (haveMining && haveWallet)
         {
@@ -1309,7 +1309,7 @@ public sealed class CorpDirectorView : UserControl
         if (!_viewerScopes.Contains(MiningScope))
         {
             MessageBox.Show(
-                $"当前角色没有 {MiningScope}。\n请在设置里选择月矿与军团钱包或全功能档位重新登录。",
+                $"当前角色没有 {MiningScope}。\n请在设置里选择含军团的档位重新登录。",
                 "缺少月矿授权",
                 MessageBoxButton.OK,
                 MessageBoxImage.Warning);
@@ -1402,7 +1402,7 @@ public sealed class CorpDirectorView : UserControl
         if (!_viewerScopes.Contains(WalletScope))
         {
             MessageBox.Show(
-                $"当前角色没有 {WalletScope}。\n请在设置里选择月矿与军团钱包或全功能档位重新登录。",
+                $"当前角色没有 {WalletScope}。\n请在设置里选择含军团的档位重新登录。",
                 "缺少军团钱包授权",
                 MessageBoxButton.OK,
                 MessageBoxImage.Warning);

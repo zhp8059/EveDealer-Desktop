@@ -347,6 +347,7 @@ public sealed class OverviewView : UserControl
         foreach(var (label,grid) in new[]{("全部待办",_todoGrid),("资产",_assets),("工业任务",_jobs),("生效技能",_skills)})
         {
             var panel = new DetailPanel(grid, label);
+            if(grid==_assets)Dealer.SystemSuggestions.Attach(panel.Query,_services.Portal.Systems,mixed:true);
             _panels.Add(grid, panel);
             _details.Items.Add(new TabItem { Header = label, Content = panel });
         }
