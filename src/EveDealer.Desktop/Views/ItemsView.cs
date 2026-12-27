@@ -4,6 +4,9 @@ using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Text.Json;
+using System.Globalization;
+using EveDealer.Core.Models;
 using EveDealer.Desktop.Services;
 using EveDealer.Core.Services;
 using EveDealer.Core.Configuration;
@@ -12,18 +15,17 @@ using Microsoft.Data.Sqlite;
 
 namespace EveDealer.Desktop.Views;
 
-/// <summary>
-/// 严格 1:1 复刻原版 EVE-Dealer 2.5.0「物品数据库 → 物品」页面（desktop/main.py）：
-/// 左侧可展开市场分类/分组树（未导入 SDE 时显示原版指引）+ 右侧上方搜索栏与物品列表 + 右侧下方内嵌「物品详情」面板（禁止双击跳转自造页）。
-/// </summary>
 public sealed class ItemsView : UserControl
 {
     private const int JitaRegionId = 10000002;
     private const int AmarrRegionId = 10000043;
     private const int MaxRows = 300;
-    private readonly TextBox _filter = new() { ToolTip="筛选分类或分组", Margin=new(0,0,0,6) };
-    private readonly List<(int Category,string Title,int Group,string Name,int Count)> _groups=[];
-    private string? _build;
+    private readonly TextBox _filter = new() { ToolTip="按中英文筛选市场目录", Margin=new(0,0,0,6) };
+    private List<MarketNode> _roots=[];
+    private int _catalogVersion=-1;
+    private int _page;
+    private readonly Button _previous = new() { Content="上一页", Visibility=Visibility.Collapsed, Margin=new(6,0,2,0) };
+    private readonly Button _next = new() { Content="下一页", Visibility=Visibility.Collapsed };
 
     private readonly DesktopServices _services;
 
@@ -112,23 +114,9 @@ public sealed class ItemsView : UserControl
     private readonly TextBlock _amarrBuyText = new() { Text = "买一：—" };
     private readonly TextBlock _amarrMetaText = new() { Text = "尚未同步盘口", FontSize = 11 };
 
-    private TreeNodeTag? _selectedNode;
+    private MarketNode? _selectedNode;
     private bool _suppressTreeSelection;
     private ItemVm? _currentItem;
-
-    private enum TreeNodeKind
-    {
-        All,
-        Category,
-        Group
-    }
-
-    private sealed record TreeNodeTag(
-        TreeNodeKind Kind,
-        int Id,
-        string DisplayName,
-        int ItemCount,
-        string? ParentCategoryName = null);
 
     public sealed record ItemVm(
         int TypeId,
@@ -150,14 +138,14 @@ public sealed class ItemsView : UserControl
 
     private readonly TextBlock _source=new(){TextWrapping=TextWrapping.Wrap,Opacity=.85};
 
-    private Task<(string Build,List<(int Category,string Title,int Group,string Name,int Count)> Groups,List<ItemVm> Items)>? _firstPage;
+    private Task<(int Version,List<MarketNode> Groups,List<ItemVm> Items)>? _firstPage;
     private int _firstMarket;
 
     internal static ItemsView OpenCatalog(DesktopServices services,IHostNavigator host)
     {
         // Overlap the first local read with WPF construction. Direct global search never reads this page.
         var market=services.Db.MarketVersion;
-        var load=Task.Run(()=>(services.Db.GetSdeMeta("build_number"),ReadCatalog(services),Search(services,"",MaxRows)));
+        var load=Task.Run(()=>(services.Db.SdeVersion,ReadCatalog(services),Search(services,"",MaxRows)));
         return new ItemsView(services,host){_firstPage=load,_firstMarket=market};
     }
 
@@ -181,7 +169,7 @@ public sealed class ItemsView : UserControl
         };
 
         var root = new Grid();
-        root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(264), MinWidth = 200 });
+        root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(292), MinWidth = 200 });
         root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
         root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star), MinWidth = 420 });
 
@@ -223,9 +211,18 @@ public sealed class ItemsView : UserControl
             _filter.Clear();
             foreach(var row in _categoryTree.Items.OfType<TreeViewItem>())row.IsExpanded=false;
         };
-        var title=new DockPanel { Children={fold,new TextBlock {Text="市场目录",FontWeight=FontWeights.SemiBold,Margin=new(4)}} };
+        var all=new Button { Content="全部物品",ToolTip="返回全部市场物品",Padding=new(6,2,6,2),Margin=new(0,0,4,5) };
+        all.Click+=(_,_)=>{
+            _filter.Clear();
+            if(_categoryTree.SelectedItem is TreeViewItem selected)selected.IsSelected=false;
+            _selectedNode=null;
+            ClearSearch();
+        };
+        var title=new DockPanel { Children={fold,all,new TextBlock {Text="市场目录",FontWeight=FontWeights.SemiBold,Margin=new(4)}} };
         DockPanel.SetDock(fold,Dock.Right);
+        DockPanel.SetDock(all,Dock.Right);
         var label=new Label{Content="筛选",Target=_filter,Padding=new(2,4,6,2)};
+        label.SetResourceReference(Control.ForegroundProperty,"TextPrimaryBrush");
         var header=new StackPanel {Children={title,new DockPanel{Children={label,_filter}}}};
         _filter.TextChanged+=(_,_)=>ShowGroups();
         Grid.SetRow(header, 0);
@@ -318,11 +315,16 @@ public sealed class ItemsView : UserControl
         };
         bar.Children.Add(refresh);
         bar.Children.Add(_countText);
+        _previous.Click+=(_,_)=>{if(_selectedNode!=null && _page>0)LoadItemsForNode(_selectedNode,_page-1);};
+        _next.Click+=(_,_)=>{if(_selectedNode!=null)LoadItemsForNode(_selectedNode,_page+1);};
+        bar.Children.Add(_previous);
+        bar.Children.Add(_next);
         Grid.SetRow(bar, 0);
         rightGrid.Children.Add(bar);
 
         // 2. 分组/搜索结果标题栏（对齐 main.py self.title_label）
         Grid.SetRow(_titleLabel, 1);
+        _titleLabel.TextWrapping=TextWrapping.Wrap;
         rightGrid.Children.Add(_titleLabel);
 
         // 3. 物品列表 DataGrid
@@ -535,7 +537,7 @@ public sealed class ItemsView : UserControl
         {
             _titleLabel.Text="正在读取本地市场目录…";
             try { await first; }
-            catch(SqliteException) { /* RefreshList retries through the normal query path. */ }
+            catch(Exception ex) when(ex is SqliteException or JsonException) { /* RefreshList retries through the normal query path. */ }
             if(_firstPage!=first)return;
         }
         RefreshList();
@@ -550,17 +552,16 @@ public sealed class ItemsView : UserControl
             {
                 var page=first.GetAwaiter().GetResult();
                 if(_selectedNode==null && _searchBox.Text.Length==0 && _firstMarket==_services.Db.MarketVersion &&
-                    page.Build==_services.Db.GetSdeMeta("build_number"))
+                    page.Version==_services.Db.SdeVersion)
                 {
-                    _groups.Clear();
-                    _groups.AddRange(page.Groups);
-                    _build=page.Build;
+                    _roots=page.Groups;
+                    _catalogVersion=page.Version;
                     ShowGroups();
                     BindDefault(page.Items);
                     return;
                 }
             }
-            catch(SqliteException) { /* Retry using the normal per-query error displays. */ }
+            catch(Exception ex) when(ex is SqliteException or JsonException) { /* Retry using the normal per-query error displays. */ }
         }
         LoadTreeRoots();
 
@@ -571,7 +572,7 @@ public sealed class ItemsView : UserControl
         }
         else if (_selectedNode is not null)
         {
-            LoadItemsForNode(_selectedNode);
+            LoadItemsForNode(_selectedNode,_page);
         }
         else
         {
@@ -608,7 +609,7 @@ public sealed class ItemsView : UserControl
         _searchBox.Clear();
         if (_selectedNode is not null)
         {
-            LoadItemsForNode(_selectedNode);
+            LoadItemsForNode(_selectedNode,_page);
         }
         else
         {
@@ -616,48 +617,115 @@ public sealed class ItemsView : UserControl
         }
     }
 
-    private void LoadTreeRoots()
+    private sealed class MarketNode(SdeMarketGroup group)
     {
-        try { ReadGroups(); }
-        catch(SqliteException)
-        {
-            _build=null;
-            _groups.Clear();
-            _categoryTree.ItemsSource = new[] { "目录读取失败，请重试" };
-        }
+        public SdeMarketGroup Group { get; } = group;
+        public List<MarketNode> Children { get; } = [];
+        public List<int> MarketIds { get; } = [];
+        public int Count;
+        public int Sample;
+        public int RootId = group.Id;
+        public string Path = group.Name;
+        public bool Matches(string query) =>
+            Group.Name.Contains(query,StringComparison.OrdinalIgnoreCase) ||
+            Group.English.Contains(query,StringComparison.OrdinalIgnoreCase);
     }
 
-    private void ReadGroups()
+    // Upgrades can have a complete type database but no market hierarchy until the next SDE import.
+    private static readonly Lazy<SdeMarketGroup[]> BuiltInGroups=new(() =>
     {
-        var build=_services.Db.GetSdeMeta("build_number");
-        if(_build==build && _groups.Count>0)return;
-        var groups=ReadCatalog(_services);
-        _groups.Clear();
-        _groups.AddRange(groups);
-        _build=build;
-        _selectedNode=null;
-        ShowGroups();
-    }
+        using var stream=typeof(ItemsView).Assembly.GetManifestResourceStream("market-groups.json")!;
+        return JsonSerializer.Deserialize<SdeMarketGroup[]>(stream)!;
+    });
 
-    private static List<(int,string,int,string,int)> ReadCatalog(DesktopServices services)
+    private static List<MarketNode> ReadCatalog(DesktopServices services)
     {
+        var stored=services.Db.GetSdeMeta("market_groups");
+        var groups=stored.Length==0 ? BuiltInGroups.Value : JsonSerializer.Deserialize<SdeMarketGroup[]>(stored);
+        var nodes=new Dictionary<int,MarketNode>();
+        foreach(var group in groups ?? throw new JsonException())
+            if(group is null || group.Id<=0 || string.IsNullOrWhiteSpace(group.Name) || !nodes.TryAdd(group.Id,new MarketNode(group)))
+                throw new JsonException("市场分组无效。");
         using var conn=OpenReadOnly(services);
         using var cmd=conn.CreateCommand();
         cmd.CommandText="""
-            SELECT g.category_id,COALESCE(NULLIF(c.name_zh,''),NULLIF(c.name_en,''),'其他'),
-                   g.group_id,COALESCE(NULLIF(g.name_zh,''),NULLIF(g.name_en,''),'#'||g.group_id),t.items
-            FROM (SELECT group_id,COUNT(*) AS items FROM active_item_types
-                  WHERE published=1 AND market_group_id>0 GROUP BY group_id) t
-            JOIN sde_groups g ON g.group_id=t.group_id
-            LEFT JOIN sde_categories c ON c.category_id=g.category_id
-            -- Apply the catalog_item_types exclusions once per group, after the covering index scan.
-            WHERE g.category_id NOT IN (1,11,26,54)
-            ORDER BY 2,4
+            SELECT market_group_id,COUNT(*),MIN(type_id) FROM catalog_item_types
+            WHERE market_group_id>0 GROUP BY market_group_id
             """;
         using var rows=cmd.ExecuteReader();
-        var groups=new List<(int,string,int,string,int)>();
-        while(rows.Read())groups.Add((rows.GetInt32(0),rows.GetString(1),rows.GetInt32(2),rows.GetString(3),rows.GetInt32(4)));
-        return groups;
+        while(rows.Read())
+        {
+            int id=rows.GetInt32(0), count=rows.GetInt32(1), sample=rows.GetInt32(2);
+            if(!nodes.TryGetValue(id,out var node))
+            {
+                // Keep items from newer SDE versions reachable when only the bundled tree is available.
+                nodes.TryAdd(-1,new(new(-1,0,"其他市场分组","Other",0)));
+                nodes[id]=node=new(new(id,-1,$"市场分组 #{id}","",0));
+            }
+            for(int depth=0; ; depth++)
+            {
+                node.MarketIds.Add(id);
+                node.Count+=count;
+                if(node.Sample==0)node.Sample=sample;
+                if(node.Group.ParentId==0)break;
+                if(depth>=64 || !nodes.TryGetValue(node.Group.ParentId,out node))
+                    throw new JsonException("市场目录层级无效。");
+            }
+        }
+
+        var roots=new List<MarketNode>();
+        var chinese=StringComparer.Create(CultureInfo.GetCultureInfo("zh-CN"),true);
+        var populated=nodes.Values.Where(n=>n.Count>0)
+            .OrderBy(n=>char.IsAsciiLetterOrDigit(n.Group.Name.FirstOrDefault()) ? 0 : 1)
+            .ThenBy(n=>n.Group.Name,chinese).ThenBy(n=>n.Group.Id);
+        foreach(var node in populated)
+        {
+            var parent=node.Group.ParentId;
+            (parent==0 ? roots : nodes[parent].Children).Add(node);
+            while(parent!=0)
+            {
+                var ancestor=nodes[parent].Group;
+                node.RootId=ancestor.Id;
+                node.Path=ancestor.Name+" / "+node.Path;
+                parent=ancestor.ParentId;
+            }
+        }
+        return roots;
+    }
+
+    private void LoadTreeRoots()
+    {
+        int version=_services.Db.SdeVersion;
+        if(_catalogVersion==version && _roots.Count>0)return;
+        _selectedNode=null;
+        try
+        {
+            _roots=ReadCatalog(_services);
+            _catalogVersion=version;
+            ShowGroups();
+        }
+        catch(Exception ex) when(ex is SqliteException or JsonException)
+        {
+            _catalogVersion=-1;
+            _roots=[];
+            _categoryTree.ItemsSource=new[] { "目录读取失败，请重新导入 SDE" };
+        }
+    }
+
+    private static readonly Geometry SkinIcon=(Geometry)Geometry.Parse("M4 0 H16 L12 6 H0 Z M5 8 H13 L15 5 H18 L14 11 H3 Z").GetAsFrozen();
+    private static readonly Geometry FolderIcon=(Geometry)Geometry.Parse("M0 2 H6 L8 4 H16 V14 H0 Z").GetAsFrozen();
+
+    private FrameworkElement MarketIcon(MarketNode node)
+    {
+        var type=node.Group.IconType;
+        var icon=type>0 ? _services.GetIconImage(type) : null;
+        if(node.Group.Id!=1659 && node.RootId!=1954)icon??=_services.GetIconImage(node.Sample);
+        if(icon!=null)return new Image{Width=14,Height=14,Source=icon,Stretch=Stretch.Uniform};
+        // The local item pack does not include individual ship SKINs.
+        var glyph=new System.Windows.Shapes.Path {Width=13,Height=12,Stretch=Stretch.Uniform,
+            Data=node.RootId==1954 ? SkinIcon : FolderIcon};
+        glyph.SetResourceReference(System.Windows.Shapes.Shape.FillProperty,"TextMutedBrush");
+        return glyph;
     }
 
     private void ShowGroups()
@@ -666,82 +734,92 @@ public sealed class ItemsView : UserControl
         _suppressTreeSelection=true;
         try
         {
-            var roots = new List<TreeViewItem>();
-            TreeViewItem Node(TreeNodeTag tag)
+            if(_roots.Count==0)
             {
-                bool child=tag.Kind==TreeNodeKind.Group;
-                var row=new TextBlock{Text=$"{tag.DisplayName}    {tag.ItemCount:N0}",TextTrimming=TextTrimming.CharacterEllipsis,
-                    FontWeight=child?FontWeights.Normal:FontWeights.SemiBold,VerticalAlignment=VerticalAlignment.Center};
-                var item=new TreeViewItem{Header=row,Tag=tag,ToolTip=$"{tag.DisplayName}  ·  {tag.ItemCount:N0}",
-                    Padding=new(4,5,4,5),HorizontalContentAlignment=HorizontalAlignment.Stretch};
-                System.Windows.Automation.AutomationProperties.SetName(item,tag.DisplayName);
-                return item;
+                _categoryTree.ItemsSource=new[]{"暂无市场目录，请在设置中更新 SDE"};
+                return;
             }
-            if (_groups.Count == 0) { _categoryTree.ItemsSource = new[] { "暂无市场目录，请在设置中更新 SDE" }; return; }
-            if(query.Length==0)roots.Add(Node(new(TreeNodeKind.All,0,"全部市场物品",_groups.Sum(g=>g.Count))));
-            foreach(var category in _groups.GroupBy(g=>g.Category))
+            var matched=new HashSet<MarketNode>();
+            bool Keep(MarketNode node)
             {
-                var title=category.First().Title;
-                IEnumerable<(int Category,string Title,int Group,string Name,int Count)> matches=category;
-                if(query.Length>0 && !title.Contains(query,StringComparison.OrdinalIgnoreCase))
-                {
-                    var filtered=category.Where(g=>g.Name.Contains(query,StringComparison.OrdinalIgnoreCase)).ToArray();
-                    if(filtered.Length==0)continue;
-                    matches=filtered;
-                }
-                var root=Node(new(TreeNodeKind.Category,category.Key,title,category.Sum(g=>g.Count)));
-                root.Items.Add("…");
-                root.Expanded+=(_,e)=>{
-                    if(e.OriginalSource!=root || root.Items[0] is not string)return;
-                    root.Items.Clear();
-                    foreach(var g in matches)root.Items.Add(Node(new(TreeNodeKind.Group,g.Group,g.Name,g.Count,title)));
+                bool keep=node.Matches(query);
+                if(!keep)foreach(var child in node.Children)keep|=Keep(child);
+                if(keep)matched.Add(node);
+                return keep;
+            }
+            TreeViewItem Row(MarketNode node,bool filtering)
+            {
+                var group=node.Group;
+                var image=MarketIcon(node);
+                image.Margin=new(0,0,5,0);
+                var header=new DockPanel {LastChildFill=true,Background=Brushes.Transparent};
+                header.Children.Add(image);
+                var label=new TextBlock {Text=group.Name,VerticalAlignment=VerticalAlignment.Center,
+                    TextTrimming=TextTrimming.CharacterEllipsis};
+                header.Children.Add(label);
+                var row=new TreeViewItem {Header=header,Tag=node,ToolTip=$"{node.Path}  ·  {node.Count:N0} 个物品",
+                    Padding=new(2,2,4,2),HorizontalContentAlignment=HorizontalAlignment.Stretch};
+                row.Selected+=(_,e)=>{if(e.OriginalSource==row)label.SetResourceReference(TextBlock.ForegroundProperty,SystemColors.HighlightTextBrushKey);};
+                row.Unselected+=(_,e)=>{if(e.OriginalSource==row)label.ClearValue(TextBlock.ForegroundProperty);};
+                System.Windows.Automation.AutomationProperties.SetName(row,group.Name);
+                header.PreviewMouseLeftButtonDown+=(_,e)=>{
+                    e.Handled=true;
+                    if(e.ClickCount!=1)return;
+                    bool reselect=row.IsSelected;
+                    row.Focus();
+                    row.IsSelected=true;
+                    if(reselect && _searchBox.Text.Length>0)ClearSearch();
+                    if(row.HasItems)row.IsExpanded=!row.IsExpanded;
                 };
-                roots.Add(root);
-                root.IsExpanded=query.Length!=0;
+                bool expand=filtering && !node.Matches(query);
+                if(node.Children.Count>0)
+                {
+                    row.Items.Add("…");
+                    row.Expanded+=(_,e)=>{
+                        if(e.OriginalSource!=row || row.Items[0] is not string)return;
+                        row.Items.Clear();
+                        foreach(var child in node.Children)
+                            if(!expand || matched.Contains(child))row.Items.Add(Row(child,expand));
+                    };
+                    row.Collapsed+=(_,e)=>{
+                        if(e.OriginalSource!=row)return;
+                        row.Items.Clear();
+                        row.Items.Add("…");
+                    };
+                    row.IsExpanded=expand;
+                }
+                return row;
             }
-            _categoryTree.ItemsSource = roots.Count == 0 ? new[] { "没有匹配的分类或分组" } : roots;
+            var roots=_roots.Where(n=>query.Length==0 || Keep(n)).Select(n=>Row(n,query.Length>0)).ToList();
+            _categoryTree.ItemsSource=roots.Count==0 ? new[]{"没有匹配的市场目录"} : roots;
         }
         finally{_suppressTreeSelection=false;}
     }
 
     private void OnTreeSelectedItemChanged(object sender, RoutedPropertyChangedEventArgs<object> e)
     {
-        if (_suppressTreeSelection) return;
-        if (e.NewValue is not TreeViewItem tvi || tvi.Tag is not TreeNodeTag tag)
-            return;
-
-        _selectedNode = tag;
-        // 回到分类浏览时清掉搜索词（对齐 desktop/main.py L1097-L1099）
-        if (!string.IsNullOrEmpty(_searchBox.Text))
-            _searchBox.Clear();
-
-        LoadItemsForNode(tag);
+        if (_suppressTreeSelection || e.NewValue is not TreeViewItem { Tag: MarketNode node })return;
+        _selectedNode=node;
+        _searchBox.Clear();
+        LoadItemsForNode(node);
     }
 
-    private void LoadItemsForNode(TreeNodeTag node)
+    private void LoadItemsForNode(MarketNode node,int page=0)
     {
-        if (node.Kind == TreeNodeKind.All)
-        {
-            LoadDefaultItems();
-            return;
-        }
-
-        var items = node.Kind == TreeNodeKind.Group
-            ? QueryItemsByGroup(node.Id, MaxRows)
-            : QueryItemsByCategory(node.Id, MaxRows);
-
+        _page=Math.Clamp(page,0,(node.Count-1)/MaxRows);
+        int offset=_page*MaxRows;
+        List<ItemVm> items;
+        try {items=Search(_services,"",MaxRows,node.MarketIds,offset);}
+        catch(SqliteException){BindItems([]);_titleLabel.Text="市场分组读取失败，请重试。";_countText.Text="";return;}
         BindItems(items);
-
-        var pathTitle = string.IsNullOrEmpty(node.ParentCategoryName)
-            ? node.DisplayName
-            : $"{node.ParentCategoryName} / {node.DisplayName}";
-
-        _titleLabel.Text = node.ItemCount > items.Count
-            ? $"{pathTitle} · 共 {node.ItemCount:N0} 个物品（显示前 {items.Count:N0} 个）"
-            : $"{pathTitle} · 共 {items.Count:N0} 个物品";
-        _countText.Text = items.Count == 0
-            ? "该分组暂无物品"
-            : $"显示 {items.Count:N0} 条（上限 {MaxRows} 条）";
+        _titleLabel.Text=$"{node.Path} · 共 {node.Count:N0} 个物品";
+        _countText.Text=items.Count==0 ? "该分组暂无物品" : $"显示 {offset+1:N0}–{offset+items.Count:N0} 条";
+        if(node.Count>MaxRows)
+        {
+            _previous.Visibility=_next.Visibility=Visibility.Visible;
+            _previous.IsEnabled=_page>0;
+            _next.IsEnabled=offset+items.Count<node.Count;
+        }
     }
 
     private void LoadDefaultItems()
@@ -770,6 +848,7 @@ public sealed class ItemsView : UserControl
 
     private void BindItems(List<ItemVm> items)
     {
+        _previous.Visibility=_next.Visibility=Visibility.Collapsed;
         var prevId = _currentItem?.TypeId;
         _grid.ItemsSource = items;
 
@@ -894,7 +973,8 @@ public sealed class ItemsView : UserControl
             items:q=>Search(services,q,8).Select(x=>new Dealer.SystemSuggestions.Candidate(
                 x.NameZh==x.NameEn?x.NameZh:$"{x.NameZh}   {x.NameEn}",$"ID {x.TypeId}",x.TypeId.ToString())).ToArray());
 
-    internal static List<ItemVm> Search(DesktopServices services,string query,int limit)
+    internal static List<ItemVm> Search(DesktopServices services,string query,int limit,
+        IReadOnlyList<int>? marketIds=null,int offset=0)
     {
         using var conn=OpenReadOnly(services);
         using var cmd=conn.CreateCommand();
@@ -909,6 +989,14 @@ public sealed class ItemsView : UserControl
             LEFT JOIN market_prices p ON p.type_id=t.type_id
             """;
         cmd.Parameters.AddWithValue("$lim",limit);
+        if(marketIds!=null)
+        {
+            cmd.CommandText+=" WHERE t.market_group_id>0 AND t.market_group_id IN (SELECT value FROM json_each($ids))"+
+                " ORDER BY t.name_zh,t.type_id LIMIT $lim OFFSET $offset";
+            cmd.Parameters.AddWithValue("$ids",JsonSerializer.Serialize(marketIds));
+            cmd.Parameters.AddWithValue("$offset",offset);
+            return ReadItemVms(cmd,services);
+        }
         if(query.Length==0)
         {
             cmd.CommandText+=" WHERE t.market_group_id>0 ORDER BY t.type_id LIMIT $lim";
@@ -927,68 +1015,6 @@ public sealed class ItemsView : UserControl
         cmd.Parameters.AddWithValue("$prefix",query+"%");
         cmd.Parameters.AddWithValue("$like","%"+query+"%");
         return ReadItemVms(cmd,services);
-    }
-
-    private List<ItemVm> QueryItemsByCategory(int categoryId, int limit)
-    {
-        try
-        {
-            using var conn = OpenReadOnly(_services);
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = """
-                SELECT t.type_id, t.name_zh, t.name_en,
-                       COALESCE(NULLIF(TRIM(g.name_zh), ''), NULLIF(TRIM(g.name_en), ''), ''),
-                       COALESCE(NULLIF(TRIM(c.name_zh), ''), NULLIF(TRIM(c.name_en), ''), ''),
-                       t.volume, t.packaged_volume,
-                       CASE WHEN t.packaged_volume > 0 THEN t.packaged_volume ELSE t.volume END,
-                       p.average_price, p.adjusted_price,p.updated_at
-                FROM catalog_item_types t
-                INNER JOIN sde_groups g ON g.group_id = t.group_id
-                LEFT JOIN sde_categories c ON c.category_id = g.category_id
-                LEFT JOIN market_prices p ON p.type_id = t.type_id
-                WHERE t.market_group_id>0 AND g.category_id = $cid
-                ORDER BY g.name_zh, t.name_zh, t.type_id
-                LIMIT $lim;
-                """;
-            cmd.Parameters.AddWithValue("$cid", categoryId);
-            cmd.Parameters.AddWithValue("$lim", limit);
-            return ReadItemVms(cmd,_services);
-        }
-        catch
-        {
-            return [];
-        }
-    }
-
-    private List<ItemVm> QueryItemsByGroup(int groupId, int limit)
-    {
-        try
-        {
-            using var conn = OpenReadOnly(_services);
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = """
-                SELECT t.type_id, t.name_zh, t.name_en,
-                       COALESCE(NULLIF(TRIM(g.name_zh), ''), NULLIF(TRIM(g.name_en), ''), ''),
-                       COALESCE(NULLIF(TRIM(c.name_zh), ''), NULLIF(TRIM(c.name_en), ''), ''),
-                       t.volume, t.packaged_volume,
-                       CASE WHEN t.packaged_volume > 0 THEN t.packaged_volume ELSE t.volume END,
-                       p.average_price, p.adjusted_price,p.updated_at
-                FROM catalog_item_types t
-                LEFT JOIN sde_groups g ON g.group_id = t.group_id
-                LEFT JOIN sde_categories c ON c.category_id = g.category_id
-                LEFT JOIN market_prices p ON p.type_id = t.type_id
-                WHERE t.market_group_id>0 AND t.group_id = $gid
-                ORDER BY t.name_zh, t.type_id
-                LIMIT $lim;
-                """;
-            cmd.Parameters.AddWithValue("$gid", groupId);
-            cmd.Parameters.AddWithValue("$lim", limit);
-            return ReadItemVms(cmd,_services);
-        }
-        catch
-        {
-            return [];
-        }
     }
 
     private static List<ItemVm> ReadItemVms(SqliteCommand cmd,DesktopServices services)

@@ -105,6 +105,9 @@ public class UpdateTests
         var patch=JsonSerializer.Serialize(new[]{Release("3.7.1",prerelease:false),Release("3.7.0",prerelease:false)});
         Assert.Equal("3.7.1",ReleaseUpdate.Parse(patch,"3.7.0")!.Version);
         Assert.Null(ReleaseUpdate.Parse(patch,"3.7.1"));
+        var catalog=JsonSerializer.Serialize(new[]{Release("3.7.2",prerelease:false),Release("3.7.1",prerelease:false)});
+        Assert.Equal("3.7.2",ReleaseUpdate.Parse(catalog,"3.7.1")!.Version);
+        Assert.Null(ReleaseUpdate.Parse(catalog,"3.7.2"));
         var stable=JsonSerializer.Serialize(new[]{Release("3.6.0",false,false),Release("3.6.0-preview.68")});
         Assert.True(ReleaseUpdate.Parse(stable,"3.5.0")!.IsArchive);
         Assert.Equal("3.6.0",ReleaseUpdate.Parse(stable,"3.6.0-preview.67")!.Version);

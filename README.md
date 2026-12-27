@@ -8,6 +8,16 @@ EVE Online 的非官方 Windows 桌面辅助工具，使用 C# / .NET 10 / WPF�
 - **安全问题**：请按 [SECURITY.md](SECURITY.md) 私下报告，切勿公开令牌、个人数据库或真实角色隐私。
 - 从 [EveDealer-Desktop-Releases](https://github.com/zhp8059/EveDealer-Desktop-Releases/releases) 下载 Windows x64 自包含运行包、SHA-256 校验文件与更新说明。
 
+## 3.7.2（正式版）
+
+2026-12-27 · [Windows x64 正式版及校验文件](https://github.com/zhp8059/EveDealer-Desktop-Releases/releases/tag/v3.7.2) · [安装与回滚](docs/UPDATES.md)
+
+- **市场目录**　物品页改用游戏市场的 19 个一级目录，按中文名称排列。舰船、舰船装备、蓝图和反应、制造和研究等分组均可逐级展开。
+- **目录筛选**　输入中文或英文分组名可展开匹配路径。选择上级目录即可浏览所有下级物品，每页 300 件。按 Ctrl+F 仍可按物品名称或 ID 搜索。
+- **数据更新**　已有数据库可直接使用内置目录。导入新版 SDE 后，目录随市场分组更新。无物品的分组自动隐藏，异常分组数据不会覆盖原有目录。
+
+使用 3.7.1 的用户可在设置中检查更新。产品版本为 `3.7.2`，文件版本为 `3.7.2.0`。
+
 ## 3.7.1（正式版）
 
 2026-12-27 · [Windows x64 正式版及校验文件](https://github.com/zhp8059/EveDealer-Desktop-Releases/releases/tag/v3.7.1) · [安装与回滚](docs/UPDATES.md)

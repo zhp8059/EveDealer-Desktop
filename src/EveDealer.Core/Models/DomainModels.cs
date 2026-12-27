@@ -4,6 +4,8 @@ public sealed record SdeCategoryRecord(int CategoryId, string NameZh, string Nam
 
 public sealed record SdeGroupRecord(int GroupId, int CategoryId, string NameZh, string NameEn);
 
+public sealed record SdeMarketGroup(int Id, int ParentId, string Name, string English, int IconType);
+
 public sealed record SdeTypeRecord(
     int TypeId,
     int GroupId,

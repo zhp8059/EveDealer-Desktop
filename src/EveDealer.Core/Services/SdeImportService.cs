@@ -228,7 +228,9 @@ public sealed partial class SdeImportService
             var groups = ParseGroups(zip, ct);
 
             progress?.Report(("正在解析物品目录 (types.jsonl)...", 62));
-            var types = ParseTypes(zip, ct);
+            var iconTypes = new Dictionary<int,int>();
+            var types = ParseTypes(zip, ct, iconTypes);
+            var marketGroups = ParseMarketGroups(zip, iconTypes, ct);
 
             progress?.Report(("正在解析星系与星门...", 74));
             var systems = ParseSystems(zip, ct);
@@ -253,7 +255,7 @@ public sealed partial class SdeImportService
             using var conn=_db.OpenConnection();
             using var tx=conn.BeginTransaction();
             DealerDb.WriteSdeData(tx,build, groups, types, systems, gates, categories,
-                atlasJson);
+                atlasJson,marketGroups);
             WriteStations(tx, stations, ct);
             WriteNpcNames(zip,tx,factions,npcCorps,ct);
             await WriteLandmarks(zip,tx,ct);
@@ -347,7 +349,41 @@ public sealed partial class SdeImportService
         return list;
     }
 
-    private static List<SdeTypeRecord> ParseTypes(ZipArchive zip, CancellationToken ct)
+    private static string ParseMarketGroups(ZipArchive zip, Dictionary<int,int> iconTypes, CancellationToken ct)
+    {
+        var entry = FindEntry(zip,"marketGroups.jsonl");
+        if (entry == null) return "";
+        using var reader = new StreamReader(entry.Open());
+        var groups = new Dictionary<int,SdeMarketGroup>();
+        while (reader.ReadLine() is { } line)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            using var doc = JsonDocument.Parse(line);
+            var root = doc.RootElement;
+            if (!TryGetInt(root,"_key",out var id) && !TryGetInt(root,"marketGroupID",out id))
+                throw new InvalidDataException("市场目录缺少分组 ID。");
+            if (!TryGetInt(root,"parentGroupID",out var parent) &&
+                root.TryGetProperty("parentGroupID",out var parentValue) && parentValue.ValueKind!=JsonValueKind.Null)
+                throw new InvalidDataException($"市场分组 {id} 的父级 ID 无效。");
+            TryGetInt(root,"iconID",out var icon);
+            var (zh,en) = ReadLocalized(root,"name");
+            if (string.IsNullOrWhiteSpace(zh))
+                throw new InvalidDataException($"市场分组 {id} 缺少名称。");
+            if (id <= 0 || !groups.TryAdd(id,new(id,parent,zh,en,iconTypes.GetValueOrDefault(icon))))
+                throw new InvalidDataException($"无效或重复的市场分组 ID {id}。");
+        }
+        foreach (var group in groups.Values)
+        {
+            var current = group;
+            for (int depth=0; current.ParentId!=0; depth++)
+                if (depth>=64 || !groups.TryGetValue(current.ParentId,out current))
+                    throw new InvalidDataException($"市场分组 {group.Id} 的父级缺失或循环引用。");
+        }
+        return groups.Count==0 ? "" : JsonSerializer.Serialize(groups.Values);
+    }
+
+    private static List<SdeTypeRecord> ParseTypes(ZipArchive zip, CancellationToken ct, Dictionary<int,int>? iconTypes=null)
     {
         var list = new List<SdeTypeRecord>(55000);
         var entry = FindEntry(zip, "types.jsonl");
@@ -369,6 +405,8 @@ public sealed partial class SdeImportService
             var vol = TryGetDouble(root, "volume", out var v) ? v : 0;
             var pvol = TryGetDouble(root, "packagedVolume", out var pv) ? pv : 0;
             var pub = root.TryGetProperty("published", out var pubEl) && pubEl.ValueKind == JsonValueKind.True;
+            // The bundled icon pack is keyed by type ID, not by SDE icon ID.
+            if (pub && iconTypes!=null && TryGetInt(root,"iconID",out var iconId)) iconTypes.TryAdd(iconId,id);
             int? mgid = TryGetInt(root, "marketGroupID", out var mg) ? mg : null;
             var portionSize = TryGetInt(root, "portionSize", out var ps) && ps > 0 ? ps : 1;
             var basePrice = TryGetDouble(root, "basePrice", out var bp) ? bp : 0;

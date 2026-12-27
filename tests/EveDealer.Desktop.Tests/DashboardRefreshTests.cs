@@ -47,6 +47,52 @@ public sealed partial class DashboardRefreshTests
     }));
 
     [Fact]
+    public Task MarketTreeUsesFullPathsAndPagesAllDescendants()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        var ore=Enumerable.Range(1,301).Select(i=>new SdeTypeRecord(i,18,$"矿物{i:D3}","Ore",1,1,true,1857)).ToList();
+        ore.Add(new(999,18,"芯片","Implant",1,1,true,1476));
+        s.Db.ReplaceSdeData("snapshot",[new(18,4,"同一物品组","Same group")],ore,[],[]);
+        var view=ItemsView.OpenCatalog(s,new Host());
+        var window=new Window{Content=view,Width=1280,Height=800,Opacity=0,ShowActivated=false,ShowInTaskbar=false};
+        try
+        {
+            window.Show();
+            view.RefreshList();
+            var tree=Field<TreeView>(view,"_categoryTree");
+            var filter=Field<TextBox>(view,"_filter");
+            var grid=Field<DataGrid>(view,"_grid");
+            var next=Field<Button>(view,"_next");
+            static TreeViewItem Find(ItemsControl parent,string title)=>parent.Items.Cast<TreeViewItem>()
+                .Single(x=>System.Windows.Automation.AutomationProperties.GetName(x)==title);
+            window.UpdateLayout();
+            var make=Find(tree,"制造和研究");
+            make.IsSelected=true;
+            Assert.Equal(300,grid.Items.Count);
+            Assert.True(next.IsEnabled);
+            next.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Equal(301,Assert.Single(grid.Items.Cast<ItemsView.ItemVm>()).TypeId);
+            Assert.False(next.IsEnabled);
+            filter.Text="导弹植入体";
+            window.UpdateLayout();
+            var leaf=Find(Find(Find(Find(tree,"植入体和增效剂"),"植入体"),"技能增强"),"导弹植入体");
+            leaf.IsSelected=true;
+            Assert.Equal(999,Assert.Single(grid.Items.Cast<ItemsView.ItemVm>()).TypeId);
+            Assert.Equal(Visibility.Collapsed,next.Visibility);
+            Assert.Contains("植入体和增效剂 / 植入体 / 技能增强 / 导弹植入体",Field<TextBlock>(view,"_titleLabel").Text);
+            filter.Text="Minerals";
+            window.UpdateLayout();
+            Assert.True(Find(Find(tree,"制造和研究"),"材料").IsExpanded);
+            filter.Clear();
+            s.Db.ReplaceSdeData("snapshot",[new(18,4,"同一物品组","Same group")],[ore[0]],[],[]);
+            view.RefreshList();
+            Assert.Same(Find(tree,"制造和研究"),Assert.Single(tree.Items.Cast<TreeViewItem>()));
+            Assert.Single(grid.Items.Cast<ItemsView.ItemVm>());
+            await Task.CompletedTask;
+        }
+        finally{window.Close();}
+    }));
+
+    [Fact]
     public Task JumpPlannerGroupsHullsAndPricesTheSelectedShip()=>RunOnSta(()=>WithDashboard(async (_,s)=>
     {
         var view=new PortalView(s.Portal,new Host(),"星图与跳跃");

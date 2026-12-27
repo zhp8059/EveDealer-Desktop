@@ -115,11 +115,11 @@ public sealed class GlobalSearchTests
             var left=Assert.IsType<System.Windows.Controls.Border>(panel.Children[0]);
             var content=Assert.IsType<System.Windows.Controls.Grid>(left.Child);
             var tree=Assert.Single(content.Children.OfType<System.Windows.Controls.TreeView>());
-            Assert.Equal(2,tree.Items.Count);
-            var category=Assert.IsType<System.Windows.Controls.TreeViewItem>(tree.Items[1]);
+            var category=Assert.IsType<System.Windows.Controls.TreeViewItem>(Assert.Single(tree.Items.Cast<object>()));
+            Assert.Contains("飞行员服务",category.ToolTip.ToString());
             category.IsExpanded=true;
             var group=Assert.IsType<System.Windows.Controls.TreeViewItem>(category.Items[0]);
-            Assert.Contains("伊甸币",group.ToolTip.ToString());
+            Assert.Contains("飞行员执照",group.ToolTip.ToString());
             group.IsSelected=true;
             view.Measure(new Size(1280,800));
             view.Arrange(new Rect(0,0,1280,800));

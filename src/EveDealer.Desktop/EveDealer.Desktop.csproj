@@ -10,8 +10,8 @@
     <RootNamespace>EveDealer.Desktop</RootNamespace>
     <AssemblyName>EveDealer.Desktop</AssemblyName>
     <ApplicationIcon>app.ico</ApplicationIcon>
-    <Version>3.7.1</Version>
-    <FileVersion>3.7.1.0</FileVersion>
+    <Version>3.7.2</Version>
+    <FileVersion>3.7.2.0</FileVersion>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <StartupObject>EveDealer.Desktop.Program</StartupObject>
     <TieredCompilation>true</TieredCompilation>
@@ -27,6 +27,7 @@
     <RuntimeHostConfigurationOption Include="System.GC.NoAffinitize" Value="true" />
     <EmbeddedResource Condition="'$(DealerSeed)' != ''" Include="$(DealerSeed)" LogicalName="dealer-seed.zip" />
     <EmbeddedResource Include="ccp-atlas.json.gz" LogicalName="ccp-atlas.json.gz" />
+    <EmbeddedResource Include="market-groups.json" LogicalName="market-groups.json" />
     <EmbeddedResource Include="bracket-map.json" LogicalName="bracket-map.json" />
     <EmbeddedResource Include="Brackets/*.png" LogicalName="Brackets.%(Filename)%(Extension)" />
     <Resource Include="app.ico" />

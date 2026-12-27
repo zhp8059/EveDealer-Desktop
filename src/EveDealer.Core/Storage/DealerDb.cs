@@ -78,6 +78,8 @@ public sealed class DealerDb : IDisposable
             );
             CREATE INDEX IF NOT EXISTS idx_catalog_groups ON sde_types(group_id)
                 WHERE published=1 AND market_group_id>0;
+            CREATE INDEX IF NOT EXISTS idx_catalog_market ON sde_types(market_group_id,group_id)
+                WHERE published=1 AND market_group_id>0;
             CREATE INDEX IF NOT EXISTS idx_sde_types_name_zh ON sde_types (name_zh);
             CREATE INDEX IF NOT EXISTS idx_sde_types_name_en ON sde_types (name_en);
 
@@ -358,7 +360,7 @@ public sealed class DealerDb : IDisposable
         IReadOnlyList<SdeTypeRecord> types,
         IReadOnlyList<SdeSystemRecord> systems,
         IReadOnlyList<SdeStargateRecord> gates,
-        IReadOnlyList<SdeCategoryRecord>? categories, string atlas)
+        IReadOnlyList<SdeCategoryRecord>? categories, string atlas, string marketGroups = "")
     {
         var conn=tx.Connection!;
         void Exec(string sql)
@@ -487,11 +489,12 @@ public sealed class DealerDb : IDisposable
         {
             meta.Transaction = tx;
             meta.CommandText = """
-                INSERT INTO sde_meta (key, value) VALUES ('build_number', $b), ('ccp_atlas', $atlas)
+                INSERT INTO sde_meta (key, value) VALUES ('build_number', $b), ('ccp_atlas', $atlas), ('market_groups', $market)
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value;
                 """;
             meta.Parameters.AddWithValue("$b", buildNumber);
             meta.Parameters.AddWithValue("$atlas", atlas);
+            meta.Parameters.AddWithValue("$market", marketGroups);
             meta.ExecuteNonQuery();
         }
     }

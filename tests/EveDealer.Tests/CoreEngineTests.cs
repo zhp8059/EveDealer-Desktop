@@ -239,6 +239,10 @@ public sealed class CoreEngineTests
             {
                 WriteEntry(zip, "_sde.jsonl", """{"buildNumber":999999}""");
                 WriteEntry(zip, "categories.jsonl", """{"_key":4,"name":{"zh":"矿物原料","en":"Material"}}""");
+                WriteEntry(zip, "marketGroups.jsonl", """
+                    {"_key":18,"parentGroupID":533,"name":{"zh":"矿物","en":"Minerals"}}
+                    {"_key":533,"name":{"zh":"材料","en":"Materials"}}
+                    """);
                 WriteEntry(zip, "groups.jsonl", """{"_key":18,"categoryID":4,"name":{"zh":"矿物","en":"Mineral"}}""");
                 WriteEntry(zip, "types.jsonl", """{"_key":34,"groupID":18,"marketGroupID":18,"name":{"zh":"三钛合金","en":"Tritanium"},"volume":0.01,"packagedVolume":0.01,"published":true}""" + "\n" +
                     """{"_key":29668,"groupID":18,"name":{"zh":"伊甸币","en":"PLEX"},"published":true}""" + "\n" +
@@ -254,6 +258,22 @@ public sealed class CoreEngineTests
             var imported = await sde.ImportFromZipAsync(zipPath);
             Assert.Equal("999999", imported.BuildNumber);
             Assert.Equal(3, imported.TypesCount);
+            var catalog=System.Text.Json.JsonSerializer.Deserialize<SdeMarketGroup[]>(db.GetSdeMeta("market_groups"));
+            Assert.Contains(new SdeMarketGroup(18,533,"矿物","Minerals",0),catalog!);
+            foreach (var badGroup in new[] {
+                """{"_key":18,"parentGroupID":18,"name":"循环"}""",
+                """{"_key":18,"parentGroupID":"bad","name":"无效父级"}""",
+                """{"_key":18,"name":" "}"""
+            })
+            {
+                using (var invalid=ZipFile.Open(zipPath,ZipArchiveMode.Update))
+                {
+                    invalid.GetEntry("marketGroups.jsonl")!.Delete();
+                    WriteEntry(invalid,"marketGroups.jsonl",badGroup);
+                }
+                await Assert.ThrowsAsync<InvalidDataException>(()=>sde.ImportFromZipAsync(zipPath));
+                Assert.Equal(catalog,System.Text.Json.JsonSerializer.Deserialize<SdeMarketGroup[]>(db.GetSdeMeta("market_groups")));
+            }
             Assert.Equal(44992,Assert.Single(db.SearchItems("伊甸币")).TypeId);
             Assert.Empty(db.SearchItems("29668"));
             Assert.Equal("ok", db.QuickCheck());
