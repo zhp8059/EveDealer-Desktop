@@ -167,6 +167,8 @@ public sealed class BlueprintCalcView : UserControl
         ApplyDefaults();
         BuildMaterialsGridColumns();
         BuildSkillsGridColumns();
+        BusinessWorkspace.UseFlatRows(_materialsGrid);
+        BusinessWorkspace.UseFlatRows(_skillsGrid);
         var cell = PilotHubView.CenteredCell();
         foreach (var column in _materialsGrid.Columns.Concat(_skillsGrid.Columns).OfType<DataGridTextColumn>())
             column.ElementStyle = cell;
@@ -606,32 +608,39 @@ public sealed class BlueprintCalcView : UserControl
 
     private void Calculate()
     {
-        if(_lastResult!=null)ClearResult();
+        // Don't tear down the grids before we know whether their rows changed.
+        bool success = false;
+        try { success = TryCalculate(); }
+        finally { if (!success && _lastResult != null) ClearResult(); }
+    }
+
+    private bool TryCalculate()
+    {
         if (_blueprintCombo.SelectedItem is not BlueprintOption bp)
         {
             _actionHint.Text = "请先搜索并选择一张蓝图";
-            return;
+            return false;
         }
 
         if (!TryParseInt(_runsBox.Text, out var runs) || runs < 1)
         {
             _actionHint.Text = "流程数必须为大于 0 的整数";
-            return;
+            return false;
         }
         if(_copyRuns is int available && runs>available)
         {
             _actionHint.Text=$"所选拷贝仅剩 {available} 流程";
-            return;
+            return false;
         }
         if (!TryParseInt(_meBox.Text, out var me) || me < 0 || me > 10)
         {
             _actionHint.Text = "ME 必须在 0 ~ 10 之间";
-            return;
+            return false;
         }
         if (!TryParseInt(_teBox.Text, out var te) || te < 0 || te > 20)
         {
             _actionHint.Text = "TE 必须在 0 ~ 20 之间";
-            return;
+            return false;
         }
 
         static double Percent(TextBox box)=>ParseDoubleOrDefault(box.Text,double.NaN);
@@ -647,7 +656,7 @@ public sealed class BlueprintCalcView : UserControl
             || matBonus>=100 || timeBonus>=100 || salesTax+brokerFee>=100 || facilityTax>10 || facilityTax+sccTax>=100)
         {
             _actionHint.Text="设施税最高 10%，费率合计、材料和时间加成须低于 100%";
-            return;
+            return false;
         }
 
         var activity = (_activityCombo.SelectedItem as ActivityOption)?.Activity ?? bp.Activity;
@@ -657,7 +666,7 @@ public sealed class BlueprintCalcView : UserControl
            !double.TryParse(productPercent.Text,NumberStyles.AllowDecimalPoint,CultureInfo.InvariantCulture,out var pp) ||
            !double.IsFinite(mp) || !double.IsFinite(pp) || mp is <=0 or >1000 || pp is <=0 or >1000)
         {
-            _actionHint.Text="原料和产品价格比例应大于 0 且不超过 1,000%。";return;
+            _actionHint.Text="原料和产品价格比例应大于 0 且不超过 1,000%。";return false;
         }
         var pilot=_host.ActiveCharacterId;
         var permitted=pilot.HasValue && _services.Db.ListPilots(true).Any(p=>p.CharacterId==pilot &&
@@ -669,11 +678,10 @@ public sealed class BlueprintCalcView : UserControl
         var index=_costIndexBox.Tag as IndustryIndex;
         if(index!=null)
         {
-            if(index.Activity!=activity){_actionHint.Text="请更新活动指数";return;}
+            if(index.Activity!=activity){_actionHint.Text="请更新活动指数";return false;}
             index=_services.IndustryStore.Index(index.SystemId,activity,prefs.IncludeJobCost);
             costIndex=100*index.Rate;
-            _costIndexBox.Text=costIndex.ToString("G",CultureInfo.InvariantCulture);
-            _costIndexBox.Tag=index;
+            IndustrySystemPicker.ShowIndex(_costIndexBox,index);
         }
         var res = _services.Industry.CalculateBlueprint(
             blueprintTypeId: bp.BlueprintTypeId,
@@ -703,7 +711,7 @@ public sealed class BlueprintCalcView : UserControl
             _calcTitle.Text = $"「{bp.Name}」不支持「{actText}」活动，请切换活动类型";
             _feeInfoText.Text = "费用构成：无可用配方";
             _footerText.Text = $"蓝图计算：{bp.Name} 在当前活动下无配方";
-            return;
+            return false;
         }
 
         _lastResult = res;
@@ -767,7 +775,8 @@ public sealed class BlueprintCalcView : UserControl
             m.UnitPrice>0?m.TotalCost:null,
             m.TotalVolume,
             m.HasBlueprint ? "可自制" : "原料"){IconLoader=_services.GetIconImage}).ToList();
-        _materialsGrid.ItemsSource = matRows;
+        if (_materialsGrid.ItemsSource is not List<MaterialRowVm> oldMaterials || !oldMaterials.SequenceEqual(matRows))
+            _materialsGrid.ItemsSource = matRows;
 
         // 所需技能
         string Active(int id)=>pilot==null?"未选角色":levels==null?"无技能权限":
@@ -775,11 +784,13 @@ public sealed class BlueprintCalcView : UserControl
         var skillRows = res.Skills.Count > 0
             ? res.Skills.Select(s => new SkillRowVm(s.SkillId, s.SkillName, $"Lv.{s.RequiredLevel} / {Active(s.SkillId)}")).ToList()
             : [new SkillRowVm(0, "SDE 未列技能要求", "-")];
-        _skillsGrid.ItemsSource = skillRows;
+        if (_skillsGrid.ItemsSource is not List<SkillRowVm> oldSkills || !oldSkills.SequenceEqual(skillRows))
+            _skillsGrid.ItemsSource = skillRows;
 
         var hubName = (_regionCombo.SelectedItem as HubInfo)?.ShortName ?? "吉他";
         _actionHint.Text = "";
         _footerText.Text = $"{(activity=="reaction"?"反应仅报价，需低安、零安或虫洞的在线反应设施 · ":"")}{(levels==null?"未计角色技能":"有效技能快照")} · 参数来自{_parameterSource} · {(_copyRuns.HasValue?$"拷贝上限 {_copyRuns} · ":"")}SDE {_services.Db.GetSdeMeta("build_number","未知")} · {res.ProductName}（{res.Materials.Count} 种材料，{res.Skills.Count} 项技能，计价星域：{hubName}）";
+        return true;
     }
 
     private void CopyMultibuyToClipboard()
@@ -848,8 +859,7 @@ public sealed class BlueprintCalcView : UserControl
     {
         string activity=_activityCombo.SelectedIndex==1?"reaction":"manufacturing";
         var index=_services.IndustryStore.Index(30000142,activity,p.IncludeJobCost);
-        _costIndexBox.Text=(100*index.Rate).ToString("G",CultureInfo.InvariantCulture);
-        _costIndexBox.Tag=index;
+        IndustrySystemPicker.ShowIndex(_costIndexBox,index);
     }
 
     private void ResetFeeParams()

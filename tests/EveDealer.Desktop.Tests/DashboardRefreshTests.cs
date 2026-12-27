@@ -47,6 +47,49 @@ public sealed partial class DashboardRefreshTests
     }));
 
     [Fact]
+    public Task JumpPlannerGroupsHullsAndPricesTheSelectedShip()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        var view=new PortalView(s.Portal,new Host(),"星图与跳跃");
+        var atlas=await s.Portal.Atlas();
+        var apply=typeof(PortalView).GetMethod("ApplyAtlas",BindingFlags.Instance|BindingFlags.NonPublic)!;
+        apply.Invoke(view,[atlas]);
+        var window=new Window{Content=view,Width=1150,Height=760,Opacity=0,ShowInTaskbar=false,ShowActivated=false};
+        try
+        {
+            window.Show();
+            view.Start.Text="30000240";
+            view.End.Text="30000247";
+            view.Modes.SelectedIndex=2;
+            Assert.Equal(atlas.Ships.Ships.Select(x=>x.GroupId).Distinct().Count(),view.ShipGroups.Items.Count);
+            Assert.Equal("航空母舰",view.ShipGroups.Text);
+            Assert.Equal("执政官级",view.Ships.Text);
+            Assert.Contains("氦同位素",view.RangeText.Text);
+            view.Ships.SelectedItem=atlas.Ships.Ships.Single(x=>x.TypeId==23915);
+            Assert.Equal("航空母舰",view.ShipGroups.Text);
+            Assert.Equal("奇美拉级",view.Ships.Text);
+            await WaitUntil(()=>view.Hops.Items.Count==1,"航母路线");
+            Assert.Contains("氮同位素",view.HopCost.Text);
+
+            view.ShipGroups.Text="战略货舰";
+            Assert.Empty(view.Hops.Items);
+            Assert.Equal(atlas.Ships.Ships.Count(x=>x.GroupId==902),view.Ships.Items.Count);
+            view.Ships.SelectedItem=atlas.Ships.Ships.Single(x=>x.TypeId==28846);
+            Assert.Contains("8200 氢同位素",view.RangeText.Text);
+            await WaitUntil(()=>view.Hops.Items.Count==1,"游牧者级路线");
+            Assert.Contains("氢同位素",view.HopCost.Text);
+            view.Ships.SelectedItem=atlas.Ships.Ships.Single(x=>x.TypeId==28844);
+            Assert.Empty(view.Hops.Items);
+            Assert.Contains("10000 氮同位素",view.RangeText.Text);
+            await WaitUntil(()=>view.Hops.Items.Count==1,"奥鸟级路线");
+            Assert.Contains("氮同位素",view.HopCost.Text);
+            apply.Invoke(view,[atlas]);
+            Assert.Equal("战略货舰",view.ShipGroups.Text);
+            Assert.Equal("奥鸟级",view.Ships.Text);
+        }
+        finally {window.Close();}
+    }));
+
+    [Fact]
     public Task JumpReportRestoresUnchangedHopsAndRejectsChangedInput()=>RunOnSta(()=>WithDashboard(async (_,s)=>
     {
         var view=new PortalView(s.Portal,new Host(),"星图与跳跃");
@@ -262,6 +305,59 @@ public sealed partial class DashboardRefreshTests
     }));
 
     [Fact]
+    public Task AutomaticIndicesDisplayCleanPercentagesWithoutChangingManualOrScreenshotValues()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        s.IndustryStore.ReplaceCostIndices([new(30000142,"manufacturing",.0715),new(30000142,"invention",.0715),
+            new(30000142,"researching_material_efficiency",.0091),new(30000142,"researching_time_efficiency",.0206)]);
+        var calc=new BlueprintCalcView(s,new Host());
+        var view=new ResearchView(s,new Host());
+        Field<TabItem>(view,"_invention").IsSelected=true;
+        var index=Field<TextBox>(view,"_invIndexBox");
+        Assert.Equal("7.15",Field<TextBox>(calc,"_costIndexBox").Text);
+        Assert.Equal("0.91",Field<TextBox>(view,"_sysIndexBox").Text);
+        Assert.Equal("2.06",Field<TextBox>(view,"_teIndexBox").Text);
+        Assert.Equal("7.15",index.Text);
+        Assert.Equal(.0715,Assert.IsType<IndustryIndex>(index.Tag).Rate);
+        index.Text="7.1506653882";
+        Assert.Null(index.Tag);
+        view.RefreshData();
+        Assert.Equal("7.1506653882",index.Text);
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public Task BlueprintRefreshKeepsUnchangedRowsAndClearsInvalidResults()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        s.Db.ReplaceSdeData("test",[new(1,9,"蓝图","BP"),new(2,6,"物品","Item")],
+            [new(10,1,"蓝图","BP",1,1,true,null),new(22,2,"产品","Output",1,1,true,1),new(34,2,"材料","Input",1,1,true,1)],[],[]);
+        s.IndustryStore.ReplaceSdeIndustryData([new(10,"manufacturing",60,1)],
+            [new(10,"manufacturing",34,4)],[new(10,"manufacturing",22,1,null)],[],[]);
+        var view=new BlueprintCalcView(s,new Host());
+        view.RefreshData();
+        var grid=Field<DataGrid>(view,"_materialsGrid");
+        var skills=Field<DataGrid>(view,"_skillsGrid");
+        var old=grid.ItemsSource;
+        var levels=skills.ItemsSource;
+        Assert.Single(grid.Items.Cast<object>());
+        grid.SelectedIndex=0;
+        view.RefreshData();
+        Assert.Same(old,grid.ItemsSource);
+        Assert.Same(levels,skills.ItemsSource);
+        Assert.Equal(0,grid.SelectedIndex);
+        s.ExtendedStore.UpsertCustomPrice(34,"材料",123);
+        view.RefreshData();
+        Assert.NotSame(old,grid.ItemsSource);
+        Assert.Same(levels,skills.ItemsSource);
+        Field<TextBox>(view,"_runsBox").Text="0";
+        view.RefreshData();
+        Assert.Empty(grid.Items);
+        Assert.Empty(skills.Items);
+        Assert.False(Field<Button>(view,"_btnCopyMultibuy").IsEnabled);
+        Assert.False(Field<Button>(view,"_btnAddPlan").IsEnabled);
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
     public Task PlanetSellModeCannotFallbackToAverageOrExpiredOrders()=>RunOnSta(()=>WithDashboard((_,s)=>
     {
         s.Db.ReplaceSdeData("test",[new(1,4,"原料","Material")],[new(20,1,"水","Water",1,1,true,1)],[],[]);
@@ -275,10 +371,15 @@ public sealed partial class DashboardRefreshTests
         var detail=Field<TextBox>(view,"_planDetailBox");
         view.RefreshData();
         Assert.Contains("暂不计算利润",detail.Text);
+        var tree=Field<TreeView>(view,"_chainTree");
+        var node=Assert.IsType<TreeViewItem>(tree.Items[0]);
+        node.IsExpanded=false;
         const int region=10000002;
         s.Db.ReplaceHubOrders(region,1,[new(region,1,20,false,110,500,1)]);
         view.RefreshData();
         Assert.Contains("利润/小时",detail.Text);
+        Assert.Same(node,tree.Items[0]);
+        Assert.False(node.IsExpanded);
         using var conn=new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={s.Db.DbPath};Pooling=False");
         conn.Open();
         using var cmd=conn.CreateCommand();
@@ -1022,6 +1123,13 @@ public sealed partial class DashboardRefreshTests
         Assert.Empty(amount.Text);
         Assert.Contains("安装费约",summary.Text);
         Assert.Contains("耗材均价待核",summary.Text);
+        var index=Field<TextBox>(view,"_invIndexBox");
+        Assert.Equal("4.0001",index.Text);
+        Assert.Equal(.040001,Assert.IsType<IndustryIndex>(index.Tag).Rate);
+        index.Text="7.123456789";
+        Read();
+        Assert.Equal("7.123456789",index.Text);
+        Assert.Null(index.Tag);
         return Task.CompletedTask;
     }));
 

@@ -156,7 +156,11 @@
                     </DockPanel>
                     <StackPanel x:Name="Planner" Visibility="Collapsed">
                         <StackPanel x:Name="JumpOptions" Margin="0,10,0,2">
-                            <ComboBox x:Name="Ships" Style="{StaticResource JumpPicker}" AutomationProperties.Name="旗舰船型" DisplayMemberPath="Label" SelectedValuePath="Ship" Height="29" MaxDropDownHeight="315"/>
+                            <ComboBox x:Name="ShipGroups" Style="{StaticResource JumpPicker}" AutomationProperties.Name="旗舰船型" DisplayMemberPath="Label" SelectedValuePath="Hulls" Height="29" MaxDropDownHeight="315"/>
+                            <DockPanel Margin="0,8,0,0">
+                                <TextBlock Text="具体舰船" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                                <ComboBox x:Name="Ships" Style="{StaticResource JumpPicker}" AutomationProperties.Name="具体舰船" DisplayMemberPath="Name" ToolTip="按所选舰船计算跳跃距离和燃料"/>
+                            </DockPanel>
                             <DockPanel Margin="0,8,0,0">
                                 <ComboBox x:Name="Jdc" Style="{StaticResource JumpPicker}" Width="68" DockPanel.Dock="Right" AutomationProperties.Name="跳跃引擎校准"/>
                                 <TextBlock Text="跳跃引擎校准" VerticalAlignment="Center"/>

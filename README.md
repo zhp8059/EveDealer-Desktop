@@ -8,6 +8,17 @@ EVE Online 的非官方 Windows 桌面辅助工具，使用 C# / .NET 10 / WPF�
 - **安全问题**：请按 [SECURITY.md](SECURITY.md) 私下报告，切勿公开令牌、个人数据库或真实角色隐私。
 - 从 [EveDealer-Desktop-Releases](https://github.com/zhp8059/EveDealer-Desktop-Releases/releases) 下载 Windows x64 自包含运行包、SHA-256 校验文件与更新说明。
 
+## 3.7.1（正式版）
+
+2026-12-27 · [Windows x64 正式版及校验文件](https://github.com/zhp8059/EveDealer-Desktop-Releases/releases/tag/v3.7.1) · [安装与回滚](docs/UPDATES.md)
+
+- **旗舰跳跃**　先选船型，再选具体舰船。默认显示「航空母舰」和「执政官级」。换船后自动重算射程、路线和燃料，星图重载后保留仍可用的舰船选择。
+- **蓝图计算**　刷新时保留未变化的材料和技能列表及选中行。输入无效时清空旧结果，禁用复制采购清单和加入计划，避免误用上一次的计算。
+- **行星开发**　行情刷新时保留生产链的选择和展开状态，按最新报价重算收益，减少重复切换页面时的等待。
+- **研究与发明**　修复重新读取发明目标时自动指数仍显示旧值的问题。自动指数按原始精度计算，显示时去除多余的浮点尾数，手填值和截图反推值保留原精度。
+
+使用 3.7.0 的用户可在设置中检查更新。产品版本为 `3.7.1`，文件版本为 `3.7.1.0`。
+
 ## 3.7.0（正式版）
 
 2026-12-27 · [Windows x64 正式版及校验文件](https://github.com/zhp8059/EveDealer-Desktop-Releases/releases/tag/v3.7.0) · [安装与回滚](docs/UPDATES.md)

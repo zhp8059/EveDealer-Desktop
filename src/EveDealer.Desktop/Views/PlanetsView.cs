@@ -240,6 +240,8 @@ public sealed class PlanetsView : UserControl
         InitComboBoxes();
         BuildChainGridColumns();
         BuildPlanGridColumns();
+        BusinessWorkspace.UseFlatRows(_chainListGrid);
+        BusinessWorkspace.UseFlatRows(_planGrid);
         ConfigurePlanRowStyle();
         ApplySettingsToUi(LoadSettings());
 
@@ -269,8 +271,8 @@ public sealed class PlanetsView : UserControl
             var version=_services.Db.SdeVersion;
             if(_hasData && version==_recipeVersion)
             {
+                // The chain contains only SDE data. Keep the user's selection and expanded nodes.
                 _items=_services.ExtendedStore.PlanetItems(_byOutput.Keys.Concat(_usedBy.Keys));
-                RefreshChainList();
                 Recalculate(save:false,showValidationDialog:false);
                 return;
             }
@@ -1172,7 +1174,7 @@ public sealed class PlanetsView : UserControl
     }
 
     // ------------------------------------------------------------------
-    // 价格读取（优先自定义价 -> 星域盘口 -> 全服均价 -> 调整价 -> 0）
+    // 优先使用有效自定义价，否则只读选定来源的有效报价。
     // ------------------------------------------------------------------
     internal static double Customs(int tier,double quantity,double effectiveRate)
     {

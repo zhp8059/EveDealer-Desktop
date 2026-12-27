@@ -13,6 +13,16 @@ internal sealed class IndustrySystemPicker : WrapPanel
     internal Action<string> ApplyScreenshotIndex { get; }
     internal int? ScreenshotVersion { get; private set; }
 
+    // Format only the automatic display. Calculations keep the original rate on the control.
+    private static string PercentText(IndustryIndex index) =>
+        (100 * index.Rate).ToString("G15", CultureInfo.InvariantCulture);
+
+    internal static void ShowIndex(TextBox box, IndustryIndex index)
+    {
+        box.Tag = index;
+        box.Text = PercentText(index);
+    }
+
     internal static StarSystem? Match(IEnumerable<StarSystem> systems,string input)
     {
         var key=input.Trim();
@@ -69,6 +79,17 @@ internal sealed class IndustrySystemPicker : WrapPanel
         void Edited(object sender,TextChangedEventArgs e)
         {
             if(applying)return;
+            // A refresh can replace an ESI value while the picker stays open.
+            if(sender is TextBox {Tag: IndustryIndex source} box && box.Text==PercentText(source))
+            {
+                if(input.Text.Trim().Length==0)
+                {
+                    if(box==primary){manual=box.Text;prior=source;}
+                    else {manualTe=box.Text;priorTe=source;}
+                }
+                status.Text=source.Label;
+                return;
+            }
             ScreenshotVersion=null;
             revision++;
             manual=primary.Text;
@@ -116,8 +137,7 @@ internal sealed class IndustrySystemPicker : WrapPanel
                 string act=invention?"invention":te!=null?"researching_material_efficiency":activity?.SelectedIndex==1?"reaction":"manufacturing";
                 var first=services.IndustryStore.Index((int)star.Id,act);
                 var second=te==null?null:services.IndustryStore.Index((int)star.Id,"researching_time_efficiency");
-                string Percent(IndustryIndex i)=>(100*i.Rate).ToString("G",CultureInfo.InvariantCulture);
-                SetValues(Percent(first),second==null?"":Percent(second),first,second);
+                SetValues(PercentText(first),second==null?"":PercentText(second),first,second);
                 status.Text=name+" · "+first.Label+(second==null?"":" · "+second.Label)+(favorites.Contains(name)?" · 已保存":"");
             }
             catch(Exception ex){if(current==revision)status.Text=ex.Message;}

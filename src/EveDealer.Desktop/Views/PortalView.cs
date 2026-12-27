@@ -110,6 +110,7 @@ internal sealed partial class PortalView : UserControl
     private string gateCaption = "";
     private IReadOnlyList<long> jumpPath = [];
     private StarSystem? selected;
+    private const long DefaultJumpShipId = 23757;
     private FwSystemsResponse? warData;
     private IncursionSystemsResponse? raidData;
     private double tilt = 0.55, yaw;
@@ -142,6 +143,13 @@ internal sealed partial class PortalView : UserControl
         Start.TextChanged += (_,_) => UpdateRange();
         foreach(var box in new[]{Start,End,Waypoints,Avoid})box.TextChanged+=(_,_)=>{ ClearGatePath(); RefreshJump(); };
         Prefer.SelectionChanged+=(_,_)=>ClearGatePath();
+        ShipGroups.SelectionChanged += (_,_) =>
+        {
+            if (ShipGroups.SelectedValue is not JumpShip[] hulls) return;
+            var id = (Ships.SelectedValue as JumpShip)?.TypeId ?? DefaultJumpShipId;
+            Ships.ItemsSource = hulls;
+            Ships.SelectedItem = hulls.FirstOrDefault(ship => ship.TypeId == id) ?? hulls[0];
+        };
         Ships.SelectionChanged += (_,_) => { UpdateRange(); RefreshJump(); };
         Jdc.SelectionChanged += (_,_) => { UpdateRange(); RefreshJump(); };
         Jfc.SelectionChanged += (_,_) => RefreshJump();
@@ -223,11 +231,14 @@ internal sealed partial class PortalView : UserControl
     private void LoadShips(JumpShipsResponse response)
     {
         if(response.Ships.Count == 0) throw new InvalidDataException("舰船列表为空。");
-        var id = (Ships.SelectedValue as JumpShip)?.TypeId ?? 23757;
-        var options=response.Ships.Select(ship=>new {Label=ship.Name.Resolve(),Ship=ship})
-            .OrderBy(x=>x.Ship.GroupName.Resolve()).ThenBy(x=>x.Label).ToList();
-        Ships.ItemsSource=options;
-        Ships.SelectedIndex=Math.Max(0,options.FindIndex(x=>x.Ship.TypeId==id));
+        var previous = Ships.SelectedValue as JumpShip;
+        var groups = response.Ships.GroupBy(ship => ship.GroupId)
+            .Select(group => new { Label = group.First().GroupName.Resolve(),
+                Hulls = group.OrderBy(ship => ship.Name.Resolve()).ToArray() })
+            .OrderBy(group => group.Label).ToList();
+        ShipGroups.ItemsSource = groups;
+        ShipGroups.SelectedItem = groups.FirstOrDefault(g => g.Hulls[0].GroupId == previous?.GroupId)
+            ?? groups.FirstOrDefault(g => g.Hulls.Any(ship => ship.TypeId == DefaultJumpShipId)) ?? groups[0];
     }
 
     private static void Circle(StreamGeometryContext path, Point p, double radius)

@@ -249,8 +249,7 @@ public sealed class ResearchView : UserControl
         void SetIndex(TextBox box,string activity)
         {
             var index=services.IndustryStore.Index(30000142,activity,prefs.IncludeJobCost);
-            box.Text=(100*index.Rate).ToString("G",CultureInfo.InvariantCulture);
-            box.Tag=index;
+            IndustrySystemPicker.ShowIndex(box,index);
         }
         SetIndex(_sysIndexBox,"researching_material_efficiency");
         SetIndex(_teIndexBox,"researching_time_efficiency");
@@ -582,6 +581,7 @@ public sealed class ResearchView : UserControl
         RefreshInventionTargets();
         foreach(var box in new[]{_invBaseProbBox,_invBaseRunsBox,_invAttemptCostBox,_invTargetRunsBox,_invEncSkillBox,_invSci1SkillBox,_invSci2SkillBox})
             box.TextChanged+=(_,_)=>{_pasteRevision++;_inventionGrid.ItemsSource=null;_invSummary.Text="参数已更改，请重新模拟";};
+        bool refreshingIndex=false;
         void RefreshCost()
         {
             _pasteRevision++;
@@ -589,6 +589,12 @@ public sealed class ResearchView : UserControl
             _inventionGrid.ItemsSource=null;
             if(_invTarget.SelectedItem is not IndustryStore.InventionTarget target)return;
             var (cost,index,detail,_)=InventionCost(target);
+            if(_invIndexBox.Tag is IndustryIndex old && old!=index)
+            {
+                refreshingIndex=true;
+                try { IndustrySystemPicker.ShowIndex(_invIndexBox,index); }
+                finally { refreshingIndex=false; }
+            }
             _invAttemptCostBox.Text=cost;
             _autoInvention=((target.Probability*100)?.ToString("G",CultureInfo.InvariantCulture)??"",target.Runs.ToString(),cost,index);
             _invSummary.Text=detail;
@@ -648,7 +654,7 @@ public sealed class ResearchView : UserControl
         BusinessWorkspace.PairFields(facility);
         stack.Children.Add(facility);
         _invStructure.SelectionChanged+=(_,_)=>ResetQuote();
-        _invIndexBox.TextChanged+=(_,_)=>ResetQuote();
+        _invIndexBox.TextChanged+=(_,_)=>{if(!refreshingIndex)ResetQuote();};
         _invFacilityTax.TextChanged+=(_,_)=>ResetQuote();
         _invPreviewFee.TextChanged+=(_,_)=>RefreshCost();
         _invTimeReduction.TextChanged+=(_,_)=>{
@@ -771,11 +777,12 @@ public sealed class ResearchView : UserControl
         {
             if(box.Tag is not IndustryIndex last)continue;
             var index=_services.IndustryStore.Index(last.SystemId,last.Activity,preferences.IncludeJobCost);
-            box.Text=(index.Rate*100).ToString("G",CultureInfo.InvariantCulture);
-            box.Tag=index;
+            IndustrySystemPicker.ShowIndex(box,index);
         }
-        var teIndex=fromTe==toTe?0:ParseDouble(_teIndexBox.Text,double.NaN);
-        var sysIndex=fromMe==toMe?0:ParseDouble(_sysIndexBox.Text,double.NaN);
+        static double Percent(TextBox box)=>box.Tag is IndustryIndex source
+            ? 100*source.Rate : ParseDouble(box.Text,double.NaN);
+        var teIndex=fromTe==toTe?0:Percent(_teIndexBox);
+        var sysIndex=fromMe==toMe?0:Percent(_sysIndexBox);
         var meKnown=fromMe==toMe || _sysIndexBox.Tag is not IndustryIndex {Reliable:false};
         var teKnown=fromTe==toTe || _teIndexBox.Tag is not IndustryIndex {Reliable:false};
         var facTax=ParseDouble(_facTaxBox.Text,double.NaN);
