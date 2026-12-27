@@ -37,6 +37,67 @@ public sealed class PilotLedgerTests
     }
 
     static EsiResponse Ok(string json,int? pages=1)=>new(HttpStatusCode.OK,json,pages,null,null,null,null);
+    [Fact]
+    public async Task PublicContractItemsCommitCompletePagesOnly()
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var db=new DealerDb(Path.Combine(dir.FullName,"test.db"));
+            var store=new ExtendedStore(db);
+            store.ReplacePublicContracts(10,[new(1,10,"item_exchange","BPC",1,1,20,0,0,1,"","","[]")]);
+            var fail=false;
+            using var esi=new Fake((path,q,token)=>
+            {
+                Assert.Equal("/contracts/public/items/1/",path);
+                Assert.Null(token);
+                if(q!["page"]=="1")return Ok("""[{"type_id":10,"quantity":1,"is_included":true}]""",2);
+                if(fail)throw new TimeoutException();
+                return Ok("""[{"type_id":35,"quantity":4,"is_included":false}]""",2);
+            });
+            var service=new ExtendedServices(esi,null!,store,new CharacterStore(db));
+            var both=await service.FetchContractItemsAsync(1);
+            Assert.Contains("is_included\":false",both);
+            fail=true;
+            await Assert.ThrowsAsync<TimeoutException>(()=>service.FetchContractItemsAsync(1));
+            Assert.Equal(both,Assert.Single(store.ListPublicContracts(10)).ItemsJson);
+        }
+        finally{dir.Delete(true);}
+    }
+
+    [Fact]
+    public async Task PublicContractRefreshPreservesDetailsAndCountsDistinctOffers()
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var db=new DealerDb(Path.Combine(dir.FullName,"test.db"));
+            var store=new ExtendedStore(db);
+            const string items="""[{"type_id":34,"quantity":2,"is_included":true}]""";
+            var response=Ok("""[{"contract_id":1},{"contract_id":2}]""");
+            using var esi=new Fake((_,_,token)=>{Assert.Null(token);return response;});
+            var service=new ExtendedServices(esi,null!,store,new CharacterStore(db));
+            await service.SyncPublicContractsAsync(10);
+            response=Ok(items);
+            await service.FetchContractItemsAsync(1);
+            response=Ok("""[{"contract_id":1,"title":"updated"}]""",2);
+            var count=await service.SyncPublicContractsAsync(10);
+            var row=Assert.Single(store.ListPublicContracts(10));
+            Assert.Equal(items,row.ItemsJson);
+            Assert.Equal("updated",row.Title);
+            Assert.Equal(1,count);
+            response=Ok("""[{"contract_id":0}]""");
+            await Assert.ThrowsAsync<InvalidDataException>(()=>service.SyncPublicContractsAsync(10));
+            response=Ok("""[{"type_id":34}]""");
+            await Assert.ThrowsAsync<InvalidDataException>(()=>service.FetchContractItemsAsync(1));
+            Assert.Equal(items,Assert.Single(store.ListPublicContracts(10)).ItemsJson);
+            response=Ok("""[{"offer_id":5,"type_id":34,"quantity":1},{"offer_id":5,"type_id":34,"quantity":1}]""");
+            Assert.Equal(1,await service.SyncLpOffersAsync(11));
+            Assert.Single(store.ListLpOffers(11));
+        }
+        finally{dir.Delete(true);}
+    }
+
     const string Entry="""[{"id":50,"date":"2026-12-10T17:22:45Z","ref_type":"bounty_prizes","amount":12.5,"reason":"100:2,105:7","tax":1.25}]""";
     const string Buy="""[{"transaction_id":9,"date":"2026-12-10T17:22:45Z","type_id":34,"location_id":700,"unit_price":3.25,"quantity":5,"client_id":800,"is_buy":true,"is_personal":true}]""";
     const string MiningJson="""[{"date":"2026-12-10","solar_system_id":123,"type_id":5,"quantity":33}]""";
@@ -71,6 +132,43 @@ public sealed class PilotLedgerTests
         Assert.Null(row.balance);
         Assert.Null((row with { reason="100:2,..." }).Kills());
         Assert.Null((row with { ref_type="market_transaction" }).Kills());
+    }
+
+    [Fact]
+    public async Task ReconcilesEachPersonalWalletAcrossUtcMidnightWithoutCountingOpeningTwice()
+    {
+        var api=new PilotLedger(new Fake((path,q,token)=>Ok(q!["page"]=="2"
+            ? """[{"id":1,"date":"2026-12-10T23:59:58Z","ref_type":"player_donation","amount":75,"balance":100}]"""
+            : """[{"id":3,"date":"2026-12-11T08:00:01+08:00","ref_type":"transaction_tax","amount":-2.25,"balance":110.25},{"id":2,"date":"2026-12-11T00:00:00Z","ref_type":"bounty_prizes","amount":12.50,"balance":112.50}]""",2)));
+        var a=new Source(1,"A",WalletScope);
+        var b=new Source(2,"B",WalletScope);
+        Task<Reading[]> Read(params Source[] sources)=>api.Read(sources,Report.Bills,(id,ct)=>Task.FromResult("fixture"),default);
+        var both=await Read(a,b);
+        var single=Assert.Single(await Read(a));
+        Assert.Equal(3,single.Entries.Count);
+        var expected=new Statement(new(2026,12,10,23,59,58,DateTimeKind.Utc),new(2026,12,11,0,0,1,DateTimeKind.Utc),100,10.25m,110.25m,true);
+        Assert.Equal(expected,Reconcile(single));
+        Assert.All(both,r=>Assert.Equal(expected,Reconcile(r)));
+        Assert.Equal(20.50m,both.Sum(r=>Reconcile(r)!.Net));
+        single.Entries[1]=single.Entries[1] with {balance=113};
+        Assert.False(Reconcile(single)!.Matches);
+        single.Entries[1]=single.Entries[1] with {amount=null};
+        Assert.Null(Reconcile(single));
+    }
+
+    [Fact]
+    public async Task DuplicateJournalAndDeniedBalanceNeverBecomeZero()
+    {
+        var api=new PilotLedger(new Fake((path,q,t)=>path.EndsWith("journal/")?Ok(Entry,2):
+            path.EndsWith("wallet/")?throw new EsiHttpException(HttpStatusCode.Forbidden,"fixture"):Ok("[]")));
+        var result=Assert.Single(await api.Read([new(1,"A",WalletScope)],Report.Wallet,(_,_)=>Task.FromResult("fixture"),default));
+        Assert.Null(result.Current);
+        Assert.Empty(result.Entries);
+        Assert.Contains("余额未授权",result.Missing);
+        Assert.Contains("流水",result.Missing);
+        Assert.Null(Reconcile(result));
+        await Assert.ThrowsAsync<InvalidDataException>(()=>CharacterSyncService.ReadBlueprintsAsync(
+            new Fake((path,q,t)=>Ok("""[{"item_id":5,"type_id":34,"location_id":99,"quantity":-1}]""",2)),1,false,"fixture",default));
     }
 
     [Fact]

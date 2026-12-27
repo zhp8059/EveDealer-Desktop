@@ -19,6 +19,8 @@ public interface IHostNavigator
         => RunTaskAsync(title, work, refreshSnapshots);
     void NavigateTo(string routeKey);
     void PlanBlueprint(int typeId,string label,int me,int te);
+    void PlanBlueprint(int typeId,string label,int me,int te,int? runs)=>PlanBlueprint(typeId,label,me,te);
+    void CalculateBlueprint(int typeId,string source,int me,int te,int? copyRuns) => NavigateTo("蓝图计算");
     void UpdateRouteBadge(int originRegion, int destRegion);
     void OpenLegacyWorkbench() { }
 }
@@ -51,6 +53,7 @@ public partial class MainWindow : Window, IHostNavigator
     {
         _services = services;
         InitializeComponent();
+        ItemsView.AttachSuggestions(GlobalSearchBox,services,ExecuteGlobalSearch);
         TaskSelector.ItemsSource = _operations;
         SizeChanged += (_, args) => FitWindow(args.NewSize);
 
@@ -70,7 +73,7 @@ public partial class MainWindow : Window, IHostNavigator
         Activated += (_, _) =>
         {
             if (checkAgain && !checking) RefreshDbStatus();
-            if (_snapshotRefreshPending) RefreshViews(true);
+            QueuePending(this,_currentRoute);
         };
         Loaded += async (_, _) =>
         {
@@ -174,9 +177,11 @@ public partial class MainWindow : Window, IHostNavigator
             if (!_closing && !bounds.IsEmpty && bounds.Width >= window.MinWidth && bounds.Height >= window.MinHeight)
                 _floatingSizes[key] = bounds.Size;
         };
+        window.Activated+=(_,_)=>QueuePending(window,key);
         window.Closed += (_,_) => {
             panel.Children.Remove(page);
             _floating.Remove(key);
+            if(_pendingViews.Remove(key))_loadedRoutes.Remove(route);
             if (_closing) return;
             NavigateTo(page is AppraisalView tabs ? tabs.SelectedRoute : route);
             if (WindowState == WindowState.Minimized) WindowState=WindowState.Normal;
@@ -230,7 +235,9 @@ public partial class MainWindow : Window, IHostNavigator
         _bindingCharacters=true;
         try
         {
-            CharacterCombo.ItemsSource=pilots;
+            if(CharacterCombo.ItemsSource is List<Pilot> previous && previous.SequenceEqual(pilots))
+                pilots=previous;
+            else CharacterCombo.ItemsSource=pilots;
             CharacterCombo.SelectedItem=pilots.Find(x=>x.Id==(preferred??old))??pilots[0];
         }
         finally{_bindingCharacters=false;}
@@ -253,6 +260,12 @@ public partial class MainWindow : Window, IHostNavigator
                 PilotDataView privateView => privateView.EnsurePilot,
                 PlanetsView pi => pi.SelectActive,
                 DashboardView dash => dash.RefreshStats,
+                BlueprintCalcView calc => ()=>{calc.RefreshFees();calc.RefreshData();},
+                TradeView trade => trade.RefreshFees,
+                ProfitRankView rank => rank.RefreshFees,
+                ProductAnalysisView analysis => analysis.RefreshFees,
+                LpStoreView lp => lp.RefreshData,
+                ContractsView contracts => contracts.RefreshData,
                 OverviewView overview => overview.SelectActive,
                 PilotHubView hub => hub.SelectActive,
                 WealthView wealth => wealth.SelectActive,
@@ -564,10 +577,19 @@ public partial class MainWindow : Window, IHostNavigator
             NavigateTo(tag, recordHistory: true, selectTreeItem: false, immediate: false);
     }
 
-    public void PlanBlueprint(int typeId,string label,int me,int te)
+    public void CalculateBlueprint(int typeId,string source,int me,int te,int? copyRuns)
+    {
+        NavigateToImmediate("蓝图计算");
+        if(_viewCache["蓝图计算"] is BlueprintCalcView calculator)
+            calculator.UseBlueprint(typeId,source,me,te,copyRuns);
+    }
+
+    public void PlanBlueprint(int typeId,string label,int me,int te)=>PlanBlueprint(typeId,label,me,te,null);
+
+    public void PlanBlueprint(int typeId,string label,int me,int te,int? runs)
     {
         NavigateToImmediate("生产规划");
-        if(_viewCache["生产规划"] is PlannerView planner)planner.SelectBlueprintInstance(typeId,label,me,te);
+        if(_viewCache["生产规划"] is PlannerView planner)planner.SelectBlueprintInstance(typeId,label,me,te,runs);
     }
 
     public void NavigateTo(string routeKey)
@@ -604,6 +626,8 @@ public partial class MainWindow : Window, IHostNavigator
 
         if (recordHistory && !string.IsNullOrEmpty(_currentRoute) && _currentRoute != routeKey)
             _history.Push(_currentRoute);
+        if(_currentRoute is {} old && old!=routeKey && !_floating.ContainsKey(old) && _pendingViews.Remove(old))
+            _loadedRoutes.Remove(old);
         _currentRoute = routeKey;
 
         var version = ++_navVersion;
@@ -623,7 +647,7 @@ public partial class MainWindow : Window, IHostNavigator
                 }
             }
             if (!needsRefresh) return;
-            void Run() { refresh(); _loadedRoutes.Add(routeKey); }
+            void Run() { _pendingViews.Remove(routeKey); refresh(); _loadedRoutes.Add(routeKey); }
             if (immediate) Run();
             else deferredRefresh = Run;
         }
@@ -657,10 +681,10 @@ public partial class MainWindow : Window, IHostNavigator
                 Schedule(dash.RefreshAfterSync);
                 break;
             case "物品":
-                var items = GetOrCreateView("物品", () => new ItemsView(_services, this));
+                var items = GetOrCreateView("物品", () => ItemsView.OpenCatalog(_services, this));
                 PageHost.Content = items;
                 StatusText.Text = "物品数据库";
-                Schedule(items.RefreshList);
+                Schedule(immediate?items.RefreshList:items.ShowCatalog);
                 break;
             case "蓝图计算":
                 var bpCalc = GetOrCreateView("蓝图计算", () => new BlueprintCalcView(_services, this));
@@ -945,9 +969,9 @@ public partial class MainWindow : Window, IHostNavigator
 
         bool VisibleTask() => TaskSelector.SelectedItem == operation;
         long lastPaint=Environment.TickCount64-1000;
-        var progress = new Progress<(string Message, double Percent)>(p =>
+        var progress = new TaskProgress(Dispatcher,p =>
         {
-            if (active.IsCancellationRequested || _closing) return;
+            if (active.IsCancellationRequested || _closing || !_operations.Contains(operation)) return;
             operation.Progress = p;
             if (!VisibleTask()) return;
             if (!IsActive && p.Percent is >0 and <100 && !login &&
@@ -988,7 +1012,13 @@ public partial class MainWindow : Window, IHostNavigator
             TaskSelector.Visibility = _operations.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
             if (TaskSelector.SelectedItem == null) TaskSelector.SelectedItem = _operations.LastOrDefault();
             if (_operations.Count == 0) CancelTaskButton.IsEnabled = false;
-            if (started && !_closing) RefreshAfterTask(refreshSnapshots, startup, login);
+            if (started && !_closing)
+            {
+                if(refreshSnapshots && !login)RefreshDbStatus();
+                if(refreshSnapshots || operation.Exclusive)
+                    RefreshCharactersDropdown(refreshIntel:refreshSnapshots && !startup && !login);
+                RefreshViews(refreshSnapshots);
+            }
         }
     }
 
@@ -1001,51 +1031,88 @@ public partial class MainWindow : Window, IHostNavigator
         op.Cancel.Cancel();
     }
 
-    private void RefreshAfterTask(bool refreshSnapshots, bool startup, bool login)
+    // A worker can report hundreds of pages before WPF has painted one frame.
+    internal sealed class TaskProgress(Dispatcher dispatcher,Action<(string Message,double Percent)> show)
+        : IProgress<(string Message,double Percent)>
     {
-        if (refreshSnapshots && !login)RefreshDbStatus();
-        RefreshCharactersDropdown(refreshIntel:refreshSnapshots && !startup && !login);
-        // Keep sync and account selection live. Rebuild heavy grids once when returning from the game.
-        if (refreshSnapshots && IsLoaded && !IsActive && _floating.Count==0)
+        readonly object gate=new();
+        (string Message,double Percent) latest;
+        bool queued;
+        public void Report((string Message,double Percent) value)
         {
-            _snapshotRefreshPending=true;
-            return;
+            lock(gate)
+            {
+                latest=value;
+                if(queued)return;
+                queued=true;
+            }
+            dispatcher.BeginInvoke(DispatcherPriority.Normal,()=>
+            {
+                (string,double) current;
+                lock(gate){current=latest;queued=false;}
+                show(current);
+            });
         }
-        RefreshViews(refreshSnapshots);
     }
 
-    private bool _snapshotRefreshPending;
-    private void RefreshViews(bool refreshSnapshots)
+    readonly Dictionary<string,Action> _pendingViews=[];
+    readonly HashSet<(Window,string)> _queuedViews=[];
+
+    internal void RefreshViews(bool refreshSnapshots)
     {
-        if (refreshSnapshots) _snapshotRefreshPending=false;
         _loadedRoutes.Clear();
-        if (refreshSnapshots)
+        if(_currentRoute!=null)_loadedRoutes.Add(_currentRoute);
+        void Mark(Window owner,string? route)
         {
-            foreach (var (route, view) in _viewCache.ToArray())
+            if(route==null || !_viewCache.TryGetValue(route,out var view))return;
+            if(!refreshSnapshots && view is not (DashboardView or SettingsView or MaintenanceView))return;
+            // The dashboard already resumes interrupted work from its own activation handler.
+            if(view is DashboardView dash && !owner.IsActive)
             {
-                if (route != _currentRoute && !_floating.ContainsKey(route)) continue;
-                switch (view)
-                {
-                    case ContractsView contracts: contracts.RefreshData(); break;
-                    case OverviewView overview: overview.RefreshData(); break;
-                    case PilotHubView hub: hub.RefreshData(); break;
-                    case InventoryView inventory: inventory.RefreshData(); break;
-                    case IndustryJobsView jobs: jobs.RefreshData(); break;
-                    case AssetsLocationView locations: locations.RefreshData(); break;
-                    case HoldingsView holdings: holdings.RefreshData(); break;
-                    case BlueprintLibraryView library: library.RefreshData(); break;
-                    case PlannerView planner: planner.RefreshData(); break;
-                    case WealthView wealth: wealth.RefreshData(); break;
-                    case CorpDirectorView corp: corp.RefreshData(); break;
-                    default: continue;
-                }
-                _loadedRoutes.Add(route);
+                _pendingViews.Remove(route);
+                dash.RefreshAfterSync();
+                return;
             }
+            var refresh=SnapshotAction(view);
+            if(refresh==null)return;
+            _pendingViews[route]=refresh;
+            QueuePending(owner,route);
         }
-        if (_currentRoute is not null) _loadedRoutes.Add(_currentRoute);
-        if (_viewCache.TryGetValue("home",out var home) && home is DashboardView d &&
-            (_currentRoute=="home" || _floating.ContainsKey("home"))) d.RefreshAfterSync();
-        if (_viewCache.TryGetValue("设置", out var sv) && sv is SettingsView { IsVisible:true } s) s.RefreshStats();
-        if (_viewCache.TryGetValue("maintenance", out var mv) && mv is MaintenanceView { IsVisible:true } m) m.RefreshList();
+        Mark(this,_currentRoute);
+        foreach(var (route,owner) in _floating)Mark(owner,route);
+    }
+
+    static Action? SnapshotAction(UserControl view) => view switch
+    {
+        ContractsView contracts => contracts.RefreshData,
+        OverviewView overview => overview.RefreshData,
+        PilotHubView hub => hub.RefreshData,
+        InventoryView inventory => inventory.RefreshData,
+        IndustryJobsView jobs => jobs.RefreshData,
+        AssetsLocationView locations => locations.RefreshData,
+        HoldingsView holdings => holdings.RefreshData,
+        BlueprintLibraryView library => library.RefreshData,
+        PlannerView planner => planner.RefreshData,
+        WealthView wealth => wealth.RefreshData,
+        CorpDirectorView corp => corp.RefreshData,
+        DashboardView dash => dash.RefreshAfterSync,
+        SettingsView settings => settings.RefreshStats,
+        MaintenanceView maintenance => maintenance.RefreshList,
+        _=>null
+    };
+
+    // A detached window has its own focus. Never wake the other windows to drain this one.
+    void QueuePending(Window owner,string? route)
+    {
+        if(route==null || !_pendingViews.ContainsKey(route) || !owner.IsActive || !_queuedViews.Add((owner,route)))return;
+        Dispatcher.BeginInvoke(DispatcherPriority.Background,()=>
+        {
+            _queuedViews.Remove((owner,route));
+            if(_closing || !owner.IsActive || owner.WindowState==WindowState.Minimized ||
+               !_viewCache.TryGetValue(route,out var view) || Window.GetWindow(view)!=owner ||
+               !_pendingViews.Remove(route,out var refresh))return;
+            refresh();
+            _loadedRoutes.Add(route);
+        });
     }
 }

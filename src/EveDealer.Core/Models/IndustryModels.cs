@@ -33,6 +33,15 @@ public sealed record ProductionPlanItem(
 
 public sealed record SystemCostIndexRow(int SolarSystemId, string Activity, double CostIndex);
 
+public sealed record IndustryIndex(int SystemId,string Activity,double Rate,long? Observed,string Source,bool Reliable)
+{
+    public string Label => $"#{SystemId} {Activity switch
+    {
+        "manufacturing"=>"制造", "reaction"=>"反应", "invention"=>"发明",
+        "researching_material_efficiency"=>"ME", "researching_time_efficiency"=>"TE", _=>Activity
+    }} {Rate:P2} · {Source}" + (Observed is long t ? $" {DateTimeOffset.FromUnixTimeSeconds(t):MM-dd HH:mm} UTC" : "");
+}
+
 public sealed record BlueprintMaterialLine(
     int TypeId,
     string Name,
@@ -68,8 +77,12 @@ public sealed record BlueprintCalcResult(
     IReadOnlyList<BlueprintMaterialLine> Materials,
     IReadOnlyList<(int SkillId, string SkillName, int RequiredLevel)> Skills)
 {
-    public bool MaterialsPriced => Materials.All(m=>m.UnitPrice>0);
-    public bool CanEstimateProfit => MaterialsPriced && UnitProductPrice>0;
+    public bool HasAdjustedPrices {get;init;}
+    public bool MaterialsPriced => Materials.Count>0 && Materials.All(m=>m.UnitPrice>0);
+    public IndustryIndex? Index {get;init;}
+    public bool RequiresAdjustedPrices {get;init;}=true;
+    public bool InstallationKnown => (!RequiresAdjustedPrices || HasAdjustedPrices) && Index is not {Reliable:false} && double.IsFinite(InstallFee);
+    public bool CanEstimateProfit => InstallationKnown && double.IsFinite(Profit+RoiPercent+IskPerHour) && MaterialsPriced && UnitProductPrice>0;
 }
 
 public sealed record ResearchStepRow(
@@ -77,7 +90,10 @@ public sealed record ResearchStepRow(
     int ToLevel,
     double BaseSeconds,
     double EffectiveSeconds,
-    double JobCost);
+    double JobCost)
+{
+    public double Ptv { get; init; }
+}
 
 public sealed record ResearchSimResult(
     int BlueprintTypeId,
@@ -87,7 +103,10 @@ public sealed record ResearchSimResult(
     int TargetLevel,
     double TotalSeconds,
     double TotalCost,
-    IReadOnlyList<ResearchStepRow> Steps);
+    IReadOnlyList<ResearchStepRow> Steps)
+{
+    public int FirstLevelSeconds {get;init;}
+}
 
 public sealed record DecryptorSpec(
     int TypeId,
@@ -108,7 +127,12 @@ public sealed record InventionOptionRow(
     double ExpectedCostPerBpc,
     double ExpectedAttemptsForTarget,
     int AttemptsFor95Confidence,
-    double BudgetFor95Confidence);
+    double BudgetFor95Confidence)
+{
+    public bool HasPrice {get;init;}
+    public double ExpectedWholeCost=>ExpectedAttemptsForTarget*AttemptCost;
+    public double ExpectedPerRun=>ExpectedCostPerBpc/OutputRuns;
+}
 
 public sealed record ProfitRankRow(
     int BlueprintTypeId,

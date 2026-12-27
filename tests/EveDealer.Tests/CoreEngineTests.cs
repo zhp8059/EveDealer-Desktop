@@ -30,6 +30,24 @@ public sealed class CoreEngineTests
         Assert.Equal(0,AppraisalService.ParseInput("Tritanium\t0").Single().Quantity);
     }
 
+    [Theory]
+    [InlineData(99,0,99,0)]
+    [InlineData(100,1,0,362)]
+    [InlineData(250,2,50,725)]
+    public void Preview96RefiningOnlyConsumesWholeBatches(long qty, long batches, long left, long produced)
+    {
+        var recipe = new IndustryStore.RefiningRecipe(true,100,[(34,400)]);
+        var rates = RefiningRates.Calculate(RefiningRates.Facility(5.5m,2,1.12m),5,5,5,5,1.04m);
+        var result = recipe.Process(qty,rates);
+        Assert.Equal((batches,left,90.628105568m),(result.Batches,result.Leftover,result.Rate));
+        Assert.Equal(qty, result.Batches * recipe.Portion + result.Leftover);
+        Assert.Equal(produced,result.Products.Sum(x => x.Quantity));
+        Assert.Equal(220,Assert.Single((recipe with {IsOre=false}).Process(100,rates).Products).Quantity);
+        Assert.Equal(380,Assert.Single((recipe with {Gas=true}).Process(100,rates).Products).Quantity);
+        Assert.Throws<InvalidDataException>(() => (recipe with {Portion=0}).Process(100,rates));
+        Assert.Throws<ArgumentOutOfRangeException>(() => recipe.Process(-1,rates));
+    }
+
     [Fact]
     public void RefineryModifiersAndWholePortionsMatchSde()
     {
@@ -331,9 +349,16 @@ public sealed class CoreEngineTests
                     TokenProtector.Protect($"sample-refresh-{id}"), TokenProtector.Protect($"sample-access-{id}"), expiry, false));
             Assert.Equal("sample-access-1", await service.GetValidAccessTokenAsync(1));
             Assert.Equal("sample-access-2", await service.GetValidAccessTokenAsync(2));
+            var old=db.GetToken(1)!;
+            var refreshed=old with {ProtectedRefreshToken=TokenProtector.Protect("rotated")};
+            db.SaveToken(refreshed,old);
+            Assert.Throws<InvalidDataException>(()=>db.SaveToken(old,old));
             db.MarkNeedsRelogin(1);
+            Assert.Throws<InvalidDataException>(()=>db.SaveToken(old,refreshed));
             await Assert.ThrowsAsync<InvalidDataException>(() => service.GetValidAccessTokenAsync(1));
             db.DeleteToken(1);
+            Assert.Throws<InvalidDataException>(()=>db.SaveToken(old,refreshed));
+            Assert.Null(db.GetToken(1));
             await Assert.ThrowsAsync<InvalidDataException>(() => service.GetValidAccessTokenAsync(1));
             Assert.Equal("sample-access-2", await service.GetValidAccessTokenAsync(2));
             Assert.StartsWith("dpapi:", db.GetToken(2)!.AccessToken);
@@ -371,7 +396,7 @@ public sealed class CoreEngineTests
             cs.ReplaceSkills(101, [new CharacterSkillRow(101, 3380, 5, 5, 256000)]);
             Assert.True(cs.SnapshotTimes()[(101,"jobs")] > 0);
             Assert.False(cs.SnapshotTimes().ContainsKey((102,"jobs")));
-            cs.UpsertWealthSnapshot(new WealthSnapshotRow(101, "2026-12-18", 5_000_000, 1_000_000, 0, 2250, 6_002_250));
+            cs.UpsertWealthSnapshot(new WealthSnapshotRow(101, DateTime.UtcNow.ToString("yyyy-MM-dd",System.Globalization.CultureInfo.InvariantCulture), 5_000_000, 1_000_000, 0, 2250, 6_002_250));
             cs.UpsertUniverseNames([(60003760, "Jita IV - Moon 4 - Caldari Navy Assembly Plant", "station")]);
 
             Assert.Single(cs.GetBlueprints(101, "character"));
@@ -428,6 +453,9 @@ public sealed class CoreEngineTests
             ]);
 
             var engine = new IndustryEngine(db, indStore, esi);
+            Assert.Empty(engine.ComputeProfitRanking());
+            Assert.False(engine.CalculateBlueprint(683)!.CanEstimateProfit);
+            indStore.ReplaceCostIndices([new(30000142,"manufacturing",.05)]);
             var calc = engine.CalculateBlueprint(683, "manufacturing", runs: 2, me: 10, te: 20);
             Assert.NotNull(calc);
             Assert.Equal(1800, calc!.Materials[0].RequiredQty);
@@ -460,7 +488,11 @@ public sealed class CoreEngineTests
             Assert.All(inv, o => Assert.True(o.AttemptsFor95Confidence > 0));
 
             Assert.Throws<OperationCanceledException>(()=>engine.ComputeProfitRanking(ct:new CancellationToken(true)));
+            Assert.Empty(engine.ComputeProfitRanking()); // 首档 20 件不足一流程
+            db.ReplaceHubOrders(10000002,1,[new(10000002,1,34,false,6,20,1),new(10000002,2,34,false,7,980,1),
+                new(10000002,3,587,false,12000,1,1)]);
             var rank = engine.ComputeProfitRanking();
+            Assert.Equal(7000,Assert.Single(rank).MaterialCost);
             Assert.Single(rank);
             Assert.Equal(587, rank[0].ProductTypeId);
 
@@ -573,10 +605,21 @@ public sealed class CoreEngineTests
             ]);
 
             var pa = new ProductAnalysisService(db);
-            var mfg = pa.Analyze(new ProductAnalysisQuery { Mode = AnalysisMode.Manufacture, SourceRegionId = 10000002, Me = 10, Te = 20 });
+            var mfg = pa.Analyze(new ProductAnalysisQuery { Mode = AnalysisMode.Manufacture, IndexReliable=true, IndexSource="手工", SourceRegionId = 10000002, Me = 10, Te = 20 });
             Assert.Single(mfg.Rows);
             Assert.Equal(587, mfg.Rows[0].TypeId);
-            Assert.Equal(3600.0, mfg.Rows[0].UnitCost, 4); // 900 * 4.0
+            Assert.Equal(3970.0, mfg.Rows[0].UnitCost, 4); // 900 * 4 + 1000 * 4 * 9.25%
+
+            var check=new ProductAnalysisQuery{Mode=AnalysisMode.Manufacture,IndexReliable=true,IndexSource="手工",Me=10,Te=20};
+            db.ReplaceHubOrders(10000002,1,[new(10000002,10,34,false,4,899,1)],34);
+            Assert.Empty(pa.Analyze(check).Rows);
+            db.ReplaceHubOrders(10000002,1,[new(10000002,10,34,false,4,899,1),new(10000002,11,34,false,12,1,1)],34);
+            Assert.Equal(11170,Assert.Single(pa.Analyze(check).Rows).UnitCost);
+            Assert.Empty(pa.Analyze(check with { MaterialPriceMode="buy" }).Rows);
+            db.ReplaceHubOrders(10000002,1,[new(10000002,10,34,false,4,100000,1)],34);
+            db.ReplaceHubOrders(10000002,1,[],587);
+            Assert.Empty(pa.Analyze(check).Rows);
+            db.ReplaceHubOrders(10000002,1,[new(10000002,4,587,false,10000,100,1)],587);
 
             var rep = pa.Analyze(new ProductAnalysisQuery { Mode = AnalysisMode.Reprocess, SourceRegionId = 10000002, ReprocessYieldPercent = 50.0 });
             Assert.Single(rep.Rows);

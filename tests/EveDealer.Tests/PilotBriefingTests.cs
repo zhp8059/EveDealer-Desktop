@@ -21,6 +21,7 @@ public class PilotBriefingTests
                 "/characters/5/mail/labels/"=>"""{"labels":[{"label_id":1,"name":"Inbox","unread_count":1}]}""",
                 "/characters/5/mail/42/"=>"""{"body":"<font color='red'>hi</font><br/>a &amp; b"}""",
                 "/characters/5/standings/"=>"""[{"from_id":500001,"from_type":"faction","standing":7},{"from_id":1000035,"from_type":"npc_corp","standing":5}]""",
+                "/characters/7/standings/"=>throw new EsiHttpException(HttpStatusCode.Forbidden,"fixture"),
                 "/characters/5/skills/"=>"""{"total_sp":900,"unallocated_sp":25}""",
                 "/characters/5/skillqueue/"=>"""[{"skill_id":2,"finished_level":3,"queue_position":0}]""",
                 _=>throw new HttpRequestException()
@@ -48,6 +49,34 @@ public class PilotBriefingTests
         await failed.Read(api,6,scope,()=>Task.FromResult("second"),"NPC 声望",default);
         Assert.Null(failed.Standings);
         Assert.Contains("NPC 声望",failed.Failed);
+        var revoked=new PilotBriefing();
+        await revoked.Read(api,7,scope,()=>Task.FromResult("fixture"),"NPC 声望",default);
+        Assert.Null(revoked.Standings);
+        Assert.Contains("NPC 声望",revoked.Missing);
+        Assert.Empty(revoked.Failed);
+    }
+
+    [Fact]
+    public async Task AllPagesShareSkillsAndClonesAndNeverReadMailBodies()
+    {
+        using var api=new Fake();
+        var info=new PilotBriefing();
+        var tokens=0;
+        var scopes="esi-location.read_online.v1 esi-location.read_ship_type.v1 esi-skills.read_skills.v1 "+
+            "esi-skills.read_skillqueue.v1 esi-characters.read_fatigue.v1 esi-clones.read_clones.v1 "+
+            "esi-clones.read_implants.v1 esi-characters.read_loyalty.v1 "+PilotBriefing.MailScope+" "+
+            PilotReads.Required(PilotReads.Resource.Standings)+" "+PilotReads.Required(PilotReads.Resource.PersonalContracts);
+        await info.Read(api,5,scopes,()=>{tokens++;return Task.FromResult("fixture");},"全部",default);
+        Assert.Equal(1,tokens);
+        Assert.Empty(info.Missing);
+        Assert.Contains("属性",info.Failed);
+        Assert.Equal(900,info.Sp!.total_sp);
+        Assert.Single(info.Mail!);
+        Assert.NotNull(info.Standings);
+        foreach(var path in new[]{"skills","skillqueue","attributes","online","ship","fatigue","clones","implants",
+            "standings","loyalty/points","mail","mail/labels","contracts"})
+            Assert.Single(api.Calls,c=>c.StartsWith("/characters/5/"+path+"/ "));
+        Assert.DoesNotContain(api.Calls,c=>c.Contains("/mail/42"));
     }
 
     [Fact]

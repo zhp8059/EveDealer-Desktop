@@ -613,7 +613,7 @@ public sealed class HubCacheTests
         using (var main = new DealerDb(file))
         {
             main.ReplaceHubOrders(Jita, 1, [new HubOrderRow(Jita, 5001, 34, false, 5, 10, 1), new HubOrderRow(Jita, 5002, 34, true, 4, 10, 1)]);
-            main.UpsertMarketHistory(Jita, 34, [new MarketHistoryRow(Jita, 34, DateOnly.FromDateTime(DateTime.UtcNow).ToString("yyyy-MM-dd"), 4.5, 5, 4, 3, 30)]);
+            main.UpsertMarketHistory(Jita, 34, [new MarketHistoryRow(Jita, 34, DateOnly.FromDateTime(DateTime.UtcNow).AddDays(-1).ToString("yyyy-MM-dd"), 4.5, 5, 4, 3, 30)]);
         }
         byte[] before = File.ReadAllBytes(file);
         long now = Now();

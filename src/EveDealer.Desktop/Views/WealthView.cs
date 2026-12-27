@@ -61,7 +61,7 @@ public sealed class WealthView : UserControl
 
     // Tab 4: 订单详情
     private readonly Button _setOrderCostBtn = new() { Content = "设置选中订单成本" };
-    private readonly TextBlock _ordersInfoText = new() { Text = "成本按订单号保存；刷新订单不会丢失。", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 0, 0) };
+    private readonly TextBlock _ordersInfoText = new() { Text = "已售按末次订单价估算，未扣税费，实际净利需核钱包成交、经纪费和税。", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 0, 0) };
     private readonly DataGrid _orderGrid = new();
 
     // Tab 5: 供销历史
@@ -368,7 +368,7 @@ public sealed class WealthView : UserControl
         [
             ("cash", "现金", false),
             ("sell", "当前卖单价值", false),
-            ("buy", "当前买单占用", false),
+            ("buy", "买单剩余面额", false),
             ("count", "当前订单数", false)
         ]);
         Grid.SetRow(cards, 0);
@@ -467,7 +467,7 @@ public sealed class WealthView : UserControl
             ("估算成交数量", nameof(SalesHistoryRow.Quantity), 120, true),
             ("成交额", nameof(SalesHistoryRow.Revenue), 130, true),
             ("成本", nameof(SalesHistoryRow.Cost), 130, true),
-            ("利润", nameof(SalesHistoryRow.Profit), 130, true),
+            ("估算毛利", nameof(SalesHistoryRow.Profit), 130, true),
             ("订单数", nameof(SalesHistoryRow.OrderCount), 80, true)
         ]);
         _salesGrid.Margin = new Thickness(8, 2, 8, 8);
@@ -650,7 +650,7 @@ public sealed class WealthView : UserControl
     private double ParseDiscount()
     {
         var raw = _discountBox.Text.Trim();
-        if (!double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var val))
+        if (!double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var val) || !double.IsFinite(val))
             val = 1.0;
         return Math.Clamp(val, 0.0, 10.0);
     }
@@ -674,7 +674,7 @@ public sealed class WealthView : UserControl
     // ------------------------------------------------------------------
     // 读取本地 SQLite 数据并刷新 6 个标签页
     // ------------------------------------------------------------------
-    private void LoadLocal()
+    private void LoadLocal(bool saveBreakdown = false)
     {
         var cid = SelectedCharacterId();
         if (!cid.HasValue)
@@ -689,11 +689,10 @@ public sealed class WealthView : UserControl
             var modeKey = SelectedPriceModeKey();
             var discount = ParseDiscount();
 
-            var profile = _services.Characters.ListCharacters().FirstOrDefault(c => c.CharacterId == charId);
             var assets = _services.Characters.GetAssets(charId, "character");
             var blueprints = _services.Characters.GetBlueprints(charId, "character");
             var jobs = _services.Characters.GetIndustryJobs(charId, "character");
-            var activeOrders = _services.Characters.GetCharacterOrders(charId, activeOnly: true).Where(o=>!o.IsCorporation).ToList();
+            var activeOrders = _services.Characters.GetCharacterOrders(charId, activeOnly: true).Where(o=>o.IsPersonalWealthOrder).ToList();
             var historyOrders = _services.Characters.GetCharacterOrders(charId, activeOnly: false).Where(o=>!o.IsCorporation).ToList();
 
             var allTypeIds = assets.Select(a => a.TypeId)
@@ -713,11 +712,10 @@ public sealed class WealthView : UserControl
                 cash = manualCash;
                 cashSource = "手动设置";
             }
-            else if (profile is not null && (profile.WalletBalance != 0 ||
-                     _services.Characters.SnapshotTimes().ContainsKey((charId, "wallet"))))
+            else if (_services.Characters.KnownWallets().TryGetValue(charId,out var wallet))
             {
-                cash = profile.WalletBalance;
-                cashSource = "ESI " + LocalTime(_services.Characters.SnapshotTimes().GetValueOrDefault((charId,"wallet")));
+                cash = wallet.Balance;
+                cashSource = "ESI " + LocalTime(wallet.Stamp);
             }
             else
             {
@@ -729,7 +727,8 @@ public sealed class WealthView : UserControl
             var breakdown = RefreshAssetsTab(charId, assets, blueprints, jobs, activeOrders, metaMap, unitPrices, cash, cashSource, discount);
 
             // 2. 历史记录
-            RefreshHistoryTab(charId, breakdown);
+            var automatic = modeKey=="average" && discount==1 && cashSource!=null && !_prefs.ManualCash.ContainsKey(charId);
+            RefreshHistoryTab(charId, automatic ? breakdown : null, saveBreakdown);
 
             // 3. 钱与订单
             RefreshMoneyTab(activeOrders, metaMap, cash, cashSource);
@@ -797,6 +796,7 @@ public sealed class WealthView : UserControl
         var blueprintTypeIds = new HashSet<int>(blueprints.Select(b => b.TypeId));
 
         var grouped = new Dictionary<(int TypeId, string Bucket), (long Qty, double UnitPrice, double Value, TypeMeta? Meta)>();
+        var gaps = 0;
         foreach (var a in assets)
         {
             if (a.TypeId <= 0 || a.Quantity <= 0) continue;
@@ -815,6 +815,7 @@ public sealed class WealthView : UserControl
                 bucket = "inventory";
 
             var unit = !a.IsBlueprintCopy && unitPrices.TryGetValue(a.TypeId, out var p) ? p : 0.0;
+            if (!a.IsBlueprintCopy && unit<=0) gaps++;
             var val = a.Quantity * unit * discount;
             var key = (a.TypeId, bucket);
             if (grouped.TryGetValue(key, out var prev))
@@ -875,8 +876,17 @@ public sealed class WealthView : UserControl
         if (!ordersKnown) _assetSummaryTexts["orders"].Text = "—";
         _assetSummaryTexts["total"].Text = !plexKnown && !ordersKnown && cashSource == null ? "未知" : FormatIsk(totalVal);
 
-        var note = $"{source} {LocalTime(stamp)} · 折扣 {discount:F2} · 伊甸币全球最低卖价 {LocalTime(_services.Db.PlexQuoteTime())} · 金库 API 不可用。";
-        note += cashSource == null ? "  钱包尚未同步，合计未含现金。" : $"  钱包来源：{cashSource}";
+        var note = $"{source} {LocalTime(stamp)} · 库存按{SelectedPriceModeLabel()} × {discount:G}，实物伊甸币按全球最低卖价 × 同一折扣（{LocalTime(_services.Db.PlexQuoteTime())}）。";
+        if (gaps>0) note += $" {gaps:N0} 条库存缺价，合计仅含已知金额。";
+        if (!times.ContainsKey((charId,"blueprints")) || times.ContainsKey((charId,"blueprints.failed"))) note += " 蓝图未更新，原件和副本需核对。";
+        if (!ordersKnown || times.ContainsKey((charId,"orders.failed"))) note += " 当前订单未更新。";
+        note += " 自动净值按 UTC 日记录 ESI 钱包、未折扣个人库存（平均价，缺时用调整价，伊甸币用全球最低卖价）和个人卖单，不含买单、拷贝图、手工现金或金库。";
+        note += cashSource == null ? "  钱包未授权、未同步或读取失败，合计未含现金。" : $"  钱包来源：{cashSource}";
+        if(ordersKnown)
+        {
+            var held=activeOrders.Where(o=>o.IsBuyOrder && !o.IsCorporation).Sum(o=>o.Price*o.VolumeRemain);
+            note+=$" 买单剩余面值 {FormatIsk(held)}，按全额托管估算合计 {FormatIsk(totalVal+held)}，实际以钱包为准。";
+        }
         _assetNoteText.Text = note;
         UpdateVault(_services.Characters,_services.Characters.ReadPlexAccounts());
 
@@ -897,11 +907,11 @@ public sealed class WealthView : UserControl
     // ------------------------------------------------------------------
     // Tab 2: 历史记录与折线图
     // ------------------------------------------------------------------
-    private void RefreshHistoryTab(long charId, SnapshotBreakdown currentBreakdown)
+    private void RefreshHistoryTab(long charId, SnapshotBreakdown? currentBreakdown, bool saveBreakdown)
     {
         var days = SelectedHistoryDays() ?? 0; // 0 = 全部
         var snaps = _services.Characters.GetWealthSnapshots(charId, days);
-        var today = DateTime.UtcNow.ToString("yyyy-MM-dd");
+        var today = DateTime.UtcNow.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture);
 
         var viewRows = new List<SnapshotViewRow>(snaps.Count);
         foreach (var s in snaps)
@@ -912,53 +922,32 @@ public sealed class WealthView : UserControl
                 viewRows.Add(new SnapshotViewRow(s.DateUtc, s.TotalWealth, s.MissingPrices>0 && s.AssetsValue==0 ? null : s.AssetsValue, null,
                     s.OrdersSell, s.WalletKnown ? s.Wallet : null, null, null, s.Coverage));
             }
-            else if (_prefs.SnapshotBreakdowns.TryGetValue(key, out var bd) &&
-                Math.Abs(bd.Total-s.TotalWealth)<0.005 && Math.Abs(bd.Cash-s.Wallet)<0.005 &&
-                Math.Abs(bd.Orders-s.OrdersSell)<0.005)
-            {
-                viewRows.Add(new SnapshotViewRow(
-                    s.DateUtc,
-                    s.TotalWealth,
-                    bd.Inventory,
-                    bd.Production,
-                    bd.Orders,
-                    bd.Cash,
-                    bd.Plex,
-                    bd.Blueprint));
-            }
-            else if (s.DateUtc == today && currentBreakdown.Total > 0 &&
-                     Math.Abs(currentBreakdown.Total - s.TotalWealth) < 0.01 &&
-                     Math.Abs(currentBreakdown.Cash - s.Wallet) < 0.01 &&
-                     Math.Abs(currentBreakdown.Orders - s.OrdersSell) < 0.01)
-            {
-                viewRows.Add(new SnapshotViewRow(
-                    s.DateUtc,
-                    s.TotalWealth,
-                    currentBreakdown.Inventory,
-                    currentBreakdown.Production,
-                    s.OrdersSell,
-                    s.Wallet,
-                    currentBreakdown.Plex,
-                    currentBreakdown.Blueprint));
-            }
             else
             {
-                viewRows.Add(new SnapshotViewRow(
-                    s.DateUtc,
-                    s.TotalWealth,
-                    s.AssetsValue,
-                    null,
-                    s.OrdersSell,
-                    s.Wallet,
-                    null,
-                    null));
+                _prefs.SnapshotBreakdowns.TryGetValue(key,out var detail);
+                if (detail != null && !Matches(detail,s)) detail = null;
+                if ((saveBreakdown || detail == null) && s.DateUtc == today &&
+                    currentBreakdown != null && Matches(currentBreakdown,s))
+                {
+                    detail = currentBreakdown;
+                    if (saveBreakdown)
+                    {
+                        _prefs.SnapshotBreakdowns[key] = detail;
+                        SavePrefs();
+                    }
+                }
+                viewRows.Add(new SnapshotViewRow(s.DateUtc,s.TotalWealth,detail?.Inventory ?? s.AssetsValue,
+                    detail?.Production,s.OrdersSell,s.Wallet,detail?.Plex,detail?.Blueprint));
             }
         }
 
-        _historySnapshots = viewRows;
+        static bool Matches(SnapshotBreakdown b, WealthSnapshotRow s) =>
+            Math.Abs(b.Total-s.TotalWealth)<0.005 && Math.Abs(b.Cash-s.Wallet)<0.005 && Math.Abs(b.Orders-s.OrdersSell)<0.005;
+
+        _historySnapshots = viewRows.Where((_,i)=>!snaps[i].Partial).ToList();
         _historyGrid.ItemsSource = viewRows;
         _historyInfoText.Text = $"共 {viewRows.Count} 天 · " + (snaps.Any(s=>s.Partial)
-            ? "部分日期仅计已知净值，请留意估值范围。" : "未记录分类时，库存列显示资产合计。");
+            ? "部分估值保留在表中，趋势图只比较完整估值日。" : "未记录分类时，库存列显示资产合计。");
         DrawHistoryChart();
     }
 
@@ -976,7 +965,7 @@ public sealed class WealthView : UserControl
         {
             var empty = new TextBlock
             {
-                Text = "暂无历史快照",
+                Text = "暂无完整估值快照",
                 Foreground = mutedBrush,
                 FontSize = 13
             };
@@ -1156,7 +1145,7 @@ public sealed class WealthView : UserControl
         _moneySummaryTexts["buy"].Text = FormatIsk(buyTotal);
         _moneySummaryTexts["count"].Text = activeOrders.Count.ToString(CultureInfo.InvariantCulture);
 
-        _moneyNoteText.Text = $"现金来源：{(string.IsNullOrWhiteSpace(cashSource) ? "未设置" : cashSource)}；订单统计来自 ESI 当前订单。";
+        _moneyNoteText.Text = $"现金来源：{(string.IsNullOrWhiteSpace(cashSource) ? "未设置" : cashSource)}；买单按剩余数量 × 限价单列，不计入净值。";
 
         var rows = grouped
             .OrderByDescending(kv => kv.Value.SellVal + kv.Value.BuyVal)
@@ -1203,7 +1192,7 @@ public sealed class WealthView : UserControl
         }
 
         _orderGrid.ItemsSource = rows;
-        _ordersInfoText.Text = $"当前订单 {rows.Count} 条。成本按订单号保存；刷新订单不会丢失。";
+        _ordersInfoText.Text = $"当前订单 {rows.Count} 条。已售按末次订单价估算，未扣税费，实际净利需核钱包成交、经纪费和税。";
     }
 
     // ------------------------------------------------------------------
@@ -1335,14 +1324,12 @@ public sealed class WealthView : UserControl
             }, refreshSnapshots: true, resourceKey: $"character:{cid.Value}");
 
             if(SelectedCharacterId()!=cid)return;
-            LoadLocal();
+            LoadLocal(saveBreakdown: syncSummary is { SnapshotNotice: null, Warnings.Count: 0 });
 
-            // 同步后把当前细分估值写入今日快照元数据，供历史记录 8 列完整展示
             if (syncSummary?.SnapshotNotice is string notice)
                 _statusText.Text = notice;
             else if (syncSummary is { Warnings.Count: 0 })
             {
-                SaveTodayBreakdown(cid.Value);
                 _statusText.Text = $"刷新完成。资产 {syncSummary.AssetsCount} 件；当前订单 {syncSummary.ActiveOrdersCount} 条；已记录今日资产快照。";
             }
 
@@ -1408,10 +1395,9 @@ public sealed class WealthView : UserControl
         var cid = SelectedCharacterId();
         if (!cid.HasValue) return;
 
-        var profile = _services.Characters.ListCharacters().FirstOrDefault(c => c.CharacterId == cid.Value);
         var initial = _prefs.ManualCash.TryGetValue(cid.Value, out var manual) ? FormatIsk(manual) :
-            profile!=null && (profile.WalletBalance!=0 || _services.Characters.SnapshotTimes().ContainsKey((cid.Value,"wallet")))
-                ? FormatIsk(profile.WalletBalance) : "";
+            _services.Characters.KnownWallets().TryGetValue(cid.Value,out var wallet)
+                ? FormatIsk(wallet.Balance) : "";
         var raw = ShowInputDialog("设置钱包 ISK", "手动覆盖钱包余额（ISK），留空恢复 ESI 数据", initial);
         if (raw is null) return;
 
@@ -1473,62 +1459,6 @@ public sealed class WealthView : UserControl
         SavePrefs();
         LoadLocal();
         _statusText.Text = "订单成本已更新。";
-    }
-
-    private void SaveTodayBreakdown(long charId)
-    {
-        var today = DateTime.UtcNow.ToString("yyyy-MM-dd");
-        var assets = _services.Characters.GetAssets(charId, "character");
-        var blueprints = _services.Characters.GetBlueprints(charId, "character");
-        var jobs = _services.Characters.GetIndustryJobs(charId, "character");
-        var activeOrders = _services.Characters.GetCharacterOrders(charId, activeOnly: true).Where(o=>!o.IsCorporation).ToList();
-        var profile = _services.Characters.ListCharacters().FirstOrDefault(c => c.CharacterId == charId);
-
-        var typeIds = assets.Select(a => a.TypeId).Distinct().ToList();
-        var metaMap = LoadTypeMeta(typeIds);
-        var prices = LoadUnitPrices(typeIds, SelectedPriceModeKey());
-        var discount = ParseDiscount();
-
-        var prodLocs = new HashSet<long>();
-        foreach (var j in jobs)
-        {
-            if (j.Status is "active" or "ready" or "paused")
-            {
-                if (j.FacilityId > 0) prodLocs.Add(j.FacilityId);
-                if (j.StationId > 0) prodLocs.Add(j.StationId);
-            }
-        }
-        var bpIds = new HashSet<int>(blueprints.Select(b => b.TypeId));
-
-        double inv = 0, prod = 0, plex = 0, bp = 0;
-        foreach (var a in assets)
-        {
-            if (a.TypeId <= 0 || a.Quantity <= 0) continue;
-            metaMap.TryGetValue(a.TypeId, out var meta);
-            var unit = !a.IsBlueprintCopy && prices.TryGetValue(a.TypeId, out var p) ? p : 0.0;
-            var val = a.Quantity * unit * discount;
-
-            if (a.TypeId == 44992) plex += val;
-            else if (a.HasBlueprintDetails || bpIds.Contains(a.TypeId) || (meta?.CategoryId == 9)) bp += val;
-            else if (prodLocs.Contains(a.LocationId)) prod += val;
-            else inv += val;
-        }
-
-        var ordersSell = activeOrders.Where(o => !o.IsBuyOrder).Sum(o => o.Price * o.VolumeRemain);
-        var cash = _prefs.ManualCash.TryGetValue(charId, out var mc) ? mc : (profile?.WalletBalance ?? 0);
-        var total = inv + prod + plex + bp + ordersSell + cash;
-
-        _prefs.SnapshotBreakdowns[$"{charId}:{today}"] = new SnapshotBreakdown
-        {
-            Inventory = inv,
-            Production = prod,
-            Orders = ordersSell,
-            Cash = cash,
-            Plex = plex,
-            Blueprint = bp,
-            Total = total
-        };
-        SavePrefs();
     }
 
     // ------------------------------------------------------------------

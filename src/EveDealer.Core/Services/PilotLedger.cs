@@ -210,9 +210,12 @@ public sealed class PilotLedger(IEsiClient esi)
     public async Task<decimal> Balance(long id,string token,CancellationToken ct) =>
         EsiClient.Deserialize<decimal>((await esi.GetAsync($"/characters/{id}/wallet/",bearerToken:token,ct:ct)).Body);
 
-    public async Task<List<Journal>> Entries(long id,string token,CancellationToken ct)
+    public Task<List<Journal>> Entries(long id,string token,CancellationToken ct)=>
+        ReadJournalAsync(esi,$"/characters/{id}/wallet/journal/",token,ct);
+
+    internal static async Task<List<Journal>> ReadJournalAsync(IEsiClient esi,string path,string token,CancellationToken ct)
     {
-        var rows=await CharacterSyncService.ReadPagesAsync<Journal>(esi,$"/characters/{id}/wallet/journal/",token,ct,requirePages:true);
+        var rows=await CharacterSyncService.ReadPagesAsync<Journal>(esi,path,token,ct,requirePages:true);
         var seen=new HashSet<long>(rows.Count);
         if(rows.Any(r=>r==null || r.id<=0 || r.date==default || string.IsNullOrWhiteSpace(r.ref_type) || !seen.Add(r.id)))
             throw new InvalidDataException("钱包流水缺少必要字段或分页重复");
@@ -268,6 +271,25 @@ public sealed class PilotLedger(IEsiClient esi)
         List<Ore> Ore, string[] Missing);
     public enum Report { Wallet,Bills,Bounties,Mining }
 
+    public record Statement(DateTime StartUtc,DateTime EndUtc,decimal Opening,decimal Net,decimal Closing,bool Matches);
+
+    // Anchor on a reported balance. The first entry is already included in that balance.
+    public static Statement? Reconcile(Reading reading)
+    {
+        if(reading.Entries.Count<2)return null;
+        var rows=reading.Entries.OrderBy(e=>e.date).ThenBy(e=>e.id).ToArray();
+        if(rows[0].balance is not decimal opening || rows[^1].balance is not decimal closing)return null;
+        decimal net=0;
+        bool matches=true;
+        foreach(var row in rows.Skip(1))
+        {
+            if(row.amount is not decimal amount)return null;
+            net+=amount;
+            if(row.balance is decimal balance && opening+net!=balance)matches=false;
+        }
+        return new(rows[0].date.UtcDateTime,rows[^1].date.UtcDateTime,opening,net,closing,matches);
+    }
+
     public async Task<Reading[]> Read(IReadOnlyList<Source> pilots,Report report,
         Func<long,CancellationToken,Task<string>> getToken,CancellationToken ct)
     {
@@ -293,8 +315,10 @@ public sealed class PilotLedger(IEsiClient esi)
             async Task<T> Part<T>(string label,Task<T> task,T fallback)
             {
                 try { return await task; }
-                catch(Exception) when(!cancel.IsCancellationRequested)
+                catch(Exception ex) when(!cancel.IsCancellationRequested)
                 {
+                    if(ex is EsiHttpException { StatusCode:System.Net.HttpStatusCode.Forbidden or System.Net.HttpStatusCode.Unauthorized })
+                        label+="未授权";
                     lock(missing)missing.Add(label);
                     return fallback;
                 }

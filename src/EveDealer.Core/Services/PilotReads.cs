@@ -128,7 +128,14 @@ public sealed class PilotReads(IEsiClient esi)
         var path=ContractsPath(pilot,corp)+$"{contract}/bids/";
         return corp.HasValue?await Pages<Bid>(path,token,x=>x.bid_id,ct):await Read<Bid[]>(path,token,ct);
     }
-    public Task<Divisions> Departments(long corp,string token,CancellationToken ct)=>Read<Divisions>($"/corporations/{corp}/divisions/",token,ct);
+    public async Task<Divisions> Departments(long corp,string token,CancellationToken ct)
+    {
+        var result=await Read<Divisions>($"/corporations/{corp}/divisions/",token,ct);
+        foreach(var list in new[]{result.hangar,result.wallet})
+            if(list!=null && (list.Any(d=>d.division is <1 or >7) || list.DistinctBy(d=>d.division).Count()!=list.Length))
+                throw new InvalidDataException("军团部门编号无效或重复");
+        return result;
+    }
     public Task<Standing[]> Standings(long pilot,string token,CancellationToken ct)=>Read<Standing[]>($"/characters/{pilot}/standings/",token,ct);
     public async Task<Colony[]> Colonies(long pilot,string token,CancellationToken ct)
     {

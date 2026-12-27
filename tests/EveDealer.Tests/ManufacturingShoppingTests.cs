@@ -71,6 +71,37 @@ public sealed class ManufacturingShoppingTests
     }
 
     [Fact]
+    public void SequentialOrdersRoundIndependentlyAndConsumeEachBalanceOnce()
+    {
+        var snapshot=Snapshot(5);
+        var order=new ShoppingOrder("char:1",1,10,1,.5m);
+        var result=ManufacturingShoppingCalculator.CalculateWithTransfers(snapshot,[order,order,order],
+            true,true,[new("char:1",900,2,2),new("char:2",900,3,100)],1,sequentialJobs:true);
+        var row=Assert.Single(result.Materials);
+        Assert.Equal((9L,5L,2L,2L),(row.Needed,row.Stock,row.Incoming,row.Buy));
+        Assert.Equal(2,Assert.Single(result.Transfers).Quantity);
+        Assert.Throws<ArgumentException>(()=>ManufacturingShoppingCalculator.CalculateWithTransfers(
+            snapshot,[order,order with {Runs=3}],sequentialJobs:true));
+    }
+
+    [Fact]
+    public void SwitchToExternalPurchaseReplacesPlannedPartsAndDropsTheirIngredients()
+    {
+        var snapshot=Snapshot();
+        var root=new ShoppingOrder("char:1",2,20,2);
+        var part=new ShoppingOrder("char:1",1,10,3);
+        ShoppingMaterial[] Rows(params ShoppingOrder[] jobs)=>ManufacturingShoppingCalculator.CalculateWithTransfers(
+            snapshot,jobs,true,true,[new("char:1",100,2,2)],1).Materials.ToArray();
+        var made=Rows(root,part);
+        var bought=Rows(root);
+        Assert.Equal(1,made.Single(x=>x.TypeId==900).Buy);
+        Assert.Equal(1,made.Single(x=>x.TypeId==100).Buy);
+        Assert.Equal(4,bought.Single(x=>x.TypeId==100).Buy);
+        Assert.DoesNotContain(bought,x=>x.TypeId==900);
+        Assert.All(bought,x=>Assert.Equal(x.Needed,x.Stock+x.Planned+x.Incoming+x.Buy));
+    }
+
+    [Fact]
     public void Duplicate_instance_missing_me_or_cycles_are_rejected_without_partial_rows()
     {
         var snapshot=Snapshot();var duplicate=new ShoppingOrder("char:1",1,10,1);

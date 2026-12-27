@@ -22,10 +22,10 @@ public sealed class ProfitRankView : UserControl
     private readonly ComboBox _sortCombo = new() { Width = 100 };
     private readonly ComboBox _regionCombo = new() { Width = 175 };
     private readonly TextBox _searchBox = new() { Width = 155 };
-    private readonly TextBox _meBox = new() { Width = 44, Text = "10" };
-    private readonly TextBox _teBox = new() { Width = 44, Text = "20" };
-    private readonly TextBox _taxBox = new() { Width = 52, Text = "1.5" };
-    private readonly TextBox _brokerBox = new() { Width = 52, Text = "1.0" };
+    private readonly TextBox _meBox = new() { Width = 44, Text = "0" };
+    private readonly TextBox _teBox = new() { Width = 44, Text = "0" };
+    private readonly TextBox _taxBox = new() { Width = 52, Text = "7.5" };
+    private readonly TextBox _brokerBox = new() { Width = 52, Text = "3" };
     private readonly TextBox _limitBox = new() { Width = 56, Text = "200" };
     private readonly CheckBox _refreshCheck = new()
     {
@@ -58,7 +58,8 @@ public sealed class ProfitRankView : UserControl
 
     private IReadOnlyList<ProfitRankRow> _rawRows = [];
     private int _scanVersion;
-    private bool _hasLoadedOnce;
+    private int _resultLimit=200;
+    private (int Version,DateTime Day,bool Enabled)? _lastIndex;
 
     private enum RankSortKind
     {
@@ -96,10 +97,14 @@ public sealed class ProfitRankView : UserControl
         public string IskPerHourText => IskPerHour.ToString("N0", CultureInfo.InvariantCulture);
     }
 
+    internal void RefreshFees()=>SettingsView.SetFees(_services,_host,_taxBox,_brokerBox,false);
+
     public ProfitRankView(DesktopServices services, IHostNavigator host)
     {
         _services = services;
         _host = host;
+        SettingsView.SetFees(services,host,_taxBox,_brokerBox);
+        Loaded+=(_,_)=>RefreshFees();
 
         _hintText.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
         _footerText.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
@@ -120,6 +125,17 @@ public sealed class ProfitRankView : UserControl
         _regionCombo.SelectedItem = hubs.FirstOrDefault(h => h.RegionId == _services.Config.DefaultOriginRegion)
             ?? hubs.FirstOrDefault();
 
+        void Invalidate(object? sender,RoutedEventArgs args)
+        {
+            _scanVersion++;
+            _rawRows=[];
+            _grid.ItemsSource=null;
+            _scanButton.IsEnabled=true;
+            _hintText.Text="参数已变更，请重新扫描。";
+            _footerText.Text="";
+        }
+        _regionCombo.SelectionChanged+=Invalidate;
+        foreach(var box in new[]{_searchBox,_taxBox,_brokerBox,_meBox,_teBox,_limitBox})box.TextChanged+=Invalidate;
         _searchBox.KeyDown += (_, e) =>
         {
             if (e.Key == Key.Enter) _ = ScanAsync(allowNetworkRefresh: true);
@@ -187,7 +203,7 @@ public sealed class ProfitRankView : UserControl
 
     public void RefreshData()
     {
-        if (!_hasLoadedOnce || _rawRows.Count == 0)
+        if (_rawRows.Count==0 || _lastIndex!=(_services.IndustryStore.CostVersion,DateTime.UtcNow.Date,SettingsView.Calculation(_services,_host.ActiveCharacterId).IncludeJobCost))
         {
             _ = ScanAsync(allowNetworkRefresh: false);
         }
@@ -200,18 +216,26 @@ public sealed class ProfitRankView : UserControl
             _hintText.Text = "ME / TE 必须是整数";
             return;
         }
-        me = Math.Clamp(me, 0, 10);
-        te = Math.Clamp(te, 0, 20);
+        if(me is <0 or >10 || te is <0 or >20){_hintText.Text="ME 应为 0 至 10，TE 应为 0 至 20";return;}
 
-        var salesTax = ParseDouble(_taxBox.Text, 1.5);
-        var brokerFee = ParseDouble(_brokerBox.Text, 1.0);
+        var fees=SettingsView.Calculation(_services,_host.ActiveCharacterId);
+        var skills=_host.ActiveCharacterId is long pilot?_services.Characters.GetSkills(pilot).ToDictionary(x=>x.SkillId,x=>x.ActiveLevel):null;
+        var salesTax = ParseDouble(_taxBox.Text, double.NaN);
+        var brokerFee = ParseDouble(_brokerBox.Text, double.NaN);
+        if(!double.IsFinite(salesTax+brokerFee) || salesTax<0 || brokerFee<0 || salesTax+brokerFee>=100)
+        {
+            _hintText.Text="请检查销售税和中介费，合计须低于 100%。";
+            return;
+        }
         var limit = Math.Clamp((int)ParseDouble(_limitBox.Text, 200), 1, 2000);
         var query = _searchBox.Text.Trim();
         var hub = _regionCombo.SelectedItem as HubInfo ?? AppConfig.Hubs[10000002];
         var doRefresh = allowNetworkRefresh && _refreshCheck.IsChecked == true;
 
         var version = Interlocked.Increment(ref _scanVersion);
-        _hasLoadedOnce = true;
+        _rawRows=[];
+        _grid.ItemsSource=null;
+        _lastIndex=(_services.IndustryStore.CostVersion,DateTime.UtcNow.Date,fees.IncludeJobCost);
         _scanButton.IsEnabled = false;
         _hintText.Text = doRefresh ? $"正在刷新 {hub.ShortName} 盘口并扫描…" : "扫描中…";
 
@@ -226,7 +250,7 @@ public sealed class ProfitRankView : UserControl
                     await Task.Run(() => _services.MarketSync.SyncHubOrdersAsync(hub.RegionId, 6, null, p1, ct), ct);
                     progress.Report(("正在计算制造利润排行…", 80));
                     rows = await Task.Run(
-                        () => _services.Industry.ComputeProfitRanking(query, me, te, salesTax, brokerFee, hub.RegionId, limit, ct),
+                        () => _services.Industry.ComputeProfitRanking(query, me, te, salesTax, brokerFee, hub.RegionId, int.MaxValue, ct,skills,fees.Facility+fees.Alpha,fees.Scc,fees.IncludeJobCost,materialMode:fees.InputPrice,productMode:fees.OutputPrice),
                         ct);
                     progress.Report(($"利润排行扫描完成：{rows.Count} 个产品", 100));
                 }, resourceKey: $"hub:{hub.RegionId}");
@@ -234,11 +258,12 @@ public sealed class ProfitRankView : UserControl
             else
             {
                 rows = await Task.Run(() =>
-                    _services.Industry.ComputeProfitRanking(query, me, te, salesTax, brokerFee, hub.RegionId, limit));
+                    _services.Industry.ComputeProfitRanking(query, me, te, salesTax, brokerFee, hub.RegionId, int.MaxValue, default,skills,fees.Facility+fees.Alpha,fees.Scc,fees.IncludeJobCost,materialMode:fees.InputPrice,productMode:fees.OutputPrice));
             }
 
             if (version != _scanVersion) return;
 
+            _resultLimit = limit;
             _rawRows = rows;
             ApplySortAndBind();
         }
@@ -271,7 +296,7 @@ public sealed class ProfitRankView : UserControl
         var sortOpt = _sortCombo.SelectedItem as SortOption ?? new SortOption(RankSortKind.RoiPercent, "利润率");
         var hub = _regionCombo.SelectedItem as HubInfo ?? AppConfig.Hubs[10000002];
 
-        IEnumerable<ProfitRankRow> ordered = sortOpt.Kind switch
+        IOrderedEnumerable<ProfitRankRow> ordered = sortOpt.Kind switch
         {
             RankSortKind.Profit => _rawRows.OrderByDescending(r => r.Profit),
             RankSortKind.TotalCost => _rawRows.OrderByDescending(r => r.TotalCost),
@@ -279,7 +304,7 @@ public sealed class ProfitRankView : UserControl
             _ => _rawRows.OrderByDescending(r => r.RoiPercent)
         };
 
-        var display = ordered.Select(r => new ProfitRankDisplayRow(
+        var display = ordered.ThenBy(r=>r.BlueprintTypeId).Take(_resultLimit).Select(r => new ProfitRankDisplayRow(
             r.BlueprintTypeId,
             r.ProductTypeId,
             r.ProductName,
@@ -294,15 +319,16 @@ public sealed class ProfitRankView : UserControl
 
         _grid.ItemsSource = display;
 
+        var index=_services.IndustryStore.Index(enabled:SettingsView.Calculation(_services,_host.ActiveCharacterId).IncludeJobCost);
         if (display.Count == 0)
         {
-            _hintText.Text = "无可用候选（请先在「设置」导入 SDE 蓝图并刷新参考价/盘口）";
+            _hintText.Text = !index.Reliable?index.Label+" · 暂停排行，请刷新工业系数":"无可用候选（请检查配方、调整价、本站有效卖盘和供给量）";
             _footerText.Text = $"利润排行：0 个产品（星域：{hub.ShortName}）";
         }
         else
         {
-            _hintText.Text = $"已扫描 {display.Count:N0} 个（按{sortOpt.Label}降序）";
-            _footerText.Text = $"利润排行：{display.Count:N0} 个产品（星域：{hub.ShortName} · ME {_meBox.Text.Trim()} / TE {_teBox.Text.Trim()} · 单流程按本地价扣销售税与中介费）";
+            _hintText.Text = $"共 {_rawRows.Count:N0} 个可估算产品，显示前 {display.Count:N0} 个（按{sortOpt.Label}降序）";
+            _footerText.Text = $"{index.Label} · 仅已发布且调整价齐全 · 利润排行：{display.Count:N0} 个产品（星域：{hub.ShortName} · ME {_meBox.Text.Trim()} / TE {_teBox.Text.Trim()} · 单流程，自动或卖一材料用本站整单预算，其他价源按设置试算，未计库存及运费）";
         }
     }
 

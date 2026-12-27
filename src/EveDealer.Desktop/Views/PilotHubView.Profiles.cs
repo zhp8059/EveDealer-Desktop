@@ -50,7 +50,7 @@ internal sealed partial class PilotHubView
         if(tab=="技能")
         {
             var book=SkillBook();
-            return ()=>ShowSkills(people,skills,book,Type);
+            return ()=>ShowSkills(people,skills,book,Type,u=>Known(u,"skills"));
         }
         if(tab=="植入体")
             return ()=>
@@ -79,7 +79,8 @@ internal sealed partial class PilotHubView
         var current=people.Count==1 ? (long?)people[0].Id:null;
         var jobs=s.Characters.GetIndustryJobs(current,"character").ToLookup(j=>j.OwnerId);
         var orders=s.Characters.GetCharacterOrders(current,true).Where(o=>!o.IsCorporation).ToLookup(o=>o.CharacterId);
-        var cash=people.Where(p=>Known(p,"wallet")).ToList();
+        var wallets=s.Characters.KnownWallets();
+        var cash=people.Where(p=>wallets.ContainsKey(p.Id)).ToList();
         var sp=people.Select(Points).OfType<long>().ToList();
         return ()=>
         {
@@ -93,7 +94,7 @@ internal sealed partial class PilotHubView
             var top=new WrapPanel();
             foreach(var (title,value) in new[]{
                 ("角色",people.Count.ToString()),($"在线 · 已知 {people.Count(x=>x.Info.Status!=null)} 人",people.Any(x=>x.Info.Status!=null)?people.Count(x=>x.Info.Status?.online==true).ToString():"未知"),
-                ($"钱包 ISK · 已知 {cash.Count} 人",cash.Count==0?"未知":cash.Sum(x=>x.Profile.WalletBalance).ToString("N2")),
+                ($"钱包 ISK · 已知 {cash.Count} 人",cash.Count==0?"未知":cash.Sum(x=>wallets[x.Id].Balance).ToString("N2")),
                 ($"技能点 · 已知 {sp.Count} 人",sp.Count==0?"未知":sp.Sum().ToString("N0"))})
                 top.Children.Add(Card(new StackPanel{Children={Text(title,12,"TextMutedBrush"),Text(value,18,"SignalBrush")}},195));
             foreach(var u in people)
@@ -103,12 +104,13 @@ internal sealed partial class PilotHubView
                 var header=new DockPanel();
                 header.Children.Add(new BattleThumb{Id=u.Id,Width=50,Height=50,Margin=new(4),ToolTip=u.Name});
                 header.Children.Add(head);
-                var wallet=Known(u,"wallet")?u.Profile.WalletBalance.ToString("N2"):"未知";
+                var wallet=wallets.TryGetValue(u.Id,out var value)?value.Balance.ToString("N2")+" ISK":
+                    !u.Has(PilotLedger.WalletScope)?"钱包未授权或登录失效":Known(u,"wallet.failed")?"钱包读取失败":"余额未知";
                 var state=Known(u,"jobs")?$"{jobs[u.Id].Count(j=>State(j)=="进行中")} 进行中 · {jobs[u.Id].Count(j=>State(j)=="可交付")} 可交付":"未知";
                 var queue=i.Queue?.OrderBy(x=>x.queue_position).FirstOrDefault();
                 var panel=new StackPanel{Children={header,
                     Text($"{Place(u.Profile.SolarSystemId)}  /  {(i.CurrentShip is {} ship ? Type(ship.ship_type_id) : "舰船未知")}"),
-                    Text($"{wallet} ISK",16),Text($"{Points(u)?.ToString("N0")??"未知"} SP   ·   未分配 {i.Sp?.unallocated_sp?.ToString("N0")??"—"}"),
+                    Text(wallet,16),Text($"{Points(u)?.ToString("N0")??"未知"} SP   ·   未分配 {i.Sp?.unallocated_sp?.ToString("N0")??"—"}"),
                     Text(queue==null ? (i.Queue==null?"训练队列未读取":"队列为空") : $"{Type(queue.skill_id)} {queue.finished_level}  ·  {Left(queue.finish_date)}"),
                     Progress(queue),Text($"跳跃疲劳 {Jump(i.Jump)}   ·   跳跃克隆 {i.Locations?.jump_clones?.Length.ToString()??"—"}"),
                     Text($"工业 {state}   ·   订单 {(Known(u,"orders")?orders[u.Id].Count().ToString():"—")}"),
@@ -131,7 +133,7 @@ internal sealed partial class PilotHubView
         return line;
     }
 
-    void ShowSkills(List<Person> people,Dictionary<long,IReadOnlyList<CharacterSkillRow>> skills,List<Skill> book,Func<int,string> type)
+    void ShowSkills(List<Person> people,Dictionary<long,IReadOnlyList<CharacterSkillRow>> skills,List<Skill> book,Func<int,string> type,Func<Person,bool> synced)
     {
         var selector=Options(people.Select(u=>u.Name).ToArray());
         var search=Search("技能名称或编号");
@@ -147,8 +149,9 @@ internal sealed partial class PilotHubView
             var known=skills[u.Id].ToDictionary(x=>x.SkillId);
             var entries=book.Concat(known.Keys.Except(book.Select(x=>x.Id)).Select(id=>new Skill(id,$"#{id}","其余技能"))).ToArray();
             var i=u.Info;
-            var sp=i.Sp?.total_sp??(known.Count>0?known.Values.Sum(x=>x.SkillPoints):(long?)null);
-            details.Children.Add(Text($"已训练 {known.Values.Count(x=>x.TrainedLevel>0)} 项   ·   {sp?.ToString("N0")??"未知"} SP   ·   可分配 {i.Sp?.unallocated_sp?.ToString("N0")??"未知"} SP",16,"SignalBrush"));
+            var sp=i.Sp?.total_sp??(synced(u)?known.Values.Sum(x=>x.SkillPoints):(long?)null);
+            var trainedCount=synced(u)?known.Values.Count(x=>x.TrainedLevel>0).ToString():"未知";
+            details.Children.Add(Text($"已训练 {trainedCount} 项   ·   {sp?.ToString("N0")??"未知"} SP   ·   可分配 {i.Sp?.unallocated_sp?.ToString("N0")??"未知"} SP",16,"SignalBrush"));
             if(i.Stats is {} a)details.Children.Add(Text($"智力 {a.intelligence}   记忆 {a.memory}   感知 {a.perception}   毅力 {a.willpower}   魅力 {a.charisma}   ·   额外重映射 {a.bonus_remaps??0}"));
             var queue=new StackPanel();
             foreach(var q in (i.Queue??[]).OrderBy(x=>x.queue_position))

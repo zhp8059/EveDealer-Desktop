@@ -13,6 +13,23 @@ public sealed class MainScheduleAllocatorTests
     static ScheduleBlueprint Original(long id,int te=0)=>new(id,100,8,te,-1,-1,false,1000);
 
     [Fact]
+    public void AllocationSkipsFasterOwnerWithoutASlot()
+    {
+        var snapshot=new ScheduleSnapshot
+        {
+            Pilots=[Skilled with {FreeSlots=[]},Skilled with {CharacterId=2,Name="乙"}],
+            Recipes=new Dictionary<int,ScheduleRecipe>{{100,Recipe}},
+            Blueprints=new Dictionary<BlueprintKey,ScheduleBlueprint>
+            {
+                [new("char:1",100,1)]=Original(1,20),[new("char:2",100,2)]=Original(2)
+            }
+        };
+        var result=MainScheduleAllocator.Allocate(snapshot,[new("成品",100,2)]);
+        Assert.Equal("char:2",Assert.Single(result.Orders).Scope);
+        Assert.Equal(TimeSpan.FromSeconds(1785),Assert.Single(ManufacturingScheduler.Build(snapshot,result.Orders)).Finish);
+    }
+
+    [Fact]
     public void Skips_unqualified_owner_and_uses_next_eligible_copy_then_reports_exhaustion()
     {
         var snapshot=new ScheduleSnapshot
@@ -33,7 +50,7 @@ public sealed class MainScheduleAllocatorTests
     }
 
     [Fact]
-    public void Original_blueprint_is_unlimited_and_fastest_candidate_is_preferred_before_actual_scheduling()
+    public void Fastest_first_then_another_free_instance_finishes_earlier()
     {
         var fast=new SchedulePilot(3,"合成角色丙",10,new Dictionary<int,int>{{3380,4},{3388,4},{3389,5}},[0]);
         var snapshot=new ScheduleSnapshot
@@ -49,14 +66,20 @@ public sealed class MainScheduleAllocatorTests
         var allocation=MainScheduleAllocator.Allocate(snapshot,demands);
         Assert.Empty(allocation.Notices);
         Assert.Equal(2,allocation.Orders.Count);
-        Assert.All(allocation.Orders,o=>{Assert.Equal("corp:10",o.Scope);Assert.Equal(3,o.InstanceId);});
+        Assert.Equal(new long[]{3,4},allocation.Orders.Select(o=>o.InstanceId));
 
         var plan=ManufacturingScheduler.Build(snapshot,allocation.Orders);
         Assert.Equal(2,plan.Count);
-        Assert.All(plan,p=>Assert.StartsWith("合成角色丙 #3",p.Pilot));
+        Assert.StartsWith("合成角色丙 #3",plan[0].Pilot);
+        Assert.StartsWith("合成角色甲 #1",plan[1].Pilot);
         Assert.Equal(TimeSpan.FromSeconds(591),plan[0].Duration);
-        Assert.Equal(TimeSpan.FromSeconds(591),plan[1].Start);
-        Assert.Equal(TimeSpan.FromSeconds(1182),plan[1].Finish);
+        Assert.Equal(TimeSpan.Zero,plan[1].Start);
+        Assert.Equal(TimeSpan.FromSeconds(892),plan[1].Finish);
+        var single=new ScheduleSnapshot{Pilots=[fast],Recipes=snapshot.Recipes,
+            Blueprints=new Dictionary<BlueprintKey,ScheduleBlueprint>{{new("corp:10",100,3),Original(3,20)}}};
+        var sequential=ManufacturingScheduler.Build(single,MainScheduleAllocator.Allocate(single,demands).Orders);
+        Assert.Equal(TimeSpan.FromSeconds(591),sequential[1].Start);
+        Assert.Equal(TimeSpan.FromSeconds(1182),sequential[1].Finish);
     }
 
     [Theory]

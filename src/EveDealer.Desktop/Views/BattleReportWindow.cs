@@ -115,6 +115,11 @@ internal sealed class BattleReportWindow:Window
             LoadPictures.ToolTip=fromDisk?"重新检查本地缓存。取消勾选可从 CCP 补图。":
                 "自动补齐可见角色头像和舰图。只向 CCP 图像服务发送公开数字 ID，关闭报表即停止。";
         }
+        Closed+=(_,_)=>{
+            local?.Dispose();
+            network.Dispose();
+            ClearValue(BattleThumb.CatalogProperty);
+        };
         onlyLocal.Click+=(_,_)=>Apply();
         LoadPictures.Click+=(_,_)=>((BattleReportImages)GetValue(BattleThumb.CatalogProperty)).Retry();
         Apply();

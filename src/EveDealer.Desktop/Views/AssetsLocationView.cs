@@ -31,7 +31,7 @@ public sealed class AssetsLocationView : UserControl
         Text = "正在加载本地 ESI 缓存..."
     };
 
-    private readonly DataGrid _grid = new();
+    private readonly DataGrid _grid = new() { IsReadOnly = true, AutoGenerateColumns = false };
     private readonly Button _btnCopyPlace = new() { Content = "复制位置", Margin = new Thickness(0, 0, 10, 0) };
     private readonly TextBlock _statusText = new()
     {
@@ -43,6 +43,7 @@ public sealed class AssetsLocationView : UserControl
     private List<AssetLocationRow> _allRows = [];
     private List<AssetLocationRow> _viewRows = [];
     private int _page;
+    private long _totalQty;
     private string? _sortKey;
     private bool _sortDesc;
     private bool _isLoading, _reloadPending;
@@ -303,6 +304,7 @@ public sealed class AssetsLocationView : UserControl
                    || r.TypeId.ToString().Contains(query, StringComparison.OrdinalIgnoreCase));
         }).ToList();
 
+        _totalQty = _viewRows.Sum(r => r.Quantity);
         if (!string.IsNullOrEmpty(_sortKey))
             ApplySort();
 
@@ -333,7 +335,7 @@ public sealed class AssetsLocationView : UserControl
             _ => _viewRows.OrderBy(r => r.ItemId)
         };
 
-        _viewRows = ordered.ToList();
+        _viewRows = ordered.ThenBy(r=>r.ItemId).ThenBy(r=>r.OwnerType,StringComparer.Ordinal).ThenBy(r=>r.OwnerId).ToList();
     }
 
     private void ShowPage(int page)
@@ -352,8 +354,7 @@ public sealed class AssetsLocationView : UserControl
         }
         else
         {
-            var totalQty = _viewRows.Sum(r => r.Quantity);
-            _summaryText.Text = $"第 {_page + 1} / {lastPage + 1} 页 · {_viewRows.Count:N0} 条记录（总数量 {totalQty:N0}）";
+            _summaryText.Text = $"第 {_page + 1} / {lastPage + 1} 页 · {_viewRows.Count:N0} 条记录（总数量 {_totalQty:N0}）";
         }
     }
 

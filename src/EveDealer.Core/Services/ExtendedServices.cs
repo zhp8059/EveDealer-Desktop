@@ -29,21 +29,34 @@ public sealed class ExtendedServices
     public Task<int> SyncJobsAsync(long corporationId,string accessToken,CancellationToken ct)=>
         _chars.RefreshAsync(corporationId,"corp.jobs",()=>LoadJobsAsync(corporationId,accessToken,ct),ct);
 
-    public Task<int> SyncWalletAsync(long corp,string token,CancellationToken ct)=>
+    public async Task<int> SyncWalletAsync(long corp,string token,CancellationToken ct)
+    {
+        var balances=await ReadBalancesAsync(corp,token,ct);
+        if(balances.Count!=7)throw new InvalidDataException("钱包分区余额不完整");
+        return balances.Count;
+    }
+
+    internal Task<List<CorpWalletBalanceRow>> ReadBalancesAsync(long corp,string token,CancellationToken ct)=>
         _chars.RefreshAsync(corp,"corp.wallet",async ()=>
         {
             var resp=await _esi.GetAsync($"/corporations/{corp}/wallets/",bearerToken:token,ct:ct).ConfigureAwait(false);
             var dtos=EsiClient.Deserialize<List<EsiCorpWalletDto>>(resp.Body);
+            if(dtos.Any(w=>w.Division is <1 or >7 || !double.IsFinite(w.Balance)) ||
+               dtos.DistinctBy(w=>w.Division).Count()!=dtos.Count)
+                throw new InvalidDataException("钱包分区编号无效或重复");
             var rows=dtos.Select(w=>new CorpWalletBalanceRow(corp,w.Division,w.Balance)).ToList();
             ct.ThrowIfCancellationRequested();
-            _ext.ReplaceCorpWalletBalances(corp,rows);
-            return rows.Count;
+            if(rows.Count==7)_ext.ReplaceCorpWalletBalances(corp,rows);
+            return rows;
         },ct);
 
     public Task<List<EsiMiningExtractionDto>> SyncExtractionsAsync(long corp,string token,CancellationToken ct)=>
         _chars.RefreshAsync(corp,"corp.mining",async ()=>
         {
-            var dtos=await CharacterSyncService.ReadPagesAsync<EsiMiningExtractionDto>(_esi,$"/corporation/{corp}/mining/extractions/",token,ct);
+            var dtos=await CharacterSyncService.ReadPagesAsync<EsiMiningExtractionDto>(_esi,$"/corporation/{corp}/mining/extractions/",token,ct,requirePages:true);
+            if(dtos.Any(m=>m.StructureId<=0 || m.MoonId<=0 || string.IsNullOrWhiteSpace(m.ChunkArrivalTime)) ||
+               dtos.DistinctBy(m=>(m.StructureId,m.ChunkArrivalTime)).Count()!=dtos.Count)
+                throw new InvalidDataException("月矿周期缺少必要字段或分页重复");
             var rows=dtos.Select(m=>new CorpMiningExtractionRow(corp,m.StructureId,m.MoonId,
                 m.ExtractionStartTime??"",m.ChunkArrivalTime??"",m.NaturalDecayTime??"")).ToList();
             ct.ThrowIfCancellationRequested();
@@ -55,12 +68,13 @@ public sealed class ExtendedServices
     {
         var dtos=await CharacterSyncService.ReadPagesAsync<EsiCorpJobDto>(_esi,
             $"/corporations/{corporationId}/industry/jobs/",accessToken,ct,completed:true,requirePages:true);
-        if(dtos.Any(j=>j.JobId<=0 || j.ActivityId<=0 || string.IsNullOrWhiteSpace(j.Status)))
+        if(dtos.Any(j=>j.JobId<=0 || j.ActivityId<=0 || string.IsNullOrWhiteSpace(j.Status)) ||
+           dtos.DistinctBy(j=>j.JobId).Count()!=dtos.Count)
             throw new InvalidDataException("工业任务记录不完整");
         var rows = dtos.Select(j => new IndustryJobRow(
             corporationId, "corporation", j.JobId, j.InstallerId, j.FacilityId, j.LocationId,
             j.ActivityId, j.BlueprintId, j.BlueprintTypeId, j.ProductTypeId,
-            j.Runs, j.Cost ?? 0, j.Status ?? "unknown", j.Duration, j.StartDate ?? "", j.EndDate ?? "")).ToList();
+            j.Runs, j.Cost ?? 0, j.Status ?? "unknown", j.Duration, j.StartDate ?? "", j.EndDate??""){CostKnown=j.Cost.HasValue,LicensedRuns=j.LicensedRuns,SuccessfulRuns=j.SuccessfulRuns}).ToList();
         ct.ThrowIfCancellationRequested();
         _chars.ReplaceIndustryJobs(corporationId, "corporation", rows,merge:true);
         return rows.Count;
@@ -90,26 +104,61 @@ public sealed class ExtendedServices
                 $"/contracts/public/{regionId}/",
                 new Dictionary<string, string> { ["page"] = p.ToString() },
                 ct: ct);
+            if (resp.XPages!=first.XPages) throw new InvalidDataException("公开合同页数变化，保留上次列表。");
             AppendContracts(all, regionId, EsiClient.Deserialize<List<EsiContractDto>>(resp.Body));
         }
 
+        ct.ThrowIfCancellationRequested();
+        if (totalPages<1 || all.Any(c=>c.ContractId<=0)) throw new InvalidDataException("公开合同编号或页数异常，保留上次列表。");
+        all = all.DistinctBy(c=>c.ContractId).ToList();
         _ext.ReplacePublicContracts(regionId, all);
         progress?.Report(($"公开合同同步完成：{all.Count:N0} 条（{totalPages} 页）", 100));
         return all.Count;
     }
 
+    public async Task<double?> HighestBidAsync(long contractId,CancellationToken ct)
+    {
+        if(contractId<=0)throw new ArgumentOutOfRangeException(nameof(contractId));
+        var bids=await CharacterSyncService.ReadPagesAsync<JsonElement>(_esi,$"/contracts/public/bids/{contractId}/",null,ct);
+        return HighestBid(bids);
+    }
+
+    public static double? HighestBid(IEnumerable<JsonElement> bids)
+    {
+        double? max=null;
+        foreach(var bid in bids)
+        {
+            if(bid.ValueKind!=JsonValueKind.Object || !bid.TryGetProperty("amount",out var price) ||
+               price.ValueKind!=JsonValueKind.Number || !price.TryGetDouble(out double n) || !(n>0) || !double.IsFinite(n))
+                throw new InvalidDataException("竞拍记录不完整，最高出价未知。");
+            max=Math.Max(max??0,n);
+        }
+        return max;
+    }
+
     public async Task<string> FetchContractItemsAsync(long contractId, CancellationToken ct = default)
     {
-        var resp = await _esi.GetAsync($"/contracts/public/items/{contractId}/", ct: ct);
-        _ext.UpdateContractItems(contractId, resp.Body);
-        return resp.Body;
+        var items = await CharacterSyncService.ReadPagesAsync<JsonElement>(_esi,$"/contracts/public/items/{contractId}/",null,ct);
+        foreach (var item in items)
+        {
+            if (item.ValueKind!=JsonValueKind.Object ||
+                !item.TryGetProperty("type_id",out var type) || type.ValueKind!=JsonValueKind.Number || !type.TryGetInt32(out var id) || id<=0 ||
+                !item.TryGetProperty("quantity",out var qty) || qty.ValueKind!=JsonValueKind.Number || !qty.TryGetInt32(out var count) || count<=0 ||
+                !item.TryGetProperty("is_included",out var included) || included.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                throw new InvalidDataException("合同物品数据不完整，已保留原明细。");
+        }
+        var json = JsonSerializer.Serialize(items);
+        ct.ThrowIfCancellationRequested();
+        _ext.UpdateContractItems(contractId, json);
+        return json;
     }
 
     public async Task<int> SyncLpOffersAsync(int corporationId, CancellationToken ct = default)
     {
         var resp = await _esi.GetAsync($"/loyalty/stores/{corporationId}/offers/", ct: ct);
         var dtos = EsiClient.Deserialize<List<EsiLpOfferDto>>(resp.Body);
-        var rows = dtos.Select(o => new LpOfferRow(
+        ct.ThrowIfCancellationRequested();
+        var rows = dtos.DistinctBy(o=>o.OfferId).Select(o => new LpOfferRow(
             corporationId,
             o.OfferId,
             o.TypeId,
@@ -136,7 +185,7 @@ public sealed class ExtendedServices
 
         var scopes=_chars.GrantedScopes(characterId);
         var modules=session==null?CorporationRead.All:CorporationRead.Full;
-        var succeeded=new System.Collections.Concurrent.ConcurrentBag<string>();
+        var attempted=new System.Collections.Concurrent.ConcurrentBag<string>();
         var failures=new System.Collections.Concurrent.ConcurrentDictionary<CorporationRead,string>();
         var denied=new System.Collections.Concurrent.ConcurrentBag<CorporationRead>();
         int structuresCount=0,jobsCount=0,walletCount=0,miningCount=0,updated=0;
@@ -148,15 +197,20 @@ public sealed class ExtendedServices
         {
             ct.ThrowIfCancellationRequested();
             if(!scopes.Contains(item.Scope) || completed?.Contains(item.Scope)==true)return;
-            try {await action();succeeded.Add(item.Scope);Interlocked.Increment(ref updated);}
+            try {await action();Interlocked.Increment(ref updated);}
             catch(EsiHttpException ex) when((int)ex.StatusCode is 420 or 429){stop.Cancel();throw;}
             catch(EsiHttpException ex)
             {
-                if((int)ex.StatusCode is 401 or 403)session?.Forget(corporationId,characterId,item);
                 if(CorporationRead.IsRoleDenied(ex))denied.Add(item);
                 else failures[item]=item.Failure(ex);
+                if((int)ex.StatusCode is 401 or 403)
+                {
+                    session?.Forget(corporationId,characterId,item);
+                    return; // Another reader may have the required role.
+                }
             }
             catch(Exception ex) when(!ct.IsCancellationRequested){failures[item]=$"{item.Label}读取失败（{ex.GetType().Name}）";}
+            attempted.Add(item.Scope);
         }
 
         progress?.Report(("正在同步军团建筑与库存...", 15));
@@ -164,7 +218,10 @@ public sealed class ExtendedServices
             Read(CorporationRead.Structures, async () =>
             {
                 var dtos=await CharacterSyncService.ReadPagesAsync<EsiCorpStructureDto>(_esi,
-                    $"/corporations/{corporationId}/structures/",accessToken,ct);
+                    $"/corporations/{corporationId}/structures/",accessToken,ct,requirePages:true);
+                if(dtos.Any(s=>s.StructureId<=0 || s.TypeId<=0 || s.SystemId<=0) ||
+                   dtos.DistinctBy(s=>s.StructureId).Count()!=dtos.Count)
+                    throw new InvalidDataException("军团建筑缺少必要字段或分页重复");
                 var rows = dtos.Select(s => new CorpStructureRow(
                     s.StructureId,
                     corporationId,
@@ -173,7 +230,7 @@ public sealed class ExtendedServices
                     s.Name ?? $"Structure #{s.StructureId}",
                     s.State ?? "unknown",
                     s.FuelExpires ?? "",
-                    s.Services is null ? "[]" : JsonSerializer.Serialize(s.Services))).ToList();
+                    s.Services is null ? "null" : JsonSerializer.Serialize(s.Services))).ToList();
                 ct.ThrowIfCancellationRequested();
                 _ext.ReplaceCorpStructures(corporationId, rows);
                 structuresCount = rows.Count;
@@ -204,8 +261,8 @@ public sealed class ExtendedServices
         progress?.Report(("正在同步军团钱包、月矿和部门…",65));
         await Task.WhenAll(
             Read(CorporationRead.Wallet,async ()=>{
-                walletCount=await SyncWalletAsync(corporationId,accessToken,ct);
-                if(session!=null)await session.WalletAsync(corporationId,characterId,accessToken,null,ct);
+                walletCount=session==null?await SyncWalletAsync(corporationId,accessToken,ct):
+                    await session.WalletAsync(corporationId,characterId,accessToken,null,ct);
             }),
             Read(CorporationRead.Mining,async ()=>{
                 var cycles=await SyncExtractionsAsync(corporationId,accessToken,ct);
@@ -224,7 +281,7 @@ public sealed class ExtendedServices
                 Read(CorporationRead.Freelance,()=>session.ProjectsAsync(corporationId,characterId,true,accessToken,ct)));
         }
         ct.ThrowIfCancellationRequested();
-        completed?.UnionWith(succeeded);
+        completed?.UnionWith(attempted);
         var warnings=new List<string>();
         foreach(var group in modules.Where(denied.Contains).GroupBy(item=>item.Role))
             warnings.Add($"{string.Join("、",group.Select(item=>item.Label))}需要「{group.Key}」职位。");
@@ -255,7 +312,7 @@ public sealed class ExtendedServices
                 c.Volume ?? 0,
                 c.DateIssued ?? "",
                 c.DateExpired ?? "",
-                "[]"));
+                "[]"){PriceKnown=c.Price is >=0,Buyout=c.Buyout});
         }
     }
 
@@ -266,6 +323,7 @@ public sealed class ExtendedServices
         [JsonPropertyName("title")] public string? Title { get; set; }
         [JsonPropertyName("issuer_id")] public long IssuerId { get; set; }
         [JsonPropertyName("start_location_id")] public long? StartLocationId { get; set; }
+        [JsonPropertyName("buyout")] public double? Buyout {get;set;}
         [JsonPropertyName("price")] public double? Price { get; set; }
         [JsonPropertyName("reward")] public double? Reward { get; set; }
         [JsonPropertyName("collateral")] public double? Collateral { get; set; }
@@ -313,6 +371,8 @@ public sealed class ExtendedServices
         [JsonPropertyName("blueprint_type_id")] public int BlueprintTypeId { get; set; }
         [JsonPropertyName("product_type_id")] public int? ProductTypeId { get; set; }
         [JsonPropertyName("runs")] public int Runs { get; set; }
+        [JsonPropertyName("licensed_runs")] public int? LicensedRuns {get;set;}
+        [JsonPropertyName("successful_runs")] public int? SuccessfulRuns {get;set;}
         [JsonPropertyName("cost")] public double? Cost { get; set; }
         [JsonPropertyName("status")] public string? Status { get; set; }
         [JsonPropertyName("duration")] public int Duration { get; set; }
@@ -323,7 +383,7 @@ public sealed class ExtendedServices
     private sealed class EsiCorpWalletDto
     {
         [JsonPropertyName("division")] public int Division { get; set; }
-        [JsonPropertyName("balance")] public double Balance { get; set; }
+        [JsonPropertyName("balance"),JsonRequired] public double Balance { get; set; }
     }
 
     public sealed class EsiMiningExtractionDto

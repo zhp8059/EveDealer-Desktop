@@ -6,6 +6,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using EveDealer.Core.Models;
+using EveDealer.Core.Configuration;
 using EveDealer.Core.Services;
 using EveDealer.Desktop.Services;
 using Microsoft.Data.Sqlite;
@@ -19,14 +20,6 @@ namespace EveDealer.Desktop.Views;
 /// </summary>
 public sealed class PlannerView : UserControl
 {
-    private const double DefaultFacilityMaterialBonus = 0.0;
-    private const double DefaultFacilityTimeBonus = 0.0;
-    private const double DefaultSystemCostIndex = 5.0;
-    private const double DefaultFacilityTax = 0.25;
-    private const double DefaultSccTax = 4.0;
-    private const double DefaultSalesTax = 1.5;
-    private const double DefaultBrokerFee = 1.0;
-
     private readonly DesktopServices _services;
     private readonly IHostNavigator _host;
 
@@ -37,8 +30,11 @@ public sealed class PlannerView : UserControl
     private readonly Button _searchTargetButton = new() { Content = "搜索", Margin = new Thickness(4, 0, 4, 0) };
     private readonly ComboBox _targetCombo = new() { Width = 240 };
     private readonly TextBox _depthBox = new() { Text = "3", Width = 44 };
-    private readonly TextBox _meBox = new() { Text = "10", Width = 40 };
-    private readonly TextBox _teBox = new() { Text = "20", Width = 40 };
+    private readonly TextBox _meBox = new() { Text = "0", Width = 40 };
+    private readonly TextBox _teBox = new() { Text = "0", Width = 40 };
+    private readonly ComboBox _hub = new(){Width=115,DisplayMemberPath=nameof(HubInfo.ShortName)};
+    private int Region=>(_hub.SelectedItem as HubInfo)?.RegionId??_services.Config.DefaultOriginRegion;
+    private readonly TextBlock _copyStatus=new(){VerticalAlignment=VerticalAlignment.Center};
     private readonly ComboBox _scope = new(){Width=178,SelectedValuePath=nameof(ScopeOption.Key)};
     private readonly TextBox _location = new(){Width=105,ToolTip="留空统计所选范围内全部位置，或输入直接位置 ID"};
     private readonly CheckBox _missing = new(){Content="只看缺价或深度不足",VerticalAlignment=VerticalAlignment.Center};
@@ -77,6 +73,7 @@ public sealed class PlannerView : UserControl
     private readonly List<string> _multibuyLines = [];
     private string? _selectedInstanceNote;
     private int? _selectedInstanceBpTypeId;
+    private int? _instanceRuns;
     private int? _selectedInstanceMe;
     private int? _selectedInstanceTe;
 
@@ -101,7 +98,7 @@ public sealed class PlannerView : UserControl
         double ProductRevenueNet,
         double TotalTimeSeconds,
         Dictionary<int, long> BaseMaterials,
-        List<string> Notes, double MaterialBonus=0, double TimeBonus=0);
+        List<string> Notes, double MaterialBonus=0, double TimeBonus=0,bool InstallationKnown=true);
 
     static readonly string[] Stages=["待核对","缺料","可启动","可交付","已交付"];
     public sealed record PlanBatchRowVm(
@@ -124,7 +121,7 @@ public sealed class PlannerView : UserControl
         long InStock,
         long ToBuy,
         string UnitPriceText,
-        string BuyCostText, double? Jita, double? Amarr, string Issue)
+        string BuyCostText, double? Jita, double? Amarr, string Issue,double? First,double? Filled,double? Budget)
     {
         internal Func<int,BitmapImage?>? IconLoader {get;init;}
         public BitmapImage? Icon=>IconLoader?.Invoke(TypeId);
@@ -221,10 +218,16 @@ public sealed class PlannerView : UserControl
 
         bar.Children.Add(MakeLabel("  库存范围 "));
         bar.Children.Add(_scope);
+        bar.Children.Add(MakeLabel("  报价站 "));
+        _hub.ItemsSource=AppConfig.Hubs.Values;
+        _hub.SelectedItem=AppConfig.Hubs[_services.Config.DefaultOriginRegion];
+        _hub.SelectionChanged+=(_,_)=>RecomputeActiveView();
+        bar.Children.Add(_hub);
         bar.Children.Add(MakeLabel("  位置 ID "));
         bar.Children.Add(_location);
         _scope.SelectionChanged+=(_,_)=>{if(!_loadingScopes && _scope.SelectedIndex>=0)RecomputeActiveView();};
         _location.TextChanged+=(_,_)=>{
+            _copyStatus.Text="";
             _multibuyLines.Clear();
             _shoppingGrid.IsEnabled=false;
             _summaryText.Text="位置已变更，请按回车或点击重新核算。";
@@ -262,6 +265,7 @@ public sealed class PlannerView : UserControl
         _copyMultibuyButton.Click += (_, _) => CopyMultibuy();
 
         right.Children.Add(_copyMultibuyButton);
+        right.Children.Add(_copyStatus);
         right.Children.Add(_sumAllBatchButton);
         var menu=new ContextMenu();
         void Command(string text,int move=0,int? stage=null)
@@ -348,7 +352,7 @@ public sealed class PlannerView : UserControl
             Width = new DataGridLength(160)
         });
 
-        var stageStyle=new Style(typeof(DataGridCell),Application.Current.TryFindResource(typeof(DataGridCell)) as Style);
+        var stageStyle=new Style(typeof(DataGridCell),_planListGrid.TryFindResource(typeof(DataGridCell)) as Style);
         string[] colors=["","#FFE0D9","#FFE7AC","#CEF1CA","#D7E0EC"];
         for(int i=1;i<Stages.Length;i++)
         {
@@ -431,11 +435,11 @@ public sealed class PlannerView : UserControl
             Width = new DataGridLength(110)
         });
 
-        foreach(var (title,property) in new[]{("吉他缺口成本",nameof(ShoppingRowVm.Jita)),("艾玛缺口成本",nameof(ShoppingRowVm.Amarr))})
+        foreach(var (title,property) in new[]{("卖一估算",nameof(ShoppingRowVm.First)),("逐档采购",nameof(ShoppingRowVm.Filled)),("整单预算",nameof(ShoppingRowVm.Budget)),("吉他逐档",nameof(ShoppingRowVm.Jita)),("艾玛逐档",nameof(ShoppingRowVm.Amarr))})
             _shoppingGrid.Columns.Add(new DataGridTextColumn{
                 Header=title, Width=124,ElementStyle=rightAlign,SortMemberPath=property,
                 Binding=new Binding(property){StringFormat="N2",TargetNullValue="—"}});
-        _shoppingGrid.Columns.Add(new DataGridTextColumn{Header="报价状态",Width=185,Binding=new Binding(nameof(ShoppingRowVm.Issue))});
+        _shoppingGrid.Columns.Add(new DataGridTextColumn{Header="报价状态",Width=300,Binding=new Binding(nameof(ShoppingRowVm.Issue))});
         // 第 5 列：单价
         _shoppingGrid.Columns.Add(new DataGridTextColumn
         {
@@ -472,7 +476,7 @@ public sealed class PlannerView : UserControl
     /// <summary>
     /// 允许外部页面（如蓝图实物明细）指定具体实物蓝图并直接刷新状态。
     /// </summary>
-    public void SelectBlueprintInstance(int blueprintTypeId, string label, int me, int te)
+    public void SelectBlueprintInstance(int blueprintTypeId, string label, int me, int te,int? copyRuns=null)
     {
         _currentPlan=null;
         _shown=[];
@@ -480,6 +484,7 @@ public sealed class PlannerView : UserControl
         _multibuyLines.Clear();
         _summaryText.Text="已带入实物蓝图，请核对库存范围与流程数后生成计划。";
         _selectedInstanceBpTypeId = blueprintTypeId;
+        _instanceRuns=copyRuns;
         _selectedInstanceNote = label;
         _selectedInstanceMe = me;
         _selectedInstanceTe = te;
@@ -491,6 +496,7 @@ public sealed class PlannerView : UserControl
     private void ClearSelectedInstance(bool silent)
     {
         _selectedInstanceBpTypeId = null;
+        _instanceRuns=null;
         _selectedInstanceNote = null;
         _selectedInstanceMe = null;
         _selectedInstanceTe = null;
@@ -614,6 +620,12 @@ public sealed class PlannerView : UserControl
             return;
         }
 
+        if (_instanceRuns is int available && runs>available)
+        {
+            _currentPlan=null;
+            _summaryText.Text=$"该拷贝剩余 {available} 流程，请减少数量。";
+            return;
+        }
         if (_selectedInstanceBpTypeId.HasValue)
         {
             BuildPlanByBlueprintId(
@@ -637,7 +649,7 @@ public sealed class PlannerView : UserControl
     private void BuildPlanByBlueprintId(int blueprintTypeId, string displayName, int runs, int me, int te, string? activityHint = null, double materialBonus=0, double timeBonus=0)
     {
         var maxDepth = TryParseInt(_depthBox.Text, 1, 10, out var d) ? d : 3;
-        var regionId = _services.Config.DefaultOriginRegion;
+        var regionId = Region;
 
         try
         {
@@ -659,6 +671,7 @@ public sealed class PlannerView : UserControl
         catch (Exception ex)
         {
             _shoppingGrid.ItemsSource=null;
+            _multibuyLines.Clear();
             _summaryText.Text = $"生成计划失败：{ex.Message}";
         }
     }
@@ -666,7 +679,12 @@ public sealed class PlannerView : UserControl
     private void RecomputeActiveView()
     {
         if(_shown.Count==0)return;
-        try{RenderShoppingList(_shown,_batch);}
+        try
+        {
+            if(_batch)SummarizeAllBatches();
+            else if(_currentPlan is {} p)BuildPlanByBlueprintId(p.BlueprintTypeId,p.ProductName,p.Runs,p.Me,p.Te,p.Activity,p.MaterialBonus,p.TimeBonus);
+            else RenderShoppingList(_shown,false);
+        }
         catch(Exception ex){_summaryText.Text="核算失败 · "+ex.Message;}
     }
 
@@ -698,11 +716,15 @@ public sealed class PlannerView : UserControl
             store.ReplaceBlueprints(102,"character",[]);
             store.ReplaceCharacterOrders(102,true,[]);
             store.UpsertCharacter(new(102,"P102",9001,"Corp",0,0,"[]",0,0,1),walletSynced:true);
+            if(OverviewView.BuildOverviewSnapshot(services).Rows.Single(x=>x.OwnerId==102).KnownCash)
+                throw new System.IO.InvalidDataException("未授权钱包不能计入当前余额");
+            services.Db.SaveToken(new(102,"P102",PilotLedger.WalletScope,"","",0,false));
             var zero = OverviewView.BuildOverviewSnapshot(services).Rows.Single(x => x.OwnerId == 102);
             if (!zero.Complete || zero.TotalValueText != "0.00" || zero.CashText != "0.00" ||
                 zero.InventoryText != "0.00" || zero.FreeText != "0" || zero.RunningText != "0" ||
                 zero.OrdersValueText != "0.00" || zero.CapitalRatioText != "—")
                 throw new System.IO.InvalidDataException("已同步零值或占用率错误");
+            services.Db.DeleteToken(102);
             store.ReplaceAssets(102,"character",[new(102,"character",3,35,55,"station","Hangar",2,false,false)]);
             var unpriced = OverviewView.BuildOverviewSnapshot(services).Rows.Single(x => x.OwnerId == 102);
             if (unpriced.Complete || unpriced.MissingPrices != 1 || unpriced.InventoryText != "—")
@@ -795,6 +817,7 @@ public sealed class PlannerView : UserControl
         {
             _services.IndustryStore.DeleteProductionPlan(row.Id);
             ReloadBatchList();
+            if(_batch){SummarizeAllBatches();return;}
             _summaryText.Text = $"已删除批次：{row.BlueprintName} × {row.Runs:N0}。";
         }
         catch (Exception ex)
@@ -834,14 +857,15 @@ public sealed class PlannerView : UserControl
         }
 
         var maxDepth = TryParseInt(_depthBox.Text, 1, 10, out var d) ? d : 3;
-        var regionId = _services.Config.DefaultOriginRegion;
+        var regionId = Region;
         var snapshots = new List<ExpandedPlanSnapshot>(plans.Count);
+        var quote=new ProductionQuote(_services,_host.ActiveCharacterId,regionId);
 
         try
         {
             foreach (var p in plans)
             {
-                var snap = ExpandMultiLevel(p.BlueprintTypeId, p.Activity, p.Runs, p.Me, p.Te, maxDepth, regionId,p.MaterialBonusPercent,p.TimeBonusPercent);
+                var snap = ExpandMultiLevel(p.BlueprintTypeId, p.Activity, p.Runs, p.Me, p.Te, maxDepth, regionId,p.MaterialBonusPercent,p.TimeBonusPercent,quote);
                 if (snap is not null)
                     snapshots.Add(snap);
             }
@@ -857,12 +881,15 @@ public sealed class PlannerView : UserControl
         }
         catch (Exception ex)
         {
+            _shoppingGrid.ItemsSource=null;
+            _multibuyLines.Clear();
             _summaryText.Text = $"汇总全部批次失败：{ex.Message}";
         }
     }
 
     private void RenderShoppingList(IReadOnlyList<ExpandedPlanSnapshot> plans, bool isBatchAggregate)
     {
+        _copyStatus.Text="";
         _shown=plans;
         _batch=isBatchAggregate;
         var sorts=_shoppingGrid.Items.SortDescriptions.ToArray();
@@ -870,17 +897,17 @@ public sealed class PlannerView : UserControl
         _multibuyLines.Clear();
         var mergedMaterials = new Dictionary<int, long>();
         double totalJobCost = 0;
-        double totalNetRevenue = 0;
+        var products=new Dictionary<int,long>();
         double totalTimeSeconds = 0;
         var notes = new List<string>();
 
         foreach (var p in plans)
         {
             totalJobCost += p.JobCost;
-            totalNetRevenue += p.ProductRevenueNet;
+            products[p.ProductTypeId]=checked(products.GetValueOrDefault(p.ProductTypeId)+p.OutputQty);
             totalTimeSeconds += p.TotalTimeSeconds;
             foreach (var kv in p.BaseMaterials)
-                mergedMaterials[kv.Key] = mergedMaterials.GetValueOrDefault(kv.Key) + kv.Value;
+                mergedMaterials[kv.Key] = checked(mergedMaterials.GetValueOrDefault(kv.Key) + kv.Value);
             notes.AddRange(p.Notes);
         }
 
@@ -891,115 +918,35 @@ public sealed class PlannerView : UserControl
             location=id;
         }
         var stockByType=ScopeOption.LoadStockMap(_services.Characters,_scope.SelectedItem as ScopeOption,location);
-        var stamps=_services.Db.GetHubStamps();
-        string Stamp(int region)
-        {
-            if(!stamps.TryGetValue(region,out var stamp)||stamp<=0)return "未同步";
-            return DateTimeOffset.FromUnixTimeSeconds(stamp).LocalDateTime.ToString("MM-dd HH:mm")+
-                (DateTimeOffset.UtcNow.ToUnixTimeSeconds()-stamp>900?" 过期":"");
-        }
-        double? jitaTotal=0,amarrTotal=0;
-        var regionId = _services.Config.DefaultOriginRegion;
-        var typeIds = mergedMaterials.Keys.ToList();
-        var names = LoadTypeNames(typeIds);
-        var prices = LoadEffectivePrices(regionId, typeIds);
-
-        var rows = new List<ShoppingRowVm>(mergedMaterials.Count);
-        var asks=LoadAsks(typeIds);
-
-        double totalMaterialCost = 0;
-        double buyCost = 0;
-        int missingPriceCount = 0;
-
-        foreach (var kv in mergedMaterials.OrderByDescending(x => x.Value))
-        {
-            var tid = kv.Key;
-            var need = kv.Value;
-            var inStock = stockByType.GetValueOrDefault(tid);
-            var toBuy = Math.Max(0, need - inStock);
-            var name = names.TryGetValue(tid, out var n) ? n : $"Type #{tid}";
-            var unitPrice = prices.TryGetValue(tid, out var p) ? p : 0;
-
-            if (unitPrice <= 0)
-            {
-                missingPriceCount++;
-            }
-            else
-            {
-                totalMaterialCost += need * unitPrice;
-                buyCost += toBuy * unitPrice;
-            }
-
-            if (toBuy > 0)
-                _multibuyLines.Add($"{name} {toBuy}");
-
-            var issues=new List<string>();
-            double? Cost(int hub,string label)
-            {
-                if(toBuy==0)return 0;
-                if(!asks.TryGetValue((hub,tid),out var levels)){issues.Add(label+"缺价");return null;}
-                var cost=AppraisalService.WalkDepth(levels,toBuy);
-                if(cost==null)issues.Add(label+"深度不足");
-                return cost;
-            }
-            var jita=Cost(10000002,"吉他");
-            var amarr=Cost(10000043,"艾玛");
-            jitaTotal+=jita;
-            amarrTotal+=amarr;
-            if(unitPrice<=0)issues.Add("估算缺价");
-            rows.Add(new ShoppingRowVm(
-                tid,
-                name,
-                need,
-                inStock,
-                toBuy,
-                unitPrice > 0 ? unitPrice.ToString("N2", CultureInfo.InvariantCulture) : "缺价",
-                unitPrice > 0 ? (toBuy * unitPrice).ToString("N0", CultureInfo.InvariantCulture) : "缺价",jita,amarr,string.Join(" · ",issues)){IconLoader=_services.GetIconImage});
-        }
+        var order=new Procurement(_services,_host.ActiveCharacterId,Region,mergedMaterials,stockByType,products,
+            plans.All(x=>x.InstallationKnown)?totalJobCost:null,0,totalTimeSeconds,compare:true);
+        _multibuyLines.AddRange(order.Multibuy());
+        var rows=order.Lines.Select(x=>new ShoppingRowVm(x.Id,x.Name,x.Need,stockByType.GetValueOrDefault(x.Id),x.Buy,
+            $"{x.Unit:N2} {x.Source}",x.Reference?.ToString("N2")??"—",x.Jita,x.Amarr,x.Issue,
+            x.Selected.First,x.Selected.Filled,x.Selected.Budget){IconLoader=_services.GetIconImage}).ToList();
 
         _shoppingGrid.IsEnabled=true;
         _shoppingGrid.ItemsSource = rows;
         foreach(var sort in sorts)_shoppingGrid.Items.SortDescriptions.Add(sort);
         FilterQuotes();
 
-        var totalInvest = totalMaterialCost + totalJobCost;
-        var cashNeed = buyCost + totalJobCost;
-        var profit = totalNetRevenue - totalInvest;
-        var roiText = totalInvest > 0 ? $"{profit / totalInvest * 100.0:F1}%" : "—";
-
         var header = isBatchAggregate
             ? $"批次汇总（{plans.Count} 个计划）"
             : $"计划：{plans[0].ProductName} × {plans[0].Runs:N0}（ME {plans[0].Me} / TE {plans[0].Te} · 层数 {plans[0].MaxDepth}）";
 
-        static string Amount(double? amount)=>amount?.ToString("N2")??"报价不全";
-        header+=$"\n缺口采购 · 吉他 {Amount(jitaTotal)} ISK（{Stamp(10000002)}）   艾玛 {Amount(amarrTotal)} ISK（{Stamp(10000043)}）   未含运费";
-        if(plans.Any(x=>x.ProductRevenueNet<=0))
-            _summaryText.Text=header+"\n产出缺价，暂停利润估算。";
-        else if (missingPriceCount > 0)
-        {
-            _summaryText.Text = $"{header}    {missingPriceCount} 项材料缺价，请更新报价后再核算（当前购物清单 {rows.Count} 项）。";
-        }
-        else
-        {
-            var noteLine = notes.Count > 0 ? $"\n{string.Join("　", notes.Take(2))}" : string.Empty;
-            _summaryText.Text =
-                $"{header}\n" +
-                $"估算（起点卖价，缺失时用均价）  总投入 {totalInvest:N0} ISK    材料 {totalMaterialCost:N0}    工单 {totalJobCost:N0}    需采购 {buyCost:N0}    现金需求 {cashNeed:N0}\n" +
-                $"预计净收入 {totalNetRevenue:N0} ISK    预计利润 {profit:N0} ISK    ROI {roiText}    总工时 {totalTimeSeconds / 3600.0:F1}h" +
-                noteLine;
-        }
+        _summaryText.Text=header+$" · {totalTimeSeconds/3600:F1} h · 未计运费，跨站需搬运\n"+order.Summary+
+            "\n"+string.Join(" · ",notes.Distinct().TakeLast(3));
     }
 
     private void CopyMultibuy()
     {
-        if (_multibuyLines.Count == 0)
+        if(_multibuyLines.Count==0){_copyStatus.Text="无待购材料";return;}
+        try
         {
-            _summaryText.Text = "当前没有需要采购的材料可复制。";
-            return;
+            Clipboard.SetText(string.Join(Environment.NewLine,_multibuyLines));
+            _copyStatus.Text=$"已复制 {_multibuyLines.Count} 项净缺口";
         }
-
-        Clipboard.SetText(string.Join(Environment.NewLine, _multibuyLines));
-        _summaryText.Text = $"已复制 {_multibuyLines.Count} 项 EVE 多买清单到剪贴板。";
+        catch(System.Runtime.InteropServices.ExternalException){_copyStatus.Text="剪贴板正忙，请重试";}
     }
 
     /// <summary>
@@ -1012,100 +959,21 @@ public sealed class PlannerView : UserControl
         int me,
         int te,
         int maxDepth,
-        int regionId, double materialBonus, double timeBonus)
+        int regionId, double materialBonus, double timeBonus, ProductionQuote? quote=null)
     {
+        quote??=new ProductionQuote(_services,_host.ActiveCharacterId,regionId);
         var act = string.IsNullOrWhiteSpace(activityHint) ? "manufacturing" : activityHint;
-        var rootCalc = _services.Industry.CalculateBlueprint(
-            rootBlueprintTypeId,
-            act,
-            runs,
-            me,
-            te,
-            materialBonus,
-            timeBonus,
-            DefaultSystemCostIndex,
-            DefaultFacilityTax,
-            DefaultSccTax,
-            DefaultSalesTax,
-            DefaultBrokerFee,
-            regionId);
-
-        if (rootCalc is null && act == "manufacturing")
+        var rootCalc=quote.Calculate(rootBlueprintTypeId,act,runs,me,te,materialBonus,timeBonus);
+        if(rootCalc is null && act=="manufacturing")
         {
-            act = "reaction";
-            rootCalc = _services.Industry.CalculateBlueprint(
-                rootBlueprintTypeId,
-                act,
-                runs,
-                me,
-                te,
-                materialBonus,
-                timeBonus,
-                DefaultSystemCostIndex,
-                DefaultFacilityTax,
-                DefaultSccTax,
-                DefaultSalesTax,
-                DefaultBrokerFee,
-                regionId);
+            act="reaction";
+            rootCalc=quote.Calculate(rootBlueprintTypeId,act,runs,me,te,materialBonus,timeBonus);
         }
-
-        if (rootCalc is null) return null;
-
-        var productBpMap = LoadProductBlueprintLookup();
-        var baseMaterials = new Dictionary<int, long>();
-        var notes = new List<string>();
-        double totalJobCost = rootCalc.InstallFee;
-        double totalTimeSeconds = rootCalc.TimeSeconds;
-
-        var visiting = new HashSet<int> { rootCalc.ProductTypeId };
-
-        void ExpandMaterials(IReadOnlyList<BlueprintMaterialLine> lines, int depth)
-        {
-            foreach (var mat in lines)
-            {
-                if (depth < maxDepth
-                    && mat.HasBlueprint
-                    && !visiting.Contains(mat.TypeId)
-                    && productBpMap.TryGetValue(mat.TypeId, out var subBp))
-                {
-                    var subRuns = (int)Math.Ceiling(mat.RequiredQty / (double)Math.Max(1, subBp.QuantityPerRun));
-                    var subMe = subBp.Activity == "reaction" ? 0 : me;
-                    var subTe = subBp.Activity == "reaction" ? 0 : te;
-                    var subCalc = _services.Industry.CalculateBlueprint(
-                        subBp.BlueprintTypeId,
-                        subBp.Activity,
-                        subRuns,
-                        subMe,
-                        subTe,
-                        DefaultFacilityMaterialBonus,
-                        DefaultFacilityTimeBonus,
-                        DefaultSystemCostIndex,
-                        DefaultFacilityTax,
-                        DefaultSccTax,
-                        DefaultSalesTax,
-                        DefaultBrokerFee,
-                        regionId);
-
-                    if (subCalc is not null)
-                    {
-                        totalJobCost += subCalc.InstallFee;
-                        totalTimeSeconds += subCalc.TimeSeconds;
-                        var surplus = subCalc.ProductQuantity - mat.RequiredQty;
-                        if (surplus > 0 && notes.Count < 4)
-                            notes.Add($"中间产物 {mat.Name} 盈余 {surplus:N0}");
-
-                        visiting.Add(mat.TypeId);
-                        ExpandMaterials(subCalc.Materials, depth + 1);
-                        visiting.Remove(mat.TypeId);
-                        continue;
-                    }
-                }
-
-                baseMaterials[mat.TypeId] = baseMaterials.GetValueOrDefault(mat.TypeId) + mat.RequiredQty;
-            }
-        }
-
-        ExpandMaterials(rootCalc.Materials, 1);
+        if(rootCalc is null)return null;
+        var (jobs,baseMaterials,notes)=_services.Industry.ExpandProduction(rootCalc,maxDepth,regionId,materialBonus,timeBonus,quote.Child);
+        notes.Add(quote.Description);
+        double totalJobCost=jobs.Sum(x=>x.Job.InstallFee);
+        double totalTimeSeconds=jobs.Sum(x=>x.Job.TimeSeconds);
 
         return new ExpandedPlanSnapshot(
             rootBlueprintTypeId,
@@ -1123,110 +991,7 @@ public sealed class PlannerView : UserControl
             rootCalc.NetRevenue,
             totalTimeSeconds,
             baseMaterials,
-            notes,materialBonus,timeBonus);
-    }
-
-    private Dictionary<int, (int BlueprintTypeId, string Activity, long QuantityPerRun)> LoadProductBlueprintLookup()
-    {
-        var map = new Dictionary<int, (int, string, long)>();
-        using var conn = OpenReadOnlyConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
-            SELECT product_type_id, blueprint_type_id, activity, quantity
-            FROM sde_activity_products
-            WHERE activity IN ('manufacturing', 'reaction')
-            ORDER BY CASE activity WHEN 'manufacturing' THEN 0 ELSE 1 END, blueprint_type_id;
-            """;
-        using var r = cmd.ExecuteReader();
-        while (r.Read())
-        {
-            var prodId = r.GetInt32(0);
-            if (!map.ContainsKey(prodId))
-                map[prodId] = (r.GetInt32(1), r.GetString(2), Math.Max(1, r.GetInt64(3)));
-        }
-        return map;
-    }
-
-    private Dictionary<int, string> LoadTypeNames(IReadOnlyCollection<int> typeIds)
-    {
-        var map = new Dictionary<int, string>();
-        if (typeIds.Count == 0) return map;
-        using var conn = OpenReadOnlyConnection();
-        foreach (var chunk in typeIds.Distinct().Chunk(400))
-        {
-            using var cmd = conn.CreateCommand();
-            var marks = string.Join(",", chunk.Select((_, i) => $"$p{i}"));
-            cmd.CommandText = $"SELECT type_id, COALESCE(NULLIF(name_zh, ''), NULLIF(name_en, ''), 'Type #' || type_id) FROM sde_types WHERE type_id IN ({marks});";
-            for (var i = 0; i < chunk.Length; i++)
-                cmd.Parameters.AddWithValue($"$p{i}", chunk[i]);
-            using var r = cmd.ExecuteReader();
-            while (r.Read())
-                map[r.GetInt32(0)] = r.GetString(1);
-        }
-        return map;
-    }
-
-    private Dictionary<(int,int),List<OrderLevel>> LoadAsks(IEnumerable<int> ids)
-    {
-        var result=new Dictionary<(int,int),List<OrderLevel>>();
-        using var db=OpenReadOnlyConnection();
-        foreach(var chunk in ids.Chunk(400))
-        {
-            using var cmd=db.CreateCommand();
-            var marks=string.Join(",",chunk.Select((_,i)=>"$p"+i));
-            cmd.CommandText=$"""
-                SELECT region_id,type_id,price,qty,min_volume FROM hub_orders
-                WHERE region_id IN (10000002,10000043) AND type_id IN ({marks})
-                AND is_buy=0 AND price>0 AND qty>0 ORDER BY price,min_volume
-                """;
-            for(int i=0;i<chunk.Length;i++)cmd.Parameters.AddWithValue("$p"+i,chunk[i]);
-            using var r=cmd.ExecuteReader();
-            while(r.Read())
-            {
-                var key=(r.GetInt32(0),r.GetInt32(1));
-                if(!result.TryGetValue(key,out var levels))result[key]=levels=[];
-                levels.Add(new(r.GetDouble(2),r.GetInt32(3),r.GetInt32(4)));
-            }
-        }
-        return result;
-    }
-
-    private Dictionary<int, double> LoadEffectivePrices(int regionId, IReadOnlyCollection<int> typeIds)
-    {
-        var map = new Dictionary<int, double>();
-        if (typeIds.Count == 0) return map;
-        using var conn = OpenReadOnlyConnection();
-        foreach (var chunk in typeIds.Distinct().Chunk(400))
-        {
-            var marks = string.Join(",", chunk.Select((_, i) => $"$p{i}"));
-            using (var cmd = conn.CreateCommand())
-            {
-                cmd.CommandText = $"SELECT type_id, COALESCE(average_price, adjusted_price, 0) FROM market_prices WHERE type_id IN ({marks});";
-                for (var i = 0; i < chunk.Length; i++)
-                    cmd.Parameters.AddWithValue($"$p{i}", chunk[i]);
-                using var r = cmd.ExecuteReader();
-                while (r.Read())
-                {
-                    var p = r.GetDouble(1);
-                    if (p > 0) map[r.GetInt32(0)] = p;
-                }
-            }
-
-            using (var cmd = conn.CreateCommand())
-            {
-                cmd.CommandText = $"SELECT type_id, MIN(price) FROM hub_orders WHERE region_id = $reg AND is_buy = 0 AND type_id IN ({marks}) GROUP BY type_id;";
-                cmd.Parameters.AddWithValue("$reg", regionId);
-                for (var i = 0; i < chunk.Length; i++)
-                    cmd.Parameters.AddWithValue($"$p{i}", chunk[i]);
-                using var r = cmd.ExecuteReader();
-                while (r.Read())
-                {
-                    var p = r.GetDouble(1);
-                    if (p > 0) map[r.GetInt32(0)] = p;
-                }
-            }
-        }
-        return map;
+            notes,materialBonus,timeBonus,jobs.All(x=>x.Job.InstallationKnown));
     }
 
     private SqliteConnection OpenReadOnlyConnection()
@@ -1265,5 +1030,91 @@ public sealed class PlannerView : UserControl
             return true;
         value = min;
         return false;
+    }
+}
+
+internal sealed class ProductionQuote
+{
+    private readonly DesktopServices services;
+    private readonly int region;
+    private readonly SettingsView.ExtendedSettings prefs;
+    private readonly Dictionary<int,int>? levels;
+    private readonly Dictionary<int,MyBlueprintRecord> library;
+    private readonly Dictionary<string,IndustryIndex> indices=new();
+    public ProductionQuote(DesktopServices services,long? pilot,int region)
+    {
+        this.services=services;
+        this.region=region;
+        prefs=SettingsView.Calculation(services,pilot);
+        if(pilot.HasValue && services.Db.ListPilots(true).Any(x=>x.CharacterId==pilot && x.Scopes.Split(' ').Contains("esi-skills.read_skills.v1")))
+            levels=services.Characters.GetSkills(pilot).ToDictionary(x=>x.SkillId,x=>x.ActiveLevel);
+        library=services.IndustryStore.ListMyBlueprints().ToDictionary(x=>x.BlueprintTypeId);
+    }
+
+    public string Description=>"子件按蓝图库，未登记按 0/0，无设施加成 · "+
+        (prefs.IncludeJobCost?string.Join(" · ",indices.Values.Select(a=>a.Label)):"不计星系费用")+
+        (indices.ContainsKey("reaction")?" · 反应仅报价，需另核安等与设施":"");
+
+    public static Dictionary<int,(double Price,string Source)> Prices(DesktopServices app,long? pilot,int region,
+        IReadOnlyCollection<int> ids,bool output=false)
+    {
+        Dictionary<int,(double,string)> prices=[];
+        if(ids.Count==0)return prices;
+        var p=SettingsView.Calculation(app,pilot);
+        var mode=output?p.OutputPrice:p.InputPrice;
+        using var conn=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=app.Db.DbPath,Mode=SqliteOpenMode.ReadOnly}.ToString());
+        conn.Open();
+        using var cmd=conn.CreateCommand();
+        cmd.CommandText="""
+            SELECT i.value,m.average_price,m.adjusted_price,c.price,
+               (SELECT min(price) FROM hub_orders WHERE type_id=i.value AND region_id=$reg AND is_buy=0),
+               (SELECT max(price) FROM hub_orders WHERE type_id=i.value AND region_id=$reg AND is_buy=1),
+               coalesce(f.stamp,s.stamp,0)
+            FROM json_each($ids) i LEFT JOIN current_market_prices m ON m.type_id=i.value
+            LEFT JOIN hub_item_sync f ON f.region_id=$reg AND f.type_id=i.value
+            LEFT JOIN hub_sync s ON s.region_id=$reg
+            LEFT JOIN custom_prices c ON c.type_id=i.value
+            """;
+        cmd.Parameters.AddWithValue("$ids",System.Text.Json.JsonSerializer.Serialize(ids.Distinct()));
+        cmd.Parameters.AddWithValue("$reg",region);
+        var now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        using var r=cmd.ExecuteReader();
+        while(r.Read())
+        {
+            double Read(int i)=>r.IsDBNull(i)?0:r.GetDouble(i);
+            var fresh=MarketFreshness.Hub(region,r.GetInt64(6),now)==QuoteState.Current;
+            double avg=Read(1),adj=Read(2),custom=Read(3),sell=fresh?Read(4):0,buy=fresh?Read(5):0;
+            var (price,source)=custom>0?(custom,"手工价"):mode switch
+            {
+                IndustryEngine.Pricing.Buy=>(buy,"枢纽买一"),
+                IndustryEngine.Pricing.Sell=>(sell,"枢纽卖一"),
+                IndustryEngine.Pricing.Average=>(avg,"全服均价"),
+                IndustryEngine.Pricing.Adjusted=>(adj,"官方估值"),
+                IndustryEngine.Pricing.Custom=>(0d,"缺手工价"),
+                _=>sell>0?(sell,"枢纽卖一"):avg>0?(avg,"全服均价"):(adj,"官方估值")
+            };
+            if(!output && mode==IndustryEngine.Pricing.Buy){price*=1+p.BrokerFeePercent/100;source+="含挂单费";}
+            if(price>0 && double.IsFinite(price))prices[r.GetInt32(0)]=(price,source);
+        }
+        return prices;
+    }
+
+    public BlueprintCalcResult? Child(int bp,string activity,int runs)
+    {
+        library.TryGetValue(bp,out var record);
+        if(record is {IsCopy:true})
+        {
+            if(runs>record.Runs)throw new InvalidOperationException($"{record.Name} 拷贝剩余 {record.Runs} 流程，所需 {runs}。请补充蓝图或改为外购。");
+            library[bp]=record with {Runs=record.Runs-runs};
+        }
+        return Calculate(bp,activity,runs,record?.Me??0,record?.Te??0,0,0);
+    }
+
+    public BlueprintCalcResult? Calculate(int bp,string activity,int runs,int me,int te,double material,double time)
+    {
+        if(!indices.TryGetValue(activity,out var index))
+            indices[activity]=index=services.IndustryStore.Index(30000142,activity,prefs.IncludeJobCost);
+        return services.Industry.CalculateBlueprint(bp,activity,runs,me,te,material,time,null,prefs.Facility,prefs.Scc,
+            prefs.SalesTaxPercent,prefs.BrokerFeePercent,region,prefs.InputPrice,prefs.OutputPrice,activeSkills:levels,alphaPercent:prefs.Alpha,index:index);
     }
 }

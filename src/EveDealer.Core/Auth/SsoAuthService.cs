@@ -54,12 +54,12 @@ public sealed class SsoAuthService(AppConfig config, DealerDb db)
         }
     }
 
-    private AuthTokenRecord Save(EveAuthSession session)
+    private AuthTokenRecord Save(EveAuthSession session,AuthTokenRecord? previous=null)
     {
         var record = new AuthTokenRecord(session.CharacterId, session.CharacterName, string.Join(' ', session.Scopes),
             TokenProtector.Protect(session.RefreshToken), TokenProtector.Protect(session.AccessToken),
             session.ExpiresAt.ToUnixTimeSeconds(), false);
-        db.SaveToken(record);
+        db.SaveToken(record,previous);
         return record;
     }
 
@@ -72,7 +72,10 @@ public sealed class SsoAuthService(AppConfig config, DealerDb db)
         finally { gate.Release(); }
     }
 
-    public async Task<string> GetValidAccessTokenAsync(long characterId, CancellationToken ct = default)
+    public async Task<string> GetValidAccessTokenAsync(long characterId, CancellationToken ct = default) =>
+        (await GetSessionAsync(characterId,ct)).Access;
+
+    internal async Task<(string Access,AuthTokenRecord Record)> GetSessionAsync(long characterId,CancellationToken ct)
     {
         var gate = _gates.GetOrAdd(characterId, _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(ct);
@@ -83,7 +86,7 @@ public sealed class SsoAuthService(AppConfig config, DealerDb db)
                 throw new InvalidDataException("角色未登录或授权失效，请重新登录。");
             if (saved.AccessToken.StartsWith("dpapi:", StringComparison.Ordinal) &&
                 saved.ExpiresAtUnix > DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 120)
-                return TokenProtector.Unprotect(saved.AccessToken);
+                return (TokenProtector.Unprotect(saved.AccessToken),saved);
 
             var scopes = saved.Scopes.Split(' ', StringSplitOptions.RemoveEmptyEntries);
             using var client = new EveSsoClient(Options(config.ResolveClientId(), config.ResolveCallbackUrl(), scopes));
@@ -93,8 +96,7 @@ public sealed class SsoAuthService(AppConfig config, DealerDb db)
             }, ct);
             if (refreshed.CharacterId != characterId || refreshed.ExpiresAt <= DateTimeOffset.UtcNow)
                 throw new InvalidDataException("角色不一致或授权已过期，未更新记录。");
-            Save(refreshed);
-            return refreshed.AccessToken;
+            return (refreshed.AccessToken,Save(refreshed,saved));
         }
         catch (EveSsoException e)
         {

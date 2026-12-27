@@ -47,7 +47,13 @@ public sealed record PublicContractRow(
     double Volume,
     string DateIssued,
     string DateExpired,
-    string ItemsJson);
+    string ItemsJson)
+{
+    public bool PriceKnown { get; init; } = true;
+    public double? Buyout { get; init; }
+    public bool Auction=>Type.Equals("auction",StringComparison.OrdinalIgnoreCase);
+    public double? Acquisition=>Auction ? Buyout is >0 ? Buyout : null : PriceKnown && Price>=0 ? Price : null;
+}
 
 public sealed record LpOfferRow(
     int CorporationId,

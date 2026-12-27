@@ -119,6 +119,19 @@ public sealed class ExtendedStore
             );
             """;
         cmd.ExecuteNonQuery();
+        using var tx=conn.BeginTransaction();
+        cmd.Transaction=tx;
+        cmd.CommandText="SELECT count(*) FROM pragma_table_info('public_contracts') WHERE name='price_known'";
+        if(Convert.ToInt32(cmd.ExecuteScalar())==0)
+        {
+            cmd.CommandText="""
+                ALTER TABLE public_contracts ADD COLUMN price_known INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE public_contracts ADD COLUMN buyout REAL;
+                UPDATE public_contracts SET price_known=1 WHERE price>0;
+                """;
+            cmd.ExecuteNonQuery();
+        }
+        tx.Commit();
     }
 
     public void ReplaceSdeExtendedData(
@@ -131,6 +144,7 @@ public sealed class ExtendedStore
 
         WriteSdeExtendedData(tx,schematics,factions,npcCorps);
         tx.Commit();
+        _db.SdeCommitted();
     }
 
     internal static void WriteSdeExtendedData(SqliteTransaction tx,
@@ -238,6 +252,23 @@ public sealed class ExtendedStore
         }
     }
 
+    public Dictionary<int,(string Name,double Average,double Adjusted)> PlanetItems(IEnumerable<int> ids)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT t.type_id,COALESCE(NULLIF(t.name_zh,''),t.name_en,''),
+                   COALESCE(p.average_price,0),COALESCE(p.adjusted_price,0)
+            FROM active_item_types t LEFT JOIN market_prices p ON p.type_id=t.type_id
+            WHERE t.type_id IN (SELECT value FROM json_each($ids))
+            """;
+        cmd.Parameters.AddWithValue("$ids", System.Text.Json.JsonSerializer.Serialize(ids));
+        using var r = cmd.ExecuteReader();
+        var items = new Dictionary<int,(string,double,double)>();
+        while (r.Read()) items[r.GetInt32(0)] = (r.GetString(1), r.GetDouble(2), r.GetDouble(3));
+        return items;
+    }
+
     public IReadOnlyList<SdePlanetSchematicRow> ListPlanetSchematics()
     {
         using var conn = _db.OpenConnection();
@@ -300,6 +331,15 @@ public sealed class ExtendedStore
         return list;
     }
 
+    public double? GetCustomPrice(int typeId)
+    {
+        using var db=_db.OpenConnection();
+        using var cmd=db.CreateCommand();
+        cmd.CommandText="SELECT price FROM custom_prices WHERE type_id=$id AND price>0";
+        cmd.Parameters.AddWithValue("$id",typeId);
+        return cmd.ExecuteScalar() as double?;
+    }
+
     public Dictionary<int, double> GetCustomPriceMap()
     {
         using var conn = _db.OpenConnection();
@@ -319,6 +359,7 @@ public sealed class ExtendedStore
 
     public void UpsertCustomPrice(int typeId, string name, double price, string note = "")
     {
+        if(!double.IsFinite(price) || price<=0)throw new ArgumentOutOfRangeException(nameof(price));
         using var conn = _db.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
@@ -328,15 +369,15 @@ public sealed class ExtendedStore
                 name = excluded.name,
                 price = excluded.price,
                 note = excluded.note,
-                updated_at = excluded.updated_at;
+                updated_at = excluded.updated_at
+            WHERE name<>excluded.name OR price<>excluded.price OR note<>excluded.note;
             """;
         cmd.Parameters.AddWithValue("$id", typeId);
         cmd.Parameters.AddWithValue("$n", name);
         cmd.Parameters.AddWithValue("$p", price);
         cmd.Parameters.AddWithValue("$note", note ?? "");
         cmd.Parameters.AddWithValue("$ts", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-        cmd.ExecuteNonQuery();
-        CustomPriceVersion++;
+        if(cmd.ExecuteNonQuery()>0)CustomPriceVersion++;
     }
 
     public void DeleteCustomPrice(int typeId)
@@ -356,7 +397,9 @@ public sealed class ExtendedStore
         using (var del = conn.CreateCommand())
         {
             del.Transaction = tx;
-            del.CommandText = "DELETE FROM public_contracts WHERE region_id = $r;";
+            // 合同编号唯一，列表不含物品。仅清理本星域已离开列表的合同。
+            del.CommandText = "DELETE FROM public_contracts WHERE region_id = $r AND contract_id NOT IN (SELECT value FROM json_each($ids));";
+            del.Parameters.AddWithValue("$ids", System.Text.Json.JsonSerializer.Serialize(rows.Select(c=>c.ContractId)));
             del.Parameters.AddWithValue("$r", regionId);
             del.ExecuteNonQuery();
         }
@@ -365,8 +408,9 @@ public sealed class ExtendedStore
             ins.Transaction = tx;
             ins.CommandText = """
                 INSERT OR REPLACE INTO public_contracts
-                    (contract_id, region_id, type, title, issuer_id, start_location_id, price, reward, collateral, volume, date_issued, date_expired, items_json)
-                VALUES ($cid, $reg, $t, $title, $iss, $loc, $p, $rew, $col, $vol, $di, $de, $items);
+                    (contract_id, region_id, type, title, issuer_id, start_location_id, price, reward, collateral, volume, date_issued, date_expired, items_json, price_known, buyout)
+                VALUES ($cid, $reg, $t, $title, $iss, $loc, $p, $rew, $col, $vol, $di, $de,
+                    COALESCE((SELECT items_json FROM public_contracts WHERE contract_id=$cid AND region_id=$reg AND $items='[]'), $items),$known,$buyout);
                 """;
             var pCid = ins.Parameters.Add("$cid", SqliteType.Integer);
             var pReg = ins.Parameters.Add("$reg", SqliteType.Integer);
@@ -381,6 +425,8 @@ public sealed class ExtendedStore
             var pDi = ins.Parameters.Add("$di", SqliteType.Text);
             var pDe = ins.Parameters.Add("$de", SqliteType.Text);
             var pItems = ins.Parameters.Add("$items", SqliteType.Text);
+        var known=ins.Parameters.Add("$known",SqliteType.Integer);
+        var buyout=ins.Parameters.Add("$buyout",SqliteType.Real);
             pReg.Value = regionId;
             foreach (var c in rows)
             {
@@ -396,6 +442,8 @@ public sealed class ExtendedStore
                 pDi.Value = c.DateIssued;
                 pDe.Value = c.DateExpired;
                 pItems.Value = c.ItemsJson;
+            known.Value=c.PriceKnown;
+            buyout.Value=(object?)c.Buyout??DBNull.Value;
                 ins.ExecuteNonQuery();
             }
         }
@@ -416,7 +464,7 @@ public sealed class ExtendedStore
     {
         using var conn = _db.OpenConnection();
         using var cmd = conn.CreateCommand();
-        var sql = "SELECT contract_id, region_id, type, title, issuer_id, start_location_id, price, reward, collateral, volume, date_issued, date_expired, items_json FROM public_contracts WHERE region_id = $r";
+        var sql = "SELECT contract_id, region_id, type, title, issuer_id, start_location_id, price, reward, collateral, volume, date_issued, date_expired, items_json,price_known,buyout FROM public_contracts WHERE region_id = $r";
         cmd.Parameters.AddWithValue("$r", regionId);
         if (!string.IsNullOrWhiteSpace(type) && type != "all")
         {
@@ -429,7 +477,7 @@ public sealed class ExtendedStore
         using var r = cmd.ExecuteReader();
         var list = new List<PublicContractRow>();
         while (r.Read())
-            list.Add(new PublicContractRow(r.GetInt64(0), r.GetInt32(1), r.GetString(2), r.GetString(3), r.GetInt64(4), r.GetInt64(5), r.GetDouble(6), r.GetDouble(7), r.GetDouble(8), r.GetDouble(9), r.GetString(10), r.GetString(11), r.GetString(12)));
+            list.Add(new PublicContractRow(r.GetInt64(0), r.GetInt32(1), r.GetString(2), r.GetString(3), r.GetInt64(4), r.GetInt64(5), r.GetDouble(6), r.GetDouble(7), r.GetDouble(8), r.GetDouble(9), r.GetString(10), r.GetString(11), r.GetString(12)){PriceKnown=r.GetBoolean(13),Buyout=r.IsDBNull(14)?null:r.GetDouble(14)});
         return list;
     }
 
@@ -531,6 +579,7 @@ public sealed class ExtendedStore
                 ins.ExecuteNonQuery();
             }
         }
+        CharacterStore.Stamp(tx,corporationId,"corp.structures");
         tx.Commit();
     }
 
@@ -631,6 +680,7 @@ public sealed class ExtendedStore
                 ins.ExecuteNonQuery();
             }
         }
+        CharacterStore.Stamp(tx,corporationId,"corp.mining");
         tx.Commit();
     }
 

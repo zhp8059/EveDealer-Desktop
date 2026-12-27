@@ -1,7 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net10.0-windows</TargetFramework>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.10240.0</SupportedOSPlatformVersion>
     <UseWPF>true</UseWPF>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
@@ -9,12 +10,21 @@
     <RootNamespace>EveDealer.Desktop</RootNamespace>
     <AssemblyName>EveDealer.Desktop</AssemblyName>
     <ApplicationIcon>app.ico</ApplicationIcon>
-    <Version>3.6.0-preview.85</Version>
+    <Version>3.7.0</Version>
+    <FileVersion>3.7.0.13</FileVersion>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <StartupObject>EveDealer.Desktop.Program</StartupObject>
-    <TieredCompilation>false</TieredCompilation>
+    <TieredCompilation>true</TieredCompilation>
+    <TieredPGO>false</TieredPGO>
+    <ServerGarbageCollection>true</ServerGarbageCollection>
+    <GarbageCollectionAdaptationMode>0</GarbageCollectionAdaptationMode>
+    <PublishReadyToRun Condition="'$(PublishSingleFile)'=='true' and '$(RuntimeIdentifier)'=='win-x64'">true</PublishReadyToRun>
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- Keep the desktop process at two GC heaps even on large gaming PCs. -->
+    <RuntimeHostConfigurationOption Include="System.GC.HeapCount" Value="2" />
+    <RuntimeHostConfigurationOption Include="System.GC.NoAffinitize" Value="true" />
     <EmbeddedResource Condition="'$(DealerSeed)' != ''" Include="$(DealerSeed)" LogicalName="dealer-seed.zip" />
     <EmbeddedResource Include="ccp-atlas.json.gz" LogicalName="ccp-atlas.json.gz" />
     <EmbeddedResource Include="bracket-map.json" LogicalName="bracket-map.json" />

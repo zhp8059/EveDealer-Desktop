@@ -9,19 +9,32 @@ using System.Windows.Input;
 using System.Windows.Media;
 using EveDealer.Core.Configuration;
 using EveDealer.Core.Models;
+using EveDealer.Core.Services;
 using EveDealer.Desktop.Services;
 
 namespace EveDealer.Desktop.Views;
 
 /// <summary>
-/// 严格 1:1 复刻原版 EVE-Dealer 2.5.0「工业制造 → 行星开发」页面
+/// 工业制造 → 行星开发
 /// （desktop/dealer_ui/planets.py + app/dealer/planets.py）。
 /// </summary>
 public sealed class PlanetsView : UserControl
 {
+    private readonly IHostNavigator _feeHost;
     private readonly DesktopServices _services;
     private readonly PilotDataView _colonies;
-    internal void SelectActive() => _colonies.EnsurePilot();
+    internal void SelectActive()
+    {
+        _colonies.EnsurePilot();
+        RefreshFees();
+    }
+
+    private void RefreshFees()
+    {
+        _suppressEvents=true;
+        try{SettingsView.SetFees(_services,_feeHost,_salesTaxBox,_brokerFeeBox,false);}
+        finally{_suppressEvents=false;}
+    }
     private readonly string _settingsPath;
 
     // 设施规格：PG（能量栅格）、CPU（与 app/dealer/planets.py FACILITY_SPECS 一致）
@@ -120,15 +133,12 @@ public sealed class PlanetsView : UserControl
     private readonly Dictionary<int, PlanetSchematic> _byOutput = new();
     private readonly List<PlanetSchematic> _recipes = [];
     private readonly Dictionary<int, HashSet<int>> _usedBy = new();
-    private readonly Dictionary<int, ItemCatalogRow?> _catalogCache = new();
-    private readonly Dictionary<int, string> _names = new();
-    private readonly Dictionary<string, Dictionary<int, double>> _priceCache = new(StringComparer.Ordinal);
-    private Dictionary<int, double> _customPrices = new();
+    private Dictionary<int,(string Name,double Average,double Adjusted)> _items = new();
     private List<PlanetPlan> _plans = [];
     private bool _hasData;
+    private int _recipeVersion=-1;
     private bool _suppressEvents;
-    private int _lastRegionId = -1;
-    private int _lastSchematicCount = -1;
+
 
     // Tab 1: 加工链控件
     private readonly TextBox _chainSearchBox = new() { Width = 180 };
@@ -211,6 +221,7 @@ public sealed class PlanetsView : UserControl
     public PlanetsView(DesktopServices services, IHostNavigator host)
     {
         _services = services;
+        _feeHost=host;
         _colonies = new(services, Core.Services.PilotReads.Resource.Colony, () => host.ActiveCharacterId);
 
         var cfgDir = Path.GetDirectoryName(_services.ConfigPath);
@@ -247,24 +258,27 @@ public sealed class PlanetsView : UserControl
         root.Children.Add(_statusText);
 
         Content = root;
-        RefreshData();
     }
 
     public void RefreshData()
     {
+        RefreshFees();
         UpdateRegionHint();
         try
         {
+            var version=_services.Db.SdeVersion;
+            if(_hasData && version==_recipeVersion)
+            {
+                _items=_services.ExtendedStore.PlanetItems(_byOutput.Keys.Concat(_usedBy.Keys));
+                RefreshChainList();
+                Recalculate(save:false,showValidationDialog:false);
+                return;
+            }
             var rows = _services.ExtendedStore.ListPlanetSchematics();
-            _customPrices = _services.ExtendedStore.GetCustomPriceMap();
-            _priceCache.Clear();
-
-            var regionId = GetCurrentRegionId();
-            var needReload = rows.Count != _lastSchematicCount || !_hasData;
             if (rows.Count == 0)
             {
                 _hasData = false;
-                _lastSchematicCount = 0;
+                _items.Clear();
                 _byOutput.Clear();
                 _recipes.Clear();
                 _usedBy.Clear();
@@ -281,23 +295,19 @@ public sealed class PlanetsView : UserControl
                 return;
             }
 
-            if (needReload)
-            {
-                LoadSchematics(rows);
-                _lastSchematicCount = rows.Count;
-                _hasData = true;
-            }
-
-            _lastRegionId = regionId;
+            LoadSchematics(rows);
+            _recipeVersion=version;
+            _hasData = true;
             RefreshChainList();
             Recalculate(save: false, showValidationDialog: false);
-            _statusText.Text = _customPrices.Count > 0
-                ? $"行星配方已加载：{_recipes.Count} 个产物（含 {_customPrices.Count} 条自定义价覆盖）。"
-                : $"行星配方已加载：{_recipes.Count} 个产物。";
         }
         catch (Exception ex)
         {
             _hasData = false;
+            _plans.Clear();
+            _chainListGrid.ItemsSource = _planGrid.ItemsSource = null;
+            _chainTree.Items.Clear();
+            _chainCountText.Text = _planCountText.Text = "—";
             _chainTitleText.Text = "无法加载行星配方";
             _chainUsageText.Text = ex.Message;
             _planDetailBox.Text = $"加载行星配方失败：{ex.Message}";
@@ -476,9 +486,9 @@ public sealed class PlanetsView : UserControl
         row1.Children.Add(_salesTaxBox);
         row1.Children.Add(Lbl("  中介费 % "));
         row1.Children.Add(_brokerFeeBox);
-        row1.Children.Add(Lbl("  进口关税 % "));
+        row1.Children.Add(Lbl("  进口有效税率 % "));
         row1.Children.Add(_importTaxBox);
-        row1.Children.Add(Lbl("  出口关税 % "));
+        row1.Children.Add(Lbl("  出口有效税率 % "));
         row1.Children.Add(_exportTaxBox);
         settingsStack.Children.Add(row1);
 
@@ -492,6 +502,20 @@ public sealed class PlanetsView : UserControl
         row2.Children.Add(_hoursBox);
         row2.Children.Add(_optimizeCheck);
 
+        void InvalidatePlans(object sender, RoutedEventArgs e)
+        {
+            if (_suppressEvents || _plans.Count == 0) return;
+            _plans.Clear();
+            _planGrid.ItemsSource = null;
+            _planCountText.Text = "参数已修改";
+            _planDetailBox.Text = "请重新计算加工方案。";
+        }
+        foreach (var box in new[] { _salesTaxBox, _brokerFeeBox, _importTaxBox, _exportTaxBox, _hoursBox })
+            box.TextChanged += InvalidatePlans;
+        foreach (var choice in new[] { _inputModeBox, _outputModeBox, _ccSkillBox, _minTierBox, _tierFromBox, _tierToBox })
+            choice.SelectionChanged += InvalidatePlans;
+        _optimizeCheck.Checked += InvalidatePlans;
+        _optimizeCheck.Unchecked += InvalidatePlans;
         _recalcBtn.Click += (_, _) => Recalculate(save: true, showValidationDialog: true);
         row2.Children.Add(_recalcBtn);
 
@@ -519,7 +543,7 @@ public sealed class PlanetsView : UserControl
         };
         _planSearchBox.TextChanged += (_, _) =>
         {
-            if (!_suppressEvents && _hasData) Recalculate(save: false, showValidationDialog: false);
+            if (!_suppressEvents && _hasData) RenderPlans();
         };
         row3.Children.Add(_planSearchBox);
 
@@ -656,7 +680,8 @@ public sealed class PlanetsView : UserControl
         {
             // 使用默认值
         }
-        return new PlanetSettings();
+        var fees=SettingsView.Calculation(_services,_feeHost.ActiveCharacterId);
+        return new PlanetSettings{FollowGlobalFees=true,SalesTax=fees.SalesTaxPercent/100,BrokerFee=fees.BrokerFeePercent/100};
     }
 
     private static PlanetSettings NormalizeSettings(PlanetSettings s)
@@ -665,6 +690,7 @@ public sealed class PlanetsView : UserControl
         var outMode = NormalizeMode(s.OutputMode, "sell");
         return new PlanetSettings
         {
+            FollowGlobalFees=s.FollowGlobalFees,
             InputMode = inMode,
             OutputMode = outMode,
             SalesTax = Math.Clamp(s.SalesTax, 0.0, 1.0),
@@ -695,6 +721,7 @@ public sealed class PlanetsView : UserControl
             SelectPriceMode(_outputModeBox, s.OutputMode);
             _salesTaxBox.Text = (s.SalesTax * 100.0).ToString("0.000", CultureInfo.InvariantCulture);
             _brokerFeeBox.Text = (s.BrokerFee * 100.0).ToString("0.000", CultureInfo.InvariantCulture);
+            if(s.FollowGlobalFees)SettingsView.SetFees(_services,_feeHost,_salesTaxBox,_brokerFeeBox);
             _importTaxBox.Text = (s.ImportTax * 100.0).ToString("0.000", CultureInfo.InvariantCulture);
             _exportTaxBox.Text = (s.ExportTax * 100.0).ToString("0.000", CultureInfo.InvariantCulture);
             _ccSkillBox.SelectedIndex = Math.Clamp(s.CcSkill, 0, 5);
@@ -741,6 +768,7 @@ public sealed class PlanetsView : UserControl
             return false;
         }
 
+        if(salesTax+brokerFee>=1){error="销售税和中介费合计必须小于 100%";return false;}
         var ccSkill = _ccSkillBox.SelectedItem is IntOption skillOpt ? skillOpt.Value : 4;
         if (ccSkill < 0 || ccSkill > 5)
         {
@@ -755,15 +783,9 @@ public sealed class PlanetsView : UserControl
             return false;
         }
 
-        if (!double.TryParse((_hoursBox.Text ?? "").Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var hoursD))
+        if (!int.TryParse(_hoursBox.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var hours) || hours < 1 || hours > 720)
         {
-            error = "小时数必须是数字。";
-            return false;
-        }
-        var hours = (int)hoursD;
-        if (hours < 1 || hours > 720)
-        {
-            error = "小时数应在 1 到 720 之间。";
+            error = "小时数应为 1 到 720 之间的整数。";
             return false;
         }
 
@@ -771,6 +793,7 @@ public sealed class PlanetsView : UserControl
         {
             InputMode = inOpt.Key,
             OutputMode = outOpt.Key,
+            FollowGlobalFees=_salesTaxBox.Tag as string==_salesTaxBox.Text && _brokerFeeBox.Tag as string==_brokerFeeBox.Text,
             SalesTax = salesTax,
             BrokerFee = brokerFee,
             ImportTax = importTax,
@@ -795,7 +818,7 @@ public sealed class PlanetsView : UserControl
             error = $"{label}必须是数字（百分数）。";
             return false;
         }
-        if (value < 0 || value > 100)
+        if (!double.IsFinite(value) || value < 0 || value > 100)
         {
             error = $"{label}应在 0 到 100 之间。";
             return false;
@@ -834,13 +857,14 @@ public sealed class PlanetsView : UserControl
         _byOutput.Clear();
         _recipes.Clear();
         _usedBy.Clear();
-        _catalogCache.Clear();
-        _names.Clear();
+        _items.Clear();
 
         var allIds = new HashSet<int>();
         foreach (var row in rows)
         {
             var inputs = ParseInputsJson(row.InputsJson);
+            if (row.CycleTime <= 0 || row.OutputTypeId <= 0 || row.OutputQuantity <= 0 || inputs.Count == 0)
+                throw new InvalidDataException($"行星配方 #{row.SchematicId} 缺少有效周期、产出或投入。");
             var rec = new PlanetSchematic
             {
                 SchematicId = row.SchematicId,
@@ -848,17 +872,15 @@ public sealed class PlanetsView : UserControl
                     : !string.IsNullOrWhiteSpace(row.NameEn) ? row.NameEn
                     : $"配方 {row.SchematicId}",
                 NameEn = row.NameEn,
-                CycleTime = Math.Max(1, row.CycleTime),
+                CycleTime = row.CycleTime,
                 OutputTypeId = row.OutputTypeId,
-                OutputQuantity = Math.Max(1, row.OutputQuantity),
+                OutputQuantity = row.OutputQuantity,
                 Inputs = inputs
             };
 
-            if (!_byOutput.ContainsKey(rec.OutputTypeId))
-            {
-                _byOutput[rec.OutputTypeId] = rec;
-                _recipes.Add(rec);
-            }
+            if (!_byOutput.TryAdd(rec.OutputTypeId, rec))
+                throw new InvalidDataException($"产物 #{rec.OutputTypeId} 存在多份配方。");
+            _recipes.Add(rec);
 
             allIds.Add(rec.OutputTypeId);
             foreach (var inp in rec.Inputs)
@@ -878,45 +900,20 @@ public sealed class PlanetsView : UserControl
             }
         }
 
-        foreach (var tid in allIds)
-        {
-            var item = GetCatalogItem(tid);
-            if (item is not null)
-            {
-                var name = !string.IsNullOrWhiteSpace(item.NameZh) ? item.NameZh : item.NameEn;
-                if (!string.IsNullOrWhiteSpace(name))
-                    _names[tid] = name;
-            }
-        }
-
+        _items = _services.ExtendedStore.PlanetItems(allIds);
         ComputeTiers();
     }
 
     private static List<SchematicInput> ParseInputsJson(string json)
     {
         var list = new List<SchematicInput>();
-        if (string.IsNullOrWhiteSpace(json))
-            return list;
-        try
+        using var doc = JsonDocument.Parse(json);
+        foreach (var el in doc.RootElement.EnumerateArray())
         {
-            using var doc = JsonDocument.Parse(json);
-            if (doc.RootElement.ValueKind != JsonValueKind.Array)
-                return list;
-            foreach (var el in doc.RootElement.EnumerateArray())
-            {
-                if (el.ValueKind != JsonValueKind.Object) continue;
-                if (!TryReadInt(el, "type_id", out var tid) &&
-                    !TryReadInt(el, "typeID", out tid) &&
-                    !TryReadInt(el, "_key", out tid))
-                    continue;
-                if (tid <= 0) continue;
-                var qty = TryReadInt(el, "quantity", out var q) ? Math.Max(1, q) : 1;
-                list.Add(new SchematicInput(tid, qty));
-            }
-        }
-        catch
-        {
-            // 忽略畸形输入 JSON
+            if ((!TryReadInt(el, "type_id", out var tid) && !TryReadInt(el, "typeID", out tid) &&
+                 !TryReadInt(el, "_key", out tid)) || tid <= 0 || !TryReadInt(el, "quantity", out int qty) || qty <= 0)
+                throw new InvalidDataException("行星配方含无效投入，无法核算。");
+            list.Add(new SchematicInput(tid, qty));
         }
         return list;
     }
@@ -938,19 +935,10 @@ public sealed class PlanetsView : UserControl
         return false;
     }
 
-    private ItemCatalogRow? GetCatalogItem(int typeId)
-    {
-        if (_catalogCache.TryGetValue(typeId, out var cached))
-            return cached;
-        var item = _services.Db.FindItemByExactNameOrId(typeId.ToString(CultureInfo.InvariantCulture));
-        _catalogCache[typeId] = item;
-        return item;
-    }
-
     private string ResolveName(int typeId, string? fallback = null)
     {
-        if (_names.TryGetValue(typeId, out var n) && !string.IsNullOrWhiteSpace(n))
-            return n;
+        if (_items.TryGetValue(typeId, out var item) && !string.IsNullOrWhiteSpace(item.Name))
+            return item.Name;
         if (!string.IsNullOrWhiteSpace(fallback))
             return fallback;
         return $"物品 {typeId}";
@@ -967,8 +955,8 @@ public sealed class PlanetsView : UserControl
         {
             if (cache.TryGetValue(typeId, out var cached))
                 return cached;
-            if (!_byOutput.TryGetValue(typeId, out var rec) || !stack.Add(typeId))
-                return 0;
+            if (!_byOutput.TryGetValue(typeId, out var rec)) return 0;
+            if (!stack.Add(typeId)) throw new InvalidDataException($"行星配方 #{typeId} 出现循环。");
 
             var maxIn = 0;
             foreach (var inp in rec.Inputs)
@@ -978,6 +966,7 @@ public sealed class PlanetsView : UserControl
             }
             stack.Remove(typeId);
             var tier = 1 + maxIn;
+            if (tier > 4) throw new InvalidDataException($"行星配方 #{typeId} 超出 P4 层级。");
             cache[typeId] = tier;
             return tier;
         }
@@ -997,7 +986,7 @@ public sealed class PlanetsView : UserControl
             if (tierTo.HasValue && rec.Tier > tierTo.Value) continue;
             if (!string.IsNullOrEmpty(q))
             {
-                var itemName = _names.TryGetValue(rec.OutputTypeId, out var n) ? n : "";
+                var itemName = ResolveName(rec.OutputTypeId);
                 var hay = $"{itemName} {rec.Name} {rec.NameEn}".ToLowerInvariant();
                 if (!hay.Contains(q, StringComparison.Ordinal))
                     continue;
@@ -1185,61 +1174,12 @@ public sealed class PlanetsView : UserControl
     // ------------------------------------------------------------------
     // 价格读取（优先自定义价 -> 星域盘口 -> 全服均价 -> 调整价 -> 0）
     // ------------------------------------------------------------------
-    private Dictionary<int, double> GetPrices(string mode)
+    internal static double Customs(int tier,double quantity,double effectiveRate)
     {
-        var regionId = GetCurrentRegionId();
-        if (regionId != _lastRegionId)
-        {
-            _priceCache.Clear();
-            _lastRegionId = regionId;
-        }
-
-        if (_priceCache.TryGetValue(mode, out var cached))
-            return cached;
-
-        var map = new Dictionary<int, double>();
-        foreach (var rec in _recipes)
-        {
-            var tid = rec.OutputTypeId;
-            if (map.ContainsKey(tid)) continue;
-
-            if (_customPrices.TryGetValue(tid, out var customPrice) && customPrice > 0)
-            {
-                map[tid] = customPrice;
-                continue;
-            }
-
-            var item = GetCatalogItem(tid);
-            double avg = item?.AveragePrice ?? 0.0;
-            double adj = item?.AdjustedPrice ?? 0.0;
-            double unit = 0.0;
-
-            if (mode == "sell")
-            {
-                var sells = _services.Db.GetTypeOrders(regionId, tid, isBuy: false);
-                var bestSell = sells.Count > 0 ? sells[0].Price : 0.0;
-                unit = bestSell > 0 ? bestSell : (avg > 0 ? avg : adj);
-            }
-            else if (mode == "buy")
-            {
-                var buys = _services.Db.GetTypeOrders(regionId, tid, isBuy: true);
-                var bestBuy = buys.Count > 0 ? buys[0].Price : 0.0;
-                unit = bestBuy > 0 ? bestBuy : (avg > 0 ? avg : adj);
-            }
-            else if (mode == "adjusted")
-            {
-                unit = adj > 0 ? adj : avg;
-            }
-            else
-            {
-                unit = avg > 0 ? avg : adj;
-            }
-
-            map[tid] = unit > 0 ? unit : 0.0;
-        }
-
-        _priceCache[mode] = map;
-        return map;
+        if(!double.IsFinite(quantity) || quantity<0 || !double.IsFinite(effectiveRate) || effectiveRate is <0 or >1)
+            throw new ArgumentOutOfRangeException(nameof(effectiveRate));
+        var basis=tier switch {0=>5,1=>400,2=>7200,3=>60000,4=>1200000,_=>throw new ArgumentOutOfRangeException(nameof(tier))};
+        return basis*quantity*effectiveRate;
     }
 
     private static double InputPrice(double rawPrice, string mode, double brokerFee)
@@ -1251,13 +1191,11 @@ public sealed class PlanetsView : UserControl
 
     private static double OutputPrice(double rawPrice, string mode, double salesTax, double brokerFee)
     {
-        if (mode == "sell")
-            return rawPrice * Math.Max(0.0, 1.0 - Math.Clamp(salesTax, 0.0, 1.0) - Math.Clamp(brokerFee, 0.0, 1.0));
-        return rawPrice;
+        return rawPrice * Math.Max(0,1-salesTax-(mode=="sell"?brokerFee:0));
     }
 
     // ------------------------------------------------------------------
-    // Tab 2: 加工方案计算（1:1 复刻 PlanetPlanner.build_plan）
+    // Tab 2: 加工方案计算
     // ------------------------------------------------------------------
     private void Recalculate(bool save, bool showValidationDialog)
     {
@@ -1305,76 +1243,58 @@ public sealed class PlanetsView : UserControl
             }
         }
 
-        _customPrices = _services.ExtendedStore.GetCustomPriceMap();
-        _priceCache.Clear();
-
-        var inputPrices = GetPrices(settings.InputMode);
-        var outputPrices = GetPrices(settings.OutputMode);
-        var filtered = FilterSchematics(_planSearchBox.Text, tierFrom, tierTo);
-
-        var plans = new List<PlanetPlan>(filtered.Count);
-        foreach (var rec in filtered)
+        if (save || showValidationDialog)
+            _items = _services.ExtendedStore.PlanetItems(_byOutput.Keys.Concat(_usedBy.Keys));
+        var custom = _services.ExtendedStore.GetCustomPriceMap();
+        int region = GetCurrentRegionId();
+        var ids = _byOutput.Keys.Where(id => custom.GetValueOrDefault(id) <= 0).ToArray();
+        var needsOrders = settings.InputMode is "buy" or "sell" || settings.OutputMode is "buy" or "sell";
+        var quotes = _services.Db.LoadHubQuotes(needsOrders ? ids : [], [region]);
+        var now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var needsDaily=settings.InputMode is "average" or "adjusted" || settings.OutputMode is "average" or "adjusted";
+        var daily=needsDaily && MarketFreshness.Daily(_services.Db.GetGlobalPricesUpdatedAt()??0,now)==QuoteState.Current;
+        double Price(int id, string mode)
         {
-            var plan = BuildPlan(rec.OutputTypeId, settings, inputPrices, outputPrices);
-            if (plan is not null)
-                plans.Add(plan);
+            if (custom.TryGetValue(id, out var price) && price > 0 && double.IsFinite(price)) return price;
+            var quote = quotes.GetValueOrDefault(id)?.GetValueOrDefault(region) ?? default;
+            var item = _items.GetValueOrDefault(id);
+            var current=MarketFreshness.Hub(region,quote.Stamp,now)==QuoteState.Current;
+            var value = mode switch
+            {
+                "buy" when current => quote.Buy,
+                "sell" when current => quote.Sell,
+                "adjusted" when daily => item.Adjusted,
+                "average" when daily => item.Average,
+                _ => 0
+            };
+            return value>0 && double.IsFinite(value) ? value : 0;
         }
 
-        plans.Sort((a, b) => b.ProfitDay.CompareTo(a.ProfitDay));
-        _plans = plans;
+        // One common price snapshot and one margin per recipe for all targets.
+        var inputs = _byOutput.Keys.ToDictionary(id => id, id => InputPrice(Price(id, settings.InputMode), settings.InputMode, settings.BrokerFee));
+        var outputs = _byOutput.Keys.ToDictionary(id => id, id => OutputPrice(Price(id, settings.OutputMode), settings.OutputMode, settings.SalesTax, settings.BrokerFee));
+        var margins = new Dictionary<int,double?>();
+        foreach (var item in _recipes)
+        {
+            double income = outputs[item.OutputTypeId] * item.OutputQuantity - Customs(item.Tier,item.OutputQuantity,settings.ExportTax);
+            double cost = item.Inputs.Sum(x => _byOutput.TryGetValue(x.TypeId,out var input)
+                    ? inputs[x.TypeId]*x.Quantity+Customs(input.Tier,x.Quantity,settings.ImportTax) : 0);
+            bool known = outputs[item.OutputTypeId]>0 && item.Inputs.All(x => !inputs.TryGetValue(x.TypeId, out var price) || price > 0);
+            margins[item.OutputTypeId] = known && cost > 0 ? (income - cost) / cost : null;
+        }
+        _plans = FilterSchematics("", tierFrom, tierTo)
+            .Select(rec => BuildPlan(rec, settings, inputs, outputs, margins))
+            .OrderByDescending(p => p.Priced).ThenByDescending(p => p.ProfitDay).ToList();
         RenderPlans();
-        _statusText.Text = $"显示 {_plans.Count} 个加工方案。";
+        _statusText.Text = $"已核算 {_plans.Count} 个加工方案，缺价 {_plans.Count(x => !x.Priced)} 个。";
     }
 
-    private PlanetPlan? BuildPlan(
-        int targetTypeId,
-        PlanetSettings settings,
-        Dictionary<int, double> inputPrices,
-        Dictionary<int, double> outputPrices)
+    private PlanetPlan BuildPlan(PlanetSchematic rec, PlanetSettings settings, Dictionary<int,double> inputs,
+        Dictionary<int,double> outputs, Dictionary<int,double?> margins)
     {
-        if (!_byOutput.TryGetValue(targetTypeId, out var rec))
-            return null;
-
-        double InPrice(int typeId)
-        {
-            if (!_byOutput.ContainsKey(typeId))
-                return 0.0; // P0 原始资源按本星采集
-            var raw = inputPrices.TryGetValue(typeId, out var p) ? p : 0.0;
-            return InputPrice(raw, settings.InputMode, settings.BrokerFee);
-        }
-
-        double OutPrice(int typeId)
-        {
-            var raw = outputPrices.TryGetValue(typeId, out var p) ? p : 0.0;
-            return OutputPrice(raw, settings.OutputMode, settings.SalesTax, settings.BrokerFee);
-        }
-
-        // 每个配方的环节利润率
-        var stepInfo = new Dictionary<int, (double Income, double Cost, double? Rate)>();
-        foreach (var item in _recipes)
-        {
-            var income = OutPrice(item.OutputTypeId) * item.OutputQuantity;
-            var cost = 0.0;
-            foreach (var inp in item.Inputs)
-                cost += InPrice(inp.TypeId) * inp.Quantity;
-            double? rate = cost > 0 ? (income - cost) / cost : null;
-            stepInfo[item.OutputTypeId] = (income, cost, rate);
-        }
-
-        // 决策：自产或外购
-        var choices = new Dictionary<int, string>();
-        foreach (var item in _recipes)
-        {
-            var tid = item.OutputTypeId;
-            if (tid == targetTypeId)
-                choices[tid] = "produce";
-            else if (item.Tier < settings.MinTier)
-                choices[tid] = "import";
-            else if (settings.Optimize && stepInfo.TryGetValue(tid, out var st) && st.Cost > 0 && st.Income < st.Cost)
-                choices[tid] = "import";
-            else
-                choices[tid] = "produce";
-        }
+        int targetTypeId = rec.OutputTypeId;
+        bool Produce(int id) => id == targetTypeId ||
+            (_byOutput[id].Tier >= settings.MinTier && !(settings.Optimize && margins[id] is < 0));
 
         // 自顶向下展开物料流
         var demand = new Dictionary<int, double>
@@ -1385,14 +1305,14 @@ public sealed class PlanetsView : UserControl
         var rawRates = new Dictionary<int, double>();
         var produced = new List<PlanProducedRow>();
 
-        for (var tier = 5; tier >= 1; tier--)
+        for (var tier = rec.Tier; tier >= 1; tier--)
         {
             foreach (var item in _recipes)
             {
                 if (item.Tier != tier) continue;
                 var tid = item.OutputTypeId;
                 if (!demand.TryGetValue(tid, out var rate) || rate <= 0) continue;
-                if (!choices.TryGetValue(tid, out var ch) || ch != "produce") continue;
+                if (!Produce(tid)) continue;
 
                 var prodRate = item.OutputQuantity * 3600.0 / item.CycleTime;
                 var count = rate / prodRate;
@@ -1403,14 +1323,14 @@ public sealed class PlanetsView : UserControl
                     item.Tier,
                     count,
                     kind,
-                    stepInfo.TryGetValue(tid, out var si) ? si.Rate : null));
+                    margins[tid]));
 
                 foreach (var inp in item.Inputs)
                 {
                     var qtyRate = count * inp.Quantity * 3600.0 / item.CycleTime;
                     if (_byOutput.ContainsKey(inp.TypeId))
                     {
-                        if (choices.TryGetValue(inp.TypeId, out var ich) && ich == "produce")
+                        if (Produce(inp.TypeId))
                             demand[inp.TypeId] = demand.GetValueOrDefault(inp.TypeId) + qtyRate;
                         else
                             imports[inp.TypeId] = imports.GetValueOrDefault(inp.TypeId) + qtyRate;
@@ -1428,7 +1348,7 @@ public sealed class PlanetsView : UserControl
         // 设施统计（固定预留 1 座发射台）
         var facilityCounts = new Dictionary<string, double>(StringComparer.Ordinal);
         foreach (var p in produced)
-            facilityCounts[p.FacilityKind] = facilityCounts.GetValueOrDefault(p.FacilityKind) + p.Factories;
+            facilityCounts[p.FacilityKind] = facilityCounts.GetValueOrDefault(p.FacilityKind) + Math.Ceiling(p.Factories);
         facilityCounts["launchpad"] = 1.0;
 
         // 进口估值与税费
@@ -1436,10 +1356,9 @@ public sealed class PlanetsView : UserControl
         var importCost = 0.0;
         foreach (var (tid, qty) in imports)
         {
-            var rawPrice = inputPrices.TryGetValue(tid, out var rp) ? rp : 0.0;
-            var unitPrice = InputPrice(rawPrice, settings.InputMode, settings.BrokerFee);
+            var unitPrice = inputs[tid];
             var costBeforeTax = qty * unitPrice;
-            var taxCost = costBeforeTax * settings.ImportTax;
+            var taxCost = Customs(_byOutput[tid].Tier,qty,settings.ImportTax);
             var totalCost = costBeforeTax + taxCost;
             importCost += totalCost;
             var tier = _byOutput.TryGetValue(tid, out var ir) ? ir.Tier : 0;
@@ -1465,10 +1384,10 @@ public sealed class PlanetsView : UserControl
             .OrderBy(r => r.Name, StringComparer.CurrentCulture)
             .ToList();
 
-        var outputRawPrice = outputPrices.TryGetValue(targetTypeId, out var op) ? op : 0.0;
-        var outputUnitPrice = OutputPrice(outputRawPrice, settings.OutputMode, settings.SalesTax, settings.BrokerFee);
+        var outputUnitPrice = outputs[targetTypeId];
+        bool priced = outputUnitPrice > 0 && importRows.All(row => row.UnitPrice > 0);
         var outputBeforeTax = outputRate * outputUnitPrice;
-        var exportTaxCost = outputBeforeTax * settings.ExportTax;
+        var exportTaxCost = Customs(rec.Tier,outputRate,settings.ExportTax);
         var revenue = outputBeforeTax - exportTaxCost;
         var profitHour = revenue - importCost;
         var profitDay = profitHour * 24.0;
@@ -1502,7 +1421,7 @@ public sealed class PlanetsView : UserControl
             }
         }
 
-        var notes = new List<string>();
+        var notes = new List<string>{"按分级固定基数和有效进出口税率计算，进口不再减半。P0 自采，税后逐层比较。容量下界按一个发射台，未含线路、仓储和采集。"};
         if (!minCc.HasValue)
             notes.Add("单座指挥中心无法容纳该方案，需要拆分到多个行星或提高相关技能/设施。");
         else if (!fits)
@@ -1523,7 +1442,7 @@ public sealed class PlanetsView : UserControl
             rec.CycleTime,
             outputRate,
             1,
-            stepInfo.TryGetValue(targetTypeId, out var tsi) ? tsi.Rate : null,
+            margins[targetTypeId],
             settings.InputMode,
             settings.OutputMode,
             settings.SalesTax,
@@ -1550,6 +1469,7 @@ public sealed class PlanetsView : UserControl
             fits,
             minCc,
             notes,
+            priced,
             new PlanOutputSummary(
                 targetName,
                 outputRate,
@@ -1562,7 +1482,11 @@ public sealed class PlanetsView : UserControl
     private void RenderPlans()
     {
         var selectedType = (_planGrid.SelectedItem as PlanRowVm)?.TypeId;
-        var vms = _plans.Select(plan =>
+        var query = _planSearchBox.Text.Trim();
+        var vms = _plans.Where(plan => query.Length == 0 ||
+            plan.TargetName.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+            _byOutput[plan.TargetTypeId].Name.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+            _byOutput[plan.TargetTypeId].NameEn.Contains(query, StringComparison.OrdinalIgnoreCase)).Select(plan =>
         {
             var fit = !plan.MinCcSkill.HasValue
                 ? "多星"
@@ -1576,13 +1500,13 @@ public sealed class PlanetsView : UserControl
                 plan.StepRate.HasValue ? FmtPct(plan.StepRate.Value) : "-",
                 FmtQty(plan.OutputPerHour),
                 FormatFacilitySummary(plan),
-                FmtCompact(plan.ImportCost),
-                FmtCompact(plan.Revenue),
-                FmtCompact(plan.ProfitHour),
-                FmtCompact(plan.ProfitDay),
-                plan.Margin.HasValue ? FmtPct(plan.Margin.Value) : "-",
+                plan.Imports.Any(i => i.UnitPrice <= 0) ? "缺价" : FmtCompact(plan.ImportCost),
+                plan.Output.UnitPrice <= 0 ? "缺价" : FmtCompact(plan.Revenue),
+                plan.Priced ? FmtCompact(plan.ProfitHour) : "—",
+                plan.Priced ? FmtCompact(plan.ProfitDay) : "—",
+                plan.Priced && plan.Margin.HasValue ? FmtPct(plan.Margin.Value) : "-",
                 fit,
-                plan.ProfitDay < 0,
+                plan.Priced && plan.ProfitDay < 0,
                 plan);
         }).ToList();
 
@@ -1628,8 +1552,12 @@ public sealed class PlanetsView : UserControl
         sb.AppendLine($"目标：{plan.TargetName}（P{plan.TargetTier}） ｜ 目标工厂：{targetFacName}×{FmtQty(plan.TargetFactories)} ｜ 周期 {plan.CycleTime} 秒 ｜ 产出 {FmtQty(plan.OutputPerHour)}/小时");
         sb.AppendLine($"价格：进口={ModeLabel(plan.InputMode)}，出口={ModeLabel(plan.OutputMode)} ｜ 销售税 {plan.SalesTax * 100:0.000}% ｜ 中介费 {plan.BrokerFee * 100:0.000}% ｜ 进口关税 {plan.ImportTax * 100:0.000}% ｜ 出口关税 {plan.ExportTax * 100:0.000}%");
         sb.AppendLine($"指挥中心技能 {plan.CcSkill} ｜ 最低生产层级 P{plan.MinTier} ｜ 优化：{(plan.Optimize ? "是" : "否")} ｜ 小时数 {plan.Hours}");
-        sb.AppendLine($"财务：进口成本 {FmtIsk(plan.ImportCost)} ｜ 出口收入 {FmtIsk(plan.Revenue)} ｜ 利润/小时 {FmtIsk(plan.ProfitHour)} ｜ 利润/天 {FmtIsk(plan.ProfitDay)} ｜ 利润率 {(plan.Margin.HasValue ? FmtPct(plan.Margin.Value) : "-")}");
-        sb.AppendLine($"按 {plan.Hours} 小时：进口成本 {FmtIsk(plan.ImportCost * plan.Hours)} ｜ 出口收入 {FmtIsk(plan.Revenue * plan.Hours)} ｜ 利润 {FmtIsk(plan.ProfitPeriod)}");
+        if (!plan.Priced) sb.AppendLine("所选进口或成品价格缺失或已过期，暂不计算利润。");
+        else
+        {
+            sb.AppendLine($"财务：进口成本 {FmtIsk(plan.ImportCost)} ｜ 出口收入 {FmtIsk(plan.Revenue)} ｜ 利润/小时 {FmtIsk(plan.ProfitHour)} ｜ 利润/天 {FmtIsk(plan.ProfitDay)} ｜ 利润率 {(plan.Margin.HasValue ? FmtPct(plan.Margin.Value) : "-")}");
+            sb.AppendLine($"按 {plan.Hours} 小时：进口成本 {FmtIsk(plan.ImportCost * plan.Hours)} ｜ 出口收入 {FmtIsk(plan.Revenue * plan.Hours)} ｜ 利润 {FmtIsk(plan.ProfitPeriod)}");
+        }
         sb.AppendLine($"设施：{FormatFacilitySummary(plan)} ｜ PG {FmtQty(plan.PgNeed)}/{FmtQty(plan.PgCap)}，CPU {FmtQty(plan.CpuNeed)}/{FmtQty(plan.CpuCap)} ｜ 单星：{fitText}");
 
         foreach (var note in plan.Notes)
@@ -1640,7 +1568,8 @@ public sealed class PlanetsView : UserControl
             sb.AppendLine();
             sb.AppendLine($"进口材料（{plan.Hours} 小时）：");
             foreach (var item in plan.Imports)
-                sb.AppendLine($"  • {item.Name} ×{FmtQty(item.QuantityPeriod)}（{FmtQty(item.QuantityPerHour)}/小时） ｜ 单价 {FmtIsk(item.UnitPrice)} ｜ 进口税 {FmtIsk(item.ImportTaxPeriod)} ｜ 合计 {FmtIsk(item.TotalCostPeriod)}");
+                sb.AppendLine(item.UnitPrice <= 0 ? $"  • {item.Name} ×{FmtQty(item.QuantityPeriod)} ｜ 缺价" :
+                    $"  • {item.Name} ×{FmtQty(item.QuantityPeriod)}（{FmtQty(item.QuantityPerHour)}/小时） ｜ 单价 {FmtIsk(item.UnitPrice)} ｜ 进口税 {FmtIsk(item.ImportTaxPeriod)} ｜ 合计 {FmtIsk(item.TotalCostPeriod)}");
         }
 
         if (plan.RawMaterials.Count > 0)
@@ -1652,7 +1581,8 @@ public sealed class PlanetsView : UserControl
         }
 
         sb.AppendLine();
-        sb.Append($"出口成品（{plan.Hours} 小时）：{o.Name} ×{FmtQty(o.QuantityPeriod)}（{FmtQty(o.QuantityPerHour)}/小时） ｜ 扣市场税费后单价 {FmtIsk(o.UnitPrice)} ｜ 出口税 {FmtIsk(o.ExportTaxPeriod)} ｜ 净收入 {FmtIsk(o.RevenuePeriod)}");
+        sb.Append($"出口成品（{plan.Hours} 小时）：{o.Name} ×{FmtQty(o.QuantityPeriod)}（{FmtQty(o.QuantityPerHour)}/小时）");
+        sb.Append(o.UnitPrice <= 0 ? " ｜ 缺价" : $" ｜ 扣市场税费后单价 {FmtIsk(o.UnitPrice)} ｜ 出口税 {FmtIsk(o.ExportTaxPeriod)} ｜ 净收入 {FmtIsk(o.RevenuePeriod)}");
 
         _planDetailBox.Text = sb.ToString();
     }
@@ -1809,8 +1739,9 @@ public sealed class PlanetsView : UserControl
     {
         public string InputMode { get; set; } = "buy";
         public string OutputMode { get; set; } = "sell";
-        public double SalesTax { get; set; } = 0.015;
-        public double BrokerFee { get; set; } = 0.01;
+        public bool FollowGlobalFees {get;set;}
+        public double SalesTax { get; set; } = 0.075;
+        public double BrokerFee { get; set; } = 0.03;
         public double ImportTax { get; set; } = 0.05;
         public double ExportTax { get; set; } = 0.10;
         public int CcSkill { get; set; } = 4;
@@ -1860,6 +1791,7 @@ public sealed class PlanetsView : UserControl
         bool Fits,
         int? MinCcSkill,
         IReadOnlyList<string> Notes,
+        bool Priced,
         PlanOutputSummary Output);
 
     private sealed record ChainRowVm(

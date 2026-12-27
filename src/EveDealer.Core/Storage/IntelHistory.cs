@@ -118,11 +118,24 @@ public sealed class IntelHistory(DealerDb db)
     {
         var active=sql("SELECT payload FROM intel_incursions WHERE ended IS NULL",[])
             .Select(s=>JsonSerializer.Deserialize<IncursionDetail>(s)!).ToDictionary(s=>s.Staging.Id);
-        for(int i=0;i<items.Count;i++)
+        // An empty observation also ends a snapshot. A delayed response must not reopen it.
+        sql("CREATE TABLE IF NOT EXISTS intel_incursion_clock(id INTEGER PRIMARY KEY,utc_ticks INTEGER NOT NULL)",[]);
+        var stamp=sql("SELECT CAST(utc_ticks AS TEXT) FROM intel_incursion_clock WHERE id=1",[]).SingleOrDefault();
+        DateTimeOffset last;
+        if(stamp!=null)last=new DateTimeOffset(long.Parse(stamp),TimeSpan.Zero);
+        else
         {
-            var item=items[i];
+            var ended=sql("SELECT CAST(ended AS TEXT) FROM intel_incursions WHERE ended IS NOT NULL ORDER BY ended DESC LIMIT 1",[]).FirstOrDefault();
+            var closed=ended==null?DateTimeOffset.MinValue:DateTimeOffset.FromUnixTimeSeconds(long.Parse(ended));
+            last=active.Values.Select(x=>x.UpdatedAt).Append(closed).Max();
+        }
+        if(time<=last)
+            return new IncursionListResponse{UpdatedAt=last,Items=active.Values.Cast<IncursionSummary>().ToList()};
+        sql("INSERT OR REPLACE INTO intel_incursion_clock VALUES(1,$0)",[time.UtcTicks]);
+        items=items.DistinctBy(x=>x.Staging.Id).ToList();
+        foreach(var item in items)
+        {
             active.Remove(item.Staging.Id,out var old);
-            if(old!=null && old.UpdatedAt>=time){items[i]=old;continue;}
             item.UpdatedAt=time;
             item.FirstSeenAt=old?.FirstSeenAt??time;
             item.SpawnObserved=old?.SpawnObserved??false;
@@ -151,7 +164,6 @@ public sealed class IntelHistory(DealerDb db)
         }
         foreach(var old in active.Values)
         {
-            if(old.UpdatedAt>=time)continue;
             old.EndedAt=time;
             sql("UPDATE intel_incursions SET ended=$0,payload=$1 WHERE id=$2",[time.ToUnixTimeSeconds(),JsonSerializer.Serialize(old),old.Id]);
         }

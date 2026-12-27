@@ -61,7 +61,8 @@ public sealed class CorporationProjects(EsiClient esi)
                     || string.IsNullOrWhiteSpace(item.state))throw new InvalidDataException("项目数据不完整");
                 rows.TryAdd(item.id,item);
             }
-            if(items.Length==0 || string.IsNullOrEmpty(page.cursor?.before))break;
+            if(string.IsNullOrEmpty(page.cursor?.before))break;
+            if(cursors.Count>=10000)throw new InvalidDataException("项目列表页数异常");
             if(!cursors.Add(page.cursor.before))throw new InvalidDataException("项目列表分页重复");
             query["before"]=page.cursor.before;
         }

@@ -61,45 +61,51 @@ public sealed class PilotBriefing
             assign(await Get<T>(path,scope,name));
         async Task<T?> Get<T>(string path, string scope, string name, Dictionary<string,string>? query=null) where T:class
         {
-            if(!allowed.Contains(scope)) { Missing.Add(name); return null; }
+            if(!allowed.Contains(scope)) { lock(Missing)Missing.Add(name); return null; }
             try
             {
                 var response = await esi.GetAsync($"/characters/{pilot}/{path}/",query,await token.Value,ct:ct);
                 return EsiClient.Deserialize<T>(response.Body);
             }
+            catch(EsiHttpException ex) when(ex.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.Unauthorized)
+            { lock(Missing)Missing.Add(name); return null; }
             catch(Exception) when(!ct.IsCancellationRequested) { lock(Failed)Failed.Add(name); return null; }
         }
-        if(page=="总览")
+        bool all=page=="全部";
+        if(all || page=="总览")
         {
             reads.Add(ReadOne<Online>(v=>Status=v,"online","esi-location.read_online.v1","在线"));
             reads.Add(ReadOne<Ship>(v=>CurrentShip=v,"ship","esi-location.read_ship_type.v1","舰船"));
         }
-        if(page is "总览" or "技能")
+        if(all || page is "总览" or "技能")
         {
             reads.Add(ReadOne<Points>(v=>Sp=v,"skills","esi-skills.read_skills.v1","技能点"));
             reads.Add(ReadOne<Training[]>(v=>Queue=v,"skillqueue","esi-skills.read_skillqueue.v1","队列"));
-            if(page=="技能") reads.Add(ReadOne<Attributes>(v=>Stats=v,"attributes","esi-skills.read_skills.v1","属性"));
+            if(all || page=="技能") reads.Add(ReadOne<Attributes>(v=>Stats=v,"attributes","esi-skills.read_skills.v1","属性"));
         }
-        if(page is "总览" or "植入体")
+        if(all || page is "总览" or "植入体")
         {
             reads.Add(ReadOne<Fatigue>(v=>Jump=v,"fatigue","esi-characters.read_fatigue.v1","跳跃疲劳"));
             reads.Add(ReadOne<Clones>(v=>Locations=v,"clones","esi-clones.read_clones.v1","克隆"));
-            if(page=="植入体") reads.Add(ReadOne<int[]>(v=>Implants=v,"implants","esi-clones.read_implants.v1","植入体"));
+            if(all || page=="植入体") reads.Add(ReadOne<int[]>(v=>Implants=v,"implants","esi-clones.read_implants.v1","植入体"));
         }
-        if(page=="NPC 声望") Standings=await Get<PilotReads.Standing[]>("standings",PilotReads.Required(PilotReads.Resource.Standings),page);
-        if(page=="忠诚点") Lp=await Get<Balance[]>("loyalty/points","esi-characters.read_loyalty.v1","忠诚点");
-        if(page=="合同")
+        await Task.WhenAll(reads);
+        ct.ThrowIfCancellationRequested();
+        if(all || page=="NPC 声望") Standings=await Get<PilotReads.Standing[]>("standings",PilotReads.Required(PilotReads.Resource.Standings),"NPC 声望");
+        if(all || page=="忠诚点") Lp=await Get<Balance[]>("loyalty/points","esi-characters.read_loyalty.v1","忠诚点");
+        if(all || page=="合同")
         {
             if(!allowed.Contains(PilotReads.Required(PilotReads.Resource.PersonalContracts))) Missing.Add("个人合同");
             else try { Contracts=await new PilotReads(esi).Contracts(pilot,null,await token.Value,ct); }
+            catch(EsiHttpException ex) when(ex.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.Unauthorized)
+            { Missing.Add("个人合同"); }
             catch(Exception) when(!ct.IsCancellationRequested) { Failed.Add("个人合同"); }
         }
-        if(page=="邮件")
+        if(all || page=="邮件")
         {
             Mail=await Get<Letter[]>("mail",MailScope,"邮件",before is >0 ? new(){["last_mail_id"]=before.Value.ToString()} : null);
             if(Mail!=null) Folders=await Get<Labels>("mail/labels",MailScope,"文件夹");
         }
-        await Task.WhenAll(reads);
         ct.ThrowIfCancellationRequested();
     }
 }

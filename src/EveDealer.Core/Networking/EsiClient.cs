@@ -65,6 +65,32 @@ public sealed class EsiClient : IEsiClient
 
     const int ConcurrentRequests=8;
     readonly SemaphoreSlim slots=new(ConcurrentRequests,ConcurrentRequests);
+    // Reserve only free permits. Requests already in flight finish normally when the game takes focus.
+    const int BackgroundRequests=3;
+    int reserved, reserveTarget;
+    public void SetBackground(bool background)
+    {
+        lock(slots)
+        {
+            reserveTarget=background ? ConcurrentRequests-BackgroundRequests : 0;
+            if(reserved>reserveTarget)
+            {
+                slots.Release(reserved-reserveTarget);
+                reserved=reserveTarget;
+            }
+            while(reserved<reserveTarget && slots.Wait(0))reserved++;
+        }
+    }
+
+    void ReleaseSlot()
+    {
+        lock(slots)
+        {
+            if(reserved<reserveTarget)reserved++;
+            else slots.Release();
+        }
+    }
+
     readonly Dictionary<string,long> paused=new();
     long errorReset;
 
@@ -103,13 +129,13 @@ public sealed class EsiClient : IEsiClient
             var now=Environment.TickCount64;
             if(now<Interlocked.Read(ref maintenanceUntil))
             {
-                slots.Release();
+                ReleaseSlot();
                 throw Maintenance();
             }
             long delay;
             lock(paused)delay=Math.Max(errorReset,paused.GetValueOrDefault(path))-now;
             if(delay<=0)return;
-            slots.Release();
+            ReleaseSlot();
             if(delay>300000)throw new EsiHttpException(HttpStatusCode.TooManyRequests,"ESI 请求过于频繁，请稍后重试。");
             await Task.Delay((int)delay,ct).ConfigureAwait(false);
         }
@@ -169,7 +195,7 @@ public sealed class EsiClient : IEsiClient
                     throw new EsiHttpException(resp.StatusCode,"ESI 请求过于频繁，请稍后重试。");
             }
             catch(Exception e) when(attempt<maxRetries && !ct.IsCancellationRequested && e is HttpRequestException or IOException or OperationCanceledException) { }
-            finally { slots.Release(); }
+            finally { ReleaseSlot(); }
             int backoff=(800<<Math.Min(attempt,6))+Random.Shared.Next(100,400);
             await Task.Delay(Math.Max(backoff,(int)(retry?.TotalMilliseconds??0)),ct).ConfigureAwait(false);
         }

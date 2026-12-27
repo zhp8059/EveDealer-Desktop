@@ -78,12 +78,45 @@ public sealed class LegacyMarketImportTests
         using var main=NewMain();
         string backupDir=Path.Combine(Path.GetDirectoryName(main.DbPath)!,"selected-backups");
         Assert.Throws<ArgumentException>(()=>LegacyMarketImporter.Import(source,main,backupDir,selectedRegions:new HashSet<int>{Jita,42}));
+        Assert.Throws<OperationCanceledException>(()=>LegacyMarketImporter.Import(source,main,backupDir,ct:new CancellationToken(true)));
         Assert.False(Directory.Exists(backupDir));
         Assert.False(main.GetHubSyncInfos().ContainsKey(Jita));
         var report=LegacyMarketImporter.Import(source,main,backupDir,selectedRegions:new HashSet<int>{Jita});
         var imported=Assert.Single(report.Imported);Assert.Equal(Jita,imported.RegionId);Assert.Equal(2,report.TotalOrders);
         var sync=main.GetHubSyncInfos();Assert.True(sync.ContainsKey(Jita));Assert.False(sync.ContainsKey(Amarr));
         Assert.Contains(report.Skipped,s=>s.Contains("艾玛")&&s.Contains("本次未选择"));
+        var version = main.MarketVersion;
+        var repeat = LegacyMarketImporter.Import(source,main,backupDir,selectedRegions:new HashSet<int>{Jita});
+        Assert.Empty(repeat.Imported);
+        Assert.Null(repeat.BackupPath);
+        Assert.Equal(version, main.MarketVersion);
+        Assert.Single(Directory.GetFiles(backupDir,"*.db"));
+    }
+
+    [Fact]
+    public void Interrupted_or_mismatched_second_hub_rolls_back_the_entire_import()
+    {
+        var source = Source(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        var before = SHA256.HashData(File.ReadAllBytes(source));
+        using var main = NewMain();
+        var backups = Path.Combine(Path.GetDirectoryName(main.DbPath)!, "backups");
+        using var conn = new SqliteConnection($"Data Source={main.DbPath};Pooling=False");
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        foreach (var failure in new[] { "SELECT RAISE(ABORT,'interrupted')", $"UPDATE hub_sync SET pages=0 WHERE region_id={Amarr}" })
+        {
+            cmd.CommandText = $"""
+                DROP TRIGGER IF EXISTS interrupt;
+                CREATE TRIGGER interrupt AFTER INSERT ON hub_sync WHEN NEW.region_id={Amarr}
+                BEGIN {failure}; END;
+                """;
+            cmd.ExecuteNonQuery();
+            Assert.Throws<InvalidOperationException>(()=>LegacyMarketImporter.Import(source,main,backups));
+            Assert.Empty(main.GetTypeOrders(Jita,34,false));
+            Assert.Empty(main.GetTypeOrders(Amarr,34,false));
+            Assert.Equal(99,Assert.Single(main.GetTypeOrders(Hek,34,false)).Price);
+            Assert.Equal(before,SHA256.HashData(File.ReadAllBytes(source)));
+        }
     }
 
     [Fact]

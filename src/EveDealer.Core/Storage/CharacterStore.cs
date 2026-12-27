@@ -155,6 +155,23 @@ public sealed partial class CharacterStore
             );
             """;
         cmd.ExecuteNonQuery();
+        using(var migration=conn.BeginTransaction())
+        {
+            cmd.Transaction=migration;
+            cmd.CommandText="SELECT count(*) FROM pragma_table_info('industry_jobs') WHERE name='cost_known'";
+            if(Convert.ToInt32(cmd.ExecuteScalar())==0)
+            {
+                cmd.CommandText="""
+                    ALTER TABLE industry_jobs ADD COLUMN cost_known INTEGER NOT NULL DEFAULT 0;
+                    ALTER TABLE industry_jobs ADD COLUMN licensed_runs INTEGER;
+                    ALTER TABLE industry_jobs ADD COLUMN successful_runs INTEGER;
+                    UPDATE industry_jobs SET cost_known=1 WHERE cost>0;
+                    """;
+                cmd.ExecuteNonQuery();
+            }
+            migration.Commit();
+            cmd.Transaction=null;
+        }
         cmd.CommandText = "SELECT count(*) FROM pragma_table_info('wealth_snapshots') WHERE name='missing_prices'";
         if (Convert.ToInt32(cmd.ExecuteScalar()) == 0)
         {
@@ -169,7 +186,8 @@ public sealed partial class CharacterStore
         }
     }
 
-    public void UpsertCharacter(CharacterProfileRecord rec, bool walletSynced = false)
+    internal event Action<long,long>? AffiliationSaved;
+    public void UpsertCharacter(CharacterProfileRecord rec, bool walletSynced = false, bool walletFailed = false)
     {
         using var conn = _db.OpenConnection();
         using var tx = conn.BeginTransaction();
@@ -205,8 +223,15 @@ public sealed partial class CharacterStore
         cmd.Parameters.AddWithValue("$staId", rec.StationId);
         cmd.Parameters.AddWithValue("$ts", rec.UpdatedAtUnix);
         cmd.ExecuteNonQuery();
-        if (walletSynced) Stamp(tx, rec.CharacterId, "wallet");
+        if (walletSynced)
+        {
+            Stamp(tx, rec.CharacterId, "wallet");
+            cmd.CommandText="DELETE FROM snapshot_times WHERE pilot=$cid AND module='wallet.failed'";
+            cmd.ExecuteNonQuery();
+        }
+        else if(walletFailed) Stamp(tx,rec.CharacterId,"wallet.failed");
         tx.Commit();
+        AffiliationSaved?.Invoke(rec.CharacterId,rec.CorporationId);
     }
 
     public IReadOnlyList<CharacterProfileRecord> ListCharacters(long? characterId = null)
@@ -227,14 +252,34 @@ public sealed partial class CharacterStore
         return list;
     }
 
-    private static void Stamp(SqliteTransaction tx,long pilot,string module)
+    internal static void Stamp(SqliteTransaction tx,long pilot,string module)
     {
         using var cmd=tx.Connection!.CreateCommand();
         cmd.Transaction=tx;
-        cmd.CommandText="INSERT OR REPLACE INTO snapshot_times VALUES ($id,$module,unixepoch())";
+        cmd.CommandText="INSERT OR REPLACE INTO snapshot_times VALUES ($id,$module,unixepoch());";
+        if(module is "orders" or "blueprints")
+            cmd.CommandText+="DELETE FROM snapshot_times WHERE pilot=$id AND module=$module||'.failed';";
         cmd.Parameters.AddWithValue("$id",pilot);
         cmd.Parameters.AddWithValue("$module",module);
         cmd.ExecuteNonQuery();
+    }
+
+    public Dictionary<long,(double Balance,long Stamp)> KnownWallets()
+    {
+        using var conn=_db.OpenConnection();
+        using var cmd=conn.CreateCommand();
+        cmd.CommandText="""
+            SELECT c.character_id,c.wallet_balance,s.stamp
+            FROM characters c JOIN auth_tokens a USING(character_id)
+            JOIN snapshot_times s ON s.pilot=c.character_id AND s.module='wallet'
+            WHERE a.needs_relogin=0 AND instr(' '||a.scopes||' ',' '||$scope||' ')>0
+              AND NOT EXISTS(SELECT 1 FROM snapshot_times f WHERE f.pilot=c.character_id AND f.module='wallet.failed')
+            """;
+        cmd.Parameters.AddWithValue("$scope",Services.PilotLedger.WalletScope);
+        using var r=cmd.ExecuteReader();
+        var result=new Dictionary<long,(double,long)>();
+        while(r.Read())result.Add(r.GetInt64(0),(r.GetDouble(1),r.GetInt64(2)));
+        return result;
     }
 
     public Dictionary<(long,string),long> SnapshotTimes()
@@ -246,6 +291,14 @@ public sealed partial class CharacterStore
         var times=new Dictionary<(long,string),long>();
         while(reader.Read()) times[(reader.GetInt64(0),reader.GetString(1))]=reader.GetInt64(2);
         return times;
+    }
+
+    internal void MarkModuleFailure(long pilot,string module)
+    {
+        using var conn=_db.OpenConnection();
+        using var tx=conn.BeginTransaction();
+        Stamp(tx,pilot,module+".failed");
+        tx.Commit();
     }
 
     public void MarkAssetFailure(long pilot, bool cancelled=false)
@@ -339,12 +392,16 @@ public sealed partial class CharacterStore
         tx.Commit();
     }
 
-    public IReadOnlyList<CharacterSkillRow> GetSkills(long characterId)
+    public IReadOnlyList<CharacterSkillRow> GetSkills(long? characterId=null)
     {
         using var conn = _db.OpenConnection();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT character_id, skill_id, active_skill_level, trained_skill_level, skillpoints FROM character_skills WHERE character_id = $cid ORDER BY skill_id;";
-        cmd.Parameters.AddWithValue("$cid", characterId);
+        cmd.CommandText = "SELECT character_id, skill_id, active_skill_level, trained_skill_level, skillpoints FROM character_skills";
+        if(characterId is long id)
+        {
+            cmd.CommandText+=" WHERE character_id = $cid ORDER BY skill_id";
+            cmd.Parameters.AddWithValue("$cid",id);
+        }
         using var r = cmd.ExecuteReader();
         var list = new List<CharacterSkillRow>();
         while (r.Read())
@@ -457,7 +514,25 @@ public sealed partial class CharacterStore
         }
     }
 
-    public IReadOnlyList<AssetRow> GetAssets(long? ownerId = null, string? ownerType = null)
+    public Dictionary<int,long> ProductionStock(long? owner,string? type,long? site)
+    {
+        using var conn=_db.OpenConnection();
+        using var cmd=conn.CreateCommand();
+        cmd.CommandText=EveDealer.Core.Services.MainScheduleSnapshotLoader.StockSql;
+        cmd.Parameters.AddWithValue("$owner",(object?)owner??DBNull.Value);
+        cmd.Parameters.AddWithValue("$type",(object?)type??DBNull.Value);
+        cmd.Parameters.AddWithValue("$site",(object?)site??DBNull.Value);
+        using var reader=cmd.ExecuteReader();
+        var result=new Dictionary<int,long>();
+        while(reader.Read())
+        {
+            int id=reader.GetInt32(0);
+            result[id]=checked(result.GetValueOrDefault(id)+reader.GetInt64(2));
+        }
+        return result;
+    }
+
+    public IReadOnlyList<AssetRow> GetAssets(long? ownerId = null, string? ownerType = null, bool containersOnly = false)
     {
         using var conn = _db.OpenConnection();
         using var cmd = conn.CreateCommand();
@@ -471,7 +546,10 @@ public sealed partial class CharacterStore
             """;
         if (ownerId.HasValue) { sql += " AND owner_id = $oid"; cmd.Parameters.AddWithValue("$oid", ownerId.Value); }
         if (!string.IsNullOrEmpty(ownerType)) { sql += " AND owner_type = $ot"; cmd.Parameters.AddWithValue("$ot", ownerType); }
-        sql += " ORDER BY type_id, item_id;";
+        if (containersOnly)
+            sql += " AND a.item_id IN (SELECT location_id FROM assets WHERE type_id<>29668 UNION ALL SELECT location_id FROM blueprints)";
+        else
+            sql += " ORDER BY type_id, item_id;";
         cmd.CommandText = sql;
         using var r = cmd.ExecuteReader();
         var list = new List<AssetRow>();
@@ -565,6 +643,20 @@ public sealed partial class CharacterStore
         using var conn = _db.OpenConnection();
         using var tx = conn.BeginTransaction();
         // ESI returns a moving history window. Older rows must survive successful refreshes.
+        if(merge)
+        {
+            using var missing=conn.CreateCommand();
+            missing.Transaction=tx;
+            missing.CommandText="""
+                UPDATE industry_jobs SET status='unconfirmed'
+                WHERE owner_id=$id AND owner_type=$type AND status IN ('active','ready','paused')
+                AND job_id NOT IN (SELECT value FROM json_each($ids))
+                """;
+            missing.Parameters.AddWithValue("$id",ownerId);
+            missing.Parameters.AddWithValue("$type",ownerType);
+            missing.Parameters.AddWithValue("$ids",System.Text.Json.JsonSerializer.Serialize(rows.Select(j=>j.JobId)));
+            missing.ExecuteNonQuery();
+        }
         if(!merge)
         using (var del = conn.CreateCommand())
         {
@@ -581,19 +673,20 @@ public sealed partial class CharacterStore
                 INSERT INTO industry_jobs (
                     owner_id, owner_type, job_id, installer_id, facility_id, station_id,
                     activity_id, blueprint_id, blueprint_type_id, product_type_id,
-                    runs, cost, status, duration, start_date, end_date
+                    runs, cost, status, duration, start_date, end_date, cost_known, licensed_runs, successful_runs
                 ) VALUES (
                     $oid, $ot, $jid, $inst, $fac, $sta,
                     $act, $bpid, $bptid, $ptid,
-                    $runs, $cost, $st, $dur, $sd, $ed
+                    $runs, $cost, $st, $dur, $sd, $ed, $known, $licensed, $successful
                 ) ON CONFLICT(owner_id, owner_type, job_id) DO UPDATE SET
+                    cost_known=excluded.cost_known,licensed_runs=excluded.licensed_runs,successful_runs=excluded.successful_runs,
                     status=excluded.status,end_date=excluded.end_date, start_date=excluded.start_date,
                     duration=excluded.duration,cost=excluded.cost,product_type_id=excluded.product_type_id,
                     runs=excluded.runs, installer_id=excluded.installer_id,facility_id=excluded.facility_id,
                     station_id=excluded.station_id,activity_id=excluded.activity_id,
                     blueprint_id=excluded.blueprint_id,blueprint_type_id=excluded.blueprint_type_id
-                WHERE (status,end_date,start_date,duration,cost,product_type_id,runs,installer_id,facility_id,station_id,activity_id,blueprint_id,blueprint_type_id)
-                    IS NOT (excluded.status,excluded.end_date,excluded.start_date,excluded.duration,excluded.cost,excluded.product_type_id,excluded.runs,
+                WHERE (cost_known,licensed_runs,successful_runs,status,end_date,start_date,duration,cost,product_type_id,runs,installer_id,facility_id,station_id,activity_id,blueprint_id,blueprint_type_id)
+                    IS NOT (excluded.cost_known,excluded.licensed_runs,excluded.successful_runs,excluded.status,excluded.end_date,excluded.start_date,excluded.duration,excluded.cost,excluded.product_type_id,excluded.runs,
                     excluded.installer_id,excluded.facility_id,excluded.station_id,excluded.activity_id,excluded.blueprint_id,excluded.blueprint_type_id);
                 """;
             var pOid = ins.Parameters.Add("$oid", SqliteType.Integer);
@@ -612,6 +705,9 @@ public sealed partial class CharacterStore
             var pDur = ins.Parameters.Add("$dur", SqliteType.Integer);
             var pSd = ins.Parameters.Add("$sd", SqliteType.Text);
             var pEd = ins.Parameters.Add("$ed", SqliteType.Text);
+            var known=ins.Parameters.Add("$known",SqliteType.Integer);
+            var licensed=ins.Parameters.Add("$licensed",SqliteType.Integer);
+            var successful=ins.Parameters.Add("$successful",SqliteType.Integer);
             pOid.Value = ownerId;
             pOt.Value = ownerType;
             foreach (var r in rows)
@@ -630,6 +726,9 @@ public sealed partial class CharacterStore
                 pDur.Value = r.DurationSeconds;
                 pSd.Value = r.StartDate;
                 pEd.Value = r.EndDate;
+                known.Value=r.CostKnown;
+                licensed.Value=(object?)r.LicensedRuns??DBNull.Value;
+                successful.Value=(object?)r.SuccessfulRuns??DBNull.Value;
                 ins.ExecuteNonQuery();
             }
         }
@@ -642,7 +741,7 @@ public sealed partial class CharacterStore
     {
         using var conn = _db.OpenConnection();
         using var cmd = conn.CreateCommand();
-        var sql = "SELECT owner_id, owner_type, job_id, installer_id, facility_id, station_id, activity_id, blueprint_id, blueprint_type_id, product_type_id, runs, cost, status, duration, start_date, end_date FROM industry_jobs WHERE 1=1";
+        var sql = "SELECT owner_id, owner_type, job_id, installer_id, facility_id, station_id, activity_id, blueprint_id, blueprint_type_id, product_type_id, runs, cost, status, duration, start_date, end_date, cost_known, licensed_runs, successful_runs FROM industry_jobs WHERE 1=1";
         if (ownerId.HasValue) { sql += " AND owner_id = $oid"; cmd.Parameters.AddWithValue("$oid", ownerId.Value); }
         if (!string.IsNullOrEmpty(ownerType)) { sql += " AND owner_type = $ot"; cmd.Parameters.AddWithValue("$ot", ownerType); }
         sql += " ORDER BY end_date DESC;";
@@ -650,7 +749,7 @@ public sealed partial class CharacterStore
         using var r = cmd.ExecuteReader();
         var list = new List<IndustryJobRow>();
         while (r.Read())
-            list.Add(new IndustryJobRow(r.GetInt64(0), r.GetString(1), r.GetInt64(2), r.GetInt64(3), r.GetInt64(4), r.GetInt64(5), r.GetInt32(6), r.GetInt64(7), r.GetInt32(8), r.IsDBNull(9) ? null : r.GetInt32(9), r.GetInt32(10), r.GetDouble(11), r.GetString(12), r.GetInt32(13), r.GetString(14), r.GetString(15)));
+            list.Add(new IndustryJobRow(r.GetInt64(0), r.GetString(1), r.GetInt64(2), r.GetInt64(3), r.GetInt64(4), r.GetInt64(5), r.GetInt32(6), r.GetInt64(7), r.GetInt32(8), r.IsDBNull(9) ? null : r.GetInt32(9), r.GetInt32(10), r.GetDouble(11), r.GetString(12), r.GetInt32(13), r.GetString(14), r.GetString(15)){CostKnown=r.GetBoolean(16),LicensedRuns=r.IsDBNull(17)?null:r.GetInt32(17),SuccessfulRuns=r.IsDBNull(18)?null:r.GetInt32(18)});
         return list;
     }
 
@@ -737,7 +836,7 @@ public sealed partial class CharacterStore
         using var r = cmd.ExecuteReader();
         var list = new List<CharacterOrderRow>();
         while (r.Read())
-            list.Add(new CharacterOrderRow(r.GetInt64(0), r.GetInt64(1), r.GetInt32(2), r.GetInt32(3), r.GetInt64(4), r.GetInt32(5) != 0, r.GetInt32(6) != 0, r.GetDouble(7), r.GetInt32(8), r.GetInt32(9), r.GetInt32(10), r.GetString(11), r.GetInt32(12), r.GetString(13)));
+            list.Add(new CharacterOrderRow(r.GetInt64(0), r.GetInt64(1), r.GetInt32(2), r.GetInt32(3), r.GetInt64(4), r.GetInt32(5) != 0, r.GetInt32(6) != 0, r.GetDouble(7), r.GetInt64(8), r.GetInt64(9), r.GetInt64(10), r.GetString(11), r.GetInt32(12), r.GetString(13)));
         return list;
     }
 
@@ -772,6 +871,7 @@ public sealed partial class CharacterStore
         return result;
     }
 
+    // Keep the public argument for existing callers. Both save paths must preserve coverage.
     public bool UpsertWealthSnapshot(WealthSnapshotRow snap, bool automatic = false)
     {
         using var conn = _db.OpenConnection();
@@ -787,8 +887,7 @@ public sealed partial class CharacterStore
                 total_wealth = excluded.total_wealth,
                 missing_prices = excluded.missing_prices,
                 wallet_known = excluded.wallet_known
-            WHERE NOT $automatic OR (excluded.wallet_known>=wallet_known AND
-                (missing_prices>0 OR excluded.missing_prices=0 OR wallet_known=0));
+            WHERE excluded.wallet_known >= wallet_known AND excluded.missing_prices <= missing_prices;
             """;
         cmd.Parameters.AddWithValue("$cid", snap.CharacterId);
         cmd.Parameters.AddWithValue("$d", snap.DateUtc);
@@ -799,7 +898,6 @@ public sealed partial class CharacterStore
         cmd.Parameters.AddWithValue("$t", snap.TotalWealth);
         cmd.Parameters.AddWithValue("$missing", snap.MissingPrices);
         cmd.Parameters.AddWithValue("$known", snap.WalletKnown);
-        cmd.Parameters.AddWithValue("$automatic", automatic);
         return cmd.ExecuteNonQuery() > 0;
     }
 
@@ -807,9 +905,9 @@ public sealed partial class CharacterStore
     {
         using var conn = _db.OpenConnection();
         using var cmd = conn.CreateCommand();
-        var sql = "SELECT character_id, date_utc, wallet, assets_value, orders_escrow, orders_sell, total_wealth, missing_prices, wallet_known FROM wealth_snapshots WHERE 1=1";
+        var sql = "SELECT character_id, date_utc, wallet, assets_value, orders_escrow, orders_sell, total_wealth, missing_prices, wallet_known FROM wealth_snapshots WHERE date_utc <= date('now')";
         if (characterId.HasValue) { sql += " AND character_id = $cid"; cmd.Parameters.AddWithValue("$cid", characterId.Value); }
-        if (days > 0) { sql += " AND date_utc >= date('now', $off)"; cmd.Parameters.AddWithValue("$off", $"-{days} days"); }
+        if (days > 0) { sql += " AND date_utc >= date('now', $off)"; cmd.Parameters.AddWithValue("$off", $"-{days-1} days"); }
         sql += " ORDER BY date_utc ASC;";
         cmd.CommandText = sql;
         using var r = cmd.ExecuteReader();
@@ -909,13 +1007,13 @@ public sealed partial class CharacterStore
         var repeated = containers.Values.Where(a=>names.ContainsKey(a.ItemId))
             .GroupBy(a=>(a.OwnerType,a.OwnerId,a.LocationId,names[a.ItemId]))
             .Where(g=>g.Count()>1).SelectMany(g=>g.Select(a=>a.ItemId)).ToHashSet();
-        var hangars=assets.Any(a=>a.OwnerType=="corporation")?HangarNames():null;
+        var hangars=new Lazy<Dictionary<(long,string),string>>(HangarNames);
         var cache = new Dictionary<(string,long,long,string),AssetPlace>();
         return (kind,owner,id,flag) =>
         {
             var key=(kind,owner,id,flag);
             if (cache.TryGetValue(key,out var path)) return path;
-            string Label(string slot)=>kind=="corporation" ? hangars?.GetValueOrDefault((owner,slot))??Hangar(slot) : Hangar(slot);
+            string Label(string slot)=>kind=="corporation" ? hangars.Value.GetValueOrDefault((owner,slot))??Hangar(slot) : Hangar(slot);
             string Detail(string slot)
             {
                 var standard=Hangar(slot);

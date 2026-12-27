@@ -40,7 +40,8 @@ public sealed class StarmapIndex
     public StarmapIndex(StarmapResponse data)
     {
         Data = data ?? throw new ArgumentNullException(nameof(data));
-        var systemsById = new Dictionary<long, StarSystem>();
+        var systemsById = new Dictionary<long, StarSystem>(data.Systems.Count);
+        _neighbourIds.EnsureCapacity(data.Systems.Count);
         SystemsById = systemsById;
         RegionsById = data.Regions.ToDictionary(region => region.Id);
         ConstellationsById = data.Constellations.ToDictionary(constellation => constellation.Id);
@@ -57,8 +58,6 @@ public sealed class StarmapIndex
                 continue;
             }
 
-            _neighbourIds.TryAdd(pair[0], new List<long>());
-            _neighbourIds.TryAdd(pair[1], new List<long>());
             _neighbourIds[pair[0]].Add(pair[1]);
             _neighbourIds[pair[1]].Add(pair[0]);
         }
@@ -86,8 +85,11 @@ public sealed class StarmapIndex
             return Data.Systems.ToList();
         }
 
-        return Data.Systems.Where(system =>
-            (system.Name.Zh + " " + system.Name.En).ToLowerInvariant().Contains(needle, StringComparison.Ordinal)).ToList();
+        bool combined = needle.Contains(' ');
+        return Data.Systems.Where(system => combined
+            ? (system.Name.Zh + " " + system.Name.En).Contains(needle, StringComparison.OrdinalIgnoreCase)
+            : system.Name.Zh?.Contains(needle, StringComparison.OrdinalIgnoreCase) == true ||
+              system.Name.En?.Contains(needle, StringComparison.OrdinalIgnoreCase) == true).ToList();
     }
 
     public string RegionName(long regionId, string locale = "zh-CN")

@@ -30,7 +30,7 @@ public sealed class PilotLedgerViewTests
         var reading=new Reading(source,160,[row,tax],[trade],[ore],[]);
         var book=new PilotLedgerView.Book(now,[reading],[new(source.Name,row,"甲","乙","甲星系"),new(source.Name,tax,"丙","丁","—")],
             [new(source.Name,trade,"矿物","甲","空间站")],[new(source.Name,ore,"冰","冰矿","甲星系",303,202,250)],
-            new(){{now.Date.AddDays(-1),50},{now.Date,160}},new(80,50));
+            new(){{now.Date.AddDays(-1),50},{now.Date,160}},new(80,50),new());
         foreach(var name in new[]{"钱包","账单","刷怪报表","采矿记录"})
         {
             // No service instance or credentials are needed to display a completed response.
@@ -52,6 +52,7 @@ public sealed class PilotLedgerViewTests
             {
                 case "钱包":
                     Assert.Equal(2,Children<DataGrid>(page).Single().Items.Count);
+                    Assert.Contains(Children<TextBlock>(page),x=>x.Text.Contains("无法核对"));
                     var toolbar=Children<WrapPanel>(page).Single(p=>p.Children.OfType<TextBox>().Any());
                     var controls=Children<Control>(toolbar).Where(x=>x is ComboBox or TextBox or Button).ToArray();
                     Assert.Equal(7,controls.Length);
@@ -85,6 +86,38 @@ public sealed class PilotLedgerViewTests
             Assert.Empty(Children<DataGrid>(page));
         }
     });
+
+    [Fact]
+    public async Task WalletBookFiltersByCurrentReaderAndRequiresCompleteDailyBalances()
+    {
+        var dir=System.IO.Directory.CreateTempSubdirectory();
+        try
+        {
+            using var s=new EveDealer.Desktop.Services.DesktopServices(dir.FullName);
+            var day=new DateTime(2026,12,11,0,0,0,DateTimeKind.Utc);
+            var first=new Journal(1,day.AddSeconds(-1),"player_donation",1,100,null,null,"",null,null,null,null);
+            var last=first with {id=2,date=day,amount=-100,balance=0};
+            Reading[] snapshot=[
+                new(new(1,"A",WalletScope),0,[first,last],[],[],[]),
+                new(new(2,"B",WalletScope),101,[first,last with {amount=1,balance=101}],[],[],[])];
+            foreach(var r in snapshot)s.Db.SaveToken(new(r.Pilot.Id,r.Pilot.Name,WalletScope,"","",0,false));
+            Task<PilotLedgerView.Book> Read(long? id)=>PilotLedgerView.LoadBook(s,id,Report.Wallet,default,snapshot,day);
+            var all=await Read(null);
+            Assert.Equal(4,all.Flows.Length);
+            Assert.Equal(200,all.Balances[day.AddDays(-1)]);
+            Assert.Equal(101,all.Balances[day]);
+            Assert.True(all.Checks[1]!.Matches);
+            Assert.Equal(-100,all.Checks[1]!.Net);
+            Assert.Equal(1,all.Checks[2]!.Net);
+            Assert.Equal(0,(await Read(1)).Balances[day]);
+            s.Db.SaveToken(new(2,"B","publicData","","",0,false));
+            var after=await Read(null);
+            Assert.Equal("A",Assert.Single(after.Results).Pilot.Name);
+            Assert.Empty(after.Balances);
+            Assert.Empty((await Read(2)).Flows);
+        }
+        finally {dir.Delete(true);}
+    }
 
     static Task OnSta(Action body)
     {

@@ -250,7 +250,8 @@ internal static class Data
             return new([], "快照时间异常，请检查系统时钟并重新同步。");
         var first = DateTimeOffset.FromUnixTimeSeconds(stamps[a]).ToLocalTime();
         var last = DateTimeOffset.FromUnixTimeSeconds(stamps[b]).ToLocalTime();
-        bool stale = now - stamps.Values.Min() > 900;
+        long validUntil=stamps.Min(x=>x.Value+EveDealer.Core.Services.MarketFreshness.CurrentSeconds(x.Key));
+        bool stale = now>validUntil;
         string status = $"{first:yyyy-MM-dd HH:mm} → {last:yyyy-MM-dd HH:mm}";
         if (Math.Abs((last-first).TotalMinutes)>5) status += " · 采集相差超过 5 分钟";
         if(strategy!=0 && (stale || Math.Abs((last-first).TotalMinutes)>5))
@@ -266,7 +267,7 @@ internal static class Data
                 throw new InvalidDataException("订单数量与快照不一致，请重新同步。");
             cmd.CommandText = $"""
                 SELECT type_id,price,qty,minimum FROM hub_orders WHERE region=$region AND buy={(buy?1:0)}
-                ORDER BY type_id,price {(buy?"DESC":"ASC")},minimum
+                ORDER BY type_id,price {(buy?"DESC":"ASC")},minimum,order_id
                 """;
             using var r = cmd.ExecuteReader();
             Dictionary<int,List<Order>> book = [];
@@ -306,7 +307,7 @@ internal static class Data
         }
         cmd.CommandText = """
             SELECT type_id,SUM(volume*average)/NULLIF(SUM(volume),0),SUM(volume) FROM market_history
-            WHERE region_id=$dest AND date BETWEEN date('now','-29 days') AND date('now') GROUP BY type_id
+            WHERE region_id=$dest AND date >= date('now','-30 days') AND date < date('now') GROUP BY type_id
             """;
         using (var r = cmd.ExecuteReader())
             while (r.Read()) if (!r.IsDBNull(1))
@@ -341,7 +342,7 @@ internal static class Data
             var load=strategy==4 ? Trade.Marginal(deals,limits,MatchAgain,token) :
                 Trade.Load(deals,limits,strategy,(item,left)=>MatchAgain(item,left,-1),token);
 
-            if(DateTimeOffset.UtcNow.ToUnixTimeSeconds()-stamps.Values.Min()>900)
+            if(DateTimeOffset.UtcNow.ToUnixTimeSeconds()>validUntil)
                 return new([],status+" · 计算期间报价已过期，请同步");
             return new(load,$"{status} · 整单投入 {load.Sum(d=>d.Cost):N2} ISK · 货舱 {load.Sum(d=>d.Space):N2} m³ · 预计净利润 {load.Sum(d=>d.Net):N2} ISK");
         }
@@ -352,6 +353,6 @@ internal static class Data
             if(skippedHistory>0)status+=$" · 已排除成交历史过期或时间异常 {skippedHistory:N0} 种";
             if(covered==0 || skippedHistory>0)status+=" · 请选品并点击星域成交更新";
         }
-        return new(deals.OrderByDescending(d=>d.Net).ToList(),status);
+        return new(deals.OrderByDescending(d=>d.Net).ThenBy(d=>d.Item.Id).ToList(),status);
     }
 }

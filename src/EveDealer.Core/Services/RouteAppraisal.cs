@@ -37,7 +37,7 @@ public sealed partial class AppraisalService
                 return new(region,infoName,MarketDepthStatus.Missing,0,[],[]);
             if(info.StampUnix<=0 || info.StampUnix>nowUnix)
                 return new(region,infoName,MarketDepthStatus.InvalidTime,info.StampUnix,[],[]);
-            return new(region,infoName,nowUnix-info.StampUnix>900?MarketDepthStatus.Expired:MarketDepthStatus.Available,info.StampUnix,[],[]);
+            return new(region,infoName,nowUnix-info.StampUnix>MarketFreshness.CurrentSeconds(region)?MarketDepthStatus.Expired:MarketDepthStatus.Available,info.StampUnix,[],[]);
         }
         var origin=Station(originRegion);var destination=Station(destinationRegion);
         Dictionary<int,double> Quote(int region,MarketDepthStatus state,bool buy)

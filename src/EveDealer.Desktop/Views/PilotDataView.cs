@@ -124,12 +124,17 @@ internal sealed partial class PilotDataView:UserControl
     internal void ApplySnapshot(HashSet<string> scopes)
     {
         EnsurePilot();
-        if(request!=null || bound is not (long id,long org))return;
+        if(bound is not (long id,long org))return;
+        if(request!=null && scopes.Contains(Required(source)))return;
         var snapshot=services.Corporations.Find(org,id);
         object? data=source==Resource.Divisions?snapshot?.Divisions:snapshot?.Contracts;
         if(!scopes.Contains(Required(source)) || data==null)
         {
-            if(applied!=null)Reset();
+            if(applied!=null || request!=null)
+            {
+                Reset();
+                if(source==Resource.Divisions)DivisionNames?.Invoke(new(null,null));
+            }
             return;
         }
         if(ReferenceEquals(applied,data))return;
@@ -155,6 +160,9 @@ internal sealed partial class PilotDataView:UserControl
         bids.Clear();
         bidderNote.Visibility=Visibility.Collapsed;
         request?.Cancel();
+        request=null;
+        refresh.IsEnabled=grid.IsEnabled=true;
+        foreach(var button in actions)button.IsEnabled=true;
         var next=(pilot(),corp?.Invoke());
         if(bound!=next)
         {
@@ -246,6 +254,7 @@ internal sealed partial class PilotDataView:UserControl
             note.Text="读取中…";
             var token=await Token(services,id,source,ct);
             void Check(){ct.ThrowIfCancellationRequested();if(identity!=(pilot(),corp?.Invoke()))throw new OperationCanceledException();}
+            Check();
             var org=identity.Corp;
             var info="";
             IEnumerable? rows=null;
@@ -282,7 +291,7 @@ internal sealed partial class PilotDataView:UserControl
                         var depth=await api.Depth(location,token,ct);
                         var types=Names(depth.Select(x=>x.Type));
                         rows=depth.OrderBy(x=>x.Type).ThenBy(x=>x.Buy).Select(x=>new{商品=types.GetValueOrDefault(x.Type,$"#{x.Type}"),方向=x.Buy?"买单":"卖单",价格ISK=x.Price,数量=x.Quantity,累计数量=x.Cumulative,挂单数=x.Orders,类型ID=x.Type}).ToArray();
-                        info="同方向按最优价格起累计，仅本建筑挂单";
+                        info="仅本建筑挂单，按最优价格起累计。剩余量未按起订量撮合。";
                         break;
                     case Resource.Divisions:
                         var div=await services.Corporations.DivisionsAsync(org!.Value,id,token,ct);
@@ -331,17 +340,35 @@ internal sealed partial class PilotDataView:UserControl
             var count=contractCount==null?$" · {grid.Items.Count:N0} 条":"";
             note.Text=$"ESI · {DateTime.Now:MM-dd HH:mm:ss}{count}  {info}";
         }
-        catch(OperationCanceledException){if(identity==bound)note.Text="读取已取消";}
+        catch(OperationCanceledException){if(request==cts && identity==bound)note.Text="读取已取消";}
+        catch(Exception e) when(source==Resource.Market)
+        {
+            if(request!=cts || identity!=bound)return;
+            grid.ItemsSource=null;
+            note.Text=e is Core.Networking.EsiHttpException {StatusCode: System.Net.HttpStatusCode.Forbidden or System.Net.HttpStatusCode.Unauthorized}
+                ? "无权读取该建筑市场，请检查角色授权及建筑访问权限。"
+                : "建筑市场读取失败，已清空旧盘口。"+e.Message;
+        }
         catch(Core.Networking.EsiHttpException e) when(source==Resource.Divisions && e.StatusCode is System.Net.HttpStatusCode.Forbidden or System.Net.HttpStatusCode.Unauthorized)
         {
-            if(identity!=bound)return;
+            if(request!=cts || identity!=bound)return;
             grid.ItemsSource=null;
             if(bound is (long pilotId,long corpId))services.Corporations.Forget(corpId,pilotId,CorporationRead.Divisions);
             DivisionNames?.Invoke(new(null,null));
             services.NotifyHangarsChanged();
             note.Text="无权读取军团部门，已恢复默认名称。请检查授权和职位。";
         }
-        catch(Exception e){note.Text="读取失败，未覆盖已有结果。"+e.Message;}
-        finally{request=null;refresh.IsEnabled=grid.IsEnabled=true;foreach(var b in actions)b.IsEnabled=true;}
+        catch(Core.Networking.EsiHttpException e) when(source==Resource.CorpContracts && e.StatusCode is System.Net.HttpStatusCode.Forbidden or System.Net.HttpStatusCode.Unauthorized)
+        {
+            if(request!=cts || identity!=bound)return;
+            if(bound is (long pilotId,long corpId))services.Corporations.Forget(corpId,pilotId,CorporationRead.Contracts);
+            Reset();
+            note.Text="无权读取军团合同，请检查授权和职位。";
+        }
+        catch(Exception e){if(request==cts && identity==bound)note.Text="读取失败，未覆盖已有结果。"+e.Message;}
+        finally
+        {
+            if(request==cts){request=null;refresh.IsEnabled=grid.IsEnabled=true;foreach(var b in actions)b.IsEnabled=true;}
+        }
     }
 }

@@ -1,4 +1,5 @@
 using System.Globalization;
+using EveDealer.Core.Services;
 using System.Windows;
 using System.Windows.Controls;
 
@@ -6,19 +7,19 @@ namespace Dealer;
 
 internal record ResearchFees(decimal Eiv,decimal Factor,decimal Scc,decimal Tax,decimal Alpha)
 {
-    internal decimal Cost(long baseSeconds,decimal index)
+    internal decimal Cost(decimal baseSeconds,decimal index,long denominator)
     {
-        if(Eiv<=0 || baseSeconds<0 || Factor is <0 or >1 || index is <0 or >100 ||
+        if(Eiv<=0 || baseSeconds<0 || denominator<=0 || Factor is <0 or >1 || index is <0 or >100 ||
             Scc is <0 or >100 || Tax is <0 or >100 || Alpha is <0 or >100)
             throw new ArgumentException("EIV 须为正数，费用倍率为 0–1，百分比为 0–100。");
-        decimal basis=Eiv*.02m*baseSeconds/105;
-        return basis*(index*Factor+Scc+Tax+Alpha)/100;
+        decimal basis=Eiv*.02m*baseSeconds/denominator;
+        return decimal.Round(basis*index*Factor/100)+decimal.Round(basis*Scc/100)
+            +decimal.Round(basis*Tax/100)+decimal.Round(basis*Alpha/100);
     }
 }
 
 internal record Research(long Me,long Te)
 {
-    static readonly int[] Cumulative=[0,105,250,595,1414,3360,8000,19000,45255,107700,256000];
 
     internal static Research Read(string file,int id)
     {
@@ -41,13 +42,12 @@ internal record Research(long Me,long Te)
         return new(me,te);
     }
 
-    internal static long[] Times(long basis,int start,int end,decimal factor)
+    internal static decimal[] Times(long basis,int start,int end,decimal factor)
     {
         if(start<0 || end>10 || end<start || factor is <=0 or >10)
             throw new ArgumentException("目标不得低于当前等级，时间倍率须大于 0 且不超过 10。");
         if(basis<=0 && start!=end)throw new ArgumentException("缺少该项研究工时。");
-        decimal At(int level)=>decimal.Round((decimal)basis*Cumulative[level]/105);
-        return Enumerable.Range(start+1,end-start).Select(i=>Math.Max(1,checked((long)decimal.Round((At(i)-At(i-1))*factor)))).ToArray();
+        return Enumerable.Range(start+1,end-start).Select(i=>IndustryEngine.ResearchBaseSeconds(basis,i)*factor).ToArray();
     }
 }
 
@@ -88,8 +88,8 @@ public partial class Shell
         var meIndex=Parameter("ME 指数 %");
         var teIndex=Parameter("TE 指数 %");
         var discount=Parameter("费用倍率","1");
-        var scc=Parameter("SCC %","4");
-        var tax=Parameter("设施税 %","0");
+        var scc=Parameter("SCC %","2");
+        var tax=Parameter("设施税 %","0.25");
         var alpha=Parameter("Alpha %","0");
         var report=new TextBox{IsReadOnly=true,TextWrapping=TextWrapping.Wrap,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
             Background=Table.Background,Foreground=Table.Foreground,Padding=new Thickness(10)};
@@ -110,27 +110,29 @@ public partial class Shell
                 ResearchFees? fees=string.IsNullOrWhiteSpace(eiv.Text)?null:
                     new(Parse(eiv),Parse(discount),Parse(scc),Parse(tax),Parse(alpha));
                 decimal? total=0;
+                static TimeSpan Display(decimal seconds)=>TimeSpan.FromSeconds(checked((long)decimal.Round(seconds)));
                 string Price(decimal? amount)=>amount is decimal value?$"{value:N2} ISK":"未估算";
-                long Sum(string label,long basis,int step,int start,int end,TextBox index)
+                decimal Sum(string label,long basis,int step,int start,int end,TextBox index)
                 {
                     var times=Research.Times(basis,start,end,f);
                     decimal?[] costs=new decimal?[times.Length];
+                    var baseTimes=Research.Times(basis,start,end,1);
                     if(times.Length>0 && fees!=null && !string.IsNullOrWhiteSpace(index.Text))
                     {
                         decimal rate=Parse(index);
-                        var baseTimes=Research.Times(basis,start,end,1);
-                        for(int i=0;i<times.Length;i++)costs[i]=fees.Cost(baseTimes[i],rate);
+                        for(int i=0;i<times.Length;i++)
+                            costs[i]=fees.Cost(baseTimes[i],rate,basis);
                     }
                     decimal? subtotal=times.Length==0?0:Appraisal.Total(costs);
                     total+=subtotal;
-                    lines.Add($"{label}  {start*step} → {end*step}  ·  {TimeSpan.FromSeconds(times.Sum())}  ·  {Price(subtotal)}");
+                    lines.Add($"{label}  {start*step} → {end*step}  ·  {Display(times.Sum())}  ·  {Price(subtotal)}");
                     for(int i=0;i<times.Length;i++)
-                        lines.Add($"    {(start+i)*step} → {(start+i+1)*step}    {TimeSpan.FromSeconds(times[i])}  ·  {Price(costs[i])}");
+                        lines.Add($"    {(start+i)*step} → {(start+i+1)*step}    基础 {baseTimes[i]:0.###} 秒 · 有效 {Display(times[i])}  ·  {Price(costs[i])}");
                     return times.Sum();
                 }
-                long seconds=checked(Sum("ME",data.Me,1,a.SelectedIndex,b.SelectedIndex,meIndex)+Sum("TE",data.Te,2,c.SelectedIndex,d.SelectedIndex,teIndex));
-                lines.Insert(0,$"顺序研究合计 {TimeSpan.FromSeconds(seconds)}（天.时:分:秒） · 费用 {Price(total)}");
-                lines.Insert(1,"原图模拟，不计排队。填入 EIV 与对应指数才能估费。时间倍率不影响费用，费用倍率仅作用于星系指数。税率为示例。");
+                decimal seconds=checked(Sum("ME",data.Me,1,a.SelectedIndex,b.SelectedIndex,meIndex)+Sum("TE",data.Te,2,c.SelectedIndex,d.SelectedIndex,teIndex));
+                lines.Insert(0,$"顺序研究合计 {Display(seconds)}（天.时:分:秒） · 费用 {Price(total)}");
+                lines.Insert(1,"按本图首级工时换算 PTV，逐级分项取整估费。原图模拟，不计排队。填入 EIV 与对应指数才能估费。时间倍率不影响费用，费用倍率仅作用于星系指数。税率为示例。");
                 report.Text=string.Join(Environment.NewLine,lines);
             }
             catch(Exception ex){report.Text=ex.Message;}

@@ -40,7 +40,7 @@ public sealed class MarketHistoryProvenanceTests
             using var db = new DealerDb(Path.Combine(temp.FullName, "dealer.db"));
             using var esi = new HistoryEsi();
             var sync = new MarketSyncService(esi, db);
-            var today = DateOnly.FromDateTime(DateTime.UtcNow);
+            var today = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(-1);
             esi.Body = "[" + History(today.ToString("yyyy-MM-dd")).Trim('[', ']') + "," + History(today.AddDays(-1).ToString("yyyy-MM-dd"), 117, 2900).Trim('[', ']') + "]";
             esi.Expires = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.AddDays(3).ToUnixTimeSeconds());
             long before = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -108,8 +108,8 @@ public sealed class MarketHistoryProvenanceTests
             long now = at.ToUnixTimeSeconds();
             var today = DateOnly.FromDateTime(at.UtcDateTime);
             MarketHistoryRow Row(int region,int daysAgo,double avg,long vol)=>new(region,Type,today.AddDays(-daysAgo).ToString("yyyy-MM-dd"),avg,avg,avg,1,vol);
-            db.UpsertMarketHistory(10000002,Type,[Row(10000002,0,100,10),Row(10000002,6,110,20),Row(10000002,7,999,100)],now-100,now+3600);
-            db.UpsertMarketHistory(10000043,Type,[Row(10000043,0,50,5)],now-7200,now-1);
+            db.UpsertMarketHistory(10000002,Type,[Row(10000002,1,100,10),Row(10000002,7,110,20),Row(10000002,8,999,100),Row(10000002,0,888,500)],now-100,now+3600);
+            db.UpsertMarketHistory(10000043,Type,[Row(10000043,1,50,5)],now-7200,now-1);
             db.UpsertMarketHistory(10000032,Type,[Row(10000032,0,1,0)],now-100,now+3600);
             db.UpsertMarketHistory(10000030,Type,[Row(10000030,0,70,9)],now+3600,now+7200);
 
@@ -137,7 +137,7 @@ public sealed class MarketHistoryProvenanceTests
         {
             using var db = new DealerDb(Path.Combine(temp.FullName, "dealer.db"));
             long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            var today = DateOnly.FromDateTime(DateTime.UtcNow);
+            var today = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(-1);
             MarketHistoryRow Row(int region,double avg,long vol)=>new(region,Type,today.ToString("yyyy-MM-dd"),avg,avg,avg,1,vol);
             db.UpsertMarketHistory(10000002,Type,[Row(10000002,100,10)],now-100,now+3600);
             db.UpsertMarketHistory(10000032,Type,[Row(10000032,1,0)],now-100,now+3600);

@@ -16,6 +16,7 @@ public sealed class DesktopServices : IDisposable
     public DealerDb Db { get; }
     public string LastDbCheck { get; set; } = "等待检查";
     public CharacterStore Characters { get; }
+    internal readonly System.Collections.Concurrent.ConcurrentDictionary<(string Build,EveDealer.Core.Models.LpOfferRow Offer),int> VerifiedLpCopies=new();
     public IndustryStore IndustryStore { get; }
     public ExtendedStore ExtendedStore { get; }
     public EsiClient Esi { get; }

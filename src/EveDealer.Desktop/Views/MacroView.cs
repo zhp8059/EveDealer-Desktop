@@ -7,6 +7,7 @@ using System.Windows.Data;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using EveDealer.Core.Configuration;
+using EveDealer.Core.Services;
 using EveDealer.Desktop.Services;
 using Microsoft.Data.Sqlite;
 
@@ -22,13 +23,14 @@ namespace EveDealer.Desktop.Views;
 public sealed class MacroView : UserControl
 {
     private const int MacroRegionId = 10000002; // 吉他（The Forge）
-    private const double SalesTax = 0.025;
-    private const double BrokerFee = 0.035;
+    private long? _pilot;
+    private double SalesTax;
+    private double BrokerFee;
     private const double TargetMargin = 0.05;
-    private const double SystemCostIndex = 0.055;
-    private const double SccSurcharge = 0.04;
-    private const double JobTaxRate = 0.0025;
-    private const double ProductMe = 2.0;
+    private double SystemCostIndex;
+    private double SccSurcharge;
+    private double JobTaxRate;
+    private const int ProductMe = 2;
     private const double ProductTe = 4.0;
     private const int ScanLimit = 6000;
     private const string IndexHistoryKvKey = "macro_price_index_history";
@@ -134,6 +136,7 @@ public sealed class MacroView : UserControl
     {
         _services = services;
         _host = host;
+        _pilot=host?.ActiveCharacterId;
         _busyButtons = [_recalcBtn, _priceBtn, _sampleBtn];
 
         _recalcBtn.SetResourceReference(FrameworkElement.StyleProperty, "PrimaryButtonStyle");
@@ -254,7 +257,7 @@ public sealed class MacroView : UserControl
             cardsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             var spec = PriceIndexGroups[i];
             var valBlock = new TextBlock { Text = "—", FontSize = 18, FontWeight = FontWeights.Bold };
-            var subBlock = new TextBlock { Text = "前日快照：—", FontSize = 11.5 };
+            var subBlock = new TextBlock { Text = "上次快照：—", FontSize = 11.5 };
             var margin = i < PriceIndexGroups.Length - 1 ? new Thickness(0, 0, 6, 0) : new Thickness(0);
             AddMetricCard(cardsGrid, i, spec.Name, valBlock, subBlock, margin);
             _indexCards[spec.Key] = (valBlock, subBlock);
@@ -376,7 +379,7 @@ public sealed class MacroView : UserControl
         AddColumn(grid, "买单", nameof(PriceIndexSampleRow.BuyText), 95, nameof(PriceIndexSampleRow.Buy), right);
         AddColumn(grid, "卖单", nameof(PriceIndexSampleRow.SellText), 95, nameof(PriceIndexSampleRow.Sell), right);
         AddColumn(grid, "中间价", nameof(PriceIndexSampleRow.MidPriceText), 95, nameof(PriceIndexSampleRow.MidPrice), right);
-        AddColumn(grid, "30日成交量", nameof(PriceIndexSampleRow.VolumeText), 110, nameof(PriceIndexSampleRow.Volume), right);
+        AddColumn(grid, "30日日均量", nameof(PriceIndexSampleRow.VolumeText), 110, nameof(PriceIndexSampleRow.Volume), right);
         AddColumn(grid, "权重", nameof(PriceIndexSampleRow.WeightText), 76, nameof(PriceIndexSampleRow.Weight), right);
         AddColumn(grid, "样本指数", nameof(PriceIndexSampleRow.SampleIndexText), 90, nameof(PriceIndexSampleRow.SampleIndex), right);
     }
@@ -452,6 +455,10 @@ public sealed class MacroView : UserControl
                     progress.Report(("正在同步吉他公开盘口…", 10));
                     await Task.Run(() => _services.MarketSync.SyncHubOrdersAsync(MacroRegionId, 6, null, progress, ct), ct);
 
+                    var cache=_services.Db.LoadMarketHistoryFreshness(MacroRegionId);
+                    var now=DateTimeOffset.UtcNow;
+                    sampleIds=sampleIds.Where(t=>!cache.TryGetValue(t,out var entry) ||
+                        !MarketFreshness.CanReuseHistory(entry.Fetched,entry.Expires,now)).ToArray();
                     int done=0;
                     await Parallel.ForEachAsync(sampleIds, new ParallelOptions { MaxDegreeOfParallelism=2, CancellationToken=ct }, async (tid,token) =>
                     {
@@ -505,20 +512,20 @@ public sealed class MacroView : UserControl
     private void RenderEnvironment(ManufacturingEnvReport env)
     {
         var m = env.Metrics;
-        _prosperityVal.Text = FormatPct(m.Prosperity);
+        _prosperityVal.Text = m.Products==0 ? "—" : FormatPct(m.Prosperity);
         _prosperitySub.Text = $"有利润 {m.Profitable} / 计算 {m.Products}";
 
-        _profitSpaceVal.Text = FormatCompact(m.ProfitSpace) + " ISK/天";
+        _profitSpaceVal.Text = m.Products==0 ? "—" : FormatCompact(m.ProfitSpace) + " ISK/天";
         _profitSpaceSub.Text = "有利润产品合计";
 
-        _lineDemandVal.Text = $"{m.LineDemand.ToString("F1", CultureInfo.InvariantCulture)} 条";
+        _lineDemandVal.Text = m.Products==0 ? "—" : $"{m.LineDemand.ToString("F1", CultureInfo.InvariantCulture)} 条";
         _lineDemandSub.Text = "单条产线满产";
 
-        _avgProfitVal.Text = FormatCompact(m.AverageProfit) + " ISK/天";
+        _avgProfitVal.Text = m.Products==0 ? "—" : FormatCompact(m.AverageProfit) + " ISK/天";
         _avgProfitSub.Text = "有利润产品平均";
 
         _envDataText.Text =
-            $"候选 {env.CandidateCount} ｜ 可计算 {env.ComputedCount} ｜ 缺价/缺配方 {env.Missing} ｜ 目标利润率 > {(TargetMargin * 100.0).ToString("F0", CultureInfo.InvariantCulture)}%";
+            $"候选 {env.CandidateCount} ｜ 可计算 {env.ComputedCount} ｜ 数据或供给不足 {env.Missing} ｜ 目标利润率 > {(TargetMargin * 100.0).ToString("F0", CultureInfo.InvariantCulture)}%";
 
         _categoryGrid.ItemsSource = env.ByCategory;
         _techGrid.ItemsSource = env.ByTech;
@@ -530,12 +537,15 @@ public sealed class MacroView : UserControl
         foreach (var group in indices.Groups)
         {
             if (!_indexCards.TryGetValue(group.Key, out var card)) continue;
+            var turnover=group.Samples.Sum(s=>s.Value);
+            var covered=group.Samples.Where(s=>s.SampleIndex.HasValue && s.Value>0).ToList();
+            card.Value.ToolTip=$"有效样本 {covered.Count}/{group.Samples.Count}，成交额覆盖 {(turnover>0?covered.Sum(s=>s.Value)/turnover:0):P2}。缺基础价或成交额的样本不参与加权。";
             card.Value.Text = group.Index.HasValue
                 ? group.Index.Value.ToString("F2", CultureInfo.InvariantCulture)
                 : "—";
             card.Sub.Text = group.ChangePct.HasValue
-                ? $"前日快照：{group.ChangePct.Value.ToString("+0.00;-0.00;0.00", CultureInfo.InvariantCulture)}%"
-                : "前日快照：—";
+                ? $"上次快照：{group.ChangePct.Value.ToString("+0.00;-0.00;0.00", CultureInfo.InvariantCulture)}%"
+                : "上次快照：—";
         }
 
         _suppressComboEvent = true;
@@ -569,7 +579,7 @@ public sealed class MacroView : UserControl
         var idxText = group.Index.HasValue
             ? group.Index.Value.ToString("F2", CultureInfo.InvariantCulture)
             : "—";
-        _indexNoteText.Text = $"指数 {idxText} ｜ 30日成交额（本地）合计 {FormatCompact(group.TotalValue)} ｜ 历史 见下方";
+        _indexNoteText.Text = $"指数 {idxText} ｜ 近30日估算日均成交额 {FormatCompact(group.TotalValue)} ｜ 历史 见下方";
 
         _currentChartSeries = group.HistorySeries.ToList();
         DrawIndexChart(_currentChartSeries);
@@ -717,8 +727,9 @@ public sealed class MacroView : UserControl
         EnsureMacroKvTable(conn);
 
         var typeColumns = GetTableColumns(conn, "sde_types");
-        var indices = ComputePriceIndices(conn, typeColumns, regionId, recordSnapshot: true);
-        var env = ComputeManufacturingEnvironment(conn, typeColumns, regionId);
+        var now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var indices = ComputePriceIndices(conn, typeColumns, regionId, now);
+        var env = ComputeManufacturingEnvironment(conn, typeColumns, regionId, now);
         return new MacroReport(indices, env);
     }
 
@@ -726,18 +737,18 @@ public sealed class MacroView : UserControl
         SqliteConnection conn,
         HashSet<string> typeColumns,
         int regionId,
-        bool recordSnapshot)
+        long now)
     {
         var allIds = GetAllSampleTypeIds();
-        var prices = LoadGlobalPrices(conn, allIds);
-        var stats = LoadMarketStats(conn, regionId, allIds);
-        var avgDailyVol = LoadHistoryAvgDailyVolume(conn, regionId, allIds, days: 30);
+        var prices = LoadGlobalPrices(conn, allIds,now);
+        var stats = LoadMarketStats(regionId,allIds,now);
+        var avgDailyVol = LoadHistoryAvgDailyVolume(conn, regionId, allIds, now);
         var hasBasePriceCol = typeColumns.Contains("base_price");
         var typeInfo = LoadSampleTypeInfo(conn, allIds, hasBasePriceCol);
 
-        var historyMap = LoadIndexSnapshotHistory(conn);
-        var today = DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-        var cutoff = DateTime.UtcNow.AddDays(-30).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        var historyMap = LoadIndexSnapshotHistory(conn,regionId);
+        var today = DateTimeOffset.FromUnixTimeSeconds(now).UtcDateTime.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        var cutoff = DateTimeOffset.FromUnixTimeSeconds(now).UtcDateTime.AddDays(-30).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
         var groups = new List<PriceIndexGroupReport>();
         foreach (var spec in PriceIndexGroups)
@@ -769,13 +780,7 @@ public sealed class MacroView : UserControl
                 var basePrice = ResolveBasePrice(spec, tid, info.BasePrice);
                 double? sampleIndex = (mid > 0 && basePrice > 0) ? (mid * 100.0 / basePrice) : null;
 
-                avgDailyVol.TryGetValue(tid, out var volume);
-                var volumeSource = "30日历史";
-                if (volume <= 0)
-                {
-                    volume = mstat.SellVolume;
-                    volumeSource = "当前卖单量";
-                }
+                var volumeSource=avgDailyVol.TryGetValue(tid,out var volume) ? "30日记录日均" : "历史缺失或过期";
 
                 var value = (volume > 0 && mid > 0) ? volume * mid : 0.0;
                 if (sampleIndex.HasValue)
@@ -803,7 +808,7 @@ public sealed class MacroView : UserControl
             for (var i = 0; i < samples.Count; i++)
             {
                 var s = samples[i];
-                var weight = totalValue > 0 ? s.Value / totalValue * 100.0 : 0.0;
+                var weight = s.SampleIndex.HasValue && totalValue > 0 ? s.Value / totalValue * 100.0 : 0.0;
                 samples[i] = s with { Weight = weight };
             }
 
@@ -815,7 +820,7 @@ public sealed class MacroView : UserControl
                 ? (groupIndex.Value - previous.Value) / previous.Value * 100.0
                 : null;
 
-            var chartSeries = ComputeIndexHistorySeries(conn, spec, typeInfo, regionId, cutoff);
+            var chartSeries = ComputeIndexHistorySeries(conn, spec, typeInfo, regionId, cutoff,today);
 
             groups.Add(new PriceIndexGroupReport(
                 spec.Key,
@@ -827,7 +832,7 @@ public sealed class MacroView : UserControl
                 samples,
                 chartSeries));
 
-            if (recordSnapshot && groupIndex.HasValue)
+            if (groupIndex.HasValue)
             {
                 histList = histList
                     .Where(e => !string.Equals(e.Date, today, StringComparison.Ordinal))
@@ -840,8 +845,7 @@ public sealed class MacroView : UserControl
             }
         }
 
-        if (recordSnapshot)
-            SaveIndexSnapshotHistory(conn, historyMap);
+        if(historyMap.Count>0)SaveIndexSnapshotHistory(conn,regionId,historyMap);
 
         return new PriceIndicesReport(regionId, today, groups);
     }
@@ -851,7 +855,7 @@ public sealed class MacroView : UserControl
         IndexGroupSpec spec,
         Dictionary<int, SampleTypeInfo> typeInfo,
         int regionId,
-        string cutoff)
+        string cutoff,string today)
     {
         var byDate = new SortedDictionary<string, Dictionary<int, (double Mid, long Volume)>>(StringComparer.Ordinal);
         if (spec.Ids.Length > 0)
@@ -860,6 +864,7 @@ public sealed class MacroView : UserControl
             var placeholders = new List<string>(spec.Ids.Length);
             cmd.Parameters.AddWithValue("$reg", regionId);
             cmd.Parameters.AddWithValue("$cut", cutoff);
+            cmd.Parameters.AddWithValue("$today",today);
             for (var i = 0; i < spec.Ids.Length; i++)
             {
                 var pName = $"$t{i}";
@@ -872,7 +877,7 @@ public sealed class MacroView : UserControl
                 FROM market_history
                 WHERE region_id = $reg
                   AND type_id IN ({string.Join(",", placeholders)})
-                  AND date >= $cut
+                  AND date >= $cut AND date < $today
                 ORDER BY date ASC;
                 """;
             using var r = cmd.ExecuteReader();
@@ -917,21 +922,31 @@ public sealed class MacroView : UserControl
         return result;
     }
 
-    private static ManufacturingEnvReport ComputeManufacturingEnvironment(
+    private ManufacturingEnvReport ComputeManufacturingEnvironment(
         SqliteConnection conn,
         HashSet<string> typeColumns,
-        int regionId)
+        int regionId,long now)
     {
+        var custom=_services.ExtendedStore.GetCustomPriceMap();
+        var fees=SettingsView.Calculation(_services,_pilot);
+        var index=_services.IndustryStore.Index(enabled:fees.IncludeJobCost);
+        SystemCostIndex=index.Rate;
+        JobTaxRate=(fees.Facility+fees.Alpha)/100;
+        SccSurcharge=fees.Scc/100;
+        SalesTax=fees.SalesTaxPercent/100;
+        BrokerFee=fees.BrokerFeePercent/100;
         var hasMetaGroup = typeColumns.Contains("meta_group_id");
-        var hasTechLevel = typeColumns.Contains("tech_level");
+        using var techCheck=conn.CreateCommand();
+        techCheck.CommandText="SELECT 1 FROM sde_industry_attributes WHERE tech_level IS NOT NULL LIMIT 1";
+        var hasTechLevel = techCheck.ExecuteScalar()!=null;
         var hasBasePrice = typeColumns.Contains("base_price");
 
         var notes = new List<string>
         {
-            "参数：产品蓝图 ME2/TE4；NPC 空间站无建筑/改装件加成；系统成本指数 5.5%；NPC 设施税 0.25%；SCC 附加 4%；成品销售扣销售税 2.5% + 中介费 3.5%；利润率 >5% 记为有利润产品。",
+             $"参数：产品蓝图 ME2/TE4；NPC 空间站无建筑/改装件加成；系统成本指数 {SystemCostIndex:P2}（{index.Label}），设施与 Alpha {JobTaxRate:P2}，SCC {SccSurcharge:P2}；成品销售扣销售税 {SalesTax:0.###%} + 中介费 {BrokerFee:0.###%}；利润率 >5% 记为有利润产品。",
             "利润空间 = Σ(有利润产品 × 日均交易量 × 单件利润)；产线需求 = Σ(日均交易量 / 单条产线日产量)；平均单线日利润 = 有利润产品的平均日利润（单线满产）。",
-            "当前版本未递归拆解组件；组件直接材料按本地盘口/调整价的市场价计。这是和原版“组件全分解、反应不分解”的已知差异。",
-            "材料和产品优先使用本地缓存盘口卖价；缺失盘口时退回调整价/平均价。扫描使用本地缓存，不会自动联网更新。"
+            "按单流程直接采购组件，不递归拆解。材料按覆盖全部需求的最高卖价预算，成品按卖一挂单，手动价优先。",
+            "作业估值只用调整价。缺有效报价、供给、计费依据或成交历史时跳过。无可计算产品时显示 —。"
         };
 
         if (!hasMetaGroup || !hasTechLevel || !hasBasePrice)
@@ -966,9 +981,10 @@ public sealed class MacroView : UserControl
         var productIds = candidates.Select(c => c.TypeId).ToList();
         var allIds = productIds.Concat(materialIds).Distinct().ToArray();
 
-        var prices = LoadGlobalPrices(conn, allIds);
-        var stats = LoadMarketStats(conn, regionId, allIds);
-        var volumeHistory = LoadHistoryAvgDailyVolume(conn, regionId, productIds, days: 30);
+        var prices = LoadGlobalPrices(conn, allIds,now);
+        var asks = _services.Db.LoadCurrentOrders(regionId,false,out _,allIds);
+        var rate = SystemCostIndex + SccSurcharge + JobTaxRate;
+        var volumeHistory = LoadHistoryAvgDailyVolume(conn, regionId, productIds, now);
 
         var rows = new List<EnvProductRow>();
         var missing = 0;
@@ -981,31 +997,31 @@ public sealed class MacroView : UserControl
                 continue;
             }
 
-            var units = Math.Max(1, cand.ProductQty);
+            var units = cand.ProductQty;
+            bool complete=index.Reliable;
             var materialCost = 0.0;
             var eiv = 0.0;
-            var meFactor = 1.0 - ProductMe / 100.0;
 
             foreach (var m in mats)
             {
-                var qty = Math.Max(1L, (long)Math.Ceiling(m.Quantity * meFactor - 1e-9));
-                prices.TryGetValue(m.MaterialTypeId, out var mp);
-                stats.TryGetValue(m.MaterialTypeId, out var ms);
-                var mUnitPrice = ResolveProductOrMaterialPrice(mp, ms);
-                materialCost += mUnitPrice * qty;
-                eiv += mp.Adjusted * m.Quantity;
+                var qty = IndustryEngine.CalcRequiredMaterial(m.Quantity,1,ProductMe,0,false);
+                var adjusted = prices.GetValueOrDefault(m.MaterialTypeId).Adjusted;
+                var price = custom.GetValueOrDefault(m.MaterialTypeId);
+                if(price<=0)price=AppraisalService.BudgetUnitPrice(asks.GetValueOrDefault(m.MaterialTypeId)??[],qty)??0;
+                if(qty<=0 || price<=0 || (rate>0 && adjusted<=0)){complete=false;break;}
+                materialCost += price * qty;
+                if(rate>0)eiv += adjusted * m.Quantity;
             }
 
-            eiv = Math.Round(eiv);
-            var jobCost = eiv * (SystemCostIndex + SccSurcharge + JobTaxRate);
+            var jobCost = eiv * rate;
             var totalCost = materialCost + jobCost;
             var unitCost = totalCost / units;
 
-            prices.TryGetValue(cand.TypeId, out var pp);
-            stats.TryGetValue(cand.TypeId, out var ps);
-            var unitPrice = ResolveProductOrMaterialPrice(pp, ps);
+            var unitPrice = custom.GetValueOrDefault(cand.TypeId);
+            if(unitPrice<=0)unitPrice=asks.GetValueOrDefault(cand.TypeId)?[0].Price??0;
 
-            if (unitCost <= 0 || unitPrice <= 0)
+            if (!complete || !double.IsFinite(unitCost) || !double.IsFinite(unitPrice) ||
+                unitCost <= 0 || unitPrice <= 0 || !volumeHistory.TryGetValue(cand.TypeId,out var dailyVol))
             {
                 missing++;
                 continue;
@@ -1014,9 +1030,6 @@ public sealed class MacroView : UserControl
             var netPrice = unitPrice * (1.0 - SalesTax - BrokerFee);
             var profit = netPrice - unitCost;
             var margin = profit / unitCost;
-
-            volumeHistory.TryGetValue(cand.TypeId, out var dailyVol);
-            if (dailyVol <= 0) dailyVol = ps.SellVolume;
 
             var timeSeconds = Math.Max(0.0, cand.TimeSeconds * (1.0 - ProductTe / 100.0));
             var dailyOutput = timeSeconds > 0 ? units * 86400.0 / timeSeconds : 0.0;
@@ -1075,15 +1088,6 @@ public sealed class MacroView : UserControl
         return new AggregateMetrics(total, profitable.Count, prosperity, profitSpace, lineDemand, avgProfit);
     }
 
-    private static double ResolveProductOrMaterialPrice(GlobalPrice price, MarketStat stat)
-    {
-        if (stat.Sell > 0) return stat.Sell;
-        if (price.Adjusted > 0) return price.Adjusted;
-        if (price.Average > 0) return price.Average;
-        if (stat.Buy > 0) return stat.Buy;
-        return 0.0;
-    }
-
     private static double ResolveBasePrice(IndexGroupSpec spec, int typeId, double dbBasePrice)
     {
         if (spec.BaseOverride.TryGetValue(typeId, out var ov) && ov > 0)
@@ -1136,11 +1140,11 @@ public sealed class MacroView : UserControl
         cmd.ExecuteNonQuery();
     }
 
-    private static Dictionary<string, List<SnapshotEntry>> LoadIndexSnapshotHistory(SqliteConnection conn)
+    private static Dictionary<string, List<SnapshotEntry>> LoadIndexSnapshotHistory(SqliteConnection conn,int regionId)
     {
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "SELECT value FROM macro_kv WHERE key = $k LIMIT 1;";
-        cmd.Parameters.AddWithValue("$k", IndexHistoryKvKey);
+        cmd.Parameters.AddWithValue("$k", IndexHistoryKvKey+"_"+regionId);
         var raw = cmd.ExecuteScalar()?.ToString();
         if (string.IsNullOrWhiteSpace(raw))
             return new Dictionary<string, List<SnapshotEntry>>(StringComparer.Ordinal);
@@ -1155,15 +1159,15 @@ public sealed class MacroView : UserControl
         }
     }
 
-    private static void SaveIndexSnapshotHistory(SqliteConnection conn, Dictionary<string, List<SnapshotEntry>> map)
+    private static void SaveIndexSnapshotHistory(SqliteConnection conn,int regionId, Dictionary<string, List<SnapshotEntry>> map)
     {
         var json = JsonSerializer.Serialize(map);
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             INSERT INTO macro_kv (key, value) VALUES ($k, $v)
-            ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE value<>excluded.value;
             """;
-        cmd.Parameters.AddWithValue("$k", IndexHistoryKvKey);
+        cmd.Parameters.AddWithValue("$k", IndexHistoryKvKey+"_"+regionId);
         cmd.Parameters.AddWithValue("$v", json);
         cmd.ExecuteNonQuery();
     }
@@ -1194,16 +1198,20 @@ public sealed class MacroView : UserControl
         int limit)
     {
         var metaClause = hasMetaGroup ? " AND COALESCE(t.meta_group_id, 0) != 4" : "";
-        var techSelect = hasTechLevel ? "COALESCE(t.tech_level, 0)" : "0";
+        var techSelect = hasTechLevel ? "COALESCE((SELECT tech_level FROM sde_industry_attributes a WHERE a.type_id=t.type_id), 0)" : "0";
 
         var fromWhere = $"""
             FROM sde_types t
             JOIN sde_groups g ON g.group_id = t.group_id
             JOIN sde_activity_products b ON b.product_type_id = t.type_id
-            LEFT JOIN sde_blueprint_activities a
+            JOIN sde_blueprint_activities a
                    ON a.blueprint_type_id = b.blueprint_type_id AND a.activity = 'manufacturing'
             LEFT JOIN sde_categories c ON c.category_id = g.category_id
-            WHERE b.activity = 'manufacturing'
+            WHERE b.activity = 'manufacturing' AND EXISTS (SELECT 1 FROM sde_types bp WHERE bp.type_id=b.blueprint_type_id AND bp.published=1)
+              AND a.time_seconds>0 AND b.quantity>0 AND COALESCE(b.probability,1)=1
+              AND NOT EXISTS (SELECT 1 FROM sde_activity_products other WHERE other.blueprint_type_id=b.blueprint_type_id
+                              AND other.activity=b.activity AND other.product_type_id<>b.product_type_id)
+              AND EXISTS (SELECT 1 FROM sde_activity_materials m WHERE m.blueprint_type_id=b.blueprint_type_id AND m.activity=b.activity)
               AND t.published = 1
               AND t.market_group_id IS NOT NULL
               AND COALESCE(g.category_id, 0) NOT IN (9, 16){metaClause}
@@ -1226,10 +1234,9 @@ public sealed class MacroView : UserControl
                        COALESCE(NULLIF(c.name_zh, ''), NULLIF(c.name_en, ''), '未知') AS category_name,
                        {techSelect} AS tech_level,
                        b.blueprint_type_id,
-                       COALESCE(b.quantity, 1) AS product_qty,
-                       COALESCE(a.time_seconds, 0) AS time_seconds
+                       b.quantity, a.time_seconds
                 {fromWhere}
-                ORDER BY t.type_id
+                ORDER BY t.type_id,b.blueprint_type_id
                 LIMIT $lim;
                 """;
             cmd.Parameters.AddWithValue("$lim", limit);
@@ -1316,7 +1323,7 @@ public sealed class MacroView : UserControl
 
     private static Dictionary<int, GlobalPrice> LoadGlobalPrices(
         SqliteConnection conn,
-        IReadOnlyList<int> typeIds)
+        IReadOnlyList<int> typeIds,long now)
     {
         var map = new Dictionary<int, GlobalPrice>();
         foreach (var chunk in typeIds.Chunk(700))
@@ -1329,50 +1336,25 @@ public sealed class MacroView : UserControl
                 cmd.Parameters.AddWithValue(ph[i], chunk[i]);
             }
             cmd.CommandText = $"""
-                SELECT type_id, COALESCE(adjusted_price, 0), COALESCE(average_price, 0)
+                SELECT type_id, COALESCE(adjusted_price, 0), COALESCE(average_price, 0),updated_at
                 FROM market_prices
                 WHERE type_id IN ({string.Join(",", ph)});
                 """;
             using var r = cmd.ExecuteReader();
             while (r.Read())
-                map[r.GetInt32(0)] = new GlobalPrice(r.GetDouble(1), r.GetDouble(2));
+                if(MarketFreshness.Daily(r.GetInt64(3),now)==QuoteState.Current)map[r.GetInt32(0)] = new GlobalPrice(r.GetDouble(1), r.GetDouble(2));
         }
         return map;
     }
 
-    private static Dictionary<int, MarketStat> LoadMarketStats(
-        SqliteConnection conn,
-        int regionId,
-        IReadOnlyList<int> typeIds)
+    private Dictionary<int,MarketStat> LoadMarketStats(int regionId,IReadOnlyList<int> types,long now)
     {
-        var map = new Dictionary<int, MarketStat>();
-        foreach (var chunk in typeIds.Chunk(700))
+        var map=new Dictionary<int,MarketStat>();
+        foreach(var (id,hubs) in _services.Db.LoadHubQuotes(types,[regionId]))
         {
-            using var cmd = conn.CreateCommand();
-            cmd.Parameters.AddWithValue("$reg", regionId);
-            var ph = new string[chunk.Length];
-            for (var i = 0; i < chunk.Length; i++)
-            {
-                ph[i] = $"$m{i}";
-                cmd.Parameters.AddWithValue(ph[i], chunk[i]);
-            }
-            cmd.CommandText = $"""
-                SELECT type_id,
-                       MAX(CASE WHEN is_buy = 1 THEN price ELSE 0 END) AS buy_price,
-                       MIN(CASE WHEN is_buy = 0 THEN price ELSE NULL END) AS sell_price,
-                       SUM(CASE WHEN is_buy = 0 THEN qty ELSE 0 END) AS sell_vol
-                FROM hub_orders
-                WHERE region_id = $reg AND type_id IN ({string.Join(",", ph)})
-                GROUP BY type_id;
-                """;
-            using var r = cmd.ExecuteReader();
-            while (r.Read())
-            {
-                var buy = r.IsDBNull(1) ? 0.0 : r.GetDouble(1);
-                var sell = r.IsDBNull(2) ? 0.0 : r.GetDouble(2);
-                var sellVol = r.IsDBNull(3) ? 0L : r.GetInt64(3);
-                map[r.GetInt32(0)] = new MarketStat(buy, sell, sellVol);
-            }
+            var q=hubs[regionId];
+            if(MarketFreshness.Hub(regionId,q.Stamp,now)==QuoteState.Current)
+                map[id]=new(q.Buy,q.Sell);
         }
         return map;
     }
@@ -1381,15 +1363,18 @@ public sealed class MacroView : UserControl
         SqliteConnection conn,
         int regionId,
         IReadOnlyList<int> typeIds,
-        int days)
+        long now)
     {
         var map = new Dictionary<int, double>();
-        var cutoff = DateTime.UtcNow.AddDays(-days).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        var day=DateTimeOffset.FromUnixTimeSeconds(now).UtcDateTime;
+        var today=day.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture);
+        var cutoff = day.AddDays(-30).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         foreach (var chunk in typeIds.Chunk(700))
         {
             using var cmd = conn.CreateCommand();
             cmd.Parameters.AddWithValue("$reg", regionId);
             cmd.Parameters.AddWithValue("$cut", cutoff);
+            cmd.Parameters.AddWithValue("$today",today);
             var ph = new string[chunk.Length];
             for (var i = 0; i < chunk.Length; i++)
             {
@@ -1397,16 +1382,17 @@ public sealed class MacroView : UserControl
                 cmd.Parameters.AddWithValue(ph[i], chunk[i]);
             }
             cmd.CommandText = $"""
-                SELECT type_id, COUNT(*) AS cnt, SUM(volume) AS total_vol
-                FROM market_history
+                SELECT type_id, COUNT(*) AS cnt, SUM(volume) AS total_vol,fetched,expires
+                FROM market_history JOIN market_history_sync USING(region_id,type_id)
                 WHERE region_id = $reg
                   AND type_id IN ({string.Join(",", ph)})
-                  AND date >= $cut
+                  AND date >= $cut AND date < $today
                 GROUP BY type_id;
                 """;
             using var r = cmd.ExecuteReader();
             while (r.Read())
             {
+                if(!MarketFreshness.CanReuseHistory(r.GetInt64(3),r.GetInt64(4),DateTimeOffset.FromUnixTimeSeconds(now)))continue;
                 var cnt = Math.Max(1, r.GetInt32(1));
                 var totalVol = r.IsDBNull(2) ? 0.0 : r.GetDouble(2);
                 map[r.GetInt32(0)] = totalVol / cnt;
@@ -1454,7 +1440,7 @@ public sealed class MacroView : UserControl
 
     private readonly record struct SampleTypeInfo(string Name, double BasePrice);
     private readonly record struct GlobalPrice(double Adjusted, double Average);
-    private readonly record struct MarketStat(double Buy, double Sell, long SellVolume);
+    private readonly record struct MarketStat(double Buy, double Sell);
     private readonly record struct MaterialQty(int MaterialTypeId, long Quantity);
 
     private sealed record CandidateProduct(
@@ -1528,7 +1514,7 @@ public sealed class MacroView : UserControl
         public string BuyText => FormatIsk(Buy);
         public string SellText => FormatIsk(Sell);
         public string MidPriceText => FormatIsk(MidPrice);
-        public string VolumeText => FormatCompact(Volume);
+        public string VolumeText => VolumeSource=="历史缺失或过期" ? "—" : FormatCompact(Volume);
         public string WeightText => $"{Weight.ToString("F2", CultureInfo.InvariantCulture)}%";
         public string SampleIndexText => SampleIndex.HasValue
             ? SampleIndex.Value.ToString("F2", CultureInfo.InvariantCulture)

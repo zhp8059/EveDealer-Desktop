@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.IO;
 using System.Text.Json;
 using System.Windows;
@@ -32,8 +33,8 @@ public sealed class TradeView : UserControl
     private readonly TextBox _cargoBox = new() { Width = 72, Text = "10,000" };
     private readonly TextBox _freightBox = new() { Width = 58, Text = "0" };
     private readonly TextBox _slipBox = new() { Width = 48, Text = "1" };
-    private readonly TextBox _taxBox = new() { Width = 48, Text = "1.5" };
-    private readonly TextBox _brokerBox = new() { Width = 48, Text = "1" };
+    private readonly TextBox _taxBox = new() { Width = 48, Text = "7.5" };
+    private readonly TextBox _brokerBox = new() { Width = 48, Text = "3" };
     private readonly TextBox _minProfitBox = new() { Width = 72, Text = "0" };
     private readonly TextBox _minRoiBox = new() { Width = 48, Text = "0" };
     private readonly TextBox _minDensityBox = new() { Width = 58, Text = "0" };
@@ -47,7 +48,9 @@ public sealed class TradeView : UserControl
     private readonly CheckBox _staleCheck = new() { Content = "旧报价", Margin = new Thickness(6, 0, 0, 0) };
 
     private readonly TextBlock _infoText = new() { Foreground = System.Windows.Media.Brushes.LightSeaGreen, Margin = new Thickness(0, 4, 0, 4) };
-    private readonly DataGrid _grid = new();
+    private readonly DataGrid _grid = new() { IsReadOnly=true, AutoGenerateColumns=false };
+    private DataGridColumn? _sortColumn;
+    private ListSortDirection _sortDirection;
     private readonly TextBlock _pageLabel = new() { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 8, 0), Text = "第 0 / 0 页" };
     private readonly ComboBox _strategyCombo = new() { Width = 105 };
     private readonly TextBlock _detailBar = new() { Margin = new Thickness(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, Opacity = 0.9, Text = "选中一行后显示该商品在终点的成交历史摘要。" };
@@ -75,10 +78,14 @@ public sealed class TradeView : UserControl
     private int _pageIndex;
     private const int PageSize = 100;
 
+    internal void RefreshFees()=>SettingsView.SetFees(_services,_host,_taxBox,_brokerBox,false);
+
     public TradeView(DesktopServices services, IHostNavigator host)
     {
         _services = services;
         _host = host;
+        SettingsView.SetFees(services,host,_taxBox,_brokerBox);
+        Loaded+=(_,_)=>RefreshFees();
         _watchPath = System.IO.Path.Combine(_services.Config.DataDirectory, "route-watch.json");
         _watchMap = LoadWatchMap();
 
@@ -187,6 +194,11 @@ public sealed class TradeView : UserControl
         _grid.Columns.Add(new DataGridTextColumn { Header = "提示", Binding = new Binding(nameof(TradeOpportunity.Note)), Width = 140 });
         BusinessWorkspace.FitColumns(_grid);
         _grid.SelectionChanged += (_, _) => UpdateInlineDetail();
+        _grid.Sorting += (_,e)=>
+        {
+            e.Handled=true;
+            SortRows(e.Column);
+        };
         Grid.SetRow(_grid, 5);
         layout.Children.Add(_grid);
 
@@ -210,8 +222,14 @@ public sealed class TradeView : UserControl
         btnCopy.Click += (_, _) =>
         {
             if (_lastManifest.Count == 0) { MessageBox.Show("请先点击「生成装货清单」。", "提示"); return; }
+            if (_allRows.Count==0 || _allRows.Where(r=>_lastManifest.Any(m=>m.TypeId==r.TypeId)).Any(r=>!r.CanLoad(DateTimeOffset.UtcNow.ToUnixTimeSeconds())))
+            {
+                ClearScan();
+                _infoText.Text="盘口已过期，请同步后重新生成清单。";
+                return;
+            }
             Clipboard.SetText(TradeEngine.FormatMultibuy(_lastManifest));
-            _infoText.Text = $"已复制 {_lastManifest.Count} 项至剪贴板（EVE 多买格式）";
+            _infoText.Text = $"已复制 {_lastManifest.Count} 项至剪贴板（{(_allRows[0].ListingMode ? "挂单估算" : "即时撮合")} · EVE 多买格式）";
         };
         r6.Children.Add(btnCopy);
 
@@ -287,6 +305,32 @@ public sealed class TradeView : UserControl
         BusinessWorkspace.AlternatePanels(layout, filters, history);
         layout.SizeChanged += (_, e) => _chartCanvas.Height = e.NewSize.Height < 560 ? 80 : 115;
         Content = layout;
+        _originCombo.SelectionChanged += InputsChanged;
+        _destCombo.SelectionChanged += InputsChanged;
+        _instantRadio.Checked += InputsChanged;
+        _listingRadio.Checked += InputsChanged;
+        foreach(var toggle in new[]{_legacyListingCheck,_abnormalCheck,_staleCheck})
+        {
+            toggle.Checked+=InputsChanged;
+            toggle.Unchecked+=InputsChanged;
+        }
+        foreach(var box in new[]{_queryBox,_cashBox,_cargoBox,_freightBox,_slipBox,_taxBox,_brokerBox,
+            _minProfitBox,_minRoiBox,_minDensityBox,_minDailyBox,_minOrdersBox,_maxDaysBox,_listingDaysBox,_listingShareBox})
+            box.TextChanged+=InputsChanged;
+        _strategyCombo.SelectionChanged+=(_,_)=>_lastManifest=[];
+    }
+
+    private void InputsChanged(object? sender,RoutedEventArgs e)=>ClearScan();
+
+    private void ClearScan()
+    {
+        _scan?.Cancel();
+        _allRows=[];
+        _lastManifest=[];
+        _grid.ItemsSource=null;
+        _detailBar.Text="";
+        _pageLabel.Text="第 0 / 0 页";
+        _infoText.Text="路线或参数已变更，请重新扫描。";
     }
 
     private async Task SyncRouteAsync()
@@ -320,8 +364,8 @@ public sealed class TradeView : UserControl
         Cargo = ParseDouble(_cargoBox.Text, 10000),
         FreightPerM3 = ParseDouble(_freightBox.Text, 0),
         SlippagePercent = ParseDouble(_slipBox.Text, 1.0),
-        SalesTaxPercent = ParseDouble(_taxBox.Text, 1.5),
-        BrokerFeePercent = ParseDouble(_brokerBox.Text, 1.0),
+        SalesTaxPercent = ParseDouble(_taxBox.Text, double.NaN),
+        BrokerFeePercent = ParseDouble(_brokerBox.Text, double.NaN),
         MinProfit = ParseDouble(_minProfitBox.Text, 0),
         MinRoiPercent = ParseDouble(_minRoiBox.Text, 0),
         MinDensity = ParseDouble(_minDensityBox.Text, 0),
@@ -340,7 +384,7 @@ public sealed class TradeView : UserControl
     private async Task RunScanAsync()
     {
         if (_originCombo.SelectedItem is not HubInfo origin || _destCombo.SelectedItem is not HubInfo dest) return;
-        _scan?.Cancel();
+        ClearScan();
         using var scan = _scan = new CancellationTokenSource();
         try
         {
@@ -353,8 +397,9 @@ public sealed class TradeView : UserControl
             _allRows = ApplyWatchNotes(dest.RegionId, res.Opportunities);
             _lastManifest = [];
             _pageIndex = 0;
-            _infoText.Text = res.SummaryText;
-            RenderPage();
+            _infoText.Text = (parameters.ListingMode ? "挂单估算 · " : "即时撮合 · ")+res.SummaryText;
+            if(_sortColumn!=null)SortRows(_sortColumn,false);
+            else RenderPage();
         }
         catch (Exception ex)
         {
@@ -363,11 +408,29 @@ public sealed class TradeView : UserControl
         finally { if (_scan == scan) _scan = null; }
     }
 
+    internal void SortRows(DataGridColumn column, bool toggle=true)
+    {
+        if(toggle)
+            _sortDirection=column==_sortColumn && _sortDirection==ListSortDirection.Ascending
+                ? ListSortDirection.Descending : ListSortDirection.Ascending;
+        _sortColumn=column;
+        var view=new ListCollectionView(_allRows.ToList());
+        using(view.DeferRefresh())
+        {
+            view.SortDescriptions.Add(new(column.SortMemberPath,_sortDirection));
+            view.SortDescriptions.Add(new(nameof(TradeOpportunity.TypeId),ListSortDirection.Ascending));
+        }
+        _allRows=view.Cast<TradeOpportunity>().ToList();
+        _pageIndex=0;
+        RenderPage();
+    }
+
     private void RenderPage()
     {
         var totalPages = Math.Max(1, (_allRows.Count + PageSize - 1) / PageSize);
         _pageIndex = Math.Clamp(_pageIndex, 0, totalPages - 1);
         _grid.ItemsSource = _allRows.Skip(_pageIndex * PageSize).Take(PageSize).ToList();
+        foreach(var column in _grid.Columns)column.SortDirection=column==_sortColumn?_sortDirection:null;
         _pageLabel.Text = _allRows.Count == 0 ? "第 0 / 0 页" : $"第 {_pageIndex + 1} / {totalPages} 页（共 {_allRows.Count:N0} 项）";
     }
 
@@ -409,7 +472,7 @@ public sealed class TradeView : UserControl
             ? DateTimeOffset.FromUnixTimeSeconds(opp.SnapshotStampUnix).ToLocalTime().ToString("MM-dd HH:mm")
             : "未知";
         _detailBar.Text = $"{opp.Name} · 较早报价 {stamp} · " + string.Join("  |  ",
-            sums.Select(s => $"近 {s.Days} 天日均 {s.DailyAverageVolume:N0} / 均价 {s.WeightedAveragePrice:N2} ISK"));
+            sums.Select(s => $"近 {s.Days} 天（记录 {s.RecordedDays} 天）日均 {s.DailyAverageVolume:N0} / 均价 {s.WeightedAveragePrice:N2} ISK"));
     }
 
     private void DrawHistoryChart()
@@ -510,7 +573,7 @@ public sealed class TradeView : UserControl
 
     private IReadOnlyList<TradeOpportunity> ApplyWatchNotes(int destRegion, IReadOnlyList<TradeOpportunity> rows)
     {
-        if (_watchMap.Count == 0) return rows;
+        if (_watchMap.Count == 0 || _listingRadio.IsChecked==true) return rows;
         return rows.Select(r =>
         {
             var key = $"{destRegion}/{r.TypeId}";
@@ -596,7 +659,7 @@ public sealed class TradeView : UserControl
         var hist = _services.Db.GetTypeHistory(dest.RegionId, opp.TypeId);
         var depthSnapshot = _services.Trade.ReadMarketDepth(opp.TypeId, origin.RegionId, dest.RegionId);
         var histText = hist.Count > 0
-            ? string.Join(" | ", TradeEngine.SummarizeHistory(hist).Select(s => $"{s.Days}天日均 {s.DailyAverageVolume:N0} / 均价 {s.WeightedAveragePrice:N2}"))
+            ? string.Join(" | ", TradeEngine.SummarizeHistory(hist).Select(s => $"{s.Days}天（记录 {s.RecordedDays} 天）日均 {s.DailyAverageVolume:N0} / 均价 {s.WeightedAveragePrice:N2}"))
             : "暂无目的星域历史";
         string StationText(MarketDepthStation station)
         {
@@ -1044,12 +1107,13 @@ public sealed class TradeView : UserControl
             4 => ManifestStrategy.MarginalDensityFirst,
             _ => ManifestStrategy.ProfitFirst
         };
+        var mode = _allRows[0].ListingMode ? "挂单估算，未确认成交" : "即时撮合";
         _lastManifest = TradeEngine.BuildManifest(_allRows, ReadParams(), strategy);
         var preview = string.Join("\n", _lastManifest.Select(m =>
             $"{m.Name} x{m.Quantity:N0} | 成本 {m.TotalCost:N0} | 净利 {m.NetProfit:N0} ISK | {m.TotalVolume:N1} m³"));
         MessageBox.Show(
-            string.IsNullOrEmpty(preview) ? "当前预算/货舱条件下没有可装入的商品。" : preview,
-            $"装货清单（{_strategyCombo.SelectedItem} · {_lastManifest.Count} 项）");
+            string.IsNullOrEmpty(preview) ? "没有符合预算和货舱限制的商品，或报价已过期、两站不同步。" : preview,
+            $"{mode} · 装货清单（{_strategyCombo.SelectedItem} · {_lastManifest.Count} 项）");
     }
 
     private static double ParseDouble(string text, double fallback) =>

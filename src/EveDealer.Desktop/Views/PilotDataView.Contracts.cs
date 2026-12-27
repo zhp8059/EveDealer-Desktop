@@ -56,7 +56,12 @@ internal sealed partial class PilotDataView
         string Label(long key)=>Entity(parties,key);
         return entries.GroupBy(x=>x.Contract.contract_id).OrderByDescending(g=>g.First().Contract.date_issued).Select(group=>
         {
-            var c=group.First().Contract;
+            // 不同角色的快照可能跨过接单或结算时刻，较早阶段不能覆盖后续状态。
+            var c=group.Select(x=>x.Contract).MaxBy(x=>x.status switch
+            {
+                "finished_issuer" or "finished_contractor"=>3,
+                _=>x.Stage switch {"已结束"=>4,"正在进行"=>2,"未决"=>1,_=>0}
+            })!;
             var readers=group.Select(x=>x.Id).Distinct().ToArray();
             bool Ours(long id)=>org.HasValue?id==org:readers.Contains(id);
             var issuer=org.HasValue?c.for_corporation && Ours(c.issuer_corporation_id):Ours(c.issuer_id);

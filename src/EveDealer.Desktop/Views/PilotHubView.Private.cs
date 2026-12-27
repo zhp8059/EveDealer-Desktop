@@ -17,7 +17,7 @@ internal sealed partial class PilotHubView
             ct.ThrowIfCancellationRequested();
             if(u.Info.Standings is not {} values)
             {
-                summary.Add((u.Name,u.Info.Missing.Count>0?"未授权":"读取失败"));
+                summary.Add((u.Name,!u.Has(PilotReads.Required(PilotReads.Resource.Standings)) || u.Info.Missing.Contains("NPC 声望")?"未授权":"读取失败"));
                 continue;
             }
             string estimate="缺少技能快照";
@@ -51,10 +51,21 @@ internal sealed partial class PilotHubView
     {
         if(!online)
             return ()=>body.Content=Card(Text(tab switch{
-                "NPC 声望"=>"点击“读取本页”查看势力、NPC 军团和代理人的原始声望，以及吉他 4-4 中介费估算。可选择单个角色或全部角色。",
-                "邮件"=>"点击“读取本页”查看已授权的邮件。需要在角色中心档位勾选邮件正文，正文只在选中后读取。草稿和标记仅在本地使用。",
-                "合同"=>"点击“读取本页”汇总个人合同。双击查看物品，选中拍卖可查看出价。",
+                "NPC 声望"=>"点击“刷新所有角色数据”查看势力、NPC 军团和代理人的原始声望，以及吉他 4-4 中介费估算。可选择单个角色或全部角色。",
+                "邮件"=>"点击“刷新所有角色数据”查看已授权的邮件。需要在角色中心档位勾选邮件正文，正文只在选中后读取。草稿和标记仅在本地使用。",
+                "合同"=>"点击“刷新所有角色数据”汇总个人合同。双击查看物品，选中拍卖可查看出价。",
                 _=>"读取角色忠诚点后，使用本机 LP 商店缓存和市场价格估算兑换收益。"},15));
+        var label=tab=="合同"?"个人合同":tab;
+        bool Available(Person u)=>tab switch
+        {
+            "NPC 声望"=>u.Info.Standings!=null,"忠诚点"=>u.Info.Lp!=null,
+            "合同"=>u.Info.Contracts!=null,_=>u.Info.Mail!=null
+        };
+        if(tab!="NPC 声望" && !users.Any(Available))
+        {
+            var denied=users.Count(u=>u.Scopes.Length==0 || u.Info.Missing.Contains(label));
+            return ()=>body.Content=Card(Text($"{tab} · 未授权或登录失效 {denied} 人 · 读取失败 {users.Count-denied} 人 · 数据未知",15));
+        }
         IEnumerable<long> Keys(Person u)=>tab switch
         {
             "NPC 声望"=>(u.Info.Standings??[]).Select(x=>x.from_id),
@@ -90,13 +101,13 @@ internal sealed partial class PilotHubView
         }
         if(tab=="忠诚点")
         {
-            var balances=users.SelectMany(u=>(u.Info.Lp??[]).Select(x=>(User:u.Name,Corp:x.corporation_id,Points:x.loyalty_points)))
+            var balances=users.SelectMany(u=>(u.Info.Lp??[]).Select(x=>(User:u.Name,Pilot:u.Id,Corp:x.corporation_id,Points:x.loyalty_points)))
                 .OrderByDescending(x=>x.Points).ToList();
             return ()=>
             {
                 var output=Options("成品 · 买单","成品 · 卖单");
                 var materials=Options("材料 · 卖单","材料 · 买单");
-                var tools=new WrapPanel{Children={output,materials,ButtonOf("LP 商店",()=>shell.NavigateTo("lp-store")),Text("吉他星域 · 缺价回退市场均价 / 调整价 · 税 1.5% 经纪费 1%")}};
+                var tools=new WrapPanel{Children={output,materials,ButtonOf("LP 商店",()=>shell.NavigateTo("lp-store")),Text("吉他星域 · 自定义价优先 · 税费按全局设置或角色技能，NPC 中立声望 · 按单次净收益估算余额，不筛历史成交量，未核多次兑换深度")}};
                 var panel=new DockPanel();
                 DockPanel.SetDock(tools,Dock.Top);panel.Children.Add(tools);
                 var display=new ContentControl{HorizontalContentAlignment=HorizontalAlignment.Stretch,VerticalContentAlignment=VerticalAlignment.Stretch};
@@ -119,7 +130,7 @@ internal sealed partial class PilotHubView
                             foreach(var x in balances)
                             {
                                 if(stamp!=Volatile.Read(ref version))break;
-                                var (rate,item)=LpStoreView.BestRate(s,x.Corp,x.Points,sell,buy);
+                                var (rate,item)=LpStoreView.BestRate(s,x.Corp,x.Points,sell,buy,x.Pilot);
                                 var name=Name(x.Corp);
                                 result.Add(new(x.User,name,$"{name} {x.User} {item}",[name,x.User,x.Points,MathRound(rate),MathRound(rate*x.Points),item]));
                             }
@@ -127,7 +138,7 @@ internal sealed partial class PilotHubView
                         });
                         if(version!=stamp||body.Content!=panel)return;
                         Table($"已读取 {users.Count(u=>u.Info.Lp!=null)}/{users.Count} 人    ·    {balances.Select(x=>x.Corp).Distinct().Count()} 家军团    ·    合计 {balances.Sum(x=>x.Points):N0} LP",
-                            ["军团","角色","忠诚点","ISK / LP","按比率估值 ISK","最高正收益兑换项"],lines,OptionsFor(lines.Select(x=>x.A),"全部角色"),OptionsFor(lines.Select(x=>x.B),"全部军团"),target:display);
+                            ["军团","角色","忠诚点","ISK / LP","按比率估值 ISK","余额内最高正收益项（不筛成交）"],lines,OptionsFor(lines.Select(x=>x.A),"全部角色"),OptionsFor(lines.Select(x=>x.B),"全部军团"),target:display);
                     }
                     catch(Exception e){if(stamp==version)display.Content=Text(PublicIntel.DisplayError(e));}
                     finally{if(stamp==version)valuing=false;}

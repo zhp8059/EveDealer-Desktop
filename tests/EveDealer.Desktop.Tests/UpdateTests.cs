@@ -47,6 +47,19 @@ public class UpdateTests
     }
 
     [Fact]
+    public void Preferences_are_checked_before_changes_and_old_exports_still_load()
+    {
+        var config = new AppConfig();
+        var next = MaintenanceView.ReadPreferences("""{"dark_ui":true,"dash_days":30,"origin_region":10000042}""",config);
+        Assert.Equal((true,10000042,10000043),next);
+        foreach (var invalid in new[] { """{"dark_ui":true,"origin_region":"bad"}""", """{"destination_region":0}""",
+            """{"dark_ui":true,"dark_ui":false}""", """{"dash_days":30}""", """{"ClientId":"bad"}""" })
+            Assert.Throws<InvalidDataException>(()=>MaintenanceView.ReadPreferences(invalid,config));
+        Assert.False(config.DarkTheme);
+        Assert.Equal(10000002,config.DefaultOriginRegion);
+    }
+
+    [Fact]
     public void ReleasesCheckSourceDigestAndVersion()
     {
         const string name="EveDealer-3.6.0-win-x64.exe";
@@ -79,6 +92,16 @@ public class UpdateTests
         Assert.Null(ReleaseUpdate.Parse(json,"3.5.0"));
         Assert.Null(ReleaseUpdate.Parse("[]","3.6.0-preview.67"));
         Assert.Throws<InvalidDataException>(()=>ReleaseUpdate.Parse(json.Replace("github.com","example.org"),"3.6.0-preview.8"));
+        var revisions=JsonSerializer.Serialize(new[]{Release("3.7.0-R9"),Release("3.7.0-R12"),Release("3.7.0-preview.100")});
+        Assert.Equal("3.7.0-R12",ReleaseUpdate.Parse(revisions,"v3.7.0-R9")!.Version);
+        Assert.Equal("3.7.0-R12",ReleaseUpdate.Parse(revisions,"3.6.0-preview.100")!.Version);
+        Assert.Null(ReleaseUpdate.Parse(revisions,"3.7.0-R12"));
+        Assert.Null(ReleaseUpdate.Parse(revisions,"3.6.0"));
+        var final=JsonSerializer.Serialize(new[]{Release("3.7.0",prerelease:false),Release("3.7.0-R12"),Release("3.7.1-R1",draft:true)});
+        Assert.Equal("3.7.0",ReleaseUpdate.Parse(final,"3.7.0-R12")!.Version);
+        Assert.Null(ReleaseUpdate.Parse(final,"3.7.0"));
+        Assert.Null(ReleaseUpdate.Parse(revisions,"3.7.0"));
+        Assert.Null(ReleaseUpdate.Parse(JsonSerializer.Serialize(Release("3.7.1-R1")),"3.7.0"));
         var stable=JsonSerializer.Serialize(new[]{Release("3.6.0",false,false),Release("3.6.0-preview.68")});
         Assert.True(ReleaseUpdate.Parse(stable,"3.5.0")!.IsArchive);
         Assert.Equal("3.6.0",ReleaseUpdate.Parse(stable,"3.6.0-preview.67")!.Version);
@@ -103,7 +126,7 @@ public class UpdateTests
             Assert.Throws<InvalidDataException>(()=>Installer.Verify(original,update.Hash));
             Assert.Equal(bytes,File.ReadAllBytes(original));
             var app=typeof(Installer).Assembly.Location;
-            Installer.Verify(app,Installer.Digest(app),App.VersionLabel.TrimStart('v'));
+            Installer.Verify(app,Installer.Digest(app),App.ReleaseVersion);
             Assert.Throws<InvalidDataException>(()=>Installer.Verify(app,Installer.Digest(app),"1.0.0"));
             Assert.Throws<InvalidDataException>(()=>Installer.Verify(app,update.Hash));
             Assert.False(Installer.SingleFile);

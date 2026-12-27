@@ -40,7 +40,7 @@ public sealed class RegionalHistoryWindowTests
         {
             using var services = new DesktopServices(folder.FullName);
             var at = DateTimeOffset.UtcNow;
-            var today = at.UtcDateTime.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+            var today = at.UtcDateTime.AddDays(-1).ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
             var prior = at.UtcDateTime.AddDays(-10).ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
             services.Db.UpsertMarketHistory(10000002,34,[new(10000002,34,today,20,22,18,3,8)],
                 at.ToUnixTimeSeconds(), at.AddHours(1).ToUnixTimeSeconds());

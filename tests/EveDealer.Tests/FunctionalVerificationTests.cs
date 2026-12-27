@@ -148,7 +148,8 @@ public sealed class FunctionalVerificationTests
             }
             var sibling = Directory.CreateDirectory(Path.Combine(root,"backups-other"));
             File.Copy(first,Path.Combine(sibling.FullName,"outside.db"));
-            foreach (var value in new[]{"unrelated.db", "../backups-other/outside.db", first})
+            File.Copy(first, Path.Combine(backups,"legacy-workbench-sample.db"));
+            foreach (var value in new[]{"unrelated.db", "legacy-workbench-sample.db", "../backups-other/outside.db", first})
             {
                 File.WriteAllText(pending,value);
                 Assert.False(DealerDb.ApplyPendingRestoreIfAny(root,path));
@@ -260,6 +261,30 @@ public sealed class FunctionalVerificationTests
             Assert.Equal(2250, byMat[36]);
             Assert.Equal(450, byMat[37]);
 
+            Assert.False(calc.HasAdjustedPrices);
+            db.ReplaceGlobalPrices([new(34,1,1),new(35,2,2),new(36,4,4),new(37,8,8)]);
+            var job=industry.CalculateBlueprint(691,"manufacturing",3,10,20,2,25,5,.25,4,systemFeeBonusPercent:10)!;
+            Assert.Equal(587,job.ProductTypeId);
+            Assert.Equal(3,job.ProductQuantity);
+            Assert.Equal(new long[]{84672,15876,6615,1323},job.Materials.OrderBy(m=>m.TypeId).Select(m=>m.RequiredQty));
+            Assert.Contains(job.Skills,s=>s.SkillId==3380 && s.RequiredLevel==1);
+            Assert.Equal(10800,job.TimeSeconds,6);
+            Assert.True(job.HasAdjustedPrices);
+            Assert.Equal(174000,job.Eiv);
+            Assert.Equal(153468,job.MaterialCost);
+            Assert.Equal(7830+435+6960,job.InstallFee,6);
+            Assert.Equal(168693,job.TotalCost,6);
+            var research=industry.SimulateResearch(691,false,0,1,.75,58000,5,4,.25)!;
+            Assert.Equal(1575,research.TotalSeconds);
+            Assert.Equal(107,research.TotalCost,6);
+            Assert.Equal(2100,industry.SimulateResearch(691,true,0,1)!.TotalSeconds);
+            var activities=industryStore.ResearchActivities(691);
+            Assert.Contains(activities,a=>a.Activity=="copying" && a.Seconds==4800);
+            Assert.Contains(activities,a=>a.Activity=="invention" && a.Seconds==63900 && a.Product==11372 && a.Probability==.3);
+            Assert.Null(industry.CalculateBlueprint(691,"invention"));
+            Assert.Null(industry.CalculateBlueprint(691,"copying"));
+            Assert.Null(industry.CalculateBlueprint(-1));
+
             // 验证真实星门最短路径：Jita (30000142) -> Amarr (30002187)
             var route = db.FindShortestStargateRoute(30000142, 30002187);
             Assert.True(route.Count >= 10, $"Expected valid Jita->Amarr route, got {route.Count} systems");
@@ -347,7 +372,7 @@ public sealed class FunctionalVerificationTests
         var cur = new DirectoryInfo(AppContext.BaseDirectory);
         while (cur is not null)
         {
-            var candidateDir = Path.Combine(cur.FullName, "src", "EveDealer.Desktop", "bin", "Debug", "net10.0-windows", "data", "sde");
+            var candidateDir = Path.Combine(cur.FullName, "src", "EveDealer.Desktop", "bin", "Debug", "net10.0-windows10.0.19041.0", "data", "sde");
             if (Directory.Exists(candidateDir))
             {
                 var zip = Directory.GetFiles(candidateDir, "sde-*.zip").OrderByDescending(f => f).FirstOrDefault();

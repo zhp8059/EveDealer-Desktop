@@ -1,6 +1,6 @@
 namespace EveDealer.Core.Services;
 
-public sealed record HaulItem(string Owner,string Name,int TypeId,string From,long Destination,long Quantity);
+public sealed record HaulItem(string Owner,string Name,int TypeId,string From,long Destination,long Quantity,decimal? UnitVolume=null);
 public sealed record HaulCosts(decimal CargoCapacity,decimal RatePerCubicMeter,decimal OutboundPerTrip,decimal InboundPerTrip,bool ReturnLastTrip=false);
 public sealed record HaulRouteEstimate(string Owner,string From,long Destination,bool Estimated,string? Error,decimal Volume,decimal Trips,decimal Returns,decimal? Cost,IReadOnlyList<HaulItem> Items);
 public sealed record HaulEstimate(IReadOnlyList<HaulRouteEstimate> Routes,decimal TotalVolume,decimal TotalTrips,decimal TotalReturns,bool Complete,decimal? TotalCost);
@@ -32,21 +32,22 @@ public static class HaulEstimator
         if(costs.CargoCapacity<=0 || costs.RatePerCubicMeter<0 || costs.OutboundPerTrip<0 || costs.InboundPerTrip<0)
             throw new ArgumentException("货舱须大于零，运费不能为负。");
         decimal volume=0,trips=0,returns=0,cost=0;bool complete=true;
+        decimal Size(HaulItem item)=>item.UnitVolume??sizes.GetValueOrDefault(item.TypeId);
         var results=new List<HaulRouteEstimate>();
         foreach(var route in rows.GroupBy(x=>(x.Owner,x.From,x.Destination)))
         {
             var routeItems=route.ToList();
-            var invalid=routeItems.FirstOrDefault(x=>sizes.GetValueOrDefault(x.TypeId)<=0 || sizes.GetValueOrDefault(x.TypeId)>costs.CargoCapacity);
+            var invalid=routeItems.FirstOrDefault(x=>Size(x)<=0 || Size(x)>costs.CargoCapacity);
             if(invalid is not null)
             {
                 complete=false;
-                string error=invalid.Name+(sizes.GetValueOrDefault(invalid.TypeId)<=0?" 缺少体积":" 单件超出货舱")+"，此路线无法估算";
+                string error=invalid.Name+(Size(invalid)<=0?" 缺少体积":" 单件超出货舱")+"，此路线无法估算";
                 results.Add(new(route.Key.Owner,route.Key.From,route.Key.Destination,false,error,0,0,0,null,routeItems));
                 continue;
             }
             decimal space=0;
-            foreach(var item in routeItems)space+=sizes[item.TypeId]*item.Quantity;
-            decimal count=Trips(routeItems.Select(x=>(sizes[x.TypeId],x.Quantity)),costs.CargoCapacity);
+            foreach(var item in routeItems)space+=Size(item)*item.Quantity;
+            decimal count=Trips(routeItems.Select(x=>(Size(x),x.Quantity)),costs.CargoCapacity);
             decimal back=costs.ReturnLastTrip?count:count-1;
             decimal freight=space*costs.RatePerCubicMeter+count*costs.OutboundPerTrip+back*costs.InboundPerTrip;
             volume+=space;trips+=count;returns+=back;cost+=freight;

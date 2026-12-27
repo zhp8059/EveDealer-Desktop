@@ -105,6 +105,7 @@ internal sealed class BattleView:UserControl
         CultureInfo.InvariantCulture,DateTimeStyles.AssumeUniversal|DateTimeStyles.AdjustToUniversal);
     Window? host;
     BattleReportWindow? reportWindow;
+    internal void CloseReport()=>reportWindow?.Close();
     string Current=>Path.Combine(folder,data!.Id.ToString("N"));
     static Button ActionButton(string label,RoutedEventHandler handler)
     {
@@ -411,7 +412,7 @@ internal sealed class BattleView:UserControl
             RemoveFiles(row.Path);
             if(data!=null && Current==row.Path)
             {
-                reportWindow?.Close();
+                CloseReport();
                 Pause();body.Children.Clear();body.Children.Add(hint);plot=null;RefreshTimeline();data=null;ships.Clear();organizations=[];totals.Clear();
                 list.ItemsSource=null;focus.ItemsSource=null;details.Text=summary.Text="";legend.Children.Clear();stamp.Text=coverage.Text="";coverage.ToolTip=null;panel.IsExpanded=true;reports.IsEnabled=false;
             }
@@ -502,7 +503,7 @@ internal sealed class BattleView:UserControl
             }
             if(!IsLoaded)return;
             Pause();
-            reportWindow?.Close();
+            CloseReport();
             data=snapshot;ships=assets.Names;organizations=assets.Organizations;
             var graph=new BattlePlot{Landmarks=landmarks,ChooseCluster=i=>battlefield.SelectedIndex=i,Sides=sides,Scope=snapshot.Scope,Description=Description,Pick=Pick,Seek=Seek,HeatValue=heat.SelectedIndex==1};
             foreach(int id in snapshot.Scope.Systems)
@@ -739,7 +740,7 @@ internal sealed class BattleView:UserControl
                 var info=BattleReports.GroupInfo(services.Db,graph.Groups.Values);
                 return (new BattleReports(slice,sides,shipGroups:graph.Groups,categories:info.Categories),info.Names);
             });
-            if(host==null || !IsLoaded || plot!=graph || running!=null || graph.Sides!=sides)return;
+            if(host==null || host is MainWindow {IntelVisible:false} || !IsLoaded || plot!=graph || running!=null || graph.Sides!=sides)return;
             var window=new BattleReportWindow(host,result,sides,snapshot.Names,ships,graph.Images,scope,groups,
                 graph.Stars,
                 organizations.DistinctBy(o=>o.Id).ToDictionary(o=>o.Id,o=>o.Logo));

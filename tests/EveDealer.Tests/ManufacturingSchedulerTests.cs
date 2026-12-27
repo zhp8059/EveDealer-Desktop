@@ -78,6 +78,44 @@ public sealed class ManufacturingSchedulerTests
     }
 
     [Fact]
+    public void SharedCorpStockCoversOnlyFirstOrderAndOnlyRequiredProductionBlocksTheNext()
+    {
+        var pilots=new[]{Skilled with {FreeSlots=[0]}, Missing with {SkillLevels=new Dictionary<int,int>{{3389,3}},FreeSlots=[0]}};
+        var data=Snapshot();
+        var stock=new Dictionary<string,IReadOnlyDictionary<int,long>>{{"corp:10",new Dictionary<int,long>{{500,3}}}};
+        var inventory=new ScheduleSnapshot{Pilots=pilots,Recipes=data.Recipes,StockByScope=stock,
+            Blueprints=new Dictionary<BlueprintKey,ScheduleBlueprint>{
+                [new("corp:10",101,1)]=new(1,101,0,0,-1,-1,false,1000),
+                [new("corp:10",101,2)]=new(2,101,0,0,-1,-1,false,1000),
+                [new("corp:10",100,3)]=new(3,100,0,0,-1,-1,false,1000)}};
+        ScheduleOrder[] jobs=[new("甲","corp:10",1,101,1),new("乙","corp:10",2,101,1),new("前置","corp:10",3,100,2)];
+        var plan=ManufacturingScheduler.Build(inventory,jobs,true,useStock:true);
+        Assert.Equal("",plan[0].Parents);
+        Assert.Equal(TimeSpan.FromSeconds(892),plan[0].Finish);
+        Assert.Equal(TimeSpan.Zero,plan[1].Start);
+        Assert.Equal(TimeSpan.FromSeconds(2000),plan[1].Finish);
+        Assert.Equal("3",plan[2].Parents);
+        Assert.Equal(plan[1].Finish,plan[2].Start);
+        Assert.Equal(TimeSpan.FromSeconds(2892),plan[2].Finish);
+        foreach(var group in plan.GroupBy(x=>(x.Pilot,x.Slot)))
+            Assert.All(group.Zip(group.Skip(1)),pair=>Assert.True(pair.First.Finish<=pair.Second.Start));
+        var list=ManufacturingShoppingCalculator.Calculate(inventory,jobs.Select(j=>new ShoppingOrder(j.Scope,j.InstanceId,j.BlueprintTypeId,j.Runs)).ToArray(),true,true);
+        var shared=list.Single(x=>x.TypeId==500);
+        Assert.Equal((6L,3L,3L,0L),(shared.Needed,shared.Stock,shared.Planned,shared.Buy));
+    }
+
+    [Fact]
+    public void DependenciesUseEachOrdersFacilityMaterialFactor()
+    {
+        var jobs=new ScheduleOrder[]{new("成品","char:1",4,101,2,MaterialFactor:.7m),new("中间件","char:1",1,100,2)};
+        var snapshot=Snapshot();
+        var plan=ManufacturingScheduler.Build(snapshot,jobs,dependencies:true);
+        Assert.Equal(2,plan.Count);
+        Assert.Equal(plan[0].Finish,plan[1].Start);
+        Assert.Equal(4,ManufacturingScheduler.MaterialQuantity(3,2,8,.7m));
+    }
+
+    [Fact]
     public void Dependencies_wait_for_deterministic_producer_and_validate_shortage_or_stock()
     {
         var orders=new List<ScheduleOrder> { new("成品","char:1",4,101,2),new("中间件","char:1",1,100,1) };

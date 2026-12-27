@@ -20,10 +20,10 @@ public sealed class ProductAnalysisView : UserControl
     private readonly ComboBox _modeCombo = new() { Width = 78 };
     private readonly ComboBox _srcRegionCombo = new() { Width = 175 };
     private readonly ComboBox _dstRegionCombo = new() { Width = 175 };
-    private readonly TextBox _taxBox = new() { Width = 52, Text = "1.500" };
-    private readonly TextBox _brokerBox = new() { Width = 52, Text = "1.000" };
-    private readonly TextBox _meBox = new() { Width = 42, Text = "10.0" };
-    private readonly TextBox _teBox = new() { Width = 42, Text = "20.0" };
+    private readonly TextBox _taxBox = new() { Width = 52, Text = "7.5" };
+    private readonly TextBox _brokerBox = new() { Width = 52, Text = "3" };
+    private readonly TextBox _meBox = new() { Width = 42, Text = "0" };
+    private readonly TextBox _teBox = new() { Width = 42, Text = "0" };
     private readonly ComboBox _yieldCombo = new() { Width = 68 };
 
     private readonly TextBox _searchBox = new() { Width = 150 };
@@ -54,10 +54,14 @@ public sealed class ProductAnalysisView : UserControl
         public override string ToString() => Label;
     }
 
+    internal void RefreshFees()=>SettingsView.SetFees(_services,_host,_taxBox,_brokerBox,false);
+
     public ProductAnalysisView(DesktopServices services, IHostNavigator host)
     {
         _services = services;
         _host = host;
+        SettingsView.SetFees(services,host,_taxBox,_brokerBox);
+        Loaded+=(_,_)=>RefreshFees();
 
         _modeCombo.Items.Add(new ModeOption(AnalysisMode.Price, "价格"));
         _modeCombo.Items.Add(new ModeOption(AnalysisMode.Trade, "倒卖"));
@@ -75,6 +79,8 @@ public sealed class ProductAnalysisView : UserControl
         }
         _srcRegionCombo.SelectedIndex = 0;
         _dstRegionCombo.SelectedIndex = hubs.Count > 1 ? 1 : 0;
+        _srcRegionCombo.SelectionChanged+=(_,_)=>_ = CalculateAsync();
+        _dstRegionCombo.SelectionChanged+=(_,_)=>_ = CalculateAsync();
 
         _yieldCombo.Items.Add("卖单");
         _yieldCombo.Items.Add("买单");
@@ -100,7 +106,7 @@ public sealed class ProductAnalysisView : UserControl
         r1.Children.Add(Lbl("  中介费 % ")); r1.Children.Add(_brokerBox);
         r1.Children.Add(Lbl("  ME ")); r1.Children.Add(_meBox);
         r1.Children.Add(Lbl("  TE ")); r1.Children.Add(_teBox);
-        r1.Children.Add(Lbl("  化矿产率 ")); r1.Children.Add(_yieldCombo);
+        r1.Children.Add(Lbl("  材料价源 ")); r1.Children.Add(_yieldCombo);
         BusinessWorkspace.PairFields(r1);
         topStack.Children.Add(r1);
 
@@ -194,15 +200,20 @@ public sealed class ProductAnalysisView : UserControl
         var dst = (_dstRegionCombo.SelectedItem as HubInfo)?.RegionId ?? 10000043;
         var cat = (_categoryCombo.SelectedItem as CategoryOption)?.CategoryId;
 
+        var fees=SettingsView.Calculation(_services,_host.ActiveCharacterId);
+        bool withIndex=fees.IncludeJobCost && mode==AnalysisMode.Manufacture;
+        var index=_services.IndustryStore.Index(enabled:withIndex);
         return new ProductAnalysisQuery
         {
             Mode = mode,
             SourceRegionId = src,
             TargetRegionId = dst,
-            SalesTaxPercent = ParseDouble(_taxBox.Text, 1.5),
-            BrokerFeePercent = ParseDouble(_brokerBox.Text, 1.0),
-            Me = (int)ParseDouble(_meBox.Text, 10),
-            Te = (int)ParseDouble(_teBox.Text, 20),
+            SalesTaxPercent = ParseDouble(_taxBox.Text, double.NaN),
+            BrokerFeePercent = ParseDouble(_brokerBox.Text, double.NaN),
+            InstallationPercent=index.Rate*100+fees.Scc+fees.Facility+fees.Alpha,
+            IndexSource=index.Label, IndexReliable=index.Reliable,
+            Me = int.TryParse(_meBox.Text,out var me)?me:-1,
+            Te = int.TryParse(_teBox.Text,out var te)?te:-1,
             Refining = mode == AnalysisMode.Reprocess ? AppraisalView.SavedRates(_services.Config) : null,
             MaterialPriceMode = _yieldCombo.SelectedIndex switch
             {
@@ -234,6 +245,8 @@ public sealed class ProductAnalysisView : UserControl
     {
         var version = ++_calcVersion;
         var query = BuildQuery();
+        _grid.ItemsSource=null;
+        _detailText.Text="";
         _footerText.Text = "商品分析：正在计算...";
         try
         {
@@ -244,6 +257,8 @@ public sealed class ProductAnalysisView : UserControl
         catch (Exception ex)
         {
             if (version != _calcVersion) return;
+            _grid.ItemsSource=null;
+            _detailText.Text="";
             _footerText.Text = $"商品分析失败：{ex.Message}";
         }
     }
@@ -270,11 +285,14 @@ public sealed class ProductAnalysisView : UserControl
         var srcName = (_srcRegionCombo.SelectedItem as HubInfo)?.Name ?? "";
         var sb = new StringBuilder();
         sb.AppendLine($"物品：{row.Name}（Type ID: {row.TypeId}）  |  分类：{row.CategoryName}");
-        sb.AppendLine($"星域：{srcName}");
+        var haul=(_modeCombo.SelectedItem as ModeOption)?.Mode==AnalysisMode.Haul;
+        sb.AppendLine(haul ? $"路线：{srcName} → {(_dstRegionCombo.SelectedItem as HubInfo)?.Name} · 成交历史取目的星域" : $"星域：{srcName}");
         sb.AppendLine($"卖单：{row.SellText}   买单：{row.BuyText}   调整价：{row.AdjustedText}   平均价：{row.AverageText}   价差：{row.SpreadText}");
         sb.AppendLine($"交易量：{row.VolumeText}   活跃成交天数：{row.ActiveDaysText}");
         if (!string.IsNullOrEmpty(row.Method))
         {
+            if(row.MatchedQuantity.HasValue)
+                sb.AppendLine($"双边撮合 {row.MatchedQuantity:N0} 件，运前净利 {row.MatchedProfit:N2} ISK。运费、滑点及货舱限制请在跨星域交易页核算。");
             sb.AppendLine($"模式明细：{row.Method}  |  源价：{row.SourcePriceText}  目标价：{row.DestPriceText}  每件利润：{row.ProfitText} ({row.MarginText})  理想日利润：{row.IdealDailyProfitText}");
         }
         _detailText.Text = sb.ToString().TrimEnd();
@@ -287,7 +305,8 @@ public sealed class ProductAnalysisView : UserControl
             MessageBox.Show("请先在表格中选中一个商品。", "提示");
             return;
         }
-        if (_srcRegionCombo.SelectedItem is not HubInfo hub) return;
+        var region=(_modeCombo.SelectedItem as ModeOption)?.Mode==AnalysisMode.Haul ? _dstRegionCombo : _srcRegionCombo;
+        if (region.SelectedItem is not HubInfo hub) return;
 
         await _host.RunReadAsync($"查询 30 天历史：{row.Name}", async (p, ct) =>
         {
@@ -295,13 +314,13 @@ public sealed class ProductAnalysisView : UserControl
             var rows = await Task.Run(() => _services.MarketSync.SyncHistoryAsync(hub.RegionId, row.TypeId, ct), ct);
             p.Report(($"历史拉取完成：{rows.Count} 天", 100));
 
-            if (!ReferenceEquals(_grid.SelectedItem, row) || !ReferenceEquals(_srcRegionCombo.SelectedItem, hub)) return;
+            if (!ReferenceEquals(_grid.SelectedItem, row) || !ReferenceEquals(region.SelectedItem, hub)) return;
             var summaries = TradeEngine.SummarizeHistory(rows);
             var sb = new StringBuilder(_detailText.Text);
             sb.AppendLine();
             sb.AppendLine($"--- {hub.ShortName} 成交历史（共 {rows.Count} 天）---");
             foreach (var s in summaries)
-                sb.AppendLine($"近 {s.Days,2} 天：总量 {ProductAnalysisService.FormatCompact(s.TotalVolume)}  日均 {ProductAnalysisService.FormatCompact(s.DailyAverageVolume)}  加权均价 {ProductAnalysisService.FormatCompact(s.WeightedAveragePrice)} ISK");
+                sb.AppendLine($"近 {s.Days,2} 天（记录 {s.RecordedDays} 天）：总量 {ProductAnalysisService.FormatCompact(s.TotalVolume)}  日均 {ProductAnalysisService.FormatCompact(s.DailyAverageVolume)}  加权均价 {ProductAnalysisService.FormatCompact(s.WeightedAveragePrice)} ISK");
 
             foreach (var day in rows.OrderByDescending(r => r.Date).Take(5))
                 sb.AppendLine($"  {day.Date}  均价 {day.Average:N2}  最高 {day.Highest:N2}  最低 {day.Lowest:N2}  量 {day.Volume:N0}");
@@ -341,7 +360,9 @@ public sealed class ProductAnalysisView : UserControl
 
             case AnalysisMode.Haul:
                 AddCol("物品", nameof(ProductAnalysisRow.Name), 200);
-                AddCol("方式", nameof(ProductAnalysisRow.Method), 85);
+                AddCol("方式", nameof(ProductAnalysisRow.Method), 125);
+                AddCol("撮合件数", nameof(ProductAnalysisRow.MatchedQuantity), 85, nameof(ProductAnalysisRow.MatchedQuantity));
+                AddCol("撮合净利（运前）", nameof(ProductAnalysisRow.MatchedProfit), 135, nameof(ProductAnalysisRow.MatchedProfit));
                 AddCol("源价", nameof(ProductAnalysisRow.SourcePriceText), 95, nameof(ProductAnalysisRow.SourcePrice));
                 AddCol("目标价", nameof(ProductAnalysisRow.DestPriceText), 95, nameof(ProductAnalysisRow.DestPrice));
                 AddCol("每件利润", nameof(ProductAnalysisRow.ProfitText), 100, nameof(ProductAnalysisRow.Profit));
@@ -377,11 +398,23 @@ public sealed class ProductAnalysisView : UserControl
     private async Task RefreshBookAndCalculateAsync()
     {
         if (_srcRegionCombo.SelectedItem is not HubInfo src) return;
-        await _host.RunReadAsync($"刷新 {src.ShortName} 盘口", async (p, ct) =>
+        var dst=(_modeCombo.SelectedItem as ModeOption)?.Mode==AnalysisMode.Haul ? _dstRegionCombo.SelectedItem as HubInfo : null;
+        if(dst?.RegionId==src.RegionId){_footerText.Text="跑商请选择不同的起点和终点。";return;}
+        var version=++_calcVersion;
+        _grid.ItemsSource=null;
+        _detailText.Text="";
+        foreach(var hub in new[]{src,dst}.OfType<HubInfo>())
         {
-            var res = await Task.Run(() => _services.MarketSync.SyncHubOrdersAsync(src.RegionId, 6, null, p, ct), ct);
-            p.Report(($"{src.ShortName} 盘口已更新：{res.StationOrderCount:N0} 条", 100));
-        }, resourceKey: $"hub:{src.RegionId}");
+            var completed=false;
+            await _host.RunReadAsync($"刷新 {hub.ShortName} 盘口", async (p, ct) =>
+            {
+                var res = await Task.Run(() => _services.MarketSync.SyncHubOrdersAsync(hub.RegionId, 3, null, p, ct), ct);
+                p.Report(($"{hub.ShortName} 盘口已更新：{res.StationOrderCount:N0} 条", 100));
+                completed=true;
+            }, resourceKey: $"hub:{hub.RegionId}");
+            if(version!=_calcVersion)return;
+            if(!completed){_footerText.Text=$"{hub.ShortName} 行情未更新，请重试。";return;}
+        }
         await CalculateAsync();
     }
 
@@ -398,7 +431,7 @@ public sealed class ProductAnalysisView : UserControl
 
     private void AddCol(string header, string bindingPath, double width, string? sortMember = null)
     {
-        var col = new DataGridTextColumn { Header = header, Binding = new Binding(bindingPath), Width = width };
+        var col = new DataGridTextColumn { Header = header, Binding = new Binding(bindingPath) { TargetNullValue="—", StringFormat=bindingPath==nameof(ProductAnalysisRow.MatchedProfit) ? "N2" : null }, Width = width };
         if (!string.IsNullOrEmpty(sortMember)) col.SortMemberPath = sortMember;
         _grid.Columns.Add(col);
     }

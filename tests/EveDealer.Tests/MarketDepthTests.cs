@@ -76,6 +76,10 @@ public sealed class MarketDepthTests
         long now = At.ToUnixTimeSeconds();
 
         SetStamp(db, Jita, now - 1000); SetStamp(db, Amarr, now - 1000);
+        var middle=engine.ReadMarketDepth(Type,Jita,Amarr,At);
+        Assert.Equal(MarketDepthStatus.Expired,middle.Origin.Status);
+        Assert.Equal(MarketDepthStatus.Available,middle.Destination.Status);
+        SetStamp(db, Jita, now - 1801); SetStamp(db, Amarr, now - 1801);
         var bothExpired = engine.ReadMarketDepth(Type, Jita, Amarr, At);
         Assert.Equal(MarketDepthStatus.Expired, bothExpired.Origin.Status);
         Assert.Equal(MarketDepthStatus.Expired, bothExpired.Destination.Status);

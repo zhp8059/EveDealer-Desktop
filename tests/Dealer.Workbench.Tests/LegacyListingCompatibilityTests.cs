@@ -98,7 +98,7 @@ public sealed class LegacyListingCompatibilityTests
     }
 
     [Fact]
-    public void Expired_history_metadata_blocks_only_compat_listing_and_replay_restores_legacy_result()
+    public void Expired_history_metadata_blocks_both_modes_and_replay_restores_legacy_result()
     {
         using var market = Market(3000);
         market.ExpireMainHistory(2001);
@@ -112,12 +112,12 @@ public sealed class LegacyListingCompatibilityTests
         var legacy = Assert.Single(market.WorkbenchScan(new Limits(100_000, 1000, 1.5m, 1, 0), replay: true, listing: new ListingPlan(1, 7, 10)).Deals);
         SameAsLegacy(legacy, main);
 
-        var normal = Assert.Single(market.MainScan(new TradeParams
+        Assert.Empty(market.MainScan(new TradeParams
         {
             Cash = 100_000, Cargo = 1000, SalesTaxPercent = 1.5, BrokerFeePercent = 1,
             SlippagePercent = 1, ListingMode = true
         }).Opportunities);
-        Assert.Equal(1000, normal.Quantity);
+
         Assert.NotEmpty(market.MainScan(new TradeParams
         {
             Cash = 100_000, Cargo = 1000, SalesTaxPercent = 1.5, BrokerFeePercent = 1, SlippagePercent = 1
@@ -125,19 +125,19 @@ public sealed class LegacyListingCompatibilityTests
     }
 
     [Fact]
-    public void Compatibility_requires_provenance_while_default_main_listing_keeps_existing_rows()
+    public void Both_listing_modes_require_provenance()
     {
         using var market = Market(3000);
         market.SetMainHistoryMetadata(2001, null, null);
         Assert.Empty(market.MainScan(Compat()).Opportunities);
         Assert.Empty(market.MainScan(Compat() with { AllowStale = true }).Opportunities);
 
-        var normal = Assert.Single(market.MainScan(new TradeParams
+        Assert.Empty(market.MainScan(new TradeParams
         {
             Cash = 100_000, Cargo = 1000, SalesTaxPercent = 1.5, BrokerFeePercent = 1,
             SlippagePercent = 1, ListingMode = true
         }).Opportunities);
-        Assert.Equal(1000, normal.Quantity);
+
         Assert.NotEmpty(market.MainScan(new TradeParams
         {
             Cash = 100_000, Cargo = 1000, SalesTaxPercent = 1.5, BrokerFeePercent = 1, SlippagePercent = 1
@@ -145,7 +145,7 @@ public sealed class LegacyListingCompatibilityTests
     }
 
     [Fact]
-    public void Invalid_history_metadata_is_rejected_even_for_replay_but_does_not_change_default_listing()
+    public void Invalid_history_metadata_is_rejected_even_for_replay_and_default_listing()
     {
         using var market = Market(3000);
         long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -154,12 +154,12 @@ public sealed class LegacyListingCompatibilityTests
             market.SetMainHistoryMetadata(2001, fetched, expires);
             Assert.Empty(market.MainScan(Compat()).Opportunities);
             Assert.Empty(market.MainScan(Compat() with { AllowStale = true }).Opportunities);
-            var normal = Assert.Single(market.MainScan(new TradeParams
+            Assert.Empty(market.MainScan(new TradeParams
             {
                 Cash = 100_000, Cargo = 1000, SalesTaxPercent = 1.5, BrokerFeePercent = 1,
                 SlippagePercent = 1, ListingMode = true
             }).Opportunities);
-            Assert.Equal(1000, normal.Quantity);
+
         }
     }
 

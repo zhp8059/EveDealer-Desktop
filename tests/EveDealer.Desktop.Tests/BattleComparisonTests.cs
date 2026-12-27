@@ -33,6 +33,22 @@ public sealed class BattleComparisonTests
         new Dictionary<int,int>{{10,6},{11,6},{12,65}});
 
     [Fact]
+    public void SnapshotRejectsDuplicateAndOutOfScopeLossesBeforeTotals()
+    {
+        var rows=Records().Select(k=>k with{Hash=new string('a',40)}).ToArray();
+        var scope=new BattleScope([42],rows[0].Time,rows[^1].Time.AddSeconds(1));
+        var snapshot=new BattleSnapshot(1,Guid.NewGuid(),scope,"fixture",rows,0,[],[]);
+        snapshot.Validate();
+        foreach(var extra in new[]{rows[^1],rows[^1] with{Id=5,SystemId=43},rows[^1] with{Id=5,Time=scope.To}})
+            Assert.Throws<System.IO.InvalidDataException>(()=>(snapshot with{Kills=[..rows,extra]}).Validate());
+        var report=Read(Sides(),rows);
+        Assert.Equal(4,report.Timeline.Count);
+        Assert.Equal(400m,report.Teams[1].Value);
+        Assert.Equal(1600m,report.Teams[2].Value);
+        Assert.Equal(2000m,report.Total.Value);
+    }
+
+    [Fact]
     public void GroupingDeduplicatesReshipsAndKeepsUnknownDataSeparate()
     {
         var sides=Sides();

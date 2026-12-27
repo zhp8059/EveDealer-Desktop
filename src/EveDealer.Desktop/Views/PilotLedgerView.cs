@@ -48,7 +48,7 @@ internal sealed class PilotLedgerView : UserControl
             stop.IsEnabled=true;
             try
             {
-                var book=await Task.Run(()=>LoadBook(request.Token),request.Token);
+                var book=await Task.Run(()=>LoadBook(services,pilot,report,request.Token),request.Token);
                 request.Token.ThrowIfCancellationRequested();
                 Present(book);
                 scroll.ScrollToTop();
@@ -72,8 +72,9 @@ internal sealed class PilotLedgerView : UserControl
             status.Text="当前范围没有已登录的角色。";
             return;
         }
+        static string Issue(string part)=>part is "余额" or "交易" or "流水" or "采矿"?part+"读取失败":part;
         var failures=book.Results.Where(p=>p.Missing.Length>0)
-            .Select(p=>p.Pilot.Name+"（"+string.Join("、",p.Missing)+"）").ToArray();
+            .Select(p=>p.Pilot.Name+"（"+string.Join("、",p.Missing.Select(Issue))+"）").ToArray();
         status.Text=$"{book.Results.Length} 个角色 · {book.Time:MM-dd HH:mm} UTC · 仅统计已返回记录";
         if(failures.Length!=0)
         {
@@ -105,17 +106,23 @@ internal sealed class PilotLedgerView : UserControl
     }
     internal record Rock(string Pilot,Ore Row,string Type,string Category,string System,decimal? Volume,decimal? Raw,decimal? Refined);
     internal record Book(DateTime Time,Reading[] Results,Flow[] Flows,Sale[] Trades,Rock[] Rocks,
-        Dictionary<DateTime,decimal> Balances,RefiningRates Rates);
+        Dictionary<DateTime,decimal> Balances,RefiningRates Rates,Dictionary<long,Statement?> Checks,Func<Ore,decimal?>? Combined=null);
 
-    async Task<Book> LoadBook(CancellationToken ct)
+    internal Report Kind=>report;
+    internal static async Task<Book> LoadBook(DesktopServices services,long? pilot,Report report,CancellationToken ct,
+        Reading[]? snapshot=null,DateTime? stamp=null)
     {
         var pilots=services.Db.ListPilots(signedInOnly:true).Where(p=>pilot==null||p.CharacterId==pilot)
             .Select(p=>new Source(p.CharacterId,p.CharacterName,p.Scopes)).ToArray();
-        var data=await new PilotLedger(services.Esi).Read(pilots,report,services.Sso.GetValidAccessTokenAsync,ct);
-        var now=DateTime.UtcNow;
-        if(report==Report.Bounties)
-            foreach(var p in data)p.Entries.RemoveAll(j=>j.Category!="刷怪");
+        var data=snapshot==null
+            ? await new PilotLedger(services.Esi).Read(pilots,report,services.Sso.GetValidAccessTokenAsync,ct)
+            : snapshot.Where(r=>pilots.Contains(r.Pilot)).ToArray();
+        var now=stamp??DateTime.UtcNow;
+        if(report is Report.Bills or Report.Bounties)
+            data=data.Select(r=>r with {Trades=[],Entries=report==Report.Bounties?r.Entries.Where(j=>j.Category=="刷怪").ToList():r.Entries,
+                Missing=r.Missing.Where(x=>x is not ("交易" or "余额" or "交易未授权" or "余额未授权")).ToArray()}).ToArray();
         var balances=new Dictionary<DateTime,decimal>();
+        var checks=new Dictionary<long,Statement?>();
         if(report==Report.Wallet && pilots.Length>0)
         {
             var ids=pilots.Where(p=>p.Scopes.Split(' ').Contains(WalletScope)).Select(p=>p.Id).ToHashSet();
@@ -126,6 +133,8 @@ internal sealed class PilotLedgerView : UserControl
                     daily[(s.CharacterId,day)]=(decimal)s.Wallet;
             foreach(var r in data)
             {
+                ct.ThrowIfCancellationRequested();
+                checks[r.Pilot.Id]=Reconcile(r);
                 foreach(var g in r.Entries.GroupBy(e=>e.date.UtcDateTime.Date))
                 {
                     var last=g.MaxBy(e=>(e.date,e.id));
@@ -134,7 +143,7 @@ internal sealed class PilotLedgerView : UserControl
                 if(r.Current is decimal current)daily[(r.Pilot.Id,now.Date)]=current;
                 else daily.Remove((r.Pilot.Id,now.Date));
             }
-            balances=daily.GroupBy(pair=>pair.Key.Item2).Where(g=>g.Count()==ids.Count)
+            balances=daily.GroupBy(pair=>pair.Key.Item2).Where(g=>g.Count()==pilots.Length)
                 .ToDictionary(g=>g.Key,g=>g.Sum(p=>p.Value));
         }
 
@@ -162,7 +171,7 @@ internal sealed class PilotLedgerView : UserControl
         var rocks=data.SelectMany(p=>p.Ore.Select(o=>new Rock(p.Pilot.Name,o,What(o.type_id),
             items.GetValueOrDefault(o.type_id)?.Category??"其他",Who(o.solar_system_id),items.GetValueOrDefault(o.type_id)?.Volume*o.quantity,
             Value(o,items),Value(o,items,recipes.GetValueOrDefault(o.type_id),rates)))).OrderByDescending(r=>r.Row.date).ToArray();
-        return new(now,data,flows,trades,rocks,balances,rates);
+        return new(now,data,flows,trades,rocks,balances,rates,checks,o=>Value(o,items,recipes.GetValueOrDefault(o.type_id),rates));
     }
 
     static TextBlock Label(string text,string color="TextPrimaryBrush",double size=13)
@@ -259,6 +268,21 @@ internal sealed class PilotLedgerView : UserControl
             panel.Children.Add(new Trend(first,last,false,true,book.Balances.Select(p=>new Dot(p.Key,"余额",p.Value,Signal))));
             panel.Children.Add(Label("余额取日内最后一笔已知余额或本地快照。仅展示角色余额齐全的日期。",Muted));
         });
+        var checks=new StackPanel();
+        foreach(var r in book.Results)
+        {
+            var check=book.Checks.GetValueOrDefault(r.Pilot.Id);
+            if(check==null)
+            {
+                checks.Children.Add(Label($"{r.Pilot.Name} · 流水或余额不足，无法核对",Muted));
+                continue;
+            }
+            var state=check.Matches?"一致":"有差异，请核对中间流水";
+            checks.Children.Add(Label($"{r.Pilot.Name} · {check.StartUtc:yyyy-MM-dd HH:mm:ss} 至 {check.EndUtc:yyyy-MM-dd HH:mm:ss} UTC · "+
+                $"首笔后余额 {Amount(check.Opening)} ＋ 后续净额 {Amount(check.Net)} · 末笔后余额 {Amount(check.Closing)} ISK · {state}",
+                check.Matches?Positive:Negative));
+        }
+        body.Children.Add(new Expander{Header="个人钱包对账 · 按角色核对全部已返回流水，不含独立查询的实时余额",Content=checks});
         Range(body,"收支 · ISK",book.Time.Date,(panel,first,last)=>
         {
             var rows=book.Flows.Where(f=>f.Time.Date>=first&&f.Time.Date<=last).ToArray();
@@ -502,7 +526,9 @@ internal sealed class PilotLedgerView : UserControl
                     Metric("已知体积 · m³",Amount(Known(rocks.Select(r=>r.Volume)))),
                     Metric("采矿天数",rocks.Select(r=>r.Row.date).Distinct().Count().ToString()),
                     Metric("星系",rocks.Select(r=>r.Row.solar_system_id).Distinct().Count().ToString())));
-                top.Children.Add(Label((refined?$"精炼按每条记录的整批产出估价，余量按原矿计。矿石产率 {book.Rates.Ore:N2}% · 气体 {book.Rates.Gas:N2}%":"采用本地市场均价，缺失时使用调整价。")+
+                var merged=refined?rocks.GroupBy(r=>(r.Pilot,r.Row.type_id)).Select(g=>
+                    book.Combined?.Invoke(g.First().Row with {quantity=g.Sum(r=>r.Row.quantity)})).ToArray():[];
+                top.Children.Add(Label((refined?$"明细按每条记录整批精炼，余量按原矿计。同角色同矿合批参考 {Amount(Known(merged))} ISK（{merged.Count(x=>x.HasValue)}/{merged.Length} 组，未计搬运）。矿石产率 {book.Rates.Ore:N2}% · 气体 {book.Rates.Gas:N2}%":"采用本地市场均价，缺失时使用调整价。")+
                     $"  估价覆盖 {rocks.Count(r=>Estimate(r)!=null)}/{rocks.Length} 条 · 体积覆盖 {rocks.Count(r=>r.Volume!=null)}/{rocks.Length} 条，未知项不计入合计及占比。",Muted));
                 top.Children.Add(new Trend(first,last,false,false,rocks.Where(r=>Measure(r)!=null).Select(r=>
                     new Dot(r.Row.date.ToDateTime(TimeOnly.MinValue),r.Category,Measure(r)!.Value,ColorOf(r.Category)))));

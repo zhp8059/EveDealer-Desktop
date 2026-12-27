@@ -217,7 +217,7 @@ internal static class Schedule
                     }
                     long free=pilot.Free.Min();
                     long from=Math.Max(free,ready);
-                    decimal duration=seconds*(1-.04m*skills.GetValueOrDefault(3380))*(1-.03m*skills.GetValueOrDefault(3388));
+                    decimal duration=seconds*EveDealer.Core.Services.ManufacturingScheduler.SkillTime(skills,requirements.Select(x=>x.Id));
                     long finish=checked(from+Math.Max(1,(long)decimal.Round(duration)));
                     options?.Add(new(name,pilot.Free.Length,TimeSpan.FromSeconds(finish-from),"必需技能满足"));
                     if(finish>=end)continue;

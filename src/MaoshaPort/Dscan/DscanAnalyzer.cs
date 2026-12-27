@@ -2,7 +2,10 @@ using System.Globalization;
 
 namespace MaoshaPort.Dscan;
 
-public sealed record DscanInputAnalysis(int LineCount, bool IsShipScan, int OnGridCount);
+public sealed record DscanInputAnalysis(int LineCount, bool IsShipScan, int OnGridCount)
+{
+    public IReadOnlyList<string> Entries { get; init; } = [];
+}
 
 public sealed class DscanTotals
 {
@@ -55,40 +58,32 @@ public static class DscanAnalyzer
         new DscanReconShip(11971, "Lachesis", "拉克希斯级"),
         new DscanReconShip(11959, "Rook", "白嘴鸦级"),
         new DscanReconShip(20125, "Curse", "诅咒级"),
+        new DscanReconShip(97904, "Penitence", "赎罪级"),
     };
 
     /// <summary>Port of the scan-form detector that decides between local and ship scan input.</summary>
     public static DscanInputAnalysis AnalyzeInput(string? text)
     {
-        var lines = (text ?? string.Empty).Split('\n')
-            .Select(line => line.Trim())
-            .Where(line => line.Length > 0)
-            .ToList();
-        var isShip = lines.Any(line => line.Contains('\t'));
-        if (!isShip)
-        {
-            return new DscanInputAnalysis(lines.Count, false, 0);
-        }
+        var lines = (text ?? "").Split(['\r','\n'], StringSplitOptions.RemoveEmptyEntries)
+            .Where(line => !string.IsNullOrWhiteSpace(line)).ToArray();
+        if (!lines.Any(line => line.Contains('\t')))
+            return new(lines.Length, false, 0)
+            {
+                Entries = lines.Select(line => line.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
+            };
 
-        var onGrid = 0;
+        var types = new List<string>();
+        int visible = 0;
         foreach (var line in lines)
         {
-            var columns = line.Split('\t');
-            if (columns.Length != 4)
-            {
+            var fields = line.Split('\t', StringSplitOptions.TrimEntries);
+            if (fields.Length != 4 || fields[2].Length == 0 || fields[3].Length == 0 ||
+                !long.TryParse(fields[0], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var id) || id <= 0)
                 continue;
-            }
-
-            var first = columns[0].Trim();
-            var third = columns[2].Trim();
-            var fourth = columns[3].Trim();
-            if (IsPositiveInteger(first) && third.Length > 0 && fourth.Length > 0 && fourth != "-")
-            {
-                onGrid++;
-            }
+            types.Add(fields[2]);
+            if (fields[3] != "-") visible++;
         }
-
-        return new DscanInputAnalysis(lines.Count, true, onGrid);
+        return new(lines.Length, true, visible) { Entries = types };
     }
 
     /// <summary>Builds the manual payload in the same fixed order as the frontend; only positive counts are sent.</summary>
@@ -182,38 +177,4 @@ public static class DscanAnalyzer
             .ToList();
     }
 
-    private static bool IsPositiveInteger(string value)
-    {
-        if (value.Length == 0)
-        {
-            return false;
-        }
-
-        var span = value.AsSpan();
-        if (span[0] == '+')
-        {
-            span = span[1..];
-        }
-
-        if (span.Length == 0)
-        {
-            return false;
-        }
-
-        var positive = false;
-        foreach (var character in span)
-        {
-            if (character is < '0' or > '9')
-            {
-                return false;
-            }
-
-            if (character != '0')
-            {
-                positive = true;
-            }
-        }
-
-        return positive;
-    }
 }

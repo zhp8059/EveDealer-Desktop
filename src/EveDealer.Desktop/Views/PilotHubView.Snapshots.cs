@@ -263,7 +263,7 @@ internal sealed partial class PilotHubView
                 DateTimeOffset? end=DateTimeOffset.TryParse(j.EndDate,out var dt)?dt:null;
                 if(end?.UtcDateTime.Date==DateTime.UtcNow.Date && j.Status is "delivered" or "ready" or "active" && end<=DateTimeOffset.UtcNow)today++;
                 rows.Add(new(state,Activity(j.ActivityId),$"{name} {type} {Name(j.OwnerId)} {place}",
-                    [name,Activity(j.ActivityId),state=="可交付"?state:IndustryJobsView.GetStatusLabel(j.Status),j.Runs,Name(j.OwnerId),j.Cost,place,When(end),j.Status=="active"?Left(end):"—"],type));
+                    [name,Activity(j.ActivityId),state=="可交付"?state:IndustryJobsView.GetStatusLabel(j.Status),j.Runs+j.RunNote,Name(j.OwnerId),j.CostKnown?j.Cost:null,place,When(end),j.Status=="active"?Left(end):"—"],type));
             }
             foreach(var u in people.Where(u=>stamps.ContainsKey((u.Id,module))))
             {

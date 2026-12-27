@@ -73,7 +73,6 @@ public sealed class BlueprintLibraryView : UserControl
     private List<MyBlueprintRecord> _allLibraryRecords = [];
     private int? _selectedTypeId;
     private string _selectedName = "";
-    private string _selectedSource = "manual";
     private bool _suppressKindChange;
     private bool _suppressPrefsSave;
 
@@ -172,7 +171,6 @@ public sealed class BlueprintLibraryView : UserControl
         LoadPrefs();
         BuildLayout();
         WireEvents();
-        RefreshData();
     }
 
     public void RefreshData()
@@ -325,14 +323,15 @@ public sealed class BlueprintLibraryView : UserControl
 
 
         // 我的蓝图库表格（8 列：类型 ID、蓝图名称、ME、TE、流程、来源、备注、更新时间）
+        BusinessWorkspace.UseFlatRows(_libraryGrid);
         BuildLibraryGridColumns();
         var library = new DockPanel();
         DockPanel.SetDock(libraryHeaderBar, Dock.Top);
         library.Children.Add(libraryHeaderBar);
         _libraryGrid.MinColumnWidth = 54;
         System.Windows.Automation.AutomationProperties.SetName(_libraryGrid, "我的蓝图库");
-        library.Children.Add(_libraryGrid);
-        _results = new ResultPair("蓝图搜索结果", _searchGrid, "我的蓝图库", library, preferSecond: true);
+        library.Children.Add(WithEmptyHint(_libraryGrid, "暂无匹配的记录。可搜索蓝图后添加，或从 ESI 缓存导入。"));
+        _results = new ResultPair("蓝图搜索结果", WithEmptyHint(_searchGrid, "暂无搜索结果。请输入蓝图名称或类型 ID 后搜索。"), "我的蓝图库", library, preferSecond: true);
         Grid.SetRow(_results, 3);
         root.Children.Add(_results);
 
@@ -418,7 +417,7 @@ public sealed class BlueprintLibraryView : UserControl
 
         var btnApplyMain = new Button
         {
-            Content = "ME/TE 填入主界面",
+            Content = "带入蓝图计算",
             Margin = new Thickness(0, 2, 0, 2)
         };
         btnApplyMain.Click += (_, _) => ApplyToMain();
@@ -449,24 +448,38 @@ public sealed class BlueprintLibraryView : UserControl
         Content = root;
     }
 
+    private static Grid WithEmptyHint(DataGrid table, string text)
+    {
+        var hint = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap,
+            VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
+        hint.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+        void ShowResults()
+        {
+            table.Visibility = table.HasItems ? Visibility.Visible : Visibility.Collapsed;
+            hint.Visibility = table.HasItems ? Visibility.Collapsed : Visibility.Visible;
+        }
+        ShowResults();
+        ((System.Collections.Specialized.INotifyCollectionChanged)table.Items).CollectionChanged += (_, _) => ShowResults();
+        return new Grid { Children = { table, hint } };
+    }
+
     private void BuildSearchGridColumns()
     {
-        var rightStyle = CreateRightAlignStyle();
-        var leftStyle = CreateLeftAlignStyle();
+        var cell = PilotHubView.CenteredCell();
 
         _searchGrid.Columns.Add(new DataGridTextColumn
         {
             Header = "类型 ID",
             Binding = new Binding(nameof(SearchBlueprintRowVm.TypeId)),
             Width = 90,
-            ElementStyle = rightStyle
+            ElementStyle = cell
         });
         _searchGrid.Columns.Add(new DataGridTextColumn
         {
             Header = "蓝图名称",
             Binding = new Binding(nameof(SearchBlueprintRowVm.Name)),
             Width = new DataGridLength(360),
-            ElementStyle = leftStyle
+            ElementStyle = cell
         });
         _searchGrid.Columns.Add(new DataGridTextColumn
         {
@@ -474,42 +487,41 @@ public sealed class BlueprintLibraryView : UserControl
             Binding = new Binding(nameof(SearchBlueprintRowVm.NameEn)),
             Width = new DataGridLength(1, DataGridLengthUnitType.Star),
             MinWidth = 240,
-            ElementStyle = leftStyle
+            ElementStyle = cell
         });
     }
 
     private void BuildLibraryGridColumns()
     {
-        var rightStyle = CreateRightAlignStyle();
-        var leftStyle = CreateLeftAlignStyle();
+        var cell = PilotHubView.CenteredCell();
 
         _libraryGrid.Columns.Add(new DataGridTextColumn
         {
             Header = "类型 ID",
             Binding = new Binding(nameof(LibraryRowVm.TypeId)),
             Width = 80,
-            ElementStyle = rightStyle
+            ElementStyle = cell
         });
         _libraryGrid.Columns.Add(new DataGridTextColumn
         {
             Header = "蓝图名称",
             Binding = new Binding(nameof(LibraryRowVm.Name)),
             Width = new DataGridLength(270),
-            ElementStyle = leftStyle
+            ElementStyle = cell
         });
         _libraryGrid.Columns.Add(new DataGridTextColumn
         {
             Header = "ME",
             Binding = new Binding(nameof(LibraryRowVm.Me)),
             Width = 50,
-            ElementStyle = rightStyle
+            ElementStyle = cell
         });
         _libraryGrid.Columns.Add(new DataGridTextColumn
         {
             Header = "TE",
             Binding = new Binding(nameof(LibraryRowVm.Te)),
             Width = 50,
-            ElementStyle = rightStyle
+            ElementStyle = cell
         });
         _libraryGrid.Columns.Add(new DataGridTextColumn
         {
@@ -517,18 +529,18 @@ public sealed class BlueprintLibraryView : UserControl
             Binding = new Binding(nameof(LibraryRowVm.RunsDisplay)),
             SortMemberPath = nameof(LibraryRowVm.Runs),
             Width = 70,
-            ElementStyle = rightStyle
+            ElementStyle = cell
         });
         _libraryGrid.Columns.Add(new DataGridTextColumn
         {
             Header = "来源",
             Binding = new Binding(nameof(LibraryRowVm.SourceDisplay)),
             Width = 100,
-            ElementStyle = leftStyle
+            ElementStyle = cell
         });
         _libraryGrid.Columns.Add(new DataGridTextColumn
         {
-            Header = "同类型实物位置", Binding = new Binding(nameof(LibraryRowVm.Place)), Width = 250, ElementStyle = leftStyle
+            Header = "同类型实物位置", Binding = new Binding(nameof(LibraryRowVm.Place)), Width = 250, ElementStyle = cell
         });
         _libraryGrid.Columns.Add(new DataGridTextColumn
         {
@@ -536,14 +548,14 @@ public sealed class BlueprintLibraryView : UserControl
             Binding = new Binding(nameof(LibraryRowVm.Note)),
             Width = new DataGridLength(1, DataGridLengthUnitType.Star),
             MinWidth = 180,
-            ElementStyle = leftStyle
+            ElementStyle = cell
         });
         _libraryGrid.Columns.Add(new DataGridTextColumn
         {
             Header = "更新时间",
             Binding = new Binding(nameof(LibraryRowVm.UpdatedDisplay)),
             Width = 110,
-            ElementStyle = leftStyle
+            ElementStyle = cell
         });
     }
 
@@ -722,7 +734,6 @@ public sealed class BlueprintLibraryView : UserControl
 
         _selectedTypeId = row.TypeId;
         _selectedName = string.IsNullOrWhiteSpace(row.Name) ? $"类型 {row.TypeId}" : row.Name;
-        _selectedSource = "manual";
 
         var existing = _allLibraryRecords.FirstOrDefault(x => x.BlueprintTypeId == row.TypeId);
         if (existing is not null)
@@ -757,7 +768,6 @@ public sealed class BlueprintLibraryView : UserControl
         var displayName = string.IsNullOrWhiteSpace(rec.Name) ? $"类型 {rec.BlueprintTypeId}" : rec.Name;
         _selectedTypeId = rec.BlueprintTypeId;
         _selectedName = displayName;
-        _selectedSource = _sourceByTypeId.TryGetValue(rec.BlueprintTypeId, out var src) ? src : "manual";
 
         _selectedBlueprintText.Text = $"{displayName} ({rec.BlueprintTypeId})";
         _meBox.Text = rec.Me.ToString(CultureInfo.InvariantCulture);
@@ -835,7 +845,7 @@ public sealed class BlueprintLibraryView : UserControl
             nowUnix);
 
         _services.IndustryStore.UpsertMyBlueprint(record);
-        _sourceByTypeId[tid] = string.IsNullOrWhiteSpace(_selectedSource) ? "manual" : _selectedSource;
+        _sourceByTypeId[tid] = "manual";
         TrySavePrefsQuietly();
 
         _meBox.Text = me.ToString(CultureInfo.InvariantCulture);
@@ -893,16 +903,9 @@ public sealed class BlueprintLibraryView : UserControl
             return;
         }
 
-        try
-        {
-            Clipboard.SetText($"ME{existing.Me} / TE{existing.Te}");
-        }
-        catch
-        {
-            // 剪贴板占用时忽略
-        }
-
-        SetStatus($"已选中蓝图 {existing.Name}（ME{existing.Me} / TE{existing.Te}）；勾选上方开关后，生产规划将自动优先套用本蓝图库等级。");
+        var source=_sourceByTypeId.GetValueOrDefault(tid,"manual");
+        _host.CalculateBlueprint(tid,$"蓝图库 · {source}",existing.Me,existing.Te,existing.IsCopy?existing.Runs:null);
+        SetStatus($"已带入蓝图计算 · {existing.Name} · ME {existing.Me} / TE {existing.Te}");
     }
 
     private void ImportFromEsi(bool overwrite)
@@ -938,7 +941,9 @@ public sealed class BlueprintLibraryView : UserControl
             .ToDictionary(x => x.BlueprintTypeId);
 
         // 对照原版 test_blueprint_library.py：按 type_id 选取最佳 ME -> TE -> 原图优先 -> 流程最多
-        var bestByType = esiBlueprints
+        var eligible=esiBlueprints.Where(b=>b.TypeId>0 && b.MaterialEfficiency is >=0 and <=10 &&
+            b.TimeEfficiency is >=0 and <=20 && (b.Runs>0 || (b.Runs==-1 && (b.Quantity==-1 || b.Quantity>0)))).ToList();
+        var bestByType = eligible
             .GroupBy(b => b.TypeId)
             .Select(g => g
                 .OrderByDescending(b => b.MaterialEfficiency)
@@ -961,8 +966,8 @@ public sealed class BlueprintLibraryView : UserControl
                 continue;
             }
 
-            var isCopy = bp.Runs > 0 || bp.Quantity == -2;
-            var runs = isCopy ? Math.Max(1, bp.Runs) : -1;
+            var isCopy = bp.Runs > 0;
+            var runs = bp.Runs;
             var name = ResolveBlueprintNameFromMap(bp.TypeId, namesMap, existingByTypeId.TryGetValue(bp.TypeId, out var old) ? old.Name : null);
             var note = overwrite && existingByTypeId.TryGetValue(bp.TypeId, out var prev) ? prev.Note : "";
 
@@ -982,7 +987,7 @@ public sealed class BlueprintLibraryView : UserControl
 
         TrySavePrefsQuietly();
         LoadLibrary();
-        SetStatus($"ESI 导入完成：新增/更新 {imported}，跳过已有 {skipped}（共扫描 {esiBlueprints.Count} 条 ESI 蓝图实例）。");
+        SetStatus($"ESI 导入完成：新增/更新 {imported}，跳过已有 {skipped}，无效参数 {esiBlueprints.Count-eligible.Count}（共扫描 {esiBlueprints.Count} 条 ESI 蓝图实例）。");
     }
 
     private void ExportJson()
@@ -1085,7 +1090,8 @@ public sealed class BlueprintLibraryView : UserControl
                 }
 
                 var isCopy = item.IsCopy || item.Runs > 0;
-                var runs = isCopy ? Math.Max(1, item.Runs) : -1;
+                if(isCopy && item.Runs<=0){skipped++;continue;}
+                var runs = isCopy ? item.Runs : -1;
                 var name = ResolveBlueprintNameFromMap(item.BlueprintTypeId, namesMap, item.Name);
                 var ts = item.UpdatedAtUnix > 0 ? item.UpdatedAtUnix : nowUnix;
 
@@ -1105,7 +1111,7 @@ public sealed class BlueprintLibraryView : UserControl
 
             TrySavePrefsQuietly();
             LoadLibrary();
-            SetStatus($"JSON 导入完成：新增/更新 {imported}，跳过已有 {skipped}。");
+            SetStatus($"JSON 导入完成：新增/更新 {imported}，跳过已有或无效流程 {skipped}。");
         }
         catch (Exception ex)
         {
@@ -1126,11 +1132,18 @@ public sealed class BlueprintLibraryView : UserControl
             return;
         }
 
-        var prints = _services.Characters.GetBlueprints();
-        var places = _services.Characters.AssetPaths(_services.Characters.GetAssets(),prints.Select(b=>b.LocationId));
-        locations = prints.GroupBy(b=>(b.TypeId,Copy:b.Quantity==-2 || b.Runs>=0))
-            .ToDictionary(g=>g.Key,g=>string.Join("、",g.Select(b=>places(b.OwnerType,b.OwnerId,b.LocationId,b.LocationFlag).Display).Distinct()));
+        locations = _allLibraryRecords.Count == 0 ? [] : ReadLocations();
         ApplyLibraryFilter();
+    }
+
+    private Dictionary<(int TypeId, bool Copy), string> ReadLocations()
+    {
+        var prints = _services.Characters.GetBlueprints();
+        if (prints.Count == 0) return [];
+        var boxes = _services.Characters.GetAssets(containersOnly: true);
+        var places = _services.Characters.AssetPaths(boxes, prints.Select(b=>b.LocationId).Concat(boxes.Select(a=>a.ItemId)));
+        return prints.GroupBy(b=>(b.TypeId,Copy:b.Quantity==-2 || b.Runs>=0))
+            .ToDictionary(g=>g.Key,g=>string.Join("、",g.Select(b=>places(b.OwnerType,b.OwnerId,b.LocationId,b.LocationFlag).Display).Distinct()));
     }
 
     private Dictionary<(int TypeId,bool Copy),string> locations = new();
@@ -1371,19 +1384,4 @@ public sealed class BlueprintLibraryView : UserControl
         return false;
     }
 
-    private static Style CreateRightAlignStyle()
-    {
-        var style = new Style(typeof(TextBlock));
-        style.Setters.Add(new Setter(TextBlock.TextAlignmentProperty, TextAlignment.Right));
-        style.Setters.Add(new Setter(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center));
-        return style;
-    }
-
-    private static Style CreateLeftAlignStyle()
-    {
-        var style = new Style(typeof(TextBlock));
-        style.Setters.Add(new Setter(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center));
-        style.Setters.Add(new Setter(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis));
-        return style;
-    }
 }

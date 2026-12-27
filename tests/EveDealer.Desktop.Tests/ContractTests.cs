@@ -9,6 +9,46 @@ namespace EveDealer.Desktop.Tests;
 public sealed class ContractTests
 {
     [Fact]
+    public void ContractsShareDepthAndRejectStaleOrReferenceOnlyProfit()
+    {
+        var dir=System.IO.Directory.CreateTempSubdirectory();
+        try
+        {
+            using var s=new DesktopServices(dir.FullName);
+            const int j=10000002;
+            const string m="manufacturing";
+            s.IndustryStore.ReplaceSdeIndustryData([new(10,m,60,1)],[new(10,m,34,2)],[new(10,m,22,1,null)],[],[]);
+            s.Db.ReplaceGlobalPrices([new(34,1,6),new(22,100,100)]);
+            s.IndustryStore.ReplaceCostIndices([new(30000142,m,.05)]);
+            var contract=new PublicContractRow(1,j,"item_exchange","BPC",1,1,100,0,0,0,"","","");
+            var copy=new ContractsView.ContractItemDto{TypeId=10,IsIncluded=true,IsBlueprintCopy=true,Quantity=1,Runs=1,MaterialEfficiency=0,TimeEfficiency=0};
+            ContractsView.ContractAnalysisRow Read()
+            {
+                using var ctx=new ContractsView.AnalysisContext(s,j);
+                return ctx.Analyze(contract,[copy,copy])!;
+            }
+            Assert.Null(Read().Profit);
+            void Stock(int units)=>s.Db.ReplaceHubOrders(j,1,[new(j,1,34,false,6,1,1),new(j,2,34,false,10,units,1),new(j,3,22,false,100,1,1)]);
+            Stock(2);
+            Assert.Null(Read().Profit);
+            Stock(3);
+            Assert.Equal(40,Read().MaterialCost);
+            Assert.Equal(38.63,Read().Profit!.Value,6);
+            using var c=new SqliteConnection($"Data Source={s.Db.DbPath};Pooling=False");
+            c.Open();
+            using var sql=c.CreateCommand();
+            sql.CommandText="UPDATE hub_sync SET stamp=unixepoch()-601";
+            sql.ExecuteNonQuery();
+            Assert.Null(Read().Profit);
+            s.Db.ReplaceHubOrders(j,1,[new(j,3,22,false,100,1,1)],22);
+            Assert.Null(Read().Profit);
+            s.Db.ReplaceHubOrders(j,1,[new(j,4,34,false,10,4,1)],34);
+            Assert.Equal(38.63,Read().Profit!.Value,6);
+        }
+        finally{SqliteConnection.ClearAllPools();dir.Delete(true);}
+    }
+
+    [Fact]
     public void EachCopyRoundsSeparatelyAndIncompleteQuotesHaveNoProfit()
     {
         var dir=System.IO.Directory.CreateTempSubdirectory();
@@ -44,7 +84,14 @@ public sealed class ContractTests
                 Assert.DoesNotContain("默认",ctx.CostNote);
                 var complete=ctx.Analyze(contract,[copy])!;
                 Assert.Equal(120d,complete.MaterialCost);
-                Assert.Equal(1768.9,complete.Profit!.Value,2);
+                Assert.Null(complete.Profit); // 手工报价不能补全 EIV
+                services.Db.ReplaceGlobalPrices([new(34,10,10)]);
+                using var priced=new ContractsView.AnalysisContext(services,10000002);
+                Assert.Equal(1558.9,priced.Analyze(contract,[copy])!.Profit!.Value,2);
+                Assert.Null(priced.Analyze(contract with {PriceKnown=false},[copy])!.Profit);
+                Assert.Equal(1658.9,priced.Analyze(contract with {Price=0},[copy])!.Profit!.Value,2);
+                Assert.Null(priced.Analyze(contract with {Type="auction"},[copy])!.Profit);
+                Assert.Equal(1258.9,priced.Analyze(contract with {Type="auction",Buyout=400},[copy])!.Profit!.Value,2);
                 Assert.Null(ctx.Analyze(contract,[copy,wanted])!.Profit);
                 Assert.Null(ctx.Analyze(contract,[copy,new(){TypeId=11,IsIncluded=true,IsBlueprintCopy=true,Quantity=1,Runs=1}])!.Profit);
             }

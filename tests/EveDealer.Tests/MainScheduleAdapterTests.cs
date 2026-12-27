@@ -27,12 +27,52 @@ public sealed class MainScheduleAdapterTests
             INSERT INTO blueprints(owner_id,owner_type,item_id,type_id,location_id,location_flag,quantity,time_efficiency,material_efficiency,runs)
             VALUES(1,'character',1,100,0,'',-1,10,8,-1),(1,'character',2,101,0,'',-1,10,8,-1);
             INSERT INTO assets(owner_id,owner_type,item_id,type_id,location_id,location_type,location_flag,quantity,is_singleton,is_blueprint_copy)
-            VALUES(1,'character',900,500,0,'station','',10,0,0),(1,'character',950,1234,100,'station','',1,1,0),(1,'character',901,500,950,'other','',4,0,0);
+            VALUES(1,'character',900,500,0,'station','Hangar',10,0,0),(1,'character',950,1234,100,'station','Hangar',1,1,0),(1,'character',901,500,950,'other','Unlocked',4,0,0),(1,'character',902,500,950,'other','Cargo',100,0,0),(1,'character',903,500,950,'other','HiSlot0',100,0,0),(1,'character',904,500,950,'other','Locked',100,0,0);
             """;
         cmd.ExecuteNonQuery();return (folder,db);
     }
 
     static ScheduleOrder[] Orders()=>[new("成品蓝图","char:1",2,101,2),new("中间件蓝图","char:1",1,100,1)];
+
+    [Fact]
+    public void PhysicalRunsAndJobStatesStaySeparateFromAvailableStock()
+    {
+        var (folder,db)=Database();
+        try
+        {
+            using var conn=new SqliteConnection($"Data Source={db.DbPath};Pooling=False");
+            conn.Open();
+            using var cmd=conn.CreateCommand();
+            cmd.CommandText="""
+                UPDATE blueprints SET quantity=-2,runs=3 WHERE item_id=1;
+                UPDATE blueprints SET quantity=2,runs=-1 WHERE item_id=2;
+                UPDATE industry_jobs SET blueprint_id=1,product_type_id=500,runs=7,status='cancelled';
+                """;
+            cmd.ExecuteNonQuery();
+            var snapshot=MainScheduleSnapshotLoader.Load(db,Orders(),true);
+            var copy=snapshot.Blueprints[new("char:1",100,1)];
+            Assert.Equal(3,copy.RunsRemaining);
+            Assert.Equal(-1,snapshot.Blueprints[new("char:1",101,2)].RunsRemaining);
+            Assert.False(copy.HasUndeliveredJob);
+            Assert.Equal(2,snapshot.Pilots[0].FreeSlots.Count);
+            Assert.Equal(14,snapshot.StockByScope["char:1"][500]);
+            Assert.Single(ManufacturingScheduler.Build(snapshot,[new("中间件","char:1",1,100,3)]));
+            Assert.Throws<InvalidOperationException>(()=>ManufacturingScheduler.Build(snapshot,[new("超限","char:1",1,100,4)]));
+            foreach(var state in new[]{"active","paused","ready","delivered","reverted"})
+            {
+                cmd.CommandText="UPDATE industry_jobs SET status=$status";
+                cmd.Parameters.Clear();
+                cmd.Parameters.AddWithValue("$status",state);
+                cmd.ExecuteNonQuery();
+                var current=MainScheduleSnapshotLoader.Load(db,Orders(),true);
+                bool busy=state is "active" or "paused" or "ready";
+                Assert.Equal(busy,current.Blueprints[new("char:1",100,1)].HasUndeliveredJob);
+                Assert.Equal(busy?1:2,current.Pilots[0].FreeSlots.Count);
+                Assert.Equal(14,current.StockByScope["char:1"][500]);
+            }
+        }
+        finally{db.Dispose();Directory.Delete(folder,true);}
+    }
 
     [Fact]
     public void Main_snapshot_maps_active_skills_slots_blueprints_recipes_and_all_or_site_stock()

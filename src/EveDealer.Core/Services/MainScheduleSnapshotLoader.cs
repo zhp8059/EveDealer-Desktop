@@ -5,10 +5,25 @@ namespace EveDealer.Core.Services;
 
 public static class MainScheduleSnapshotLoader
 {
+    internal const string StockSql="""
+        WITH RECURSIVE stock(owner_id,owner_type,item_id,type_id,quantity,site_id,depth,singleton) AS (
+            SELECT owner_id,owner_type,item_id,type_id,quantity,location_id,0,is_singleton FROM assets
+            WHERE ($owner IS NULL OR owner_id=$owner) AND ($type IS NULL OR owner_type=$type)
+              AND ($site IS NULL OR location_id=$site) AND quantity>0 AND is_blueprint_copy=0
+              AND location_type IN ('station','other') AND (location_flag='Hangar' OR location_flag GLOB 'CorpSAG[1-7]')
+              AND NOT EXISTS(SELECT 1 FROM assets p WHERE p.owner_id=assets.owner_id AND p.owner_type=assets.owner_type AND p.item_id=assets.location_id)
+            UNION ALL
+            SELECT c.owner_id,c.owner_type,c.item_id,c.type_id,c.quantity,s.site_id,s.depth+1,c.is_singleton
+            FROM stock s JOIN assets c ON c.owner_id=s.owner_id AND c.owner_type=s.owner_type AND c.location_id=s.item_id
+            WHERE s.depth<32 AND c.location_flag='Unlocked' AND c.quantity>0 AND c.is_blueprint_copy=0
+        )
+        SELECT type_id,site_id,sum(quantity),sum(CASE WHEN singleton THEN quantity ELSE 0 END) FROM stock GROUP BY type_id,site_id ORDER BY site_id,type_id
+        """;
+
     static string Scope(string ownerType,long ownerId)=>
         ownerType.StartsWith("corp",StringComparison.OrdinalIgnoreCase)?$"corp:{ownerId}":$"char:{ownerId}";
 
-    public static ScheduleSnapshot Load(DealerDb db,IReadOnlyList<ScheduleOrder> orders,bool useStock=false,long? site=null,bool allBlueprints=false,IReadOnlyDictionary<long,ManualSkillProfile>? manualSkills=null)
+    public static ScheduleSnapshot Load(DealerDb db,IReadOnlyList<ScheduleOrder> orders,bool useStock=false,long? site=null,bool allBlueprints=false,IReadOnlyDictionary<long,ManualSkillProfile>? manualSkills=null,IReadOnlySet<int>? blueprintTypes=null)
     {
         ArgumentNullException.ThrowIfNull(db);ArgumentNullException.ThrowIfNull(orders);
         if(site is <=0)throw new ArgumentException("地点 ID 必须为正数。");
@@ -62,7 +77,7 @@ public static class MainScheduleSnapshotLoader
         var blueprints=new Dictionary<BlueprintKey,ScheduleBlueprint>();
         cmd.CommandText="""
             SELECT b.owner_id,b.owner_type,b.item_id,b.type_id,b.quantity,b.time_efficiency,b.material_efficiency,
-                   a.time_seconds
+                   a.time_seconds,b.runs
             FROM blueprints b LEFT JOIN sde_blueprint_activities a
               ON a.blueprint_type_id=b.type_id AND a.activity='manufacturing'
             """;
@@ -72,7 +87,8 @@ public static class MainScheduleSnapshotLoader
                 string scope=Scope(reader.GetString(1),reader.GetInt64(0));long item=reader.GetInt64(2);int type=reader.GetInt32(3);
                 var key=new BlueprintKey(scope,type,item);
                 if(!allBlueprints && !wanted.Contains(key))continue;
-                blueprints[key]=new(item,type,reader.GetInt32(6),reader.GetInt32(5),reader.GetInt64(4),reader.GetInt64(4),
+                if(blueprintTypes!=null && !blueprintTypes.Contains(type))continue;
+                blueprints[key]=new(item,type,reader.GetInt32(6),reader.GetInt32(5),reader.GetInt64(4),reader.GetInt64(8),
                     jobScopes.Contains((scope,item)),reader.IsDBNull(7)?null:reader.GetInt64(7));
             }
 
@@ -117,26 +133,15 @@ public static class MainScheduleSnapshotLoader
                 if(!long.TryParse(scope[(scope.IndexOf(':')+1)..],out long owner))continue;
                 cmd.Parameters.AddWithValue("$owner",owner);
                 cmd.Parameters.AddWithValue("$type",corporation?"corporation":"character");
-                if(site.HasValue)
-                {
-                    cmd.Parameters.AddWithValue("$site",site.Value);
-                    cmd.CommandText="""
-                        WITH RECURSIVE locations(id) AS (
-                            SELECT $site UNION
-                            SELECT a.item_id FROM assets a JOIN locations l ON a.location_id=l.id
-                            WHERE a.owner_id=$owner AND a.owner_type=$type
-                        )
-                        SELECT type_id,sum(quantity) FROM assets WHERE owner_id=$owner AND owner_type=$type AND quantity>0
-                        AND location_id IN (SELECT id FROM locations) GROUP BY type_id
-                        """;
-                }
-                else
-                {
-                    cmd.CommandText="SELECT type_id,sum(quantity) FROM assets WHERE owner_id=$owner AND owner_type=$type AND quantity>0 GROUP BY type_id";
-                }
+                cmd.Parameters.AddWithValue("$site",(object?)site??DBNull.Value);
+                cmd.CommandText=StockSql;
                 var balances=new Dictionary<int,long>();
                 using var reader=cmd.ExecuteReader();
-                while(reader.Read())balances[reader.GetInt32(0)]=reader.GetInt64(1);
+                while(reader.Read())
+                {
+                    int id=reader.GetInt32(0);
+                    balances[id]=checked(balances.GetValueOrDefault(id)+reader.GetInt64(2));
+                }
                 stock[scope]=balances;
             }
         return new() { Pilots=pilots,Blueprints=blueprints,Recipes=recipes,StockByScope=stock };
@@ -153,26 +158,15 @@ public static class MainScheduleSnapshotLoader
             if(!long.TryParse(scope[(scope.IndexOf(':')+1)..],out long owner))continue;
             using var cmd=conn.CreateCommand();cmd.Transaction=tx;
             cmd.Parameters.AddWithValue("$owner",owner);cmd.Parameters.AddWithValue("$type",corporation?"corporation":"character");
-            cmd.CommandText="""
-                WITH RECURSIVE up(owner_id,owner_type,item_id,type_id,quantity,site_id,depth) AS (
-                    SELECT a.owner_id,a.owner_type,a.item_id,a.type_id,a.quantity,a.location_id,0
-                    FROM assets a WHERE a.owner_id=$owner AND a.owner_type=$type AND a.quantity>0
-                    UNION ALL
-                    SELECT u.owner_id,u.owner_type,u.item_id,u.type_id,u.quantity,p.location_id,u.depth+1
-                    FROM up u JOIN assets p ON p.owner_id=u.owner_id AND p.owner_type=u.owner_type AND p.item_id=u.site_id
-                    WHERE u.depth<32 AND p.location_id<>u.site_id
-                )
-                SELECT u.type_id,u.site_id,sum(u.quantity) FROM up u
-                WHERE NOT EXISTS(SELECT 1 FROM assets parent WHERE parent.owner_id=u.owner_id AND parent.owner_type=u.owner_type AND parent.item_id=u.site_id)
-                GROUP BY u.type_id,u.site_id ORDER BY u.site_id,u.type_id
-                """;
+            cmd.Parameters.AddWithValue("$site",DBNull.Value);
+            cmd.CommandText=StockSql;
             using var reader=cmd.ExecuteReader();
-            while(reader.Read())rows.Add(new(scope,reader.GetInt32(0),reader.GetInt64(1),reader.GetInt64(2)));
+            while(reader.Read())rows.Add(new(scope,reader.GetInt32(0),reader.GetInt64(1),reader.GetInt64(2)){Assembled=reader.GetInt64(3)});
         }
         return rows;
     }
 
-    public static IReadOnlyDictionary<int,decimal> LoadCargoVolumes(DealerDb db,IEnumerable<int> typeIds)
+    public static IReadOnlyDictionary<int,decimal> LoadCargoVolumes(DealerDb db,IEnumerable<int> typeIds,bool packaged=true)
     {
         ArgumentNullException.ThrowIfNull(db);ArgumentNullException.ThrowIfNull(typeIds);
         var volumes=new Dictionary<int,decimal>();
@@ -181,7 +175,7 @@ public static class MainScheduleSnapshotLoader
         {
             using var cmd=conn.CreateCommand();
             for(int i=0;i<chunk.Length;i++)cmd.Parameters.AddWithValue($"$t{i}",chunk[i]);
-            cmd.CommandText=$"SELECT type_id,CASE WHEN packaged_volume>0 THEN packaged_volume ELSE volume END FROM sde_types WHERE type_id IN ({string.Join(",",chunk.Select((_,i)=>$"$t{i}"))})";
+            cmd.CommandText=$"SELECT type_id,CASE WHEN {(packaged?1:0)}=1 AND packaged_volume>0 THEN packaged_volume ELSE volume END FROM sde_types WHERE type_id IN ({string.Join(",",chunk.Select((_,i)=>$"$t{i}"))})";
             using var reader=cmd.ExecuteReader();while(reader.Read())volumes[reader.GetInt32(0)]=(decimal)reader.GetDouble(1);
         }
         return volumes;

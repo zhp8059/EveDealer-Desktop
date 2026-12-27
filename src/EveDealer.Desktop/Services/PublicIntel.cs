@@ -47,7 +47,8 @@ internal static class PublicIntel
         {
             try { old=await Task.Run(()=>JsonSerializer.Deserialize<Snapshot<T>>(File.ReadAllText(file),JsonOptions.Default)); }
             catch(Exception e) when(e is IOException or JsonException or UnauthorizedAccessException){ }
-            if(old!=null && !Memory.ContainsKey(key)) Memory[key]=old;
+            if(Cached<T>(key) is {} current)old=current;
+            else if(old!=null)Memory[key]=old;
         }
         if(old!=null && (diskOnly || old.Until>DateTimeOffset.UtcNow)) return old.Value;
         if(diskOnly) throw new FileNotFoundException();
@@ -108,9 +109,9 @@ internal static class PublicIntel
     internal static MaoshaPort.Incursion.IncursionSovereignty ObservedClaim(Snapshot<Map>? map,long system,DateTimeOffset at)
     {
         var claim=map?.Value.solar_systems.FirstOrDefault(x=>x.solar_system_id==system)?.claim;
-        if(claim==null || (at-map!.Time).Duration()>TimeSpan.FromMinutes(15))return new();
-        if(claim.alliance is {} a && !(a.claimed_since>at))return new(){AllianceId=a.alliance_id};
-        if(claim.faction is {} f)return new(){FactionId=f.faction_id};
+        if(claim==null || map!.Time>at || at-map.Time>TimeSpan.FromMinutes(15))return new();
+        if(claim.alliance is {alliance_id:>0} a && !(a.claimed_since>at))return new(){AllianceId=a.alliance_id};
+        if(claim.faction is {faction_id:>0} f)return new(){FactionId=f.faction_id};
         return new();
     }
 

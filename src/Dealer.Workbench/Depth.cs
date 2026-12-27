@@ -54,7 +54,7 @@ internal record Depth(Book Origin,Book Destination,string Risk)
             if(stamp<=0 || stamp>now)return new(name,"快照时间异常，请检查系统时钟并重新同步",[],[]);
             stamps.Add(stamp);
             string date=DateTimeOffset.FromUnixTimeSeconds(stamp).ToLocalTime().ToString("yyyy-MM-dd HH:mm");
-            if(now-stamp>900)date+=" · 已过期";
+            if(now-stamp>EveDealer.Core.Services.MarketFreshness.CurrentSeconds(region))date+=" · 已过期";
             cmd.Parameters.AddWithValue("$t",type);
             List<Level> Side(bool buy)
             {

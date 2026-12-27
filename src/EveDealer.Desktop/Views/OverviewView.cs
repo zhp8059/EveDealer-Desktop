@@ -31,7 +31,7 @@ public sealed class OverviewView : UserControl
     private readonly DataGrid _todoGrid = new();
     private readonly TextBlock _statusLabel = new() { Margin = new Thickness(2, 6, 0, 0) };
 
-    private IReadOnlyList<(string Date, double Value, bool Partial)> _chartPoints = [];
+    private IReadOnlyList<(string Date, double Value)> _chartPoints = [];
     private int _loadVersion;
     private int _detailVersion;
     private bool _bindingOwners;
@@ -56,14 +56,16 @@ public sealed class OverviewView : UserControl
         int RunningJobs,
         int FreeBlueprints, int Orders,
         bool KnownAssets, int MissingPrices, bool KnownJobs, bool KnownBlueprints, bool KnownOrders,
-        IReadOnlyDictionary<int, int> Skills, long Plex = 0, double? PlexValue = null, bool AssetFailed = false)
+        IReadOnlyDictionary<int, int> Skills, long Plex = 0, double? PlexValue = null, bool AssetFailed = false, bool OrdersFailed = false, bool PrintsFailed = false)
     {
         public string VaultText { get; set; } = "—";
         public long? VaultQuantity { get; set; }
         public string PlexText => AssetFailed ? "同步未完成，见分组明细" : !KnownAssets ? "—" : Plex == 0 ? "0 枚" : $"{Plex:N0} 枚 / {PlexValue?.ToString("N2") ?? "缺价"}";
         public bool HasAssetValue => KnownAssets && (MissingPrices == 0 || AssetsValue > 0);
         public bool HasValue => HasAssetValue || KnownCash || KnownOrders;
-        public bool Complete => !AssetFailed && KnownAssets && MissingPrices == 0 && (IsCorporation || KnownCash && KnownOrders);
+        public bool CanRecord => HasValue && KnownAssets && KnownBlueprints && !AssetFailed && !PrintsFailed &&
+            (IsCorporation || KnownOrders && !OrdersFailed);
+        public bool Complete => CanRecord && MissingPrices == 0 && (IsCorporation || KnownCash);
         public string TotalValueText => HasValue ? TotalValue.ToString("N2", CultureInfo.InvariantCulture) : "—";
         public string InventoryText => HasAssetValue ? AssetsValue.ToString("N2", CultureInfo.InvariantCulture) : "—";
         public string CapitalRatioText => !IsCorporation && Complete && TotalValue > 0
@@ -75,9 +77,12 @@ public sealed class OverviewView : UserControl
                 var gaps = new List<string>();
                 if (AssetFailed) gaps.Add("资产未更新");
                 if (!KnownAssets) gaps.Add("缺库存");
+                if (PrintsFailed) gaps.Add("蓝图未更新");
+                else if (!KnownBlueprints) gaps.Add("缺蓝图");
                 if (MissingPrices > 0) gaps.Add($"{MissingPrices} 条缺价");
                 if (!IsCorporation && !KnownCash) gaps.Add("缺钱包");
-                if (!IsCorporation && !KnownOrders) gaps.Add("缺订单");
+                if (OrdersFailed) gaps.Add("订单未更新");
+                else if (!IsCorporation && !KnownOrders) gaps.Add("缺订单");
                 return gaps.Count > 0 ? string.Join(" · ", gaps) : IsCorporation ? "仅军团库存" : "已覆盖";
             }
         }
@@ -304,7 +309,7 @@ public sealed class OverviewView : UserControl
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "估值范围", Binding = new Binding(nameof(OverviewRow.Coverage)), Width = 182 });
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "卖单", SortMemberPath=nameof(OverviewRow.OrdersValue), Binding = new Binding(nameof(OverviewRow.OrdersValueText)), Width = 110, ElementStyle = rightAlign });
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "生产中", SortMemberPath=nameof(OverviewRow.RunningJobs), Binding = new Binding(nameof(OverviewRow.RunningText)), Width = 68, ElementStyle = rightAlign });
-        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "未见占用蓝图", SortMemberPath=nameof(OverviewRow.FreeBlueprints), Binding = new Binding(nameof(OverviewRow.FreeText)), Width = 106, ElementStyle = rightAlign });
+        _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "未见占用蓝图栈", SortMemberPath=nameof(OverviewRow.FreeBlueprints), Binding = new Binding(nameof(OverviewRow.FreeText)), Width = 106, ElementStyle = rightAlign });
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "工业理论", Binding = new Binding(nameof(OverviewRow.IndustrySkillText)), Width = 76, ElementStyle = rightAlign });
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "批量生产学", Binding = new Binding(nameof(OverviewRow.MassProductionSkillText)), Width = 85, ElementStyle = rightAlign });
         _peopleGrid.Columns.Add(new DataGridTextColumn { Header = "高级量产", Binding = new Binding(nameof(OverviewRow.AdvMassProductionSkillText)), Width = 76, ElementStyle = rightAlign });
@@ -510,9 +515,8 @@ public sealed class OverviewView : UserControl
 
         var snapshotKey = GetSnapshotOwnerId(row);
         var snaps = _services.Characters.GetWealthSnapshots(snapshotKey, days: 90);
-        _chartPoints = snaps
-            .Select(s => (s.DateUtc, s.TotalWealth, s.Partial))
-            .TakeLast(90)
+        _chartPoints = snaps.Where(s=>!s.Partial)
+            .Select(s => (s.DateUtc, s.TotalWealth))
             .ToList();
         RedrawChart();
 
@@ -543,20 +547,20 @@ public sealed class OverviewView : UserControl
         if (_peopleGrid.SelectedItem is not OverviewRow row)
             return;
 
-        if (!row.HasValue)
+        if (!row.CanRecord)
         {
-            _statusLabel.Text = "没有可记录的估值，请先同步数据和物价。";
+            _statusLabel.Text = $"未写入快照（{row.Coverage}），请先同步数据和物价。";
             return;
         }
         if (!row.Complete && MessageBox.Show(Window.GetWindow(this),
-            $"{row.Name} 的估值不完整（{row.Coverage}）。只记录已知部分将覆盖该对象当天的净值快照。继续吗？",
+            $"{row.Name} 的估值不完整（{row.Coverage}）。仅记录已知部分，保留当天覆盖更全的快照。继续吗？",
             "记录部分估值", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
             return;
 
         await _host.RunTaskAsync("记录快照", async (progress, ct) =>
         {
             progress.Report(($"正在记录 {row.Name} 今日净值快照...", 35));
-            await Task.Run(() =>
+            var saved = await Task.Run(() =>
             {
                 ct.ThrowIfCancellationRequested();
                 var snap = new WealthSnapshotRow(
@@ -567,29 +571,31 @@ public sealed class OverviewView : UserControl
                     row.OrdersEscrow,
                     row.OrdersValue,
                     row.TotalValue, row.MissingPrices, row.KnownCash || row.IsCorporation);
-                _services.Characters.UpsertWealthSnapshot(snap);
+                return _services.Characters.UpsertWealthSnapshot(snap);
             }, ct);
-            progress.Report(($"已记录 {row.Name} 今日快照", 100));
+            progress.Report((saved ? $"已记录 {row.Name} 今日快照" : $"已保留 {row.Name} 今日覆盖更全的快照", 100));
         });
 
         UpdateSelectionDetail();
     }
 
-    internal static (List<OverviewRow> Rows, List<TodoRow> Notes) BuildOverviewSnapshot(DesktopServices _services)
+    internal static (List<OverviewRow> Rows, List<TodoRow> Notes) BuildOverviewSnapshot(DesktopServices _services,
+        IReadOnlyList<(long CharacterId,string CharacterName,string Scopes)>? pilots=null,
+        IReadOnlyDictionary<(long,string),long>? times=null,IReadOnlyList<IndustryJobRow>? allJobs=null)
     {
         var nowUtc = DateTimeOffset.UtcNow;
 
         // 1. 收集所有角色与军团（同一军团按 corp:{id} 去重）
         var owners = new Dictionary<string, (long OwnerId, bool IsCorp, string Name)>(StringComparer.Ordinal);
-        var charProfiles = new Dictionary<long, CharacterProfileRecord>();
+        var wallets = _services.Characters.KnownWallets();
         var skillsByScope = new Dictionary<string, IReadOnlyDictionary<int, int>>(StringComparer.Ordinal);
-        var times = _services.Characters.SnapshotTimes();
-        foreach (var token in _services.Db.ListPilots())
+        times ??= _services.Characters.SnapshotTimes();
+        foreach (var token in pilots ?? _services.Db.ListPilots())
             owners[$"char:{token.CharacterId}"] = (token.CharacterId, false, token.CharacterName);
 
+        var allSkills=_services.Characters.GetSkills().ToLookup(s=>s.CharacterId);
         foreach (var ch in _services.Characters.ListCharacters())
         {
-            charProfiles[ch.CharacterId] = ch;
             var charKey = $"char:{ch.CharacterId}";
             owners[charKey] = (ch.CharacterId, false, string.IsNullOrWhiteSpace(ch.Name) ? charKey : ch.Name);
 
@@ -601,21 +607,15 @@ public sealed class OverviewView : UserControl
                     owners[corpKey] = (ch.CorporationId, true, corpName);
             }
 
-            var skRows = _services.Characters.GetSkills(ch.CharacterId);
-            if (skRows.Count > 0)
-            {
-                var map = new Dictionary<int, int>(skRows.Count);
-                foreach (var s in skRows)
-                    map[s.SkillId] = s.ActiveLevel;
-                skillsByScope[charKey] = map;
-            }
+            if(allSkills.Contains(ch.CharacterId))
+                skillsByScope[charKey]=allSkills[ch.CharacterId].ToDictionary(s=>s.SkillId,s=>s.ActiveLevel);
         }
 
         // 2. 读取资产、蓝图、工业任务、活跃订单与全服缓存价格
         var inventory = _services.Characters.InventoryValues();
         var allBlueprints = _services.Characters.GetBlueprints();
-        var allJobs = _services.Characters.GetIndustryJobs();
-        var activeOrders = _services.Characters.GetCharacterOrders(activeOnly: true).Where(o=>!o.IsCorporation).ToList();
+        allJobs ??= _services.Characters.GetIndustryJobs();
+        var activeOrders = _services.Characters.GetCharacterOrders(activeOnly: true).Where(o=>o.IsPersonalWealthOrder).ToList();
         var plexAsk = _services.Db.PlexBook().Sell;
 
         foreach (var a in inventory)
@@ -704,12 +704,8 @@ public sealed class OverviewView : UserControl
 
             if (!meta.IsCorp)
             {
-                if (charProfiles.TryGetValue(meta.OwnerId, out var prof))
-                {
-                    cash = prof.WalletBalance;
-
-                    knownCash = cash != 0 || times.ContainsKey((meta.OwnerId, "wallet"));
-                }
+                knownCash = wallets.TryGetValue(meta.OwnerId,out var wallet);
+                cash = wallet.Balance;
                 sellVal = sellOrdersByChar.GetValueOrDefault(meta.OwnerId);
                 escrowVal = buyEscrowByChar.GetValueOrDefault(meta.OwnerId);
             }
@@ -741,7 +737,7 @@ public sealed class OverviewView : UserControl
                 KnownBlueprints: Synced("blueprints") || blueprintOwners.Contains(scope),
                 KnownOrders: !meta.IsCorp && (Synced("orders") || sellOrdersByChar.ContainsKey(meta.OwnerId) || buyEscrowByChar.ContainsKey(meta.OwnerId)),
                 Skills: skills, AssetFailed: Synced("assets.failed") || Synced("assets.cancelled"), Plex: assets.Plex,
-                PlexValue: assets.Plex * plexAsk));
+                PlexValue: assets.Plex * plexAsk, OrdersFailed: Synced("orders.failed"), PrintsFailed: Synced("blueprints.failed")));
         }
 
         return (rows, notices);
@@ -809,7 +805,7 @@ public sealed class OverviewView : UserControl
 
         if (_chartPoints.Count == 0)
         {
-            var empty = new TextBlock { Text = "当前周期暂无数据", FontSize = 12 };
+            var empty = new TextBlock { Text = "当前周期暂无完整估值", FontSize = 12 };
             empty.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
             Canvas.SetLeft(empty, 18);
             Canvas.SetTop(empty, 30);
@@ -850,8 +846,7 @@ public sealed class OverviewView : UserControl
         var lastVal = _chartPoints[^1].Value;
         var header = new TextBlock
         {
-            Text = $"ISK    最新 {lastVal:N2}     最低 {lo:N2}     最高 {hi:N2}     {_chartPoints.Count} 个记录日" +
-                (_chartPoints.Any(p=>p.Partial) ? " · 含部分估值" : ""),
+            Text = $"ISK    最新 {lastVal:N2}     最低 {lo:N2}     最高 {hi:N2}     {_chartPoints.Count} 个完整估值日",
             FontSize = 12
         };
         header.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");

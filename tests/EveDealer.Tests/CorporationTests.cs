@@ -1,4 +1,5 @@
 using EveDealer.Core.Auth;
+using EveDealer.Core.Models;
 using EveDealer.Core.Configuration;
 using EveDealer.Core.Networking;
 using EveDealer.Core.Services;
@@ -88,6 +89,31 @@ public sealed class CorporationTests
             Assert.Equal(9,buy);
             Assert.Null(db.BestQuotes(2,34).Sell);
             Assert.Null(db.BestQuotes(1,35).Buy);
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Fact]
+    public void Blueprint_locations_keep_nested_boxes_cycles_and_owner_scope_without_loose_assets()
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            using var db = new DealerDb(Path.Combine(dir.FullName,"dealer.db"));
+            var store = new CharacterStore(db);
+            store.ReplaceAssets(1,"character",[
+                new(1,"character",10,42,60003760,"station","Hangar",1,true,false),
+                new(1,"character",20,42,10,"item","Cargo",1,true,false),
+                new(1,"character",30,42,30,"item","Cargo",1,true,false),
+                new(1,"character",40,34,60003760,"station","Hangar",50,false,false)]);
+            store.ReplaceBlueprints(1,"character",[new(1,"character",80,691,20,"Cargo",-2,20,10,3)]);
+            var boxes = store.GetAssets(containersOnly:true);
+            Assert.Equal([10L,20L,30L],boxes.Select(a=>a.ItemId).Order());
+            var full = store.AssetPaths(store.GetAssets(),[20]);
+            var fast = store.AssetPaths(boxes,boxes.Select(a=>a.ItemId));
+            foreach (var id in new long[]{20,30,60003760})
+                Assert.Equal(full("character",1,id,"Cargo"),fast("character",1,id,"Cargo"));
+            Assert.DoesNotContain("#10",fast("corporation",1,20,"Cargo").Details);
         }
         finally { dir.Delete(true); }
     }
@@ -576,6 +602,7 @@ public sealed class CorporationTests
         public string? Indices;
         public CancellationTokenSource? Stop;
         public TaskCompletionSource? WalletRequested;
+        public TaskCompletionSource<EsiResponse>? DelayedWallet;
         public TaskCompletionSource<EsiResponse>? Prices;
         public bool FailSecond {get;set;}
         public CancellationTokenSource? CancelSecond {get;set;}
@@ -597,7 +624,11 @@ public sealed class CorporationTests
         {
             lock(Paths) Paths.Add(path);
             if(path=="/markets/prices/" && Prices!=null)return Prices.Task.WaitAsync(ct);
-            if(path.EndsWith("/wallet/")) WalletRequested?.TrySetResult();
+            if(path.EndsWith("/wallet/"))
+            {
+                WalletRequested?.TrySetResult();
+                if(DelayedWallet!=null)return DelayedWallet.Task;
+            }
             if(path=="/corporations/9001/divisions/")
             {
                 Assert.Equal("pilot-101",bearerToken);
@@ -680,6 +711,7 @@ public sealed class CorporationTests
                      {"order_id":2,"type_id":34,"price":2,"volume_remain":4},
                      {"order_id":3,"type_id":34,"price":1000,"volume_remain":1,"is_corporation":true}]
                     """,
+                "/corporations/9001/wallets/"=>CorporationSessionTests.AllBalances,
                 "/corporations/9001/assets/"=>$"[{{\"item_id\":{page},\"type_id\":34,\"location_id\":55,\"quantity\":{(FailSecond?99:page)}}}]",
                 "/corporations/9001/blueprints/"=>$"[{{\"item_id\":{page},\"type_id\":691,\"location_id\":55,\"quantity\":-2,\"runs\":2}}]",
                 "/corporations/9001/industry/jobs/"=>$"[{{\"job_id\":{page},\"installer_id\":102,\"activity_id\":1,\"status\":\"active\"}}]",
@@ -870,6 +902,59 @@ public sealed class CorporationTests
     }
 
     [Fact]
+    public async Task LateWalletAfterRemovalCannotOverwritePriorSnapshot()
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var db=new DealerDb(Path.Combine(dir.FullName,"dealer.db"));
+            var store=new CharacterStore(db);
+            store.UpsertCharacter(new(102,"Demo",9001,"Corp",0,25,"[]",0,0,1),walletSynced:true);
+            db.SaveToken(new(102,"Demo",PilotLedger.WalletScope,TokenProtector.Protect("sample"),
+                TokenProtector.Protect("pilot-102"),DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds(),false));
+            using var esi=new Pages{WalletRequested=new(),DelayedWallet=new()};
+            var service=new CharacterSyncService(esi,new SsoAuthService(new AppConfig(),db),db,store);
+            Assert.Equal(25,store.KnownWallets()[102].Balance);
+            var read=service.SyncCharacterAsync(102);
+            await esi.WalletRequested.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            db.DeleteToken(102);
+            esi.DelayedWallet.SetResult(new(System.Net.HttpStatusCode.OK,"999",null,null,null,null,null));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(()=>read);
+            Assert.Empty(store.KnownWallets());
+            Assert.Equal(25,Assert.Single(store.ListCharacters()).WalletBalance);
+            Assert.Empty(store.GetWealthSnapshots());
+        }
+        finally {dir.Delete(true);}
+    }
+
+    [Fact]
+    public void ManualSnapshotCannotReplaceCompleteDayWithPartialValuation()
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var db=new DealerDb(Path.Combine(dir.FullName,"dealer.db"));
+            var store=new CharacterStore(db);
+            var today=DateTime.UtcNow.ToString("yyyy-MM-dd",System.Globalization.CultureInfo.InvariantCulture);
+            var full=new WealthSnapshotRow(7,today,100,12,55,8,120);
+            Assert.True(store.UpsertWealthSnapshot(full));
+            Assert.False(store.UpsertWealthSnapshot(full with { AssetsValue=0,TotalWealth=108,MissingPrices=1 }));
+            Assert.False(store.UpsertWealthSnapshot(full with { Wallet=0,TotalWealth=20,WalletKnown=false }));
+            Assert.Equal(full,Assert.Single(store.GetWealthSnapshots(7)));
+            var day=DateOnly.ParseExact(today,"yyyy-MM-dd",System.Globalization.CultureInfo.InvariantCulture);
+            string Offset(int n)=>day.AddDays(n).ToString("yyyy-MM-dd",System.Globalization.CultureInfo.InvariantCulture);
+            foreach(var offset in new[]{-7,-6,-1,1})
+                Assert.True(store.UpsertWealthSnapshot(full with { DateUtc=Offset(offset),MissingPrices=1 }));
+            Assert.False(store.UpsertWealthSnapshot(full with { DateUtc=Offset(-1),MissingPrices=2 },automatic:true));
+            Assert.True(store.UpsertWealthSnapshot(full with { DateUtc=Offset(-1) }));
+            Assert.Equal(new[]{Offset(-6),Offset(-1),today},store.GetWealthSnapshots(7,7).Select(s=>s.DateUtc));
+            Assert.Equal(full,Assert.Single(store.GetWealthSnapshots(7,1)));
+            Assert.Equal(4,store.GetWealthSnapshots(7,0).Count);
+        }
+        finally {dir.Delete(true);}
+    }
+
+    [Fact]
     public async Task PartialCharacterSyncKeepsPriorNetWorthAndSeparatesZeroFromUnknown()
     {
         var dir=Directory.CreateTempSubdirectory("pilot-wealth-");
@@ -917,10 +1002,14 @@ public sealed class CorporationTests
             esi.FailOrders=true;
             Assert.Contains("订单",(await service.SyncCharacterAsync(102)).SnapshotNotice);
             Assert.Equal(prior,Assert.Single(store.GetWealthSnapshots(102)));
+            Assert.True(store.SnapshotTimes().ContainsKey((102,"orders.failed")));
             esi.FailOrders=false;
             esi.Wallet=null;
             Assert.Contains("钱包",(await service.SyncCharacterAsync(102)).SnapshotNotice);
+            Assert.False(store.SnapshotTimes().ContainsKey((102,"orders.failed")));
             Assert.Equal(80,Assert.Single(store.ListCharacters()).WalletBalance);
+            Assert.True(store.SnapshotTimes().ContainsKey((102,"wallet.failed")));
+            Assert.Empty(store.KnownWallets());
             Assert.Equal(prior,Assert.Single(store.GetWealthSnapshots(102)));
 
             esi.Plex=true;
@@ -929,6 +1018,8 @@ public sealed class CorporationTests
             Assert.Equal(10,db.PlexBook().Sell);
             Assert.Equal(9,db.PlexBook().Buy);
             Assert.Null((await service.SyncCharacterAsync(102)).SnapshotNotice);
+            Assert.False(store.SnapshotTimes().ContainsKey((102,"wallet.failed")));
+            Assert.Equal(0,store.KnownWallets()[102].Balance);
             var plex=store.GetAssets(102,"character");
             Assert.All(plex,a=>Assert.Equal(44992,a.TypeId));
             Assert.Equal(3000000010L,plex.Sum(a=>a.Quantity));

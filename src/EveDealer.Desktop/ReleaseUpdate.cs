@@ -15,15 +15,15 @@ internal sealed record ReleaseUpdate(string Version, Uri Url, long Size, string 
     internal const string Releases="https://github.com/"+Repo+"/releases";
     internal Uri Page {get;private init;}=new(Releases);
     internal bool IsArchive=>Url.AbsolutePath.EndsWith(".zip",StringComparison.Ordinal);
-    static bool IsPreview(string version)=>version.Contains("-preview.",StringComparison.Ordinal);
+    static bool IsPreview(string version)=>version.Contains("-preview.",StringComparison.Ordinal) || version.Contains("-R",StringComparison.Ordinal);
     static readonly HttpClient Web=new(new HttpClientHandler{AllowAutoRedirect=false,UseCookies=false})
         {Timeout=TimeSpan.FromMinutes(12),MaxResponseContentBufferSize=2*1024*1024};
-    static (Version Number,int Preview)? Number(string version)
+    static (Version Number,int Stage,int Revision)? Number(string version)
     {
-        var match=Regex.Match(version,@"^v?([0-9]+\.[0-9]+\.[0-9]+)(?:-preview\.([0-9]+))?\z");
+        var match=Regex.Match(version,@"^v?([0-9]+\.[0-9]+\.[0-9]+)(?:-(preview\.|R)([0-9]+))?\z");
         if(!match.Success || !System.Version.TryParse(match.Groups[1].Value,out var number))return null;
-        if(!match.Groups[2].Success)return (number,int.MaxValue);
-        return int.TryParse(match.Groups[2].Value,out int preview) && preview<int.MaxValue ? (number,preview) : null;
+        if(!match.Groups[2].Success)return (number,2,0);
+        return int.TryParse(match.Groups[3].Value,out int revision) ? (number,match.Groups[2].Value=="R" ? 1 : 0,revision) : null;
     }
     internal static ReleaseUpdate? Parse(string json,string current)
     {
@@ -70,11 +70,11 @@ internal sealed record ReleaseUpdate(string Version, Uri Url, long Size, string 
     {
         using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(15));
-        var url=Feed+(IsPreview(App.VersionLabel)?"?per_page=30":"/latest");
+        var url=Feed+(IsPreview(App.ReleaseVersion)?"?per_page=30":"/latest");
         using var response=await Request(new Uri(url),HttpCompletionOption.ResponseContentRead,timeout.Token);
         if(response.StatusCode==HttpStatusCode.NotFound)throw new InvalidOperationException("没有可访问的公开发布，请确认发布渠道。");
         response.EnsureSuccessStatusCode();
-        return Parse(await response.Content.ReadAsStringAsync(timeout.Token),App.VersionLabel);
+        return Parse(await response.Content.ReadAsStringAsync(timeout.Token),App.ReleaseVersion);
     }
 
     internal async Task<string> Download(string path,IProgress<(string,double)> progress,CancellationToken ct)

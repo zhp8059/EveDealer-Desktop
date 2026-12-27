@@ -208,7 +208,7 @@
                     </DataGridTemplateColumn.CellTemplate>
                 </DataGridTemplateColumn>
                 <DataGridTextColumn Header="类型" Binding="{Binding Kind}" Width="110"/>
-                <DataGridTextColumn Header="数量/流程" Binding="{Binding QuantityLabel}" SortMemberPath="Quantity" Width="94" ElementStyle="{StaticResource Value}"/>
+                <DataGridTextColumn Header="数量/流程" Binding="{Binding QuantityLabel}" SortMemberPath="Quantity" Width="122" ElementStyle="{StaticResource Value}"/>
                 <DataGridTextColumn Header="需求成本" Binding="{Binding RequiredCostText}" SortMemberPath="RequiredCost" Width="92" ElementStyle="{StaticResource Value}"/>
                 <DataGridTextColumn Header="制造成本" Binding="{Binding ManufacturingCostText}" SortMemberPath="ManufacturingCost" Width="92" ElementStyle="{StaticResource Value}"/>
                 <DataGridTextColumn Header="AK" Binding="{Binding AkCostText}" SortMemberPath="AkCost" Width="60" ElementStyle="{StaticResource Value}"/>
@@ -267,6 +267,16 @@
                         </ItemsControl>
                         <DockPanel Margin="4,7"><TextBlock Text="利润"/><TextBlock Text="{Binding ProfitText}" TextAlignment="Right" Style="{StaticResource Metric}"/></DockPanel>
                         <DockPanel Margin="4"><TextBlock Text="日均成交"/><TextBlock Text="{Binding DailyText}" TextAlignment="Right"/></DockPanel>
+                        <StackPanel x:Name="CopyTerms" Visibility="Collapsed" Margin="4,9">
+                            <TextBlock x:Name="CopyPrompt" TextWrapping="Wrap"/>
+                            <WrapPanel Margin="0,5">
+                                <TextBlock Text="每张流程 " VerticalAlignment="Center"/>
+                                <TextBox x:Name="Licensed" Width="70" AutomationProperties.Name="每张授权流程"/>
+                                <TextBlock Text="  ME 0% / TE 0%" VerticalAlignment="Center"/>
+                                <Button Content="已核实" Click="ConfirmTerms" Margin="6,0"/>
+                                <Button Content="清除" Click="ClearTerms"/>
+                            </WrapPanel>
+                        </StackPanel>
                         <TextBlock x:Name="DetailNotes" Margin="4,12" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap"/>
                     </StackPanel>
                 </ScrollViewer>

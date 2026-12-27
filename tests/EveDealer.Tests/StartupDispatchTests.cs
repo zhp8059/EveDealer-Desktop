@@ -49,7 +49,7 @@ public sealed class StartupDispatchTests
                     if(path.EndsWith("/assets/"))Filled.TrySetResult();
                     if(Limited && path.Contains("/structures/"))throw new EsiHttpException(HttpStatusCode.TooManyRequests,"limit");
                     await Task.Delay(8,ct);
-                    return new(HttpStatusCode.OK,"[]",1,null,null,null,null);
+                    return new(HttpStatusCode.OK,path.EndsWith("/wallets/")?CorporationSessionTests.AllBalances:"[]",1,null,null,null,null);
                 }
                 await Task.Delay(8,ct);
                 if(path.StartsWith("/characters/"))

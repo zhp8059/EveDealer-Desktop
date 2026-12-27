@@ -230,7 +230,8 @@ public sealed class MarketSyncService
             }
         }
 
-        if (stationRows.Count == 0 && !pageLimit.HasValue && !typeId.HasValue)
+        if(fetched<serverPages)throw new InvalidDataException("分页不完整，保留原盘口。");
+        if (stationRows.Count == 0 && !typeId.HasValue)
             throw new InvalidDataException($"目标站 {hub.Name} 未获取到有效订单");
 
         ct.ThrowIfCancellationRequested();
@@ -241,8 +242,15 @@ public sealed class MarketSyncService
         return new HubSyncResult(regionId, hub.Name, serverPages, fetched, stationRows.Count, rawOrderCount, sw.ElapsedMilliseconds);
     }
 
+    public static int HistoryRegion(int region,int type)=>type==44992 ? 19000001 : region;
+    internal static IEnumerable<HubInfo> HistoryHubs(int type)=>type==44992
+        ? [new HubInfo(19000001,0,"伊甸币全球市场","全球")] : AppConfig.Hubs.Values;
+
     public Task<IReadOnlyList<MarketHistoryRow>> SyncHistoryAsync(int regionId, int typeId, CancellationToken ct = default)
-        =>histories.RunAsync((regionId,typeId),()=>FetchHistoryAsync(regionId,typeId,ct),ct);
+        {
+        regionId=HistoryRegion(regionId,typeId);
+        return histories.RunAsync((regionId,typeId),()=>FetchHistoryAsync(regionId,typeId,ct),ct);
+    }
 
     private async Task<IReadOnlyList<MarketHistoryRow>> FetchHistoryAsync(int regionId, int typeId, CancellationToken ct)
     {
@@ -262,7 +270,7 @@ public sealed class MarketSyncService
 
     public async Task<RegionalHistoryRefreshResult> SyncRegionalHistoriesAsync(int typeId, Action<string>? progress = null, CancellationToken ct = default)
     {
-        var hubs = AppConfig.Hubs.Values.ToList();
+        var hubs = HistoryHubs(typeId).ToList();
         var states = new TradeEngine(_db).CompareRegionalHistory(typeId, 7);
         var pending=new List<int>();
         int skipped = 0, index = 0;
@@ -296,8 +304,8 @@ public sealed class MarketSyncService
         [JsonPropertyName("location_id")] public long LocationId { get; set; }
         [JsonPropertyName("is_buy_order")] public bool IsBuyOrder { get; set; }
         [JsonPropertyName("price")] public double Price { get; set; }
-        [JsonPropertyName("volume_remain")] public int VolumeRemain { get; set; }
-        [JsonPropertyName("min_volume")] public int MinVolume { get; set; }
+        [JsonPropertyName("volume_remain")] public long VolumeRemain { get; set; }
+        [JsonPropertyName("min_volume")] public long MinVolume { get; set; }
     }
 
     private sealed class EsiHistoryDto

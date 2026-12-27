@@ -86,9 +86,11 @@ internal sealed partial class CombatView : UserControl
         b.Click+=(_,_)=>action();
         return b;
     }
+    readonly MainWindow? shell;
     internal CombatView(CcpCombatGateway api,IHostNavigator host,string route):this(api,host,route,CombatRuntime.Production()){}
     internal CombatView(ICombatGateway gateway,IHostNavigator host,string route,CombatRuntime runtime)
     {
+        shell=host as MainWindow;
         this.gateway=gateway;
         this.runtime=runtime;
         this.route=route;
@@ -441,7 +443,7 @@ internal sealed partial class CombatView : UserControl
         {
             if(badge.Child is Image)return;
             System.Windows.Media.Imaging.BitmapSource? image;
-            try{image=await CombatEmblems.Shared.Load(logo,runtime.LoadLogos && !PublicIntel.Testing);}
+            try{image=await CombatEmblems.Shared.Load(logo,runtime.LoadLogos && !PublicIntel.Testing && shell?.OfflineImages!=true);}
             catch(Exception ex){System.Diagnostics.Trace.WriteLine(ex.Message);image=null;}
             if(image==null){badge.ToolTip=hint+" · 暂未获取徽标";return;}
             var visual=new Image{Source=image,Width=28,Height=28};
@@ -804,7 +806,7 @@ internal sealed partial class CombatView : UserControl
                     name=$"{identity.name} [{identity.ticker}]";
                     body.Text=Body();
                 }
-                catch(Exception e){button.ToolTip=DisplayError(e);}
+                catch(Exception e){if(version==cardVersion)button.ToolTip=DisplayError(e);}
             }
         }
     }
@@ -845,7 +847,7 @@ internal sealed partial class CombatView : UserControl
                 if(name!="未知")return name;
             }
         }
-        return observed==null?(at!=null?"未留主权记录":"暂无主权快照"):"观测 · "+observed;
+        return observed==null?(at!=null?"未知（未留主权记录）":"暂无主权快照"):"观测 · "+observed;
     }
     record HistoryRow(string 集结星系,double 安等,string 星座,string 星域,string 状态,string 主权,DateTime 首次观测,DateTime? 发现结束,string 观测间隔,string 母舰,int? 损失,double? ISK,long 编号);
     async void ShowHistory(IncursionHistoryResponse data,string? start)
@@ -882,7 +884,7 @@ internal sealed partial class CombatView : UserControl
         if(route=="势力战争")
         {
             Overview(Sample<FwOverview>("fw_overview"));
-            if (cards.Children.Count == 0 || cards.Children.Cast<UIElement>().Any(x => x is not Border { BorderThickness.Left: > 0, BorderBrush: not null }))
+            if (factions.Children.Count == 0 || factions.Children.Cast<UIElement>().Any(x => x is not Border { BorderThickness.Left: > 0, BorderBrush: not null }))
                 throw new InvalidDataException("势力卡片缺少边框");
             ShowWar(Sample<FwSystemsResponse>("fw_systems"));
             Flips(Sample<FwFlipsResponse>("fw_flips"));

@@ -11,6 +11,7 @@ using System.Net.Http;
 using EveDealer.Core.Configuration;
 using EveDealer.Core.Networking;
 using EveDealer.Core.Models;
+using EveDealer.Core.Services;
 using EveDealer.Desktop.Services;
 using Microsoft.Data.Sqlite;
 
@@ -18,6 +19,7 @@ namespace EveDealer.Desktop.Views;
 
 public sealed partial class LpStoreView : UserControl
 {
+    private readonly IHostNavigator _feeHost;
     private readonly DesktopServices _services;
     private readonly IHostNavigator _host;
 
@@ -49,6 +51,7 @@ public sealed partial class LpStoreView : UserControl
     public LpStoreView(DesktopServices services, IHostNavigator host)
     {
         _services = services;
+        _feeHost=host;
         FetchHistoryAsync=services.MarketSync.SyncHistoryAsync;
         _host = host;
 
@@ -62,6 +65,17 @@ public sealed partial class LpStoreView : UserControl
 
     public void RefreshData()
     {
+        if(_settings.FollowGlobalFees && _salesTaxBox.Tag as string==_salesTaxBox.Text && _brokerFeeBox.Tag as string==_brokerFeeBox.Text)
+        {
+            var p=SettingsView.Calculation(_services,_feeHost.ActiveCharacterId);
+            if(_settings.SalesTax!=p.SalesTaxPercent/100 || _settings.BrokerFee!=p.BrokerFeePercent/100)
+            {
+                _settings.SalesTax=p.SalesTaxPercent/100;
+                _settings.BrokerFee=p.BrokerFeePercent/100;
+                ApplySettingsToControls();
+                foreach(var corp in _corporations)corp.ShowRate(null);
+            }
+        }
         UpdatePriceRegionLabel();
         LoadNpcData();
         if (!_currentCorpId.HasValue && _corpGrid.Items.Count>0)
@@ -85,6 +99,8 @@ public sealed partial class LpStoreView : UserControl
 
     private string _category="全部";
     private int _page, _revision;
+    private long? _lpLimit;
+    private bool _invalidLimit, _pricesEdited;
     private string _sortKey=nameof(LpOfferComputedRow.RatioSortKey);
     private bool _descending=true;
     private int Size=>PageSize.SelectedIndex switch {1=>100,2=>200,_=>50};
@@ -128,6 +144,21 @@ public sealed partial class LpStoreView : UserControl
         Dismiss.Click+=(_,_)=>CloseDetail();
         Scrim.MouseLeftButtonDown+=(_,e)=>{e.Handled=true;CloseDetail();};
         PreviewKeyDown+=(_,e)=>{if(e.Key==Key.Escape && Drawer.IsVisible){e.Handled=true;CloseDetail();}};
+        void PricesEdited(object sender, RoutedEventArgs e)
+        {
+            if(_suppressEvents || _pricesEdited)return;
+            _pricesEdited=true;
+            _revision++;
+            _computedRows=[];
+            foreach(var corp in _corporations)corp.ShowRate(null);
+            ShowBest();
+            ApplyFilters();
+            SetStatus("价格设置已更改，请保存并重算。");
+        }
+        _salesTaxBox.TextChanged+=PricesEdited;
+        _brokerFeeBox.TextChanged+=PricesEdited;
+        _outputModeCombo.SelectionChanged+=PricesEdited;
+        _requiredModeCombo.SelectionChanged+=PricesEdited;
         _recalcBtn.Click+=(_,_)=>Recalculate();
         _helpBtn.Click+=(_,_)=>ShowHelp();
         _copyReqBtn.Click+=(_,_)=>CopyRequirements();
@@ -195,7 +226,7 @@ public sealed partial class LpStoreView : UserControl
         foreach(var row in rows)
             if(!row.NonMarket && _notTradable.ContainsKey(row.TradedId))
             {
-                row.UpdateDaily(null,nonMarket:true);
+                row.UpdateDaily(default,nonMarket:true);
                 changed=true;
             }
         return changed;
@@ -229,33 +260,21 @@ public sealed partial class LpStoreView : UserControl
                 if(_sortKey==nameof(LpOfferComputedRow.Daily) && !Drawer.IsVisible)
                     ApplyFilters(resetPage:false,refreshHistory:false);
             }
-            void ApplyVolumes(HashSet<int> ids,Dictionary<int,double> volume)
+            void ApplyVolumes(Dictionary<int,VolumeSample> volumes)
             {
                 foreach(var row in _computedRows)
-                {
-                    if(row.NonMarket || !ids.Contains(row.TradedId))continue;
-                    double? value=volume.TryGetValue(row.TradedId,out var daily)?daily:null;
-                    if(row.Daily==value)continue;
-                    row.UpdateDaily(value);
-                    changed=true;
-                }
+                    if(!row.NonMarket && volumes.TryGetValue(row.TradedId,out var sample))
+                        changed |= row.UpdateDaily(sample);
             }
             if(types.Length==0){DisplayChanges();HistoryStatus.Text=Summary("无可查询成交");return;}
-            var (pending,cached,volumes)=await Task.Run(()=>{
+            var volumes=await Task.Run(()=>{
                 using var db=OpenRead(_services);
-                using var cmd=db.CreateCommand();
-                var ids=BuildInParams(cmd,types);
-                cmd.CommandText=$"SELECT type_id FROM market_history_sync WHERE region_id=$region AND expires>$now AND type_id IN ({ids})";
-                cmd.Parameters.AddWithValue("$region",region);
-                cmd.Parameters.AddWithValue("$now",DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-                var valid=new HashSet<int>();
-                using(var reader=cmd.ExecuteReader())
-                    while(reader.Read())valid.Add(reader.GetInt32(0));
-                // A cancelled batch may already have committed some of its results.
-                return (types.Except(valid).ToHashSet(),valid,LoadVolume(db,region,valid));
+                return LoadVolume(db,region,types);
             },token);
             token.ThrowIfCancellationRequested();
-            if(cached.Count>0)ApplyVolumes(cached,volumes);
+            // A cancelled batch may already have committed some of its results.
+            ApplyVolumes(volumes);
+            var pending=types.Where(id=>!volumes[id].Fresh).ToHashSet();
             if(pending.Count==0){DisplayChanges();HistoryStatus.Text=Summary("成交已缓存");return;}
             if(changed)ShowBest();
 
@@ -271,9 +290,9 @@ public sealed partial class LpStoreView : UserControl
                         _notTradable.TryAdd(id,0);
                         Interlocked.Increment(ref rejected);
                     }
-                    catch(Exception ex) when(ex is HttpRequestException or InvalidDataException or JsonException or
-                        EsiHttpException {StatusCode:HttpStatusCode.BadRequest or HttpStatusCode.NotFound} ||
-                        ex is OperationCanceledException && !cancel.IsCancellationRequested)
+                    catch(Exception ex) when(!cancel.IsCancellationRequested &&
+                        (ex is HttpRequestException or IOException or InvalidDataException or JsonException or TimeoutException or OperationCanceledException ||
+                         ex is EsiHttpException http && (int)http.StatusCode is not (420 or 429)))
                     { Interlocked.Increment(ref failed); }
                     var count=Interlocked.Increment(ref done);
                     progress.Report(($"更新成交 {count} / {pending.Count}",100d*count/pending.Count));
@@ -288,7 +307,7 @@ public sealed partial class LpStoreView : UserControl
                     return LoadVolume(db,region,pending);
                 },token);
                 token.ThrowIfCancellationRequested();
-                ApplyVolumes(pending,volume);
+                ApplyVolumes(volume);
             }
             DisplayChanges();
             var incomplete=pending.Count-done+failed;
@@ -306,7 +325,9 @@ public sealed partial class LpStoreView : UserControl
     // Only rank cached stores. Opening the selector must not download every NPC corporation.
     private async void PreviewRates()
     {
+        if(_pricesEdited || _invalidLimit)return;
         int revision=_revision,region=GetPriceRegionId();
+        var limit=_lpLimit;
         var settings=_settings;
         try
         {
@@ -321,30 +342,31 @@ public sealed partial class LpStoreView : UserControl
             });
             foreach(var corp in _corpGrid.Items.OfType<LpCorpGridRow>().Where(x=>cached.Contains(x.CorporationId)).ToArray())
             {
-                if(!_corpGrid.IsDropDownOpen || revision!=_revision)return;
+                if(!_corpGrid.IsDropDownOpen || _invalidLimit || revision!=_revision || limit!=_lpLimit)return;
                 if(corp.Rate!="—")continue;
-                var best=await Task.Run(()=>Top(EvaluateOffers(_services,_services.ExtendedStore.ListLpOffers(corp.CorporationId).ToList(),settings,region)));
-                if(revision==_revision)corp.ShowRate(best?.ProfitPerLp);
+                var best=await Task.Run(()=>Top(EvaluateOffers(_services,_services.ExtendedStore.ListLpOffers(corp.CorporationId).ToList(),settings,region),limit));
+                if(!_invalidLimit && revision==_revision && limit==_lpLimit)corp.ShowRate(best is {Recommended:true}?best.ProfitPerLp:null);
             }
         }
         catch(Exception ex) when(ex is not OutOfMemoryException and not AccessViolationException){SetStatus("军团预估比率暂不可用");}
     }
 
-    private LpOfferComputedRow? Top(List<LpOfferComputedRow> rows)
+    private LpOfferComputedRow? Top(List<LpOfferComputedRow> rows,long? limit)
     {
-        bool Eligible(LpOfferComputedRow r)=>!r.NonMarket && r.ProfitPerLp>0 && !_notTradable.ContainsKey(r.TradedId);
-        return rows.FirstOrDefault(r=>Eligible(r) && r.Daily>=r.OutputCount)
-            ?? rows.FirstOrDefault(r=>Eligible(r) && r.Daily==null);
+        bool Eligible(LpOfferComputedRow r)=>(limit==null || r.LpCost<=limit) && !r.NonMarket && r.ProfitPerLp>0 && !_notTradable.ContainsKey(r.TradedId);
+        return rows.FirstOrDefault(r=>Eligible(r) && r.Recommended)
+            ?? rows.FirstOrDefault(r=>Eligible(r) && (r.Daily==null || r.Daily>=r.OutputCount));
     }
 
     private void ShowBest()
     {
-        var top=Top(_computedRows);
+        var top=_invalidLimit || _pricesEdited ? null : Top(_computedRows,_lpLimit);
         StoreCount.Text=$"{_computedRows.Count:N0} 项";
-        BestTitle.Text=top is {Daily:null}?"参考 ISK/LP · 缺成交":"最高 ISK/LP";
+        BestTitle.Text=top switch { {Daily:null}=>"参考 ISK/LP · 缺成交", {Fresh:false}=>"参考 ISK/LP · 成交待核", _=>"最高 ISK/LP" };
         BestValue.Text=top?.ProfitPerLp?.ToString("N0")??"—";
-        BestItem.Text=top?.Name??(_computedRows.Count==0?"":"暂无成交充足的正收益报价");
-        if(_corpGrid.SelectedItem is LpCorpGridRow corp)corp.ShowRate(top?.ProfitPerLp);
+        BestItem.Text=_pricesEdited?"请保存并重算":_invalidLimit?"请核对 LP 上限":top?.Name??(_computedRows.Count==0?"":
+            _lpLimit.HasValue && _computedRows.All(r=>r.LpCost>_lpLimit)?"LP 上限不足":"暂无成交充足的正收益报价");
+        if(_corpGrid.SelectedItem is LpCorpGridRow corp)corp.ShowRate(top is {Recommended:true}?top.ProfitPerLp:null);
     }
 
     private string SettingsFilePath => Path.Combine(_services.Config.DataDirectory, "lp-settings.json");
@@ -362,6 +384,13 @@ public sealed partial class LpStoreView : UserControl
                     loaded.RequiredPriceMode = NormalizeMode(loaded.RequiredPriceMode, "sell");
                     loaded.SalesTax = Math.Clamp(loaded.SalesTax, 0.0, 1.0);
                     loaded.BrokerFee = Math.Clamp(loaded.BrokerFee, 0.0, 1.0);
+                    if(loaded.FollowGlobalFees || !MarketFees.Valid(loaded.SalesTax*100,loaded.BrokerFee*100))
+                    {
+                        var p=SettingsView.Calculation(_services,_feeHost.ActiveCharacterId);
+                        loaded.FollowGlobalFees=true;
+                        loaded.SalesTax=p.SalesTaxPercent/100;
+                        loaded.BrokerFee=p.BrokerFeePercent/100;
+                    }
                     return loaded;
                 }
             }
@@ -370,7 +399,8 @@ public sealed partial class LpStoreView : UserControl
         {
             // 忽略读取失败，使用原版默认设置
         }
-        return new LpSettings();
+        var fees=SettingsView.Calculation(_services,_feeHost.ActiveCharacterId);
+        return new LpSettings{FollowGlobalFees=true,SalesTax=fees.SalesTaxPercent/100,BrokerFee=fees.BrokerFeePercent/100};
     }
 
     private void SaveSettings(LpSettings settings)
@@ -390,6 +420,7 @@ public sealed partial class LpStoreView : UserControl
             _requiredModeCombo.SelectedItem = FindModeOption(_settings.RequiredPriceMode, "sell");
             _salesTaxBox.Text = (_settings.SalesTax * 100.0).ToString("0.000", CultureInfo.InvariantCulture);
             _brokerFeeBox.Text = (_settings.BrokerFee * 100.0).ToString("0.000", CultureInfo.InvariantCulture);
+            if(_settings.FollowGlobalFees)SettingsView.SetFees(_services,_feeHost,_salesTaxBox,_brokerFeeBox);
         }
         finally
         {
@@ -413,11 +444,8 @@ public sealed partial class LpStoreView : UserControl
             return false;
         }
 
-        var salesRaw = (_salesTaxBox.Text ?? "").Replace(",", "").Trim();
-        var brokerRaw = (_brokerFeeBox.Text ?? "").Replace(",", "").Trim();
-        if (salesRaw.Length == 0) salesRaw = "0";
-        if (brokerRaw.Length == 0) brokerRaw = "0";
-
+        var salesRaw = _salesTaxBox.Text.Trim();
+        var brokerRaw = _brokerFeeBox.Text.Trim();
         if (!double.TryParse(salesRaw, NumberStyles.Float, CultureInfo.InvariantCulture, out var salesPct) ||
             !double.TryParse(brokerRaw, NumberStyles.Float, CultureInfo.InvariantCulture, out var brokerPct))
         {
@@ -425,7 +453,7 @@ public sealed partial class LpStoreView : UserControl
             return false;
         }
 
-        if (!double.IsFinite(salesPct) || !double.IsFinite(brokerPct) || salesPct < 0 || salesPct > 100 || brokerPct < 0 || brokerPct > 100)
+        if (!double.IsFinite(salesPct) || !double.IsFinite(brokerPct) || salesPct < 0 || salesPct + brokerPct >= 100 || brokerPct < 0)
         {
             error = "销售税/中介费应在 0 到 100 之间。";
             return false;
@@ -435,6 +463,7 @@ public sealed partial class LpStoreView : UserControl
         {
             OutputPriceMode = outOpt.Mode,
             RequiredPriceMode = reqOpt.Mode,
+            FollowGlobalFees=_salesTaxBox.Tag as string==_salesTaxBox.Text && _brokerFeeBox.Tag as string==_brokerFeeBox.Text,
             SalesTax = salesPct / 100.0,
             BrokerFee = brokerPct / 100.0
         };
@@ -462,6 +491,7 @@ public sealed partial class LpStoreView : UserControl
             return;
         }
 
+        _pricesEdited=false;
         ComputeOffers();
         SetStatus("价格设置已保存并使用当前报价重新计算。");
     }
@@ -705,6 +735,7 @@ public sealed partial class LpStoreView : UserControl
     private async void ComputeOffers()
     {
         var revision=++_revision;
+        if(_pricesEdited){SetStatus("价格设置已更改，请保存并重算。");return;}
         if (_offers.Count == 0)
         {
             _computedRows = [];
@@ -732,18 +763,44 @@ public sealed partial class LpStoreView : UserControl
         }
         catch(Exception ex) when(ex is not OutOfMemoryException and not AccessViolationException)
         {
-            if(revision==_revision)SetStatus($"LP 估值失败 · {ex.Message}");
+            if(revision==_revision){_computedRows=[];ShowBest();ApplyFilters();SetStatus($"LP 估值失败 · {ex.Message}");}
         }
     }
 
-    internal static (double? Rate,string Item) BestRate(DesktopServices services, int corp, long balance, string output, string materials)
+    // Verified runs for CCP 24.02 offers and the Caldari Navy store previews.
+    internal static int? LicensedRuns(LpOfferRow offer) => offer switch
     {
-        var offers = services.ExtendedStore.ListLpOffers(corp)
-            .Where(o=>o.LpCost>0 && o.LpCost<=balance && o.AkCost==0).ToList();
-        if(offers.Count==0) return (null,"缺商店缓存或余额不足");
-        var row=EvaluateOffers(services,offers,new LpSettings{OutputPriceMode=output,RequiredPriceMode=materials},10000002)
+        {TypeId:98846,Quantity:1,IskCost:375000000,AkCost:0,CorporationId:1000084,LpCost:270000} or
+        {TypeId:98846,Quantity:1,IskCost:375000000,AkCost:0,CorporationId:1000179,LpCost:150000} => 5,
+        {CorporationId:1000035,AkCost:0} => (offer.OfferId,offer.TypeId,offer.Quantity,offer.LpCost,offer.IskCost) switch
+        {
+            (19399,17637,1,600000,0) or (4317,17637,1,500000,200000000) or (4318,17637,1,500000,0)
+                or (19387,33154,1,250000,0) or (15783,33154,1,200000,100000000) or (4316,17635,1,150000,0) => 1,
+            (4323,15932,5,168750,67500000) or (4324,15930,5,135000,54000000) or (4327,15926,5,101250,40500000) => 5,
+            _=>null
+        },
+        _=>null
+    };
+
+    internal static (double Profit,double? Ratio) NetValue(double income,double redemption,double required,
+        double materials,double? installation,long lp,long ak,bool verified)
+    {
+        var profit=income-redemption-required-materials-installation.GetValueOrDefault();
+        return (profit,verified && installation.HasValue && double.IsFinite(profit) && lp>0 && ak==0 ? profit/lp : null);
+    }
+
+    internal static (double? Rate,string Item) BestRate(DesktopServices services, int corp, long balance, string output, string materials,long? pilot=null)
+    {
+        var cached=services.ExtendedStore.ListLpOffers(corp);
+        if(cached.Count==0) return (null,"缺商店缓存");
+        var offers=cached.Where(o=>o.LpCost>0 && o.LpCost<=balance).ToList();
+        if(offers.Count==0) return (null,cached.Any(o=>o.LpCost>0)?"LP 余额不足":"无 LP 兑换项");
+        offers.RemoveAll(o=>o.AkCost!=0);
+        if(offers.Count==0) return (null,"另需 AK");
+        var fees=SettingsView.Calculation(services,pilot);
+        var row=EvaluateOffers(services,offers,new LpSettings{SalesTax=fees.SalesTaxPercent/100,BrokerFee=fees.BrokerFeePercent/100,OutputPriceMode=output,RequiredPriceMode=materials},10000002,includeVolume:false)
             .FirstOrDefault(x=>!x.NonMarket && x.MissingPrices.Count==0 && x.ProfitPerLp is >0);
-        return row==null ? (null,"缺价或无正收益") : (row.ProfitPerLp,row.Name);
+        return row==null ? (null,"成本待核或无正收益") : (row.ProfitPerLp,$"{row.Name} · 按 LP 可兑 {balance/row.LpCost:N0} 次，余 {balance%row.LpCost:N0} LP");
     }
 
     private static SqliteConnection OpenRead(DesktopServices services)
@@ -753,11 +810,12 @@ public sealed partial class LpStoreView : UserControl
         return db;
     }
 
-    private static List<LpOfferComputedRow> EvaluateOffers(DesktopServices _services, List<LpOfferRow> offers, LpSettings settings,int regionId)
+    private static List<LpOfferComputedRow> EvaluateOffers(DesktopServices _services, List<LpOfferRow> offers, LpSettings settings,int regionId,bool includeVolume=true)
     {
         var outputMode = NormalizeMode(settings.OutputPriceMode, "buy");
         var requiredMode = NormalizeMode(settings.RequiredPriceMode, "sell");
-        var salesTax = Math.Clamp(settings.SalesTax, 0.0, 1.0);
+        if(!MarketFees.Valid(settings.SalesTax*100,settings.BrokerFee*100))throw new ArgumentException("销售税及经纪费无效。");
+        var salesTax = settings.SalesTax;
         var brokerFee = Math.Clamp(settings.BrokerFee, 0.0, 1.0);
 
         // 自定义价格优先
@@ -765,13 +823,14 @@ public sealed partial class LpStoreView : UserControl
 
         // 收集所有涉及的 type_id
         var offerTypeIds = offers.Where(o => o.TypeId > 0).Select(o => o.TypeId).Distinct().ToList();
-        var reqByOffer = new Dictionary<int, List<LpRequiredItemDto>>();
+        var reqByOffer = new Dictionary<(int,int), List<LpRequiredItemDto>>();
         var allIds = new HashSet<int>(offerTypeIds);
 
         foreach (var offer in offers)
         {
             var reqs = ParseRequiredItems(offer.RequiredItemsJson);
-            reqByOffer[offer.OfferId] = reqs;
+            if(reqs==null)continue;
+            reqByOffer[(offer.CorporationId,offer.OfferId)] = reqs;
             foreach (var r in reqs)
             {
                 if (r.TypeId > 0) allIds.Add(r.TypeId);
@@ -783,8 +842,8 @@ public sealed partial class LpStoreView : UserControl
         var bpMaterialsMap = new Dictionary<int, List<BlueprintItemQty>>();
         var bpProductsMap = new Dictionary<int, List<BlueprintItemQty>>();
         var marketPrices = new Dictionary<int, (double? Avg, double? Adj)>();
-        var hubSellMap = new Dictionary<int, double>();
-        var hubBuyMap = new Dictionary<int, double>();
+        HashSet<string> missing=new(StringComparer.Ordinal);
+        HashSet<int> fallback=[];
 
         using var conn=OpenRead(_services);
 
@@ -792,6 +851,15 @@ public sealed partial class LpStoreView : UserControl
 
         // 找出蓝图类 (category_id == 9) 的制造配方
         var bpTypeIds = typeMeta.Values.Where(t => t.CategoryId == 9).Select(t => t.TypeId).ToList();
+        string build=bpTypeIds.Count==0?"":_services.Db.GetSdeMeta("build_number","");
+        double installation=0;
+        IndustryIndex? index=null;
+        if(bpTypeIds.Count>0)
+        {
+            var p=SettingsView.Calculation(_services);
+            index=_services.IndustryStore.Index(enabled:p.IncludeJobCost);
+            installation=index.Rate+(p.Facility+p.Alpha+p.Scc)/100;
+        }
         if (bpTypeIds.Count > 0)
         {
             LoadBlueprintManufacturing(conn, bpTypeIds, bpMaterialsMap, bpProductsMap);
@@ -807,38 +875,55 @@ public sealed partial class LpStoreView : UserControl
         }
 
         LoadMarketPrices(conn, allIds, marketPrices);
-        if (outputMode is "sell" or "buy" || requiredMode is "sell" or "buy")
-            LoadHubBestPrices(conn, regionId, allIds, hubSellMap, hubBuyMap);
+        var asks = outputMode=="sell" || requiredMode=="sell" ? _services.Db.LoadCurrentOrders(regionId,false,out _,allIds) : [];
+        var bids = outputMode=="buy" || requiredMode=="buy" ? _services.Db.LoadCurrentOrders(regionId,true,out _,allIds) : [];
 
-        (double UnitPrice, bool IsCustom) GetBasePrice(int typeId, string mode)
+        (double UnitPrice, bool IsCustom) GetBasePrice(int typeId, string mode, long quantity, bool purchase)
         {
             if (customPrices.TryGetValue(typeId, out var cp) && cp > 0)
                 return (cp, true);
 
+            if(mode is "sell" or "buy")
+            {
+                var book=(mode=="sell"?asks:bids).GetValueOrDefault(typeId);
+                if(book==null)fallback.Add(typeId);
+                // 挂单只取报价，立即成交才需要匹配现有数量。
+                else if(mode==(purchase?"buy":"sell") || quantity<=0)return (book[0].Price,false);
+                else
+                {
+                    try
+                    {
+                        var depth=AppraisalService.MatchDepth(book,quantity);
+                        if(depth.Covered==quantity)
+                            return (purchase?depth.Highest!.Value:depth.Amount/quantity,false);
+                        missing.Add($"{TypeName(typeId)} {(purchase?"卖盘":"买盘")}不足，覆盖 {depth.Covered}/{quantity}");
+                    }
+                    catch(OverflowException){missing.Add("订单金额溢出");}
+                    return (0,false);
+                }
+            }
             marketPrices.TryGetValue(typeId, out var mp);
             double? unit = mode switch
             {
-                "sell" => PositiveOrNull(hubSellMap.GetValueOrDefault(typeId)) ?? PositiveOrNull(mp.Avg) ?? PositiveOrNull(mp.Adj),
-                "buy" => PositiveOrNull(hubBuyMap.GetValueOrDefault(typeId)) ?? PositiveOrNull(mp.Avg) ?? PositiveOrNull(mp.Adj),
                 "adjusted" => PositiveOrNull(mp.Adj) ?? PositiveOrNull(mp.Avg),
                 _ => PositiveOrNull(mp.Avg) ?? PositiveOrNull(mp.Adj)
             };
             return (unit ?? 0.0, false);
         }
 
-        (double Price, bool IsCustom) BuyPrice(int typeId)
+        (double Price, bool IsCustom) BuyPrice(int typeId,long demand)
         {
-            var (basePrice, isCustom) = GetBasePrice(typeId, requiredMode);
+            var (basePrice, isCustom) = GetBasePrice(typeId,requiredMode,demand,true);
             if (requiredMode == "buy")
                 basePrice *= 1.0 + brokerFee;
             return (basePrice, isCustom);
         }
 
-        (double Price, bool IsCustom) SellPrice(int typeId)
+        (double Price, bool IsCustom) SellPrice(int typeId,long quantity)
         {
-            var (basePrice, isCustom) = GetBasePrice(typeId, outputMode);
-            if (outputMode == "sell")
-                basePrice *= Math.Max(0.0, 1.0 - salesTax - brokerFee);
+            var (basePrice, isCustom) = GetBasePrice(typeId,outputMode,quantity,false);
+            // 即时卖给买单也要缴销售税，只有新挂卖单才扣卖方经纪费。
+            basePrice *= Math.Max(0.0, 1.0 - salesTax - (outputMode=="sell" ? brokerFee : 0));
             return (basePrice, isCustom);
         }
 
@@ -852,36 +937,33 @@ public sealed partial class LpStoreView : UserControl
         {
             if (offer.TypeId <= 0) continue;
 
+            fallback.Clear();
             var quantity = Math.Max(0, offer.Quantity);
             var lpCost = Math.Max(0L, offer.LpCost);
             var iskCost = offer.IskCost;
             var akCost = Math.Max(0L, offer.AkCost);
 
-            var missing = new HashSet<string>(StringComparer.Ordinal);
+            missing.Clear();
             var reqLines = new List<LpDetailLine>();
             double requiredCost = 0.0;
 
-            if (reqByOffer.TryGetValue(offer.OfferId, out var reqs))
-            {
-                foreach (var req in reqs)
-                {
-                    if (req.TypeId <= 0 || req.Quantity <= 0) continue;
-                    var (unitPrice, isCustom) = BuyPrice(req.TypeId);
-                    var cost = unitPrice * req.Quantity;
-                    requiredCost += cost;
-                    var name = TypeName(req.TypeId);
-                    reqLines.Add(new LpDetailLine(req.TypeId, name, req.Quantity, unitPrice, cost, isCustom));
-                    if (unitPrice <= 0) missing.Add(name);
-                }
-            }
+            if(!reqByOffer.TryGetValue((offer.CorporationId,offer.OfferId),out var reqs))
+                missing.Add("兑换材料数据不完整");
+            // 同一报价的交付物和制造用料共用一份盘口。
+            var demand=reqs?.GroupBy(r=>r.TypeId).ToDictionary(g=>g.Key,g=>g.Sum(r=>(long)r.Quantity))??[];
+            if(quantity==0 || iskCost<0 || offer.AkCost<0)missing.Add("报价数据异常");
 
             var isBlueprint = typeMeta.TryGetValue(offer.TypeId, out var offerMeta) && offerMeta.CategoryId == 9;
+            if(offerMeta is null || offerMeta.CategoryId==0)missing.Add("物品类别待核");
             bpMaterialsMap.TryGetValue(offer.TypeId, out var bpMats);
             bpProductsMap.TryGetValue(offer.TypeId, out var bpProds);
             var hasManufacturing = isBlueprint && ((bpMats?.Count ?? 0) > 0 || (bpProds?.Count ?? 0) > 0);
 
             double income = 0.0;
             double manufacturingCost = 0.0;
+            double? jobCost=0;
+            if(offer.Quantity<=0 || offer.LpCost<0 || !double.IsFinite(iskCost) || iskCost<0 || offer.AkCost<0)
+                missing.Add("报价数量或费用无效");
             var matLines = new List<LpDetailLine>();
             var prodLines = new List<LpDetailLine>();
             string kind;
@@ -889,17 +971,30 @@ public sealed partial class LpStoreView : UserControl
             string valuationNote = "";
             bool offerUsedCustomPrice = false;
 
-            if (hasManufacturing)
+            if (isBlueprint && (bpMats is not {Count:>0} || bpProds is not {Count:>0}))
+                missing.Add("制造配方不完整");
+            if (isBlueprint)
             {
-                var runs = Math.Max(1, quantity);
+                int? licensed=LicensedRuns(offer);
+                bool verified=_services.VerifiedLpCopies.TryGetValue((build,offer),out var confirmedRuns);
+                var runs=licensed??(verified?confirmedRuns:Math.Max(1,quantity));
+                if(!verified && !licensed.HasValue)missing.Add("授权流程待核");
+                if(!index!.Reliable)missing.Add(index.Label);
+                if(bpMats?.Any(x=>x.Quantity<=0)==true || bpProds?.Any(x=>x.Quantity<=0)==true)missing.Add("配方数量无效");
                 if (bpMats is not null)
                 {
                     foreach (var mat in bpMats)
                     {
-                        var qty = Math.Max(0L, mat.Quantity) * runs;
-                        var (unitPrice, isCustom) = BuyPrice(mat.TypeId);
+                        var qty = IndustryEngine.CalcRequiredMaterial(mat.Quantity,runs,0,0,false);
+                        demand[mat.TypeId]=checked(demand.GetValueOrDefault(mat.TypeId)+qty);
+                        var (unitPrice, isCustom) = BuyPrice(mat.TypeId,demand[mat.TypeId]);
                         var cost = unitPrice * qty;
                         manufacturingCost += cost;
+                        if(installation>0)
+                        {
+                            var adjusted=marketPrices.GetValueOrDefault(mat.TypeId).Adj;
+                            jobCost=adjusted>0?jobCost+adjusted*mat.Quantity*runs*installation:null;
+                        }
                         var name = TypeName(mat.TypeId);
                         matLines.Add(new LpDetailLine(mat.TypeId, name, qty, unitPrice, cost, isCustom));
                         if (unitPrice <= 0) missing.Add(name);
@@ -909,8 +1004,8 @@ public sealed partial class LpStoreView : UserControl
                 {
                     foreach (var prod in bpProds)
                     {
-                        var qty = Math.Max(0L, prod.Quantity) * runs;
-                        var (unitPrice, isCustom) = SellPrice(prod.TypeId);
+                        var qty = checked(Math.Max(0L, prod.Quantity) * runs);
+                        var (unitPrice, isCustom) = SellPrice(prod.TypeId,qty);
                         var val = unitPrice * qty;
                         income += val;
                         var name = TypeName(prod.TypeId);
@@ -918,23 +1013,16 @@ public sealed partial class LpStoreView : UserControl
                         if (unitPrice <= 0) missing.Add(name);
                     }
                 }
-                kind = "蓝图";
-                quantityLabel = $"{runs} 流程";
-                valuationNote = "蓝图按制造后产品价值和直接材料成本估值";
-            }
-            else if (isBlueprint)
-            {
-                var (unitPrice, isCustom) = SellPrice(offer.TypeId);
-                offerUsedCustomPrice = isCustom;
-                income = unitPrice * quantity;
-                kind = "蓝图(无配方)";
-                quantityLabel = $"{quantity} 件";
-                valuationNote = "蓝图没有制造配方，按蓝图自身市场价估值";
-                if (unitPrice <= 0) missing.Add(TypeName(offer.TypeId));
+                kind = hasManufacturing?"蓝图":"蓝图(无配方)";
+                quantity = runs;
+                quantityLabel = licensed.HasValue || verified ? $"1 张 × {runs} 流程" : $"假设 {runs} 流程";
+                var origin=licensed.HasValue?"已核对报价":verified?"本次手工核实":"暂按兑换数量估算流程";
+                valuationNote = $"{origin} · {quantityLabel} · 拷贝 ME 0% / TE 0% · {index.Label}";
+                if(!jobCost.HasValue)missing.Add("制造调整价缺失或过期");
             }
             else
             {
-                var (unitPrice, isCustom) = SellPrice(offer.TypeId);
+                var (unitPrice, isCustom) = SellPrice(offer.TypeId,quantity);
                 offerUsedCustomPrice = isCustom;
                 income = unitPrice * quantity;
                 kind = "物品";
@@ -942,12 +1030,28 @@ public sealed partial class LpStoreView : UserControl
                 if (unitPrice <= 0) missing.Add(TypeName(offer.TypeId));
             }
 
-            var profit = income - manufacturingCost - requiredCost - iskCost;
+            foreach(var req in reqs??[])
+            {
+                var (unitPrice,isCustom)=BuyPrice(req.TypeId,demand[req.TypeId]);
+                var cost=unitPrice*req.Quantity;
+                requiredCost+=cost;
+                var name=TypeName(req.TypeId);
+                reqLines.Add(new(req.TypeId,name,req.Quantity,unitPrice,cost,isCustom));
+                if(unitPrice<=0)missing.Add(name);
+            }
+            if(fallback.Count>0)missing.Add("缺有效盘口，替代价仅参考 · "+string.Join("、",fallback.Select(TypeName)));
+            var (profit,profitPerLp)=NetValue(income,iskCost,requiredCost,manufacturingCost,jobCost,lpCost,akCost,missing.Count==0);
+            if(!double.IsFinite(profit))missing.Add("金额溢出");
+            if(hasManufacturing && reqs!=null && matLines.Count>0 && prodLines.Count>0 &&
+               reqLines.Concat(matLines).Concat(prodLines).All(x=>x.UnitPrice>0) && lpCost>0 && akCost==0 && double.IsFinite(profit))
+            {
+                valuationNote+=$" · 未扣安装费 {(income-manufacturingCost-requiredCost-iskCost)/lpCost:N2} ISK/LP";
+                if(jobCost.HasValue)valuationNote+=$" · 含安装费试算 {profit/lpCost:N2} ISK/LP";
+            }
             var product=prodLines.FirstOrDefault();
             var tradedId=product?.TypeId??offer.TypeId;
             // A blueprint can have no market group while its manufactured product is tradable.
-            var nonMarket=typeMeta.TryGetValue(tradedId,out var output) && !output.Marketable;
-            double? profitPerLp = missing.Count==0 && lpCost>0 && akCost==0 ? profit/lpCost : null;
+            var nonMarket=(isBlueprint && product==null) || (typeMeta.TryGetValue(tradedId,out var output) && !output.Marketable);
             var ratioText = profitPerLp.HasValue
                 ? profitPerLp.Value.ToString("N0")
                 : missing.Count>0?"—":akCost>0?"AK":"无LP";
@@ -958,10 +1062,11 @@ public sealed partial class LpStoreView : UserControl
             {
                 CorporationId = offer.CorporationId,
                 OfferId = offer.OfferId,
+                Offer=hasManufacturing?offer:null,Build=build,
                 TypeId = offer.TypeId,
                 Name = TypeName(offer.TypeId),
                 Category = CategoryName(offerMeta?.CategoryId??0),
-                TradedId=tradedId, OutputCount=product?.Quantity??quantity,
+                TradedId=tradedId, OutputCount=product?.Quantity??(isBlueprint?0:quantity),
                 NonMarket=nonMarket,
                 Kind = kind,
                 Quantity = quantity,
@@ -974,12 +1079,13 @@ public sealed partial class LpStoreView : UserControl
                 AkCostText = akCost > 0 ? akCost.ToString(CultureInfo.InvariantCulture) : "",
                 RequiredCost = requiredCost,
                 RequiredCostText = FormatCompact(requiredCost),
-                ManufacturingCost = manufacturingCost,
-                ManufacturingCostText = FormatCompact(manufacturingCost),
+                JobCost=jobCost,
+                ManufacturingCost = manufacturingCost+jobCost.GetValueOrDefault(),
+                ManufacturingCostText = missing.Count==0?FormatCompact(manufacturingCost+jobCost.GetValueOrDefault()):"—",
                 Income = income,
                 IncomeText = missing.Count==0?FormatCompact(income):"—",
                 Profit = profit,
-                ProfitText = missing.Count==0 && akCost==0?FormatCompact(profit):"—",
+                ProfitText = profitPerLp.HasValue?FormatCompact(profit):"—",
                 ProfitPerLp = profitPerLp,
                 RatioText = ratioText,
                 RatioSortKey = profitPerLp ?? double.NegativeInfinity,
@@ -998,9 +1104,12 @@ public sealed partial class LpStoreView : UserControl
             });
         }
 
-        var volume=LoadVolume(conn,regionId,rows.Where(r=>!r.NonMarket).Select(r=>r.TradedId).Distinct());
-        foreach(var row in rows)
-            if(volume.TryGetValue(row.TradedId,out var daily))row.Daily=daily;
+        if(includeVolume)
+        {
+            var volume=LoadVolume(conn,regionId,rows.Where(r=>!r.NonMarket).Select(r=>r.TradedId).Distinct());
+            foreach(var row in rows)
+                if(volume.TryGetValue(row.TradedId,out var sample))row.UpdateDaily(sample);
+        }
 
         // 排序规则对齐 lp.py：有 ISK/LP 比率者在前按降序，无比率者在后按利润降序
         rows.Sort((a, b) =>
@@ -1077,9 +1186,15 @@ public sealed partial class LpStoreView : UserControl
             {
                 var names = BuildInParams(cmd, chunk);
                 cmd.CommandText = $"""
-                    SELECT blueprint_type_id, product_type_id, quantity
-                    FROM sde_activity_products
-                    WHERE activity = 'manufacturing' AND blueprint_type_id IN ({names});
+                    SELECT p.blueprint_type_id, p.product_type_id, p.quantity
+                    FROM sde_activity_products p
+                    JOIN sde_blueprint_activities a USING (blueprint_type_id,activity)
+                    JOIN sde_types t ON t.type_id=p.blueprint_type_id
+                    WHERE p.activity='manufacturing' AND p.blueprint_type_id IN ({names})
+                      AND t.published=1 AND a.time_seconds>0 AND COALESCE(p.probability,1)=1
+                      AND EXISTS (SELECT 1 FROM sde_types outType WHERE outType.type_id=p.product_type_id AND outType.published=1)
+                      AND NOT EXISTS (SELECT 1 FROM sde_activity_products other WHERE other.blueprint_type_id=p.blueprint_type_id
+                                      AND other.activity=p.activity AND other.product_type_id<>p.product_type_id);
                     """;
                 using var r = cmd.ExecuteReader();
                 while (r.Read())
@@ -1096,22 +1211,28 @@ public sealed partial class LpStoreView : UserControl
         }
     }
 
-    private static Dictionary<int,double> LoadVolume(SqliteConnection conn,int regionId,IEnumerable<int> allIds)
+    private readonly record struct VolumeSample(double? Daily,bool Fresh);
+
+    private static Dictionary<int,VolumeSample> LoadVolume(SqliteConnection conn,int regionId,IEnumerable<int> allIds)
     {
-        var volume=new Dictionary<int,double>();
-        foreach(var chunk in allIds.Chunk(500))
-        {
-            using var cmd=conn.CreateCommand();
-            cmd.Parameters.AddWithValue("$region",regionId);
-            var names=BuildInParams(cmd,chunk);
-            cmd.CommandText=$"""
-                SELECT type_id, AVG(volume) FROM market_history WHERE region_id=$region
-                  AND date>=date('now','-30 days') AND date<date('now') AND volume>=0
-                  AND type_id IN ({names}) GROUP BY type_id
-                """;
-            using var reader=cmd.ExecuteReader();
-            while(reader.Read())volume[reader.GetInt32(0)]=reader.GetDouble(1);
-        }
+        var volume=new Dictionary<int,VolumeSample>();
+        var now=DateTimeOffset.UtcNow;
+        using var cmd=conn.CreateCommand();
+        cmd.Parameters.AddWithValue("$region",regionId);
+        cmd.Parameters.AddWithValue("$ids",JsonSerializer.Serialize(allIds));
+        cmd.Parameters.AddWithValue("$today",now.UtcDateTime.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture));
+        cmd.CommandText="""
+            SELECT i.value, AVG(h.volume), s.fetched, s.expires
+            FROM json_each($ids) i
+            LEFT JOIN market_history_sync s ON s.region_id=$region AND s.type_id=i.value
+            LEFT JOIN market_history h ON h.region_id=$region AND h.type_id=i.value
+                AND h.date>=date($today,'-30 days') AND h.date<$today AND h.volume>=0
+            GROUP BY i.value
+            """;
+        using var reader=cmd.ExecuteReader();
+        while(reader.Read())
+            volume[reader.GetInt32(0)]=new(reader.IsDBNull(1)?null:reader.GetDouble(1),
+                !reader.IsDBNull(2) && MarketFreshness.CanReuseHistory(reader.GetInt64(2),reader.GetInt64(3),now));
         return volume;
     }
 
@@ -1121,43 +1242,13 @@ public sealed partial class LpStoreView : UserControl
         {
             using var cmd = conn.CreateCommand();
             var names = BuildInParams(cmd, chunk);
-            cmd.CommandText = $"SELECT type_id, average_price, adjusted_price FROM market_prices WHERE type_id IN ({names});";
+            cmd.CommandText = $"SELECT type_id, average_price, adjusted_price FROM current_market_prices WHERE type_id IN ({names});";
             using var r = cmd.ExecuteReader();
             while (r.Read())
             {
                 target[r.GetInt32(0)] = (
                     r.IsDBNull(1) ? null : r.GetDouble(1),
                     r.IsDBNull(2) ? null : r.GetDouble(2));
-            }
-        }
-    }
-
-    private static void LoadHubBestPrices(
-        SqliteConnection conn,
-        int regionId,
-        IEnumerable<int> ids,
-        Dictionary<int, double> sellMap,
-        Dictionary<int, double> buyMap)
-    {
-        foreach (var chunk in ids.Where(id => id > 0).Distinct().Chunk(500))
-        {
-            using var cmd = conn.CreateCommand();
-            cmd.Parameters.AddWithValue("$reg", regionId);
-            var names = BuildInParams(cmd, chunk);
-            cmd.CommandText = $"""
-                SELECT type_id,
-                       MIN(CASE WHEN is_buy = 0 AND price > 0 THEN price END) AS sell_min,
-                       MAX(CASE WHEN is_buy = 1 AND price > 0 THEN price END) AS buy_max
-                FROM hub_orders
-                WHERE region_id = $reg AND type_id IN ({names})
-                GROUP BY type_id;
-                """;
-            using var r = cmd.ExecuteReader();
-            while (r.Read())
-            {
-                var tid = r.GetInt32(0);
-                if (!r.IsDBNull(1)) sellMap[tid] = r.GetDouble(1);
-                if (!r.IsDBNull(2)) buyMap[tid] = r.GetDouble(2);
             }
         }
     }
@@ -1180,17 +1271,31 @@ public sealed partial class LpStoreView : UserControl
     private void ApplyFilters(bool resetPage=true,bool refreshHistory=true)
     {
         long? lpCap = null;
-        if (_computedRows.Count>0 && _lpCapCheck.IsChecked == true)
+        var invalid=false;
+        if (_lpCapCheck.IsChecked == true)
         {
-            var raw = (_lpCapBox.Text ?? "").Replace(",", "").Trim();
-            if (!double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsedCap) || !double.IsFinite(parsedCap) || parsedCap>=long.MaxValue)
-            {
-                SetStatus("LP 上限必须是数字。");
-                return;
-            }
-            lpCap = Math.Max(0L, (long)Math.Floor(parsedCap));
+            var raw = _lpCapBox.Text.Trim();
+            if (long.TryParse(raw, NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out var cap)
+                && (!raw.Contains(',') || raw==cap.ToString("N0",CultureInfo.InvariantCulture)))
+                lpCap=cap;
+            else invalid=true;
         }
 
+        if(_lpLimit!=lpCap || _invalidLimit!=invalid)
+        {
+            _lpLimit=lpCap;
+            _invalidLimit=invalid;
+            foreach(var corp in _corporations)corp.ShowRate(null);
+            ShowBest();
+        }
+        if(invalid)
+        {
+            _visibleRows=[];
+            Categories.Children.Clear();
+            RenderOffers();
+            SetStatus("LP 上限须为非负整数，例如 1000 或 1,000。");
+            return;
+        }
         var query = (_offerSearchBox.Text ?? "").Trim();
         var filtered = new List<LpOfferComputedRow>(_computedRows.Count);
         foreach (var row in _computedRows)
@@ -1227,13 +1332,13 @@ public sealed partial class LpStoreView : UserControl
         var prop=typeof(LpOfferComputedRow).GetProperty(_sortKey);
         object? SortValue(LpOfferComputedRow r)=>_sortKey switch
         {
-            nameof(r.Profit) when r.MissingPrices.Count!=0 || r.AkCost>0=>null,
+            nameof(r.Profit) when !r.ProfitPerLp.HasValue=>null,
             nameof(r.RatioSortKey)=>r.ProfitPerLp,
             nameof(r.Cost) when r.CostText=="—"=>null,
             nameof(r.Income) when r.IncomeText=="—"=>null,
             _=>prop?.GetValue(r)
         };
-        var known=filtered.OrderBy(r=>SortValue(r)==null);
+        var known=filtered.OrderBy(r=>!r.ProfitPerLp.HasValue).ThenBy(r=>SortValue(r)==null);
         _visibleRows=(_descending?known.ThenByDescending(SortValue):known.ThenBy(SortValue)).ToList();
         RenderOffers(refreshHistory);
     }
@@ -1280,10 +1385,36 @@ public sealed partial class LpStoreView : UserControl
 
     private sealed record Detail(int TypeId,string Name,string Count,string Unit,string Total,bool? Expense,string Note,bool Header=false);
 
+    private void ConfirmTerms(object sender,RoutedEventArgs e)
+    {
+        if(_offerGrid.SelectedItem is not LpOfferComputedRow {Offer:{} offer} row)return;
+        if(!int.TryParse(Licensed.Text,out var runs) || runs<=0 || LicensedRuns(offer).HasValue || offer.Quantity<=0)
+        {
+            CopyFeedback.Text="请核对本张拷贝的授权流程数";
+            return;
+        }
+        _services.VerifiedLpCopies[(row.Build,offer)]=runs;
+        ComputeOffers();
+    }
+
+    private void ClearTerms(object sender,RoutedEventArgs e)
+    {
+        if(_offerGrid.SelectedItem is not LpOfferComputedRow {Offer:{} offer} row)return;
+        _services.VerifiedLpCopies.TryRemove((row.Build,offer),out _);
+        ComputeOffers();
+    }
+
     private void ShowSelectedDetail()
     {
         if(_offerGrid.SelectedItem is not LpOfferComputedRow row)return;
         _selectedOfferId=row.OfferId;
+        CopyTerms.Visibility=Visibility.Collapsed;
+        if(row.Offer is {} offer && LicensedRuns(offer)==null)
+        {
+            CopyTerms.Visibility=Visibility.Visible;
+            CopyPrompt.Text="每次兑换按 1 张拷贝计算。请核实授权流程，确认仅本次运行有效。";
+            Licensed.Text=_services.VerifiedLpCopies.TryGetValue((row.Build,offer),out var runs)?runs.ToString():"";
+        }
         var lines=new List<Detail>();
         void Add(LpDetailLine item,bool cost)
         {
@@ -1296,7 +1427,7 @@ public sealed partial class LpStoreView : UserControl
         }
         if(row.BlueprintProducts.Count>0)
             foreach(var item in row.BlueprintProducts)Add(item,false);
-        else Add(new(row.TypeId,row.Name,row.Quantity,row.Income/Math.Max(1,row.Quantity),row.Income,row.OutputCustom),false);
+        else if(row.Category!="蓝图")Add(new(row.TypeId,row.Name,row.Quantity,row.Income/Math.Max(1,row.Quantity),row.Income,row.OutputCustom),false);
         lines.Add(new(0,"LP 商店 ISK","","",FormatCompact(-row.IskCost),true,$"{row.IskCost:N2} ISK"));
         if(row.AkCost>0)lines.Add(new(0,"额外 AK","","",$"−{row.AkCost:N0}",true,"另需 AK，未折算为 ISK"));
         foreach(var item in row.RequiredItems)Add(item,true);
@@ -1304,14 +1435,33 @@ public sealed partial class LpStoreView : UserControl
         {
             lines.Add(new(0,$"制造材料 · {row.QuantityLabel}","","","",null,"按兑换流程数汇总",true));
             foreach(var item in row.BlueprintMaterials)Add(item,true);
+            lines.Add(new(0,"制造安装费 · 试算","","",row.JobCost is double job?FormatCompact(-job):"待核",true,"按未减免材料调整价计费"));
         }
         DetailLines.ItemsSource=lines;
         CopyFeedback.Text="";
         var notes=new List<string>();
-        if(row.MissingPrices.Count>0)notes.Add("缺价 · "+string.Join("、",row.MissingPrices));
+        if(row.AkCost>0)notes.Add("AK 成本未知");
+        if(row.LpCost==0)notes.Add("未使用 LP");
+        if(row.MissingPrices.Count>0)notes.Add("待核 · "+string.Join("、",row.MissingPrices));
+        else if(row.Warning.Length>0)notes.Add(row.Warning);
         if(row.UsedCustomPrice)notes.Add("包含自定义价格");
         if(row.ValuationNote.Length>0)notes.Add(row.ValuationNote);
-        notes.Add($"产出按{FindModeOption(row.OutputMode,"buy")} · 材料按{FindModeOption(row.RequiredMode,"sell")} · 税 {row.SalesTax:0.###%} · 经纪费 {row.BrokerFee:0.###%}");
+        if(_lpLimit is long cap && row.LpCost>0)
+        {
+            long count=cap/row.LpCost;
+            if(row.RequiredItems.Count>0 && _host.ActiveCharacterId is long pilot)
+            {
+                var stock=_services.Characters.ProductionStock(pilot,"character",null);
+                foreach(var g in row.RequiredItems.GroupBy(x=>x.TypeId))
+                    count=Math.Min(count,stock.GetValueOrDefault(g.Key)/Math.Max(1,g.Sum(x=>x.Quantity)));
+                notes.Add($"LP 与当前角色已同步机库交付物上限 {count:N0} 次（跨站需搬运，未核 ISK 和 AK）。");
+            }
+            else notes.Add($"仅按 LP 上限可兑 {count:N0} 次，未核交付物、ISK 和 AK。");
+        }
+        notes.Add($"产出按{FindModeOption(row.OutputMode,"buy")} · 材料按{FindModeOption(row.RequiredMode,"sell")}");
+        if(row.OutputMode=="buy")notes.Add("即时出售按单次兑换的数量逐档匹配买单。");
+        if(row.RequiredMode=="sell")notes.Add("即时采购合并同种交付物与材料，按覆盖全部数量的最高单价预算。");
+        notes.Add($"销售税 {row.SalesTax:0.###%} · 出售经纪费 {(row.OutputMode=="sell"?row.BrokerFee:0):0.###%} · 采购经纪费 {(row.RequiredMode=="buy"?row.BrokerFee:0):0.###%}");
         notes.Add($"报价 #{row.OfferId} · 近 30 个完整 UTC 日中有记录日期的平均成交量");
         DetailNotes.Text=string.Join("\n",notes);
     }
@@ -1364,9 +1514,9 @@ public sealed partial class LpStoreView : UserControl
 
     private void ShowHelp()=>MessageBox.Show(
         "左上先筛选势力，再选择军团。可按军团中英文名、缩写或编号搜索，未缓存的商店会从 ESI 加载。切换产出或材料的买卖单后自动重算。更多设置可调整税费、LP 上限与列。\n\n"+
-        "成本包括兑换 ISK、所需物品与蓝图直接材料。收入已计税费，自定义价优先，买卖单缺失回退均价或调整价。缺价、另需 AK 或不花 LP 时不计算 ISK/LP。\n\n"+
+        "成本包括兑换 ISK、所需物品、蓝图材料及安装费。商店蓝图按 ME 0%、TE 0% 拷贝计算，流程待核时只列试算，不参加推荐。出售均扣销售税，挂卖单与挂买单采购另计经纪费。自定义价优先，缺盘口的替代价仅供参考。即时采购按整单预算，即时出售逐档计算，数量不足时排除推荐。缺价、另需 AK 或不花 LP 时不计算 ISK/LP。\n\n"+
         "成交自动更新，仅处理当前页缺失或已过期的商品，蓝图看制造产物。不可在市场交易的物品会跳过，不计入最高收益推荐。日均按近 30 个完整 UTC 日中有记录的日期计算。少表示日均不足 1 件，不稳表示日均不足一次兑换产量。横线表示缺数据。\n\n"+
-        "最高比率优先取日均能消化一次兑换的正收益商品。缺成交历史时仅列参考值。单击查看详情并复制材料。",
+        "最高比率在 LP 上限内优先取日均能消化一次兑换的正收益商品，搜索和分类只筛选表格。成交历史缺失、未核实或过期时仅列参考值，不计入军团推荐。单击查看详情并复制材料。",
         "忠诚点商店",MessageBoxButton.OK,MessageBoxImage.Information);
 
     private void SetStatus(string message)
@@ -1378,17 +1528,14 @@ public sealed partial class LpStoreView : UserControl
     // ------------------------------------------------------------------
     // 辅助函数
     // ------------------------------------------------------------------
-    private static List<LpRequiredItemDto> ParseRequiredItems(string? json)
+    private static List<LpRequiredItemDto>? ParseRequiredItems(string json)
     {
-        if (string.IsNullOrWhiteSpace(json)) return [];
         try
         {
-            return JsonSerializer.Deserialize<List<LpRequiredItemDto>>(json, JsonOptions) ?? [];
+            var items=JsonSerializer.Deserialize<List<LpRequiredItemDto>>(json, JsonOptions);
+            return items?.All(i=>i is { TypeId:>0, Quantity:>0 })==true ? items : null;
         }
-        catch
-        {
-            return [];
-        }
+        catch(JsonException) { return null; }
     }
 
     private static string NormalizeMode(string? raw, string fallback)
@@ -1437,8 +1584,9 @@ public sealed partial class LpStoreView : UserControl
     {
         public string OutputPriceMode { get; set; } = "buy";
         public string RequiredPriceMode { get; set; } = "sell";
-        public double SalesTax { get; set; } = 0.015;
-        public double BrokerFee { get; set; } = 0.01;
+        public bool FollowGlobalFees {get;set;}
+        public double SalesTax { get; set; } = 0.075;
+        public double BrokerFee { get; set; } = 0.03;
     }
 
     private sealed class LpRequiredItemDto
@@ -1489,6 +1637,8 @@ public sealed partial class LpStoreView : UserControl
     private sealed class LpOfferComputedRow : INotifyPropertyChanged
     {
         public int CorporationId { get; init; }
+        public LpOfferRow? Offer {get;init;}
+        public string Build {get;init;}="";
         public int OfferId { get; init; }
         public int TypeId { get; init; }
         public string Name { get; init; } = "";
@@ -1503,6 +1653,7 @@ public sealed partial class LpStoreView : UserControl
         public string AkCostText { get; init; } = "";
         public double RequiredCost { get; init; }
         public string RequiredCostText { get; init; } = "";
+        public double? JobCost {get;init;}
         public double ManufacturingCost { get; init; }
         public string ManufacturingCostText { get; init; } = "";
         public double Income { get; init; }
@@ -1511,29 +1662,34 @@ public sealed partial class LpStoreView : UserControl
         public string ProfitText { get; init; } = "";
         public string Category {get;init;}="";
         public double Cost=>RequiredCost+ManufacturingCost+IskCost;
-        public string CostText=>RequiredItems.Concat(BlueprintMaterials).Any(i=>i.UnitPrice<=0)?"—":FormatCompact(Cost);
-        public bool Loss=>Profit<0 && MissingPrices.Count==0 && AkCost==0;
+        public string CostText=>MissingPrices.Count>0?"—":FormatCompact(Cost);
+        public bool Loss=>ProfitPerLp<0;
         public int TradedId {get;init;}
         public long OutputCount {get;init;}
         public bool NonMarket {get;set;}
-        public double? Daily {get;set;}
+        public double? Daily {get;private set;}
+        public bool Fresh {get;private set;}
+        public bool Recommended=>Fresh && Daily>=OutputCount && !NonMarket && ProfitPerLp>0;
         public event PropertyChangedEventHandler? PropertyChanged;
-        public void UpdateDaily(double? value,bool nonMarket=false)
+        public bool UpdateDaily(VolumeSample sample,bool nonMarket=false)
         {
-            if(Daily==value && NonMarket==nonMarket)return;
+            if(Daily==sample.Daily && Fresh==sample.Fresh && NonMarket==nonMarket)return false;
             NonMarket=nonMarket;
-            Daily=value;
+            Daily=sample.Daily;
+            Fresh=sample.Fresh;
             PropertyChanged?.Invoke(this,new(nameof(DailyText)));
             PropertyChanged?.Invoke(this,new(nameof(Warning)));
+            return true;
         }
         public string DailyText=>NonMarket?"不可交易":Daily?.ToString("N0")??"—";
         public double Share {get;set;}
         public bool OutputCustom {get;init;}
-        public string Title=>Quantity>1?$"{Name} ×{Quantity:N0}":Name;
-        public string Suffix=>(Quantity>1?$"×{Quantity:N0} ":"")+(Category=="蓝图"?"蓝图":"");
+        public string Title=>Category=="蓝图"?$"{Name} · {QuantityLabel}":Quantity>1?$"{Name} ×{Quantity:N0}":Name;
+        public string Suffix=>Category=="蓝图"?QuantityLabel:Quantity>1?$"×{Quantity:N0}":"";
         public string EmptyMaterials=>RequiredItems.Count==0?"—":"";
-        public string Warning=>MissingPrices.Count>0?"缺价":AkCost>0?"需 AK":Daily<1?"少 · 不稳":Daily<OutputCount?"不稳":"";
-        public string Summary=>$"{Name} · {QuantityLabel} · {Category}\n{(MissingPrices.Count>0?"缺价 "+string.Join("、",MissingPrices):$"成本 {Cost:N2} ISK · 收入 {Income:N2} ISK")}\n单击查看兑换详情";
+        public string Warning=>AkCost>0?"需 AK":LpCost==0?"无 LP":MissingPrices.Any(x=>x.Contains("盘不足"))?"深度不足":MissingPrices.Count>0?(Kind.StartsWith("蓝图")?"待核":"缺价"):NonMarket?"不可交易":
+            Daily==null?"缺成交 · 仅参考":Daily<1?"少 · 不稳":Daily<OutputCount?"成交不足":!Fresh?"成交待核 · 仅参考":"";
+        public string Summary=>$"{Name} · {QuantityLabel} · {Category}\n{(MissingPrices.Count>0?"待核 "+string.Join("、",MissingPrices):$"成本 {Cost:N2} ISK · 收入 {Income:N2} ISK")}\n单击查看兑换详情";
         public double? ProfitPerLp { get; init; }
         public string RatioText { get; init; } = "";
         public double RatioSortKey { get; init; }

@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
@@ -38,7 +39,7 @@ public sealed class InventoryView : UserControl
 
     private readonly DataGrid _grid = new()
     {
-        RowHeight = 28
+        AutoGenerateColumns=false, IsReadOnly=true, RowHeight = 28
     };
 
     private readonly Dictionary<string, DataGridColumn> _columnsByKey = new(StringComparer.Ordinal);
@@ -48,7 +49,7 @@ public sealed class InventoryView : UserControl
         ["quantity"] = "数量",
         ["stacks"] = "堆叠数",
         ["location_name"] = "库存位置",
-        ["total_volume"] = "总体积 m³",
+        ["total_volume"] = "估算体积 m³",
         ["packaged_volume"] = "包装 m³",
         ["type_id"] = "类型 ID"
     };
@@ -68,17 +69,38 @@ public sealed class InventoryView : UserControl
         double Volume,
         double PackagedVolume,
         double TotalVolume,
-        string LocationName, string Owner, string Kind);
+        string LocationName, string Owner, string Kind, IEnumerable<AssetRow> Rows);
 
-    public sealed record InventoryRowVm(
-        string Name,
-        long Quantity,
-        int Stacks,
-        string LocationName,
-        double TotalVolume,
-        double PackagedVolume,
-        int TypeId)
+    public sealed class InventoryRowVm(string name,long quantity,int stacks,string locationName,
+        double totalVolume,double packagedVolume,int typeId) : INotifyPropertyChanged
     {
+        public string Name {get;}=name;
+        public long Quantity {get;private set;}=quantity;
+        public int Stacks {get;}=stacks;
+        public string LocationName {get;}=locationName;
+        public double TotalVolume {get;private set;}=totalVolume;
+        public double PackagedVolume {get;}=packagedVolume;
+        public int TypeId {get;}=typeId;
+        public event PropertyChangedEventHandler? PropertyChanged;
+
+        internal bool SameStack(InventoryRowVm next)=>TypeId==next.TypeId && Kind==next.Kind &&
+            Name==next.Name && Stacks==next.Stacks && Owner==next.Owner &&
+            LocationName==next.LocationName && PackagedVolume==next.PackagedVolume;
+
+        internal void UpdateAmounts(InventoryRowVm next)
+        {
+            if(Quantity!=next.Quantity)
+            {
+                Quantity=next.Quantity;
+                PropertyChanged?.Invoke(this,new(nameof(Quantity)));
+            }
+            if(TotalVolume!=next.TotalVolume)
+            {
+                TotalVolume=next.TotalVolume;
+                PropertyChanged?.Invoke(this,new(nameof(TotalVolume)));
+            }
+        }
+
         public string Owner {get;init;} = "";
         internal string Kind {get;init;} = "";
         internal Func<int,BitmapImage?>? IconLoader {get;init;}
@@ -286,7 +308,7 @@ public sealed class InventoryView : UserControl
             Width = new DataGridLength(1, DataGridLengthUnitType.Star)
         });
 
-        // 5. 总体积 m³
+        // 5. 估算体积 m³
         AddTrackedColumn("total_volume", new DataGridTextColumn
         {
             Header = _columnBaseTitles["total_volume"],
@@ -346,14 +368,14 @@ public sealed class InventoryView : UserControl
     private readonly Expander _distribution = new() { Header = "选择物品查看归属和位置" };
     private readonly DataGrid _parts = new() { IsReadOnly = true, AutoGenerateColumns = true, MaxHeight = 150 };
     private Func<string,long,long,string,EveDealer.Core.Storage.CharacterStore.AssetPlace>? _places;
-    private Dictionary<int, List<AssetRow>> _pageAssets = new();
+    private Dictionary<(int,string), List<AssetRow>> _pageAssets = new();
     private string? _loadedScope;
     private sealed record Part(string 归属, long 数量, int 堆叠数, string 位置, string 分区, long 位置ID, long 归属ID);
 
     private void ShowDistribution()
     {
         _parts.ItemsSource = null;
-        if (_grid.SelectedItem is not InventoryRowVm item || !_pageAssets.TryGetValue(item.TypeId, out var assets))
+        if (_grid.SelectedItem is not InventoryRowVm item || !_pageAssets.TryGetValue((item.TypeId,item.Kind), out var assets))
         {
             _distribution.Header = "选择物品查看归属和位置";
             return;
@@ -365,11 +387,11 @@ public sealed class InventoryView : UserControl
             var owners = _scopeCombo.Items.Cast<ScopeOption>().Where(x => x.OwnerId.HasValue)
                 .ToDictionary(x => (x.OwnerType, x.OwnerId!.Value), x => x.Label);
             if (_places == null) return;
-            _parts.ItemsSource = assets.Where(a=>a.BlueprintLabel==item.Kind).GroupBy(x => (x.OwnerType, x.OwnerId, x.LocationId, x.LocationFlag))
+            _parts.ItemsSource = assets.GroupBy(x => (x.OwnerType, x.OwnerId, x.LocationId, x.LocationFlag))
                 .Select(g => new Part(
                     owners.GetValueOrDefault((g.Key.OwnerType, g.Key.OwnerId)) ??
                         (g.Key.OwnerType == "corporation" ? "军团" : "角色") + $" #{g.Key.OwnerId}",
-                    g.Sum(x => x.Quantity), g.Count(), _places(g.Key.OwnerType,g.Key.OwnerId,g.Key.LocationId,"").Display,
+                    g.Sum(x => x.Quantity), g.Count(), _places(g.Key.OwnerType,g.Key.OwnerId,g.Key.LocationId,g.Key.LocationFlag).Details,
                     _places(g.Key.OwnerType,g.Key.OwnerId,g.Key.LocationId,g.Key.LocationFlag).Division, g.Key.LocationId, g.Key.OwnerId))
                 .OrderByDescending(p => p.数量).ThenBy(p => p.归属ID).ThenBy(p => p.位置ID).ToList();
         }
@@ -484,7 +506,7 @@ public sealed class InventoryView : UserControl
                 .ToDictionary(x=>(x.OwnerType,x.OwnerId!.Value),x=>x.Label);
             if (version != _loadVersion) return;
             var sortKeys = _sortKeys.ToArray();
-            (Dictionary<int,List<AssetRow>> Assets, List<GroupedAsset> Items, int Total,
+            (Dictionary<(int,string),List<AssetRow>> Assets, List<GroupedAsset> Items, int Total,
                 Func<string,long,long,string,EveDealer.Core.Storage.CharacterStore.AssetPlace> Places) Read()
             {
                 IReadOnlyList<AssetRow> rawAssets = scope.Key == "all"
@@ -524,7 +546,7 @@ public sealed class InventoryView : UserControl
 
                     var vol = meta?.Volume ?? 0;
                     var pkgVol = meta?.PackagedVolume ?? 0;
-                    var totalVol = vol * qty;
+                    var totalVol = g.Sum(a=>(!a.IsSingleton && pkgVol>0 ? pkgVol : vol)*a.Quantity);
 
                     grouped.Add(new GroupedAsset(
                         tid,
@@ -536,15 +558,12 @@ public sealed class InventoryView : UserControl
                         pkgVol,
                         totalVol,
                         locations.Length > 1 ? $"{locations.Length} 个位置" : locations[0].Display,
-                        string.Join("、",g.Select(a=>(a.OwnerType,a.OwnerId)).Distinct().Select(key=>owners.GetValueOrDefault(key)??$"#{key.OwnerId}").Distinct()),g.Key.BlueprintLabel));
+                        string.Join("、",g.Select(a=>(a.OwnerType,a.OwnerId)).Distinct().Select(key=>owners.GetValueOrDefault(key)??$"#{key.OwnerId}").Distinct()),g.Key.BlueprintLabel,g));
                 }
-                var sorted = ApplySorting(grouped,sortKeys);
-                page = Math.Min(page, Math.Max(0, sorted.Count - 1) / PageSize);
-                var items = sorted.Skip(page * PageSize).Take(PageSize).ToList();
-                var visible = items.Select(x => x.TypeId).ToHashSet();
-                var assets = rawAssets.Where(x => visible.Contains(x.TypeId)).GroupBy(x => x.TypeId)
-                    .ToDictionary(g => g.Key, g => g.ToList());
-                return (assets,items,sorted.Count,places);
+                page = Math.Min(page, Math.Max(0, grouped.Count - 1) / PageSize);
+                var items = ApplySorting(grouped,sortKeys).Skip(page * PageSize).Take(PageSize).ToList();
+                var assets = items.ToDictionary(x=>(x.TypeId,x.Kind),x=>x.Rows.ToList());
+                return (assets,items,grouped.Count,places);
             }
 
             var (pageAssets,pageItems,total,paths) = IsLoaded ? await Task.Run(Read) : Read();
@@ -555,10 +574,20 @@ public sealed class InventoryView : UserControl
             _nextButton.IsEnabled = (page+1)*PageSize < total;
 
             var vms = new List<InventoryRowVm>(pageItems.Count);
-            double pageTotalVol = 0;
+            double pageTotalVol = 0,packedTotal=0;
+            int missingVolume=0;
+            var visible=pageItems.SelectMany(r=>r.Rows).Select(a=>(a.OwnerType,a.OwnerId,a.ItemId)).ToHashSet();
             foreach (var r in pageItems)
             {
-                pageTotalVol += r.TotalVolume;
+                foreach(var a in r.Rows)
+                {
+                    if(visible.Contains((a.OwnerType,a.OwnerId,a.LocationId)))continue;
+                    double packed=r.PackagedVolume>0?r.PackagedVolume:r.Volume;
+                    double current=a.IsSingleton?r.Volume:packed;
+                    if(current<=0 || packed<=0)missingVolume++;
+                    pageTotalVol+=current*a.Quantity;
+                    packedTotal+=packed*a.Quantity;
+                }
                 vms.Add(new InventoryRowVm(
                     r.Name,
                     r.Quantity,
@@ -571,14 +600,24 @@ public sealed class InventoryView : UserControl
 
             _pageAssets = pageAssets;
             _loadedScope = scope.Key;
-            _grid.SelectedItem = null;
-            _grid.ItemsSource = vms;
-            _grid.SelectedItem = vms.Find(x => x.TypeId == selected?.TypeId && x.Kind == selected.Kind);
-            if (_grid.SelectedItem != null) _grid.ScrollIntoView(_grid.SelectedItem);
+            // Preserve realized rows and scroll position when only quantities changed.
+            if(_grid.ItemsSource is List<InventoryRowVm> previous && previous.Count==vms.Count &&
+               previous.Zip(vms).All(pair=>pair.First.SameStack(pair.Second)))
+            {
+                for(int i=0;i<vms.Count;i++)previous[i].UpdateAmounts(vms[i]);
+                ShowDistribution();
+            }
+            else
+            {
+                _grid.SelectedItem = null;
+                _grid.ItemsSource = vms;
+                _grid.SelectedItem = vms.Find(x => x.TypeId == selected?.TypeId && x.Kind == selected.Kind);
+                if (_grid.SelectedItem != null) _grid.ScrollIntoView(_grid.SelectedItem);
+            }
             UpdateColumnSortHeaders();
 
             var filterSuffix = string.IsNullOrEmpty(query) ? "" : $"　筛选：「{query}」";
-            _hintText.Text = $"共 {total} 种 · 第 {page + 1} 页 · 本页 {pageItems.Count} 行 · 体积 {Math.Round(pageTotalVol, 2):0.##} m³{filterSuffix}";
+            _hintText.Text = $"共 {total} 种 · 第 {page + 1} / {Math.Max(1,(total+PageSize-1)/PageSize)} 页 · 本页 {pageItems.Count} 行，同行容器内容不重复累计 · 现状 {pageTotalVol:N2} m³ · 可重包装假设 {packedTotal:N2} m³ · 缺体积 {missingVolume} 栈{filterSuffix}";
         }
         catch (Exception ex)
         {
@@ -587,15 +626,8 @@ public sealed class InventoryView : UserControl
         finally { _inventoryGate.Release(); }
     }
 
-    private static List<GroupedAsset> ApplySorting(List<GroupedAsset> items,(string Key,bool Descending)[] sortKeys)
+    private static IEnumerable<GroupedAsset> ApplySorting(List<GroupedAsset> items,(string Key,bool Descending)[] sortKeys)
     {
-        if (sortKeys.Length == 0)
-        {
-            return items
-                .OrderByDescending(x => x.Quantity)
-                .ThenBy(x => x.TypeId)
-                .ToList();
-        }
 
         IOrderedEnumerable<GroupedAsset>? ordered = null;
         for (var i = 0; i < sortKeys.Length; i++)
@@ -639,7 +671,8 @@ public sealed class InventoryView : UserControl
             }
         }
 
-        return ordered is not null ? ordered.ThenBy(x => x.TypeId).ToList() : items;
+        return (ordered ?? items.OrderByDescending(x=>x.Quantity))
+            .ThenBy(x=>x.TypeId).ThenBy(x=>x.Kind,StringComparer.Ordinal);
     }
 
     private Dictionary<int, TypeMeta> LoadTypeMetadata(IReadOnlyList<int> typeIds)

@@ -38,7 +38,7 @@ public sealed class HoldingsView : UserControl
         Text = "正在加载本地 ESI 缓存..."
     };
 
-    private readonly DataGrid _grid = new();
+    private readonly DataGrid _grid = new() { IsReadOnly = true, AutoGenerateColumns = false, Visibility = Visibility.Collapsed };
     private readonly Button _btnCopyPlace = new() { Content = "复制位置", Margin = new Thickness(0, 0, 10, 0) };
     private readonly TextBlock _statusText = new()
     {
@@ -77,6 +77,7 @@ public sealed class HoldingsView : UserControl
         public string Name { get; init; } = "";
         public string Owner { get; init; } = "";
         public string Kind { get; init; } = "";
+        public long Copies {get;init;}=1;
         public int MaterialEfficiency { get; init; }
         public int TimeEfficiency { get; init; }
         public int Runs { get; init; }
@@ -95,12 +96,6 @@ public sealed class HoldingsView : UserControl
         InitFilters();
         BuildLayout();
         WireEvents();
-
-        Loaded += (_, _) =>
-        {
-            if (_allRows.Count == 0 && !_isLoading)
-                RefreshData();
-        };
     }
 
     public void RefreshData()
@@ -112,8 +107,6 @@ public sealed class HoldingsView : UserControl
 
     private void InitFilters()
     {
-        SelectActive();
-
         _kindFilterCombo.Items.Add(new FilterOption("全部", "全部"));
         _kindFilterCombo.Items.Add(new FilterOption("原图 BPO", "原图 BPO"));
         _kindFilterCombo.Items.Add(new FilterOption("拷贝 BPC", "拷贝 BPC"));
@@ -135,6 +128,14 @@ public sealed class HoldingsView : UserControl
         _btnPlan.SetResourceReference(FrameworkElement.StyleProperty, "PrimaryButtonStyle");
         DockPanel.SetDock(_btnPlan, Dock.Right);
         topDock.Children.Add(_btnPlan);
+        var calculate=new Button {Content="带入蓝图计算",Margin=new(0,0,6,0)};
+        calculate.Click+=(_,_)=>{
+            if(_grid.SelectedItem is not BlueprintHoldingRow row){_statusText.Text="请选择一张蓝图";return;}
+            _host.CalculateBlueprint(row.TypeId,$"实物 · {row.Owner} #{row.ItemId}",row.MaterialEfficiency,row.TimeEfficiency,
+                row.Kind=="原图 BPO"?null:row.Runs);
+        };
+        DockPanel.SetDock(calculate,Dock.Right);
+        topDock.Children.Add(calculate);
 
         var leftBar = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
         var searchLabel = new TextBlock
@@ -164,6 +165,8 @@ public sealed class HoldingsView : UserControl
         root.Children.Add(pagerBar);
 
         // Row 2: 蓝图表格（9 列与原版 holdings.py 完全一致）
+        BusinessWorkspace.UseFlatRows(_grid);
+        VirtualizingPanel.SetCacheLength(_grid, new VirtualizationCacheLength(0.5));
         BuildColumns();
         _grid.LoadingRow += OnGridLoadingRow;
         Grid.SetRow(_grid, 2);
@@ -201,7 +204,7 @@ public sealed class HoldingsView : UserControl
             {
                 Setters = { new Setter(ToolTipProperty,new Binding(nameof(BlueprintHoldingRow.PlaceDetails))) }
             },
-            Binding = new Binding(nameof(BlueprintHoldingRow.Place)),
+            Binding = new Binding(nameof(BlueprintHoldingRow.Place)) { Mode = BindingMode.OneTime },
             SortMemberPath = nameof(BlueprintHoldingRow.Place),
             MinWidth = 236,
             Width = new DataGridLength(380, DataGridLengthUnitType.Star)
@@ -213,7 +216,7 @@ public sealed class HoldingsView : UserControl
         new()
         {
             Header = header,
-            Binding = new Binding(bindingPath),
+            Binding = new Binding(bindingPath) { Mode = BindingMode.OneTime },
             SortMemberPath = sortPath ?? bindingPath,
             MinWidth = header is "ME" or "TE" ? 44 : Math.Min(95,width),
             Width = width
@@ -227,7 +230,7 @@ public sealed class HoldingsView : UserControl
             if (e.Key == Key.Enter)
                 ApplyFilter();
         };
-        _ownerFilterCombo.SelectionChanged += (_, _) => ApplyFilter();
+        _ownerFilterCombo.SelectionChanged += (_, _) => { if (_allRows.Count > 0) ApplyFilter(); };
         _kindFilterCombo.SelectionChanged += (_, _) => ApplyFilter();
         _btnFilter.Click += (_, _) => ApplyFilter();
         _btnReload.Click += (_, _) => RefreshData();
@@ -300,11 +303,12 @@ public sealed class HoldingsView : UserControl
 
         try
         {
+            ScopeOption.Bind(_ownerFilterCombo, _services, _host.ActiveCharacterId, keepSelection: true);
             var rows = await Task.Run(LoadBlueprintHoldings);
             if (_reloadPending) return;
-            ScopeOption.Bind(_ownerFilterCombo, _services, _host.ActiveCharacterId, keepSelection: true);
             _allRows = rows;
             ApplyFilter();
+            _grid.Visibility = rows.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
             _statusText.Text = "数据来自本地 ESI 缓存。如需更新请先刷新角色数据，再重读缓存。";
         }
         catch (Exception ex)
@@ -405,8 +409,8 @@ public sealed class HoldingsView : UserControl
     {
         var lastPage = Math.Max(0, (_viewRows.Count - 1) / PageSize);
         _page = Math.Clamp(page, 0, lastPage);
-        var slice = _viewRows.Skip(_page * PageSize).Take(PageSize).ToList();
-        _grid.ItemsSource = slice;
+        _grid.ItemsSource = _viewRows.Count <= PageSize
+            ? _viewRows : _viewRows.Skip(_page * PageSize).Take(PageSize).ToList();
 
         _btnPrev.IsEnabled = _page > 0;
         _btnNext.IsEnabled = _page < lastPage && _viewRows.Count > 0;
@@ -420,7 +424,7 @@ public sealed class HoldingsView : UserControl
             var bpoCount = _viewRows.Count(r => r.Kind == "原图 BPO");
             var bpcCount = _viewRows.Count(r => r.Kind == "拷贝 BPC");
             var busyCount = _viewRows.Count(r => r.IsBusy);
-            _summaryText.Text = $"第 {_page + 1} / {lastPage + 1} 页 · {_viewRows.Count:N0} 条记录（BPO {bpoCount:N0} / BPC {bpcCount:N0} / 工业占用 {busyCount:N0}）";
+            _summaryText.Text = $"第 {_page + 1} / {lastPage + 1} 页 · {_viewRows.Count:N0} 条记录（BPO {bpoCount:N0} 栈 / {_viewRows.Where(r=>r.Kind=="原图 BPO").Sum(r=>r.Copies):N0} 张，拆堆同步后可分别排程 / BPC {bpcCount:N0} / 工业占用 {busyCount:N0}）";
         }
     }
 
@@ -452,7 +456,7 @@ public sealed class HoldingsView : UserControl
         }
 
         _statusText.Text = $"已选择实物蓝图：{row.Kind} · {row.Name} · {row.Owner} · #{row.ItemId}（ME {row.MaterialEfficiency} / TE {row.TimeEfficiency}）";
-        _host.PlanBlueprint(row.TypeId,$"{row.Owner} · {row.Name} #{row.ItemId}",row.MaterialEfficiency,row.TimeEfficiency);
+        _host.PlanBlueprint(row.TypeId,$"{row.Owner} · {row.Name} #{row.ItemId}",row.MaterialEfficiency,row.TimeEfficiency,row.Kind=="原图 BPO"?null:row.Runs);
     }
 
     private List<BlueprintHoldingRow> LoadBlueprintHoldings()
@@ -464,7 +468,7 @@ public sealed class HoldingsView : UserControl
         var characters = _services.Characters.ListCharacters();
         var owners = BuildOwnerMap(characters);
 
-        var assets = _services.Characters.GetAssets();
+        var assets = _services.Characters.GetAssets(containersOnly: true);
         var jobs = _services.Characters.GetIndustryJobs();
         var busyJobs = new Dictionary<(string OwnerType, long OwnerId, long BlueprintId), string>();
         foreach (var j in jobs)
@@ -475,14 +479,9 @@ public sealed class HoldingsView : UserControl
             busyJobs[key] = FormatActivity(j.ActivityId, j.Status);
         }
 
-        var typeIds = new HashSet<int>();
-        foreach (var bp in blueprints)
-            if (bp.TypeId > 0) typeIds.Add(bp.TypeId);
-        foreach (var a in assets)
-            if (a.TypeId > 0) typeIds.Add(a.TypeId);
-
+        var typeIds = blueprints.Select(b => b.TypeId).Concat(assets.Select(a => a.TypeId)).Where(id => id > 0).ToHashSet();
         var typeNames = QueryTypeNames(typeIds);
-        var path = _services.Characters.AssetPaths(assets,blueprints.Select(b=>b.LocationId),typeNames);
+        var path = _services.Characters.AssetPaths(assets, blueprints.Select(b => b.LocationId).Concat(assets.Select(a => a.ItemId)), typeNames);
         var result = new List<BlueprintHoldingRow>(blueprints.Count);
         foreach (var bp in blueprints)
         {
@@ -504,6 +503,7 @@ public sealed class HoldingsView : UserControl
                 Name = name,
                 Owner = owner,
                 Kind = kind,
+                Copies=Math.Max(1,bp.Quantity),
                 MaterialEfficiency = bp.MaterialEfficiency,
                 TimeEfficiency = bp.TimeEfficiency,
                 Runs = bp.Runs,
@@ -545,17 +545,15 @@ public sealed class HoldingsView : UserControl
         if (typeIds.Count == 0) return map;
 
         using var conn = OpenReadOnly();
-        foreach (var chunk in typeIds.Chunk(500))
-        {
-            using var cmd = conn.CreateCommand();
-            var marks = string.Join(",", chunk.Select((_, i) => $"$p{i}"));
-            cmd.CommandText = $"SELECT type_id, CASE WHEN name_zh != '' THEN name_zh ELSE name_en END FROM sde_types WHERE type_id IN ({marks});";
-            for (var i = 0; i < chunk.Length; i++)
-                cmd.Parameters.AddWithValue($"$p{i}", chunk[i]);
-            using var reader = cmd.ExecuteReader();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT type_id, CASE WHEN name_zh != '' THEN name_zh ELSE name_en END
+            FROM sde_types WHERE type_id IN (SELECT value FROM json_each($ids))
+            """;
+        cmd.Parameters.AddWithValue("$ids", System.Text.Json.JsonSerializer.Serialize(typeIds));
+        using (var reader = cmd.ExecuteReader())
             while (reader.Read())
                 map[reader.GetInt32(0)] = reader.GetString(1);
-        }
 
         var missing = typeIds.Where(id => !map.ContainsKey(id)).Select(id => (long)id).ToList();
         if (missing.Count > 0)

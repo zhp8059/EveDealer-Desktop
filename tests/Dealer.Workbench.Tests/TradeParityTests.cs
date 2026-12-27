@@ -15,7 +15,7 @@ namespace Dealer.Workbench.Tests;
 
 internal sealed record SyntheticItem(int Id, string Name, string English, string Group, decimal Size);
 internal sealed record SyntheticOrder(long Id, int Type, bool Buy, double Price, int Quantity, int Minimum);
-internal sealed record SyntheticHistory(int Type, double Average, long Volume, int DaysAgo = 0);
+internal sealed record SyntheticHistory(int Type, double Average, long Volume, int DaysAgo = 1);
 internal sealed record SyntheticMarketCase(string Name, IReadOnlyList<SyntheticItem> Items, IReadOnlyList<SyntheticOrder> Origin,
     IReadOnlyList<SyntheticOrder> Destination, IReadOnlyList<SyntheticHistory> History);
 
@@ -295,25 +295,26 @@ internal sealed class TradeParityReport
             var wbManifest = m.WorkbenchScan(wbLimits, replay: true, strategy: 1);
             Assert.Empty(mainFresh.Opportunities); Assert.True(mainFresh.IsStale); var a = Assert.Single(mainReplay.Opportunities); Assert.Equal("过期", a.Note);
             Assert.Empty(wbFresh.Deals); var b = Assert.Single(wbReplay.Deals); Assert.Equal(10, b.Qty); Assert.Contains("已过期", wbReplay.Status); Assert.Equal("", b.Note);
-            Assert.Equal(10, Assert.Single(mainManifest).Quantity); Assert.Empty(wbManifest.Deals); Assert.Contains("装货", wbManifest.Status);
-            lines.Add(new("即时成交", "报价过期与回放：同一订单买10×10、卖20×10，历史均价20、月量3000，体积1，现金1000，货舱10，税费0；把双方快照时间改为当前时间前3600秒", $"默认: {ResultWithoutRows(mainFresh)}；允许旧报价单品: {MainResult(mainReplay)}；允许旧报价后主程序ProfitFirst装货: {ManifestResult(mainManifest)}", $"默认: {WorkbenchResult(wbFresh)}；历史回放单品: {WorkbenchResult(wbReplay)}；历史回放后策略1装货: {WorkbenchResult(wbManifest)}", "单品层都拒绝过期报价并允许显式回放，但多物品装货不同：工作台即使勾选回放也强制拒绝过期/不同步报价；主程序允许旧报价时仍可生成装货清单。工作台装货清单不能作为主程序旧报价清单的等价替代"));
+            Assert.Empty(mainManifest); Assert.Empty(wbManifest.Deals); Assert.Contains("装货", wbManifest.Status);
+            lines.Add(new("即时成交", "报价过期与回放：同一订单买10×10、卖20×10，历史均价20、月量3000，体积1，现金1000，货舱10，税费0；把双方快照时间改为当前时间前3600秒", $"默认: {ResultWithoutRows(mainFresh)}；允许旧报价单品: {MainResult(mainReplay)}；允许旧报价后主程序ProfitFirst装货: {ManifestResult(mainManifest)}", $"默认: {WorkbenchResult(wbFresh)}；历史回放单品: {WorkbenchResult(wbReplay)}；历史回放后策略1装货: {WorkbenchResult(wbManifest)}", "两端均允许显式回放，过期报价不生成装货清单。"));
         }
         using (var m = new SyntheticMarket(new SyntheticMarketCase("浮点边界起订量", [new(1006, "合成精度 A", "Synthetic Precision A", "测试", 0.1m)],
             [new(1951, 1006, false, 131.3, 7, 2)], [new(2951, 1006, true, 178.79, 100, 1)], [])))
         {
             var p = MainParams(262.65m, 1, 3m, 0, 0.25m); var main = m.MainScan(p); var wb = m.WorkbenchScan(new Limits(262.65m, 1, 3m, 0, 0.25m));
-            Assert.Empty(main.Opportunities); Assert.Contains("费用或数量限制", main.SummaryText);
+            var exact=Assert.Single(main.Opportunities);
+            Assert.Equal(2,exact.Quantity); Near(262.65,exact.TotalCost,"minimum cost"); Near(84.2026,exact.NetProfit,"minimum net");
             var deal = Assert.Single(wb.Deals); Assert.Equal(2, deal.Qty); Assert.Equal(262.650m, deal.Cost); Assert.Equal(84.2026m, deal.Net); Assert.Equal("缺成交历史", deal.Note);
-            lines.Add(new("即时成交", "数值精度边界·起订量放大：物品体积0.1，起点卖131.3×7、min_volume2；终点买178.79×100；现金262.65，货舱1 m³，税3%，滑点0，运费0.25 ISK/m³，无历史", MainResult(main), WorkbenchResult(wb), "真实分歧，非默认参数：十进制口径单件成本131.3+0.1×0.25=131.325，2件恰好262.65，工作台成交2件、净利84.2026；主程序double在预算边界只能买1件，低于卖单起订量2后整笔拒绝。若成交已授权，主程序会漏掉本可成交机会"));
+            lines.Add(new("即时成交", "数值精度边界·起订量放大：物品体积0.1，起点卖131.3×7、min_volume2；终点买178.79×100；现金262.65，货舱1 m³，税3%，滑点0，运费0.25 ISK/m³，无历史", MainResult(main), WorkbenchResult(wb), "精确预算 262.65 可买 2 件，主程序与工作台都满足起订量。"));
         }
         using (var m = new SyntheticMarket(new SyntheticMarketCase("浮点边界差一件", [new(1007, "合成精度 B", "Synthetic Precision B", "测试", 4m)],
             [new(1961, 1007, false, 536.36, 50, 4)], [new(2961, 1007, true, 573.99, 100, 1)], [])))
         {
             var p = MainParams(8105.40m, 100, 0.5m, 0, 1m); var main = m.MainScan(p); var wb = m.WorkbenchScan(new Limits(8105.40m, 100, 0.5m, 0, 1m));
             var a = Assert.Single(main.Opportunities); var b = Assert.Single(wb.Deals);
-            Assert.Equal(14, a.Quantity); Near(7565.04, a.TotalCost, "precision main cost"); Near(430.6407, a.NetProfit, "precision main net"); Assert.Equal("缺历史", a.Note);
+            Assert.Equal(15, a.Quantity); Near(8105.40, a.TotalCost, "precision main cost"); Near(461.40075, a.NetProfit, "precision main net"); Assert.Equal("缺历史", a.Note);
             Same(b, 15, 8105.40, 461.40075, 461.40075 / 8105.40 * 100, 461.40075 / 60, 60, "precision workbench"); Assert.Equal("缺成交历史", b.Note);
-            lines.Add(new("即时成交", "数值精度边界·少装一件：物品体积4，起点卖536.36×50、min_volume4；终点买573.99×100；现金8105.40，货舱100 m³，税0.5%，滑点0，运费1 ISK/m³，无历史", MainResult(main), WorkbenchResult(wb), "真实分歧：十进制单件成本536.36+4×1=540.36，540.36×15=8105.40恰好等于预算，工作台装15件、成本8105.40、净利461.40075；主程序double低估1件，只装14件、成本7565.04、净利430.6407，净利少30.76005 ISK。未授权修改交易算法，本班只留证据"));
+            lines.Add(new("即时成交", "数值精度边界·少装一件：物品体积4，起点卖536.36×50、min_volume4；终点买573.99×100；现金8105.40，货舱100 m³，税0.5%，滑点0，运费1 ISK/m³，无历史", MainResult(main), WorkbenchResult(wb), "每件含运费 540.36，预算 8105.40，两端均成交 15 件。"));
         }
         return lines;
     }
@@ -537,6 +538,30 @@ internal sealed class TradeParityReport
 public sealed class TradeParityTests(ITestOutputHelper output)
 {
     [Fact]
+    public void PartialDepthPaysFreightTaxAndSlippageOnceInBothEngines()
+    {
+        using var market=new SyntheticMarket(new("tiered",[new(34,"Ore","Ore","G",2)],
+            [new(1,34,false,110,2,1),new(2,34,false,100,3,1)],
+            [new(3,34,true,140,2,1),new(4,34,true,150,4,1)],[]));
+        var p=MainParams(10000,12,2,1,3) with {BrokerFeePercent=4};
+        var row=Assert.Single(market.MainScan(p,"Ore").Opportunities);
+        var wb=Assert.Single(market.WorkbenchScan(new Limits(10000,12,2,1,3)).Deals);
+        // 6 wanted, only 5 available. 740 x .99 x .98 - (520 x 1.01 + 10 x 3).
+        Assert.Equal(5,row.Quantity);
+        Assert.Equal(104,row.AvgAsk);
+        Assert.Equal(148,row.AvgBid);
+        Assert.Equal(10,row.TotalVolume);
+        Assert.Equal(555.2,row.TotalCost,6);
+        Assert.Equal(162.748,row.NetProfit,6);
+        Same(wb,5,555.2,162.748,162.748/555.2*100,16.2748,10,"partial");
+        var haul=HaulEstimator.Estimate([new("A","Ore",34,"a",123,row.Quantity)],
+            new Dictionary<int,decimal>{{34,2}},new(4,3,7,2));
+        Assert.Equal(3,haul.TotalTrips);
+        Assert.Equal(2,haul.TotalReturns);
+        Assert.Equal(55,haul.TotalCost);
+    }
+
+    [Fact]
     public void Synthetic_market_instant_comparison()
     {
         var lines = TradeParityReport.InstantScenarios();
@@ -606,7 +631,7 @@ public sealed class TradeParityTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void Currency_boundary_diagnostic_characterizes_double_decimal_divergence()
+    public void Currency_boundary_matches_workbench_for_all_decimal_samples()
     {
         decimal[] sizes = [0.1m, 0.5m, 1m, 1.5m, 2m, 2.5m, 3m, 4m, 5m, 8m, 10m, 20m, 50m, 100m];
         decimal[] taxes = [0.5m, 1m, 1.5m, 2m, 2.5m, 3m, 4.5m, 5m, 7m];
@@ -646,14 +671,13 @@ public sealed class TradeParityTests(ITestOutputHelper output)
         }
         output.WriteLine($"decimal differential: samples=30000 filled={filled} rejected={rejected} mismatches={mismatches} mainUnderfilled={mainUnderfilled} mainOverfilled={mainOverfilled} sameQuantityValueDiff={sameQuantityValueDiff}");
         foreach (var example in examples) output.WriteLine(example);
-        Assert.Equal(20, mismatches);
-        Assert.Equal(581, filled);
+        Assert.Equal(0, mismatches);
+        Assert.Equal(601, filled);
         Assert.Equal(29399, rejected);
-        Assert.Equal(20, mainUnderfilled);
+        Assert.Equal(0, mainUnderfilled);
         Assert.Equal(0, mainOverfilled);
         Assert.Equal(0, sameQuantityValueDiff);
-        Assert.Contains(examples, line => line.Contains("sample=1170") && line.Contains("wb=qty=2") && line.Contains("main=null"));
-        Assert.Contains(examples, line => line.Contains("sample=2843") && line.Contains("wb=qty=15") && line.Contains("main=qty=14"));
+        Assert.Empty(examples);
     }
 
     [Fact]

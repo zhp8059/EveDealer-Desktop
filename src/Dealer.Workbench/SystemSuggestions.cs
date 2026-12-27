@@ -83,7 +83,9 @@ internal sealed class SystemSuggestions
     }
 
     readonly TextBox input;
-    readonly Func<Task<SystemCatalog>> source;
+    internal record Candidate(string Caption,string Detail,string Value);
+    readonly Func<Task<SystemCatalog>>? source;
+    readonly Func<string,Candidate[]>? items;
     readonly bool multiple;
     readonly Action? accepted;
     readonly Func<bool>? enabled;
@@ -121,10 +123,11 @@ internal sealed class SystemSuggestions
         combo.DropDownOpened+=(_,_)=>current?.Close();
     }
 
-    internal SystemSuggestions(TextBox input,Func<Task<SystemCatalog>> source,bool multiple,Action? accepted,Func<bool>? enabled,bool mixed=false,bool includeRegion=false)
+    internal SystemSuggestions(TextBox input,Func<Task<SystemCatalog>>? source,bool multiple,Action? accepted,Func<bool>? enabled,bool mixed=false,bool includeRegion=false,Func<string,Candidate[]>? items=null)
     {
         this.input=input;
         this.source=source;
+        this.items=items;
         this.multiple=multiple;
         this.accepted=accepted;
         this.enabled=enabled;
@@ -139,7 +142,7 @@ internal sealed class SystemSuggestions
             list.SetResourceReference(Control.BorderBrushProperty,"BorderBrushMain");
         }
         ScrollViewer.SetHorizontalScrollBarVisibility(list,ScrollBarVisibility.Disabled);
-        System.Windows.Automation.AutomationProperties.SetName(list,"星系候选");
+        System.Windows.Automation.AutomationProperties.SetName(list,items==null?"星系候选":"物品候选");
         if(includeRegion)input.AddHandler(ButtonBase.ClickEvent,new RoutedEventHandler((_,e)=>
         {
             e.Handled=true;
@@ -189,8 +192,13 @@ internal sealed class SystemSuggestions
             var part=Current(input.Text,input.CaretIndex,multiple);
             var query=includeRegion?part.Query.Split('·',2)[0].Trim():part.Query;
             if(query.Length==0 && !browse)return;
-            var catalogue=await source().WaitAsync(work.Token);
-            var rows=query.Length==0?catalogue.FirstPage():await Task.Run(()=>catalogue.Find(query,work.Token),work.Token);
+            Candidate[] rows;
+            if(items!=null)rows=await Task.Run(()=>items(query),work.Token);
+            else
+            {
+                var catalogue=await source!().WaitAsync(work.Token);
+                rows=Candidates(query.Length==0?catalogue.FirstPage():await Task.Run(()=>catalogue.Find(query,work.Token),work.Token));
+            }
             if(work.IsCancellationRequested || enabled?.Invoke()==false || !input.IsKeyboardFocusWithin || !input.IsVisible ||
                 Current(input.Text,input.CaretIndex,multiple)!=part || rows.Length==0)return;
             Show(part,rows);
@@ -199,18 +207,24 @@ internal sealed class SystemSuggestions
         catch(Exception e) when(e is not OutOfMemoryException and not AccessViolationException)
         {
             if(!work.IsCancellationRequested)Close();
-            System.Diagnostics.Debug.WriteLine($"本地星系联想不可用 {e.GetType().Name}");
+            System.Diagnostics.Debug.WriteLine($"本地联想不可用 {e.GetType().Name}");
         }
         finally{if(request==work)request=null;}
     }
 
-    internal void Show(Token part,SystemCatalog.Entry[] rows)
+    Candidate[] Candidates(SystemCatalog.Entry[] rows)=>rows.Select(star=>new Candidate(star.Caption,
+        $"{star.Id}   ·   安等 {star.Star.Security?.ToString("0.0",CultureInfo.InvariantCulture)??"—"}",
+        includeRegion?SystemCatalog.Label(star.Value,star.Star.Region):star.Value)).ToArray();
+
+    internal void Show(Token part,SystemCatalog.Entry[] rows)=>Show(part,Candidates(rows));
+
+    void Show(Token part,Candidate[] rows)
     {
         token=part;
         list.Width=Math.Clamp(input.ActualWidth,360,460);
         foreach(var star in rows)
         {
-            var detail=$"{star.Id}   ·   安等 {star.Star.Security?.ToString("0.0",CultureInfo.InvariantCulture)??"—"}";
+            var detail=star.Detail;
             var label=new DockPanel();
             var id=new TextBlock{Text=detail,FontSize=11,VerticalAlignment=VerticalAlignment.Center,Opacity=.85,Margin=new(8,0,0,0)};
             DockPanel.SetDock(id,Dock.Right);
@@ -255,14 +269,14 @@ internal sealed class SystemSuggestions
     }
     void Choose(ListBoxItem row)
     {
-        if(row.Tag is not SystemCatalog.Entry star)return;
+        if(row.Tag is not Candidate star)return;
         Close();
         if(Current(input.Text,input.CaretIndex,multiple)!=token || enabled?.Invoke()==false)return;
         applying=true;
         try
         {
             input.Select(token.Start,token.Length);
-            var value=includeRegion?SystemCatalog.Label(star.Value,star.Star.Region):star.Value;
+            var value=star.Value;
             input.SelectedText=value;
             input.Select(token.Start+value.Length,0);
         }

@@ -38,7 +38,7 @@ public sealed class CcpDataTests
     [Fact]
     public void IncursionKeepsOnlyContemporaneousClaims()
     {
-        var now=DateTimeOffset.UtcNow;
+        var now=DateTimeOffset.Parse("2026-12-25T12:00:00Z");
         var feed=new PublicIntel.Map([new(1,new(new(42,now.AddDays(-1)),null,false)),
             new(2,new(null,new(500001),false)),new(3,new(new(55,now.AddMinutes(1)),null,false))]);
         var map=new PublicIntel.Snapshot<PublicIntel.Map>(feed,now,null,now.AddHours(1));
@@ -46,6 +46,11 @@ public sealed class CcpDataTests
         Assert.Equal(500001,PublicIntel.ObservedClaim(map,2,now).FactionId);
         Assert.Equal(0,PublicIntel.ObservedClaim(map,3,now).AllianceId);
         Assert.Equal(0,PublicIntel.ObservedClaim(map,1,now.AddDays(1)).AllianceId);
+        var future=new PublicIntel.Snapshot<PublicIntel.Map>(new([new(1,new(new(42,null),null,false)),
+            new(2,new(null,new(500001),false))]),now.AddMinutes(3),null,now.AddHours(1));
+        Assert.Equal(0,PublicIntel.ObservedClaim(future,1,now).AllianceId);
+        Assert.Equal(0,PublicIntel.ObservedClaim(future,2,now).FactionId);
+        Assert.Equal(0,PublicIntel.ObservedClaim(null,1,now).AllianceId);
     }
 
     [Fact]
@@ -264,7 +269,7 @@ public sealed class CcpDataTests
             Assert.Equal(new[]{0d,7.42,14.96,44.21},four.Hops.Select(x=>Math.Round(x.ArrivalMinutes,2)));
             Assert.Equal(44.21,Math.Round(four.WaitMinutes,2));
             Assert.Equal(71.28,Math.Round(four.WaitMinutes+four.Hops[^1].CooldownMinutes,2));
-            var now=DateTimeOffset.UtcNow;
+            var now=DateTimeOffset.Parse("2026-12-25T12:00:00Z");
             int i=(int)route[0],j=(int)route[1];
             var first=gateway.BuildWar(atlas.Map,[new(i,1,1,"contested",1,4),new(j,2,2)],now);
             Assert.Empty(first.Flips);
@@ -289,11 +294,56 @@ public sealed class CcpDataTests
             var history=new IntelHistory(db);
             Assert.Equal(invasion.Id,Assert.Single(history.History(null).Items).Id);
             Assert.Equal(later,history.Detail(invasion.Id).EndedAt);
+            var stale=gateway.BuildIncursions(atlas.Map,[entry],now.AddMinutes(4));
+            Assert.Empty(stale.Items);
+            Assert.Equal(later,stale.UpdatedAt);
+            var latest=gateway.BuildIncursions(atlas.Map,[entry,entry],later.AddMinutes(1));
+            Assert.NotEqual(invasion.Id,Assert.Single(latest.Items).Id);
+            var delayed=gateway.BuildIncursions(atlas.Map,[],later);
+            Assert.Equal(latest.UpdatedAt,delayed.UpdatedAt);
+            Assert.Equal(latest.Items[0].Id,Assert.Single(delayed.Items).Id);
+            Assert.Single(history.History(null).Items);
         }
         finally {File.Delete(file);}
     }
 
     const double JumpLy=9_460_000_000_000_000d/9_460_730_472_580_800d;
+
+    [Fact]
+    public void JumpSearchRespectsThreeDimensionsAndAtlasOrderAtCellBoundaries()
+    {
+        var map=new StarmapIndex(new StarmapResponse
+        {
+            Systems=[
+                new(){Id=1,Name=new(){Zh="同名"},RegionId=10,Position=[0,0,-4*JumpLy]},
+                new(){Id=2,Name=new(){Zh="同名"},RegionId=11,Position=[3*JumpLy,0,0]},
+                new(){Id=3,Position=[-3*JumpLy,0,0]},
+                new(){Id=4,Position=[0,0,4*JumpLy]},
+                new(){Id=5,Position=[0,6*JumpLy,0]}],
+            Regions=[new(){Id=10,Name=new(){Zh="甲"}},new(){Id=11,Name=new(){Zh="乙"}}],
+            Jumps=[[1,5],[5,4],[1,2],[1,3]]
+        });
+        Assert.Null(Views.PortalView.MatchSystem(map,"同名"));
+        Assert.Equal(2,Views.PortalView.MatchSystem(map,"同名 · 乙")!.Id);
+        Assert.Null(Views.PortalView.MatchSystem(map,"1 · 乙"));
+        var ship=new JumpShip{BaseRangeLy=2.5,FuelPerLy=100,FatigueMultiplier=1};
+        var query=new JumpRouteQuery{From=1,To=4};
+        JumpRouteResponse Plan()=>LocalNavigation.Jump(map,ship,query,default);
+        Assert.Equal(new long[]{1,5,4},LocalNavigation.Gates(map,1,4,[],[],"shortest",default));
+        Assert.Throws<InvalidDataException>(()=>LocalNavigation.Gates(map,1,4,[],[5],"shortest",default));
+        Assert.Equal(new long[]{1,2,4},StarmapAnalyzer.GetJumpRouteSystemIds(Plan()));
+        query.Avoid=[2];
+        Assert.Equal(new long[]{1,3,4},StarmapAnalyzer.GetJumpRouteSystemIds(Plan()));
+        query.Avoid=[2,3];
+        Assert.Throws<InvalidDataException>(()=>Plan());
+        query.Avoid=[];
+        query.From=99;
+        Assert.Throws<InvalidDataException>(()=>Plan());
+        query.From=1;
+        Assert.Throws<OperationCanceledException>(()=>LocalNavigation.Jump(map,ship,query,new CancellationToken(true)));
+        query.Jfc=6;
+        Assert.Throws<InvalidDataException>(()=>Plan());
+    }
 
     [Fact]
     public void JumpWaitExcludesTheLastCooldownAndFatigueDecaysAcrossWaypoints()

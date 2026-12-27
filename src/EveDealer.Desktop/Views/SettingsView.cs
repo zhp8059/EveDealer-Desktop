@@ -7,6 +7,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
 using EveDealer.Core.Configuration;
+using EveDealer.Core.Services;
 using EveDealer.Desktop.Services;
 using Microsoft.Win32;
 
@@ -55,7 +56,7 @@ public sealed class SettingsView : UserControl
         public override string ToString() => Name;
     }
 
-    private sealed class ExtendedSettings
+    internal sealed class ExtendedSettings
     {
         public string RegionKey { get; set; } = "the_forge";
         public int RegionId { get; set; } = 10000002;
@@ -63,10 +64,18 @@ public sealed class SettingsView : UserControl
         public string MaterialPriceSource { get; set; } = "";
         public string ProductPriceSource { get; set; } = "";
         public string MarketScope { get; set; } = "products";
-        public double SalesTaxPercent { get; set; } = 1.5;
-        public double BrokerFeePercent { get; set; } = 1.0;
+        public bool? AutomaticFees { get; set; }
+        public double SalesTaxPercent { get; set; } = 7.5;
+        public double BrokerFeePercent { get; set; } = 3.0;
         public bool AutoSyncOnStartup { get; set; } = true;
 
+        internal double Facility=>IncludeJobTax && TryParseRate(JobTaxRate??"",out var n) && n<=.10?n*100:IncludeJobTax?.25:0;
+        internal double Alpha=>IncludeJobTax && TryParseRate(AlphaCloneTax??"",out var n) && n<=.0025?n*100:0;
+        internal double Scc=>IncludeJobTax && TryParseRate(SccSurcharge??"",out var n) && n<1?n*100:IncludeJobTax?4:0;
+        internal IndustryEngine.Pricing InputPrice=>(IndustryEngine.Pricing)PriceIndex(MaterialPriceSource);
+        internal IndustryEngine.Pricing OutputPrice=>(IndustryEngine.Pricing)PriceIndex(ProductPriceSource);
+        internal int PriceIndex(string code)=>(string.IsNullOrEmpty(code)?PriceSource:code) switch
+        { "jita_sell"=>1,"jita_buy"=>3,"average"=>4,"adjusted"=>5,"custom"=>6,_=>0 };
         public string SccSurcharge { get; set; } = "0.04";
         public string JobTaxRate { get; set; } = "0.0025";
         public string AlphaCloneTax { get; set; } = "0";
@@ -103,6 +112,7 @@ public sealed class SettingsView : UserControl
 
     private static readonly ChoiceItem[] PrimaryPriceSources =
     [
+        new("auto","自动"),
         new("adjusted", "调整价"),
         new("jita_sell", "吉他卖单"),
         new("jita_buy", "吉他买单"),
@@ -113,6 +123,7 @@ public sealed class SettingsView : UserControl
     private static readonly ChoiceItem[] OptionalPriceSources =
     [
         new("", "跟随采购价来源"),
+        new("auto","自动"),
         new("adjusted", "调整价"),
         new("jita_sell", "吉他卖单"),
         new("jita_buy", "吉他买单"),
@@ -200,6 +211,7 @@ public sealed class SettingsView : UserControl
     private readonly ComboBox _marketScopeBox = new() { Width = 105, Margin = new Thickness(0, 0, 12, 0) };
     private readonly ComboBox _materialPriceSourceBox = new() { Width = 145, Margin = new Thickness(0, 0, 12, 0) };
     private readonly ComboBox _productPriceSourceBox = new() { Width = 145, Margin = new Thickness(0, 0, 12, 0) };
+    private readonly CheckBox _autoFees = new(){Content="按当前角色有效技能（NPC 中立）",Margin=new Thickness(0,0,12,0),ToolTip="无技能快照按 0 级。玩家建筑或指定声望费率请取消勾选并手填。"};
     private readonly TextBox _salesTaxBox = new() { Width = 70, Margin = new Thickness(0, 0, 12, 0) };
     private readonly TextBox _brokerFeeBox = new() { Width = 70, Margin = new Thickness(0, 0, 12, 0) };
     private readonly CheckBox _autoSyncCheck = new() { Content = "启动检查 SDE，同步吉他、伊甸币、已登录角色、军团数据及今日净值", VerticalAlignment = VerticalAlignment.Center };
@@ -300,8 +312,8 @@ public sealed class SettingsView : UserControl
 
         panel.Children.Add(SectionTitle("图标缓存"));
         panel.Children.Add(_iconInfo);
-        var offlineImages=new CheckBox{Content="战斗报表和角色中心仅使用本地图像",IsChecked=_services.Config.OfflineImages,
-            ToolTip="默认向 CCP 图像服务按公开 ID 补齐头像和舰图，不携带角色令牌。再次打开页面时应用。",Margin=new(0,3,0,6)};
+        var offlineImages=new CheckBox{Content="战斗报表、角色中心、战况、主权和 LP 商店仅使用本地图像",IsChecked=_services.Config.OfflineImages,
+            ToolTip="默认向 CCP 图像服务按公开 ID 补齐头像、徽标和舰图，不携带角色令牌。再次打开页面时应用。",Margin=new(0,3,0,6)};
         offlineImages.Click+=(_,_)=>{
             bool previous=_services.Config.OfflineImages;
             _services.Config.OfflineImages=offlineImages.IsChecked==true;
@@ -353,6 +365,7 @@ public sealed class SettingsView : UserControl
         row2.Children.Add(_salesTaxBox);
         row2.Children.Add(FieldLabel("中介费 (%)"));
         row2.Children.Add(_brokerFeeBox);
+        row2.Children.Add(_autoFees);
         row2.Children.Add(_autoSyncCheck);
         panel.Children.Add(row2);
 
@@ -371,11 +384,13 @@ public sealed class SettingsView : UserControl
         for (var r = 0; r < 4; r++)
             paramGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-        AddParamCell(paramGrid, 0, "SCC 附加费", _sccBox, "现行 4%（2024-02-01 起）");
+        AddParamCell(paramGrid, 0, "SCC 附加费", _sccBox, "制造/反应/发明 4%，ME/TE 单独默认 2%");
         AddParamCell(paramGrid, 2, "设施税率", _jobTaxBox, "NPC 空间站 0.25%，玩家建筑上限 10%");
         AddParamCell(paramGrid, 4, "Alpha 角色加成", _alphaTaxBox, "Alpha 额外 0.25%，Omega 填 0");
 
-        foreach (var r in RoundingChoices) _roundingBox.Items.Add(r);
+        _roundingBox.Items.Add(RoundingChoices[0]);
+        _roundingBox.IsEnabled=false;
+        _roundingBox.ToolTip="SDE 配方按整单向上取整，旧偏好保留。";
 
         var roundLbl = new TextBlock { Text = "材料取整", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 8, 6, 0) };
         Grid.SetRow(roundLbl, 2);
@@ -598,7 +613,8 @@ public sealed class SettingsView : UserControl
             SelectChoice(_productPriceSourceBox, _prefs.ProductPriceSource, "");
             _salesTaxBox.Text = _prefs.SalesTaxPercent.ToString("G", CultureInfo.InvariantCulture);
             _brokerFeeBox.Text = _prefs.BrokerFeePercent.ToString("G", CultureInfo.InvariantCulture);
-            _autoSyncCheck.IsChecked = _prefs.AutoSyncOnStartup;
+            _autoFees.IsChecked = _prefs.AutomaticFees==true;
+        _autoSyncCheck.IsChecked = _prefs.AutoSyncOnStartup;
 
             _sccBox.Text = _prefs.SccSurcharge;
             _jobTaxBox.Text = _prefs.JobTaxRate;
@@ -811,6 +827,8 @@ public sealed class SettingsView : UserControl
             return;
         }
 
+        if(!MarketFees.Valid(salesTax,brokerFee)){_marketInfo.Text="税费必须有限且合计小于 100%";return;}
+        _prefs.AutomaticFees=_autoFees.IsChecked==true;
         _prefs.RegionKey = region.Key;
         _prefs.RegionId = region.RegionId;
         _prefs.PriceSource = priceSrc.Code;
@@ -838,16 +856,16 @@ public sealed class SettingsView : UserControl
     {
         if (!TryParseRate(_sccBox.Text, out var scc) ||
             !TryParseRate(_jobTaxBox.Text, out var jobTax) ||
-            !TryParseRate(_alphaTaxBox.Text, out var alphaTax))
+            !TryParseRate(_alphaTaxBox.Text, out var alphaTax) || jobTax>.10 || alphaTax>.0025 || scc+jobTax+alphaTax>=1)
         {
-            _paramInfo.Text = "请输入有效费率（如 4% 或 0.04）。";
+            _paramInfo.Text = "费率填 4% 或 0.04，设施税最高 10%，Alpha 最高 0.25%，合计须小于 100%。";
             return;
         }
 
         _prefs.SccSurcharge = scc.ToString("G", CultureInfo.InvariantCulture);
         _prefs.JobTaxRate = jobTax.ToString("G", CultureInfo.InvariantCulture);
         _prefs.AlphaCloneTax = alphaTax.ToString("G", CultureInfo.InvariantCulture);
-        _prefs.Rounding = (_roundingBox.SelectedItem as ChoiceItem)?.Code ?? "ceil";
+        // 材料按整单向上取整，保留旧版导入的取整偏好。
         _prefs.IncludeJobCost = _includeJobCostCheck.IsChecked == true;
         _prefs.IncludeJobTax = _includeJobTaxCheck.IsChecked == true;
         SaveExtendedSettings();
@@ -987,7 +1005,6 @@ public sealed class SettingsView : UserControl
             return;
 
         _services.Db.DeleteToken(row.CharacterId);
-        _services.Corporations.SignOut(row.CharacterId);
         if(_host is MainWindow shell){shell.RefreshCharactersDropdown();shell.ClearPilotPages();}
         _cacheInfo.Text = $"已移除角色 {row.CharacterName}";
         RefreshStats();
@@ -1207,6 +1224,30 @@ public sealed class SettingsView : UserControl
         return Choices(tier).Any(x=>x.Code==BaseTier(tier))?GetScopesForTier(tier):AppConfig.CharacterScopes;
     }
 
+    internal static ExtendedSettings Calculation(DesktopServices services,long? pilot=null)
+    {
+        var p=LoadExtendedSettings(services.Config);
+        if(p.AutomaticFees==true || !MarketFees.Valid(p.SalesTaxPercent,p.BrokerFeePercent))
+        {
+            var skills=pilot.HasValue?services.Characters.GetSkills(pilot.Value):[];
+            var fees=MarketFees.Npc(skills.FirstOrDefault(s=>s.SkillId==16622)?.ActiveLevel??0,
+                skills.FirstOrDefault(s=>s.SkillId==3446)?.ActiveLevel??0);
+            p.SalesTaxPercent=fees.Sales;
+            p.BrokerFeePercent=fees.Broker;
+        }
+        return p;
+    }
+    internal static void SetFees(DesktopServices services,IHostNavigator host,TextBox sales,TextBox broker,bool reset=true)
+    {
+        if(!reset && (sales.Tag as string!=sales.Text || broker.Tag as string!=broker.Text))return;
+        var p=Calculation(services,host?.ActiveCharacterId);
+        sales.Text=p.SalesTaxPercent.ToString("0.######",CultureInfo.InvariantCulture);
+        broker.Text=p.BrokerFeePercent.ToString("0.######",CultureInfo.InvariantCulture);
+        sales.Tag=sales.Text;
+        broker.Tag=broker.Text;
+        sales.ToolTip=broker.ToolTip=(p.AutomaticFees==true?"按有效技能，缺技能按 0 级，NPC 中立声望":"沿用全局手工设置")+"。本页可覆盖，玩家建筑请手填实际费率。";
+    }
+
     private static ExtendedSettings LoadExtendedSettings(AppConfig config)
     {
         try
@@ -1215,14 +1256,20 @@ public sealed class SettingsView : UserControl
             if (File.Exists(path))
             {
                 var loaded = JsonSerializer.Deserialize<ExtendedSettings>(File.ReadAllText(path));
-                if (loaded is not null) return loaded;
+                if (loaded is not null)
+                {
+                    // Legacy files store manual percentages without an automatic-mode flag.
+                    using var doc=JsonDocument.Parse(File.ReadAllText(path));
+                    loaded.AutomaticFees??=!(doc.RootElement.TryGetProperty("SalesTaxPercent",out _) || doc.RootElement.TryGetProperty("BrokerFeePercent",out _));
+                    return loaded;
+                }
             }
         }
         catch
         {
             // 损坏时回退默认值
         }
-        return new ExtendedSettings { RegionId = config.DefaultOriginRegion };
+        return new ExtendedSettings { RegionId = config.DefaultOriginRegion, AutomaticFees=true, PriceSource="auto" };
     }
 
     private void SaveExtendedSettings()

@@ -193,6 +193,7 @@ internal sealed class BattleThumb : Image
             if(viewport!=null)viewport.ScrollChanged-=Scrolled;
             viewport=null;
             Release();
+            Source=null;
         };
     }
 

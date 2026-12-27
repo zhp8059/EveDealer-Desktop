@@ -5,6 +5,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
 using System.Windows.Media;
+using EveDealer.Core.Configuration;
 using EveDealer.Core.Services;
 using EveDealer.Desktop.Services;
 using Microsoft.Win32;
@@ -137,7 +138,7 @@ public sealed class MaintenanceView : UserControl
                 : stem.EndsWith("sde", StringComparison.OrdinalIgnoreCase) ? "SDE 更新前"
                 : stem.EndsWith("before-legacy-price-import", StringComparison.OrdinalIgnoreCase) ? "旧参考价导入前"
                 : stem.EndsWith("before-legacy-market-import", StringComparison.OrdinalIgnoreCase) ? "旧行情导入前"
-                : stem.StartsWith("legacy-workbench-", StringComparison.OrdinalIgnoreCase) ? "旧工作台备份"
+                : stem.StartsWith(LegacyDataBackupService.BackupPrefix, StringComparison.OrdinalIgnoreCase) ? "旧工作台备份"
                 : "其他";
             return new BackupRow(f.Name, reason, (f.Length / 1048576.0).ToString("F2"));
         }).ToList();
@@ -419,7 +420,7 @@ public sealed class MaintenanceView : UserControl
         var explanation = new TextBlock
         {
             TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 10),
-            Text = $"只读来源：{source}\n勾选要导入的枢纽。确认后先备份整个本地主库，再在单事务内只替换所选枢纽的公开订单与同步头；保留旧源时间戳。\n" +
+            Text = $"只读来源：{source}\n勾选要导入的枢纽。若主库较新，或两边时间、页数和订单数相同，则跳过。写入前先备份整个本地主库，再在单事务内只替换所选枢纽的公开订单与同步头；保留旧源时间戳。\n" +
                    "不导入成交历史/全服参考价，不修改旧库或私人数据。备份含主库授权与个人数据，仅保存在本机。请先停止旧工作台同步。"
         };
         DockPanel.SetDock(explanation, Dock.Top);
@@ -466,7 +467,7 @@ public sealed class MaintenanceView : UserControl
         await _host.RunTaskAsync("导入旧公开行情", async (p, ct) =>
         {
             p.Report(($"正在备份主库，随后事务导入所选 {selectedRegions.Count} 个枢纽的公开订单…", 30));
-            report = await Task.Run(() => LegacyMarketImporter.Import(source, _services.Db, _backupDir, selectedRegions: selectedRegions), ct);
+            report = await Task.Run(() => LegacyMarketImporter.Import(source, _services.Db, _backupDir, selectedRegions: selectedRegions, ct: ct), ct);
             p.Report(($"导入结束：{report.Imported.Count} 个枢纽，共 {report.TotalOrders:N0} 单。", 100));
         });
         if (report is null) return;
@@ -529,6 +530,11 @@ public sealed class MaintenanceView : UserControl
             MessageBox.Show("请先在列表中选择一份备份文件。", "提示");
             return;
         }
+        if (row.FileName.StartsWith(LegacyDataBackupService.BackupPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            _statsLabel.Text = "这是旧工作台备份，请在旧工作台核对或还原到独立副本。主库恢复安排未改变。";
+            return;
+        }
         if (MessageBox.Show(
                 $"下次正常启动时将用 {row.FileName} 替换本机数据库，当前库会先备份。确认恢复？",
                 "安排恢复",
@@ -555,15 +561,38 @@ public sealed class MaintenanceView : UserControl
         {
             ["dark_ui"] = _services.Config.DarkTheme,
             ["origin_region"] = _services.Config.DefaultOriginRegion,
-            ["destination_region"] = _services.Config.DefaultDestinationRegion,
-            ["dash_hidden"] = false,
-            ["dash_days"] = 30,
-            ["dash_chart"] = true
+            ["destination_region"] = _services.Config.DefaultDestinationRegion
         };
         File.WriteAllText(
             dlg.FileName,
             JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true }));
-        _statsLabel.Text = "已导出主题、目标价和工作台偏好，不含角色及授权";
+        _statsLabel.Text = "已导出主题、起点和终点星域，不含角色及授权";
+    }
+
+    internal static (bool Dark, int Origin, int Destination) ReadPreferences(string json, AppConfig config)
+    {
+        using var doc = JsonDocument.Parse(json);
+        if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            throw new InvalidDataException("不支持的偏好文件");
+
+        var next = (Dark: config.DarkTheme, Origin: config.DefaultOriginRegion, Destination: config.DefaultDestinationRegion);
+        var seen = new HashSet<string>();
+        foreach (var prop in doc.RootElement.EnumerateObject())
+        {
+            if (prop.Name is "route_watch" or "favorite_ids" or "dash_hidden" or "dash_days" or "dash_chart") continue;
+            if (!seen.Add(prop.Name)) throw new InvalidDataException($"重复偏好项 {prop.Name}");
+            if (prop.Name == "dark_ui" && prop.Value.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                next.Dark = prop.Value.GetBoolean();
+            else if (prop.Name is "origin_region" or "destination_region" && prop.Value.ValueKind == JsonValueKind.Number &&
+                     prop.Value.TryGetInt32(out var id) && AppConfig.Hubs.ContainsKey(id))
+            {
+                if (prop.Name == "origin_region") next.Origin = id;
+                else next.Destination = id;
+            }
+            else throw new InvalidDataException($"不支持的偏好项或值 {prop.Name}");
+        }
+        if (seen.Count == 0) throw new InvalidDataException("文件中没有可导入的主题或星域。");
+        return next;
     }
 
     private void ImportPrefs()
@@ -572,41 +601,22 @@ public sealed class MaintenanceView : UserControl
         if (dlg.ShowDialog() != true) return;
         try
         {
-            using var doc = JsonDocument.Parse(File.ReadAllText(dlg.FileName));
-            if (doc.RootElement.ValueKind != JsonValueKind.Object)
-                throw new InvalidDataException("不支持的偏好文件");
-
-            var allowed = new HashSet<string>(StringComparer.Ordinal)
-            {
-                "route_watch", "dark_ui", "favorite_ids", "dash_hidden", "dash_days", "dash_chart",
-                "origin_region", "destination_region"
-            };
-            var hasAny = false;
-            foreach (var prop in doc.RootElement.EnumerateObject())
-            {
-                if (prop.Value.ValueKind == JsonValueKind.Null) continue;
-                if (!allowed.Contains(prop.Name))
-                    throw new InvalidDataException($"不支持的偏好项：{prop.Name}");
-                hasAny = true;
-            }
-            if (!hasAny)
-                throw new InvalidDataException("不支持的偏好文件");
-
-            if (MessageBox.Show("覆盖文件内列出的偏好？重启程序后全部生效。", "导入偏好", MessageBoxButton.YesNo) != MessageBoxResult.Yes)
+            var config = _services.Config;
+            var next = ReadPreferences(File.ReadAllText(dlg.FileName), config);
+            if (MessageBox.Show("只导入主题、起点和终点星域，忽略旧版工作台专用项。确认覆盖？", "导入偏好",
+                    MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes)
                 return;
 
-            if (doc.RootElement.TryGetProperty("dark_ui", out var d) && d.ValueKind is JsonValueKind.True or JsonValueKind.False)
+            var previous = (config.DarkTheme, config.DefaultOriginRegion, config.DefaultDestinationRegion);
+            (config.DarkTheme, config.DefaultOriginRegion, config.DefaultDestinationRegion) = next;
+            try { config.Save(_services.ConfigPath); }
+            catch
             {
-                _services.Config.DarkTheme = d.GetBoolean();
-                ((App)Application.Current).ApplyTheme(_services.Config.DarkTheme);
+                (config.DarkTheme, config.DefaultOriginRegion, config.DefaultDestinationRegion) = previous;
+                throw;
             }
-            if (doc.RootElement.TryGetProperty("origin_region", out var o) && o.TryGetInt32(out var oi))
-                _services.Config.DefaultOriginRegion = oi;
-            if (doc.RootElement.TryGetProperty("destination_region", out var dst) && dst.TryGetInt32(out var di))
-                _services.Config.DefaultDestinationRegion = di;
-
-            _services.Config.Save(_services.ConfigPath);
-            _statsLabel.Text = "已导入偏好，请重启";
+            if (previous.DarkTheme != config.DarkTheme) ((App)Application.Current).ApplyTheme(config.DarkTheme);
+            _statsLabel.Text = "已导入偏好，星域设置在重启后生效。";
         }
         catch (Exception ex)
         {

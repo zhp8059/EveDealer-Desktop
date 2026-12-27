@@ -7,7 +7,7 @@ using EveDealer.Core.Configuration;
 using EveDealer.Core.Models;
 using EveDealer.Core.Services;
 using EveDealer.Desktop.Services;
-using Microsoft.Data.Sqlite;
+using HubQuote=EveDealer.Core.Storage.DealerDb.HubQuote;
 
 namespace EveDealer.Desktop.Views;
 
@@ -53,7 +53,7 @@ public sealed class PriceCompareView : UserControl
     {
         Margin = new Thickness(0, 3, 0, 0),
         TextWrapping = TextWrapping.Wrap,
-        Text = "输入物品名点击「查询盘口」或在下方表格选中任意物品查看五站买一/卖一、全服均价/调整价与最优买卖站差价。"
+        Text = "输入物品名点击「查询盘口」或在下方表格选中任意物品查看五站本站发单的买一/卖一（不含站外覆盖买单及改价费）、全服均价/调整价与最优买卖站差价。"
     };
     private readonly TextBlock _historySummary = new()
     {
@@ -81,10 +81,11 @@ public sealed class PriceCompareView : UserControl
         Text = "价格对比：就绪"
     };
 
-    private readonly Dictionary<int, Dictionary<int, HubQuote>> _quoteCache = new();
-    private bool _hasLoadedOnce;
+    private Dictionary<int, Dictionary<int, HubQuote>> _quoteCache = new();
+    private readonly System.Windows.Threading.DispatcherTimer _expiry=new();
+    private IReadOnlyList<ItemCatalogRow> _items=[];
 
-    private readonly record struct HubQuote(double Sell, long SellVolume, double Buy, long BuyVolume);
+    private int _quoteRequest;
 
     private sealed record ItemCompareRow(
         int TypeId,
@@ -103,6 +104,7 @@ public sealed class PriceCompareView : UserControl
         double HekBuy,
         string BestSellHub,
         double BestSellPrice,
+        long PriceStamp,
         string BestBuyHub,
         double BestBuyPrice,
         double CrossSpread,
@@ -228,7 +230,7 @@ public sealed class PriceCompareView : UserControl
         AddColumn(_hubGrid, "本站价差", nameof(HubDetailRow.SpreadText), 110, nameof(HubDetailRow.Spread), rightStyle);
         AddColumn(_hubGrid, "价差%", nameof(HubDetailRow.SpreadPctText), 82, nameof(HubDetailRow.SpreadPercent), rightStyle);
         AddColumn(_hubGrid, "相对均价", nameof(HubDetailRow.VsAvgText), 90, nameof(HubDetailRow.VsAveragePercent), rightStyle);
-        AddColumn(_hubGrid, "结论", nameof(HubDetailRow.Tag), 115, nameof(HubDetailRow.Tag), null);
+        AddColumn(_hubGrid, "时效与来源", nameof(HubDetailRow.Tag), 330, nameof(HubDetailRow.Tag), null);
         BusinessWorkspace.FitColumns(_compareGrid);
         BusinessWorkspace.FitColumns(_hubGrid);
         var results = new ResultPair("价格总表", _compareGrid, "五大贸易中心盘口", _hubGrid);
@@ -240,16 +242,12 @@ public sealed class PriceCompareView : UserControl
 
         BusinessWorkspace.Band(layout, bar);
         Content = layout;
+        _expiry.Tick+=(_,_)=>BindCompareRows(_items,_quoteCache);
+        Unloaded+=(_,_)=>_expiry.Stop();
+        Loaded+=(_,_)=>{if(_items.Count>0 && !_expiry.IsEnabled)BindCompareRows(_items,_quoteCache);};
     }
 
-    public void RefreshData()
-    {
-        if (!_hasLoadedOnce)
-        {
-            _hasLoadedOnce = true;
-            _ = QueryOrderbookAsync();
-        }
-    }
+    public void RefreshData()=>_ = QueryOrderbookAsync();
 
     private async Task QueryOrderbookAsync()
     {
@@ -260,6 +258,8 @@ public sealed class PriceCompareView : UserControl
             return;
         }
 
+        var request=++_quoteRequest;
+        _historyRequest++;
         _hintText.Text = $"正在查询「{token}」的五站盘口…";
         try
         {
@@ -269,15 +269,15 @@ public sealed class PriceCompareView : UserControl
                 IReadOnlyList<ItemCatalogRow> matched = exact is not null
                     ? [exact]
                     : _services.Db.SearchItems(token, 50);
-                var q = LoadHubQuotesBatch(matched.Select(m => m.TypeId).ToList());
+                var q = _services.Db.LoadHubQuotes(matched.Select(m => m.TypeId).ToList(),OrderedHubRegions);
                 return (matched, q);
             });
 
+            if(request!=_quoteRequest)return;
             if (items.Count == 0)
             {
                 _hintText.Text = "没找到这个物品（请确认已导入 SDE 或尝试中文/英文名称、Type ID）";
-                _compareGrid.ItemsSource = null;
-                _hubGrid.ItemsSource = null;
+                BindCompareRows([],new());
                 return;
             }
 
@@ -286,10 +286,11 @@ public sealed class PriceCompareView : UserControl
             _hintText.Text = items.Count == 1
                 ? $"已查询 {first.DisplayName}（{first.TypeId}）五站本地盘口"
                 : $"模糊匹配到 {items.Count} 个物品，已加载五站本地盘口";
-            _footerText.Text = $"价格对比完成：{items.Count} 个物品（覆盖吉他/艾玛/多迪谢/伦斯/赫克五站本地快照）";
+            _footerText.Text = $"{items.Count} 个物品 · 仅有效盘口参与比价，过期值请看站点明细";
         }
         catch (Exception ex)
         {
+            if(request!=_quoteRequest)return;
             _hintText.Text = $"查询失败：{ex.Message}";
         }
     }
@@ -297,6 +298,8 @@ public sealed class PriceCompareView : UserControl
     private async Task CompareCurrentListAsync()
     {
         var token = _queryBox.Text.Trim();
+        var request=++_quoteRequest;
+        _historyRequest++;
         _hintText.Text = "正在对比列表（最多 200 项）…";
 
         try
@@ -304,22 +307,25 @@ public sealed class PriceCompareView : UserControl
             var (items, quotes) = await Task.Run(() =>
             {
                 var matched = _services.Db.SearchItems(token, 200);
-                var q = LoadHubQuotesBatch(matched.Select(m => m.TypeId).ToList());
+                var q = _services.Db.LoadHubQuotes(matched.Select(m => m.TypeId).ToList(),OrderedHubRegions);
                 return (matched, q);
             });
 
+            if(request!=_quoteRequest)return;
             if (items.Count == 0)
             {
+                BindCompareRows([],new());
                 _hintText.Text = "本地 SDE 中没有匹配的物品，请先在「设置」导入 SDE。";
                 return;
             }
 
             BindCompareRows(items, quotes);
             _hintText.Text = $"已对比 {items.Count} 个物品（本地五站盘口 + 全服均价）";
-            _footerText.Text = $"价格对比完成：{items.Count} 个物品";
+            _footerText.Text = $"{items.Count} 个物品 · 仅有效盘口参与比价，过期值请看站点明细";
         }
         catch (Exception ex)
         {
+            if(request!=_quoteRequest)return;
             _hintText.Text = $"对比失败：{ex.Message}";
         }
     }
@@ -346,8 +352,8 @@ public sealed class PriceCompareView : UserControl
             return;
         }
 
-        var regionId = _services.Config.DefaultOriginRegion;
-        var hubName = AppConfig.Hubs.TryGetValue(regionId, out var h) ? h.ShortName : $"星域 {regionId}";
+        var regionId = MarketSyncService.HistoryRegion(_services.Config.DefaultOriginRegion,target.TypeId);
+        var hubName = regionId==19000001?"伊甸币全球市场":AppConfig.Hubs.TryGetValue(regionId, out var h) ? h.ShortName : $"星域 {regionId}";
         _hintText.Text = $"正在拉取 {target.DisplayName} 的近 30 天历史…";
 
         await _host.RunReadAsync($"近 30 天历史：{target.DisplayName}", async (progress, ct) =>
@@ -357,7 +363,7 @@ public sealed class PriceCompareView : UserControl
             progress.Report(($"历史成交拉取完成：{rows.Count} 天", 100));
 
             if (request != _historyRequest || ResolveSelectedOrQueriedItem()?.TypeId != target.TypeId) return;
-            var recent30 = rows.OrderByDescending(r => r.Date).Take(30).ToList();
+            if(regionId!=MarketSyncService.HistoryRegion(_services.Config.DefaultOriginRegion,target.TypeId))return;
             var summaries = TradeEngine.SummarizeHistory(rows);
             var sum30 = summaries.FirstOrDefault(s => s.Days == 30);
 
@@ -368,7 +374,7 @@ public sealed class PriceCompareView : UserControl
                 ? ProductAnalysisService.FormatCompact(sum30.DailyAverageVolume)
                 : "—";
 
-            var msg = $"{target.DisplayName}（{target.TypeId}）{hubName} 近 30 天：{recent30.Count} 天有记录 · 30 天加权均价 {avgText} ISK · 日均量 {dailyText}";
+            var msg = $"{target.DisplayName}（{target.TypeId}）{hubName} 近 30 天：{sum30?.RecordedDays??0} 天有记录 · 30 天加权均价 {avgText} ISK · 完整 UTC 日均 {sum30?.TotalVolume/30.0:N1} · 记录日均 {dailyText}";
             _hintText.Text = msg;
             _historySummary.Text = $"近 30 天历史：{msg}";
         }, resourceKey: $"history:{regionId}:{target.TypeId}");
@@ -389,14 +395,23 @@ public sealed class PriceCompareView : UserControl
 
     private void BindCompareRows(IReadOnlyList<ItemCatalogRow> items, Dictionary<int, Dictionary<int, HubQuote>> quotes)
     {
-        _quoteCache.Clear();
-        foreach (var kv in quotes) _quoteCache[kv.Key] = kv.Value;
-
+        _expiry.Stop();
+        var selected=(_compareGrid.SelectedItem as ItemCompareRow)?.TypeId;
+        _items=items;
+        _quoteCache=quotes;
+        var now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var next=quotes.Values.SelectMany(m=>m).Select(q=>q.Value.Stamp+MarketFreshness.CurrentSeconds(q.Key)+1)
+            .Where(t=>t>now).DefaultIfEmpty().Min();
+        if(IsLoaded && next>now)
+        {
+            _expiry.Interval=TimeSpan.FromSeconds(Math.Min(1801,next-now));
+            _expiry.Start();
+        }
         var rows = new List<ItemCompareRow>(items.Count);
         foreach (var item in items)
         {
             quotes.TryGetValue(item.TypeId, out var hubMap);
-            HubQuote Get(int reg) => hubMap is not null && hubMap.TryGetValue(reg, out var q) ? q : default;
+            HubQuote Get(int reg) => hubMap is not null && hubMap.TryGetValue(reg, out var q) && MarketFreshness.Hub(reg,q.Stamp,now)==QuoteState.Current ? q : default;
 
             var jita = Get(JitaRegion);
             var amarr = Get(AmarrRegion);
@@ -439,7 +454,7 @@ public sealed class PriceCompareView : UserControl
                 dodixie.Sell, dodixie.Buy,
                 rens.Sell, rens.Buy,
                 hek.Sell, hek.Buy,
-                bestSellHub, bestSellPrice,
+                bestSellHub, bestSellPrice,item.PriceStamp,
                 bestBuyHub, bestBuyPrice,
                 crossSpread, crossSpreadPct));
         }
@@ -447,12 +462,12 @@ public sealed class PriceCompareView : UserControl
         _compareGrid.ItemsSource = rows;
         if (rows.Count > 0)
         {
-            _compareGrid.SelectedIndex = 0;
-            UpdateSelectedHubDetails();
+            _compareGrid.SelectedIndex=Math.Max(0,rows.FindIndex(x=>x.TypeId==selected));
         }
         else
         {
             _hubGrid.ItemsSource = null;
+            _summaryTitle.Text=_summaryDetail.Text=_historySummary.Text=_footerText.Text="";
         }
     }
 
@@ -461,7 +476,9 @@ public sealed class PriceCompareView : UserControl
         if (_compareGrid.SelectedItem is not ItemCompareRow row) return;
 
         _quoteCache.TryGetValue(row.TypeId, out var hubMap);
-        var avgRef = row.AveragePrice > 0 ? row.AveragePrice : row.AdjustedPrice;
+        var now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var global=MarketFreshness.Daily(row.PriceStamp,now);
+        var avgRef=global==QuoteState.Current ? row.AveragePrice : 0;
 
         var hubRows = new List<HubDetailRow>(OrderedHubRegions.Length);
         foreach (var reg in OrderedHubRegions)
@@ -472,10 +489,11 @@ public sealed class PriceCompareView : UserControl
             var spreadPct = (q.Buy > 0 && spread > 0) ? spread / q.Buy * 100.0 : 0;
             var vsAvg = (avgRef > 0 && q.Sell > 0) ? (q.Sell - avgRef) / avgRef * 100.0 : double.NaN;
 
-            var tags = new List<string>();
-            if (q.Sell > 0 && row.BestSellPrice > 0 && Math.Abs(q.Sell - row.BestSellPrice) < 1e-6)
+            var state=MarketFreshness.Hub(reg,q.Stamp,now);
+            var tags = new List<string>{MarketFreshness.Label(state,q.Stamp)};
+            if (state==QuoteState.Current && q.Sell > 0 && row.BestSellPrice > 0 && Math.Abs(q.Sell - row.BestSellPrice) < 1e-6)
                 tags.Add("最低卖价");
-            if (q.Buy > 0 && row.BestBuyPrice > 0 && Math.Abs(q.Buy - row.BestBuyPrice) < 1e-6)
+            if (state==QuoteState.Current && q.Buy > 0 && row.BestBuyPrice > 0 && Math.Abs(q.Buy - row.BestBuyPrice) < 1e-6)
                 tags.Add("最高买价");
             if (q.Sell <= 0 && q.Buy <= 0)
                 tags.Add("无本地盘口");
@@ -490,7 +508,7 @@ public sealed class PriceCompareView : UserControl
                 spread,
                 spreadPct,
                 vsAvg,
-                tags.Count > 0 ? string.Join(" / ", tags) : "—"));
+                string.Join(" / ",tags)+$" · {reg}/{hub.StationId}"));
         }
 
         _hubGrid.ItemsSource = hubRows;
@@ -498,73 +516,30 @@ public sealed class PriceCompareView : UserControl
         _summaryTitle.Text = $"{row.Name}（Type ID: {row.TypeId}）";
         var spreadInfo = (row.BestSellPrice > 0 && row.BestBuyPrice > 0)
             ? $"最低卖站 {row.BestSellHub} ({FormatPrice(row.BestSellPrice)}) → 最高买站 {row.BestBuyHub} ({FormatPrice(row.BestBuyPrice)}) · 跨站差价 {row.SpreadText} ISK ({row.SpreadPctText})"
-            : "暂无足够五站买卖单数据（请到「市场交易 → 跨星域即时成交 / 挂单估算」同步各贸易中心盘口）";
-        _summaryDetail.Text = $"全服调整价：{row.AdjustedText} ISK   |   全服平均价：{row.AverageText} ISK   |   {spreadInfo}";
+            : "有效期内的五站买卖单不足（请到「市场交易 → 跨星域即时成交 / 挂单估算」同步各贸易中心盘口）";
+        _summaryDetail.Text = $"全服 {MarketFreshness.Label(global,row.PriceStamp)} · 调整价：{row.AdjustedText} ISK   |   全服平均价：{row.AverageText} ISK   |   {spreadInfo}";
 
+        if(row.TypeId==44992)
+        {
+            var book=_services.Db.PlexBook();
+            _hubGrid.ItemsSource=null;
+            _summaryDetail.Text=$"伊甸币全球专用市场 · {MarketFreshness.Label(MarketFreshness.Hub(JitaRegion,book.Time,now),book.Time)} · 卖一 {FormatPrice(book.Sell??0)} · 买一 {FormatPrice(book.Buy??0)}";
+        }
         // 显示本地缓存的近 30 天历史（如果有）
-        var defaultReg = _services.Config.DefaultOriginRegion;
-        var cachedHistory = _services.Db.GetTypeHistory(defaultReg, row.TypeId);
+        var defaultReg = MarketSyncService.HistoryRegion(_services.Config.DefaultOriginRegion,row.TypeId);
+        var cachedHistory = _services.Db.GetTypeHistory(defaultReg,row.TypeId,out var fetched);
         if (cachedHistory.Count > 0)
         {
-            var hubName = AppConfig.Hubs.TryGetValue(defaultReg, out var h) ? h.ShortName : $"星域 {defaultReg}";
+            var hubName = defaultReg==19000001?"伊甸币全球市场":AppConfig.Hubs.TryGetValue(defaultReg, out var h) ? h.ShortName : $"星域 {defaultReg}";
             var sum30 = TradeEngine.SummarizeHistory(cachedHistory).FirstOrDefault(s => s.Days == 30);
-            var avgStr = sum30 is not null ? sum30.WeightedAveragePrice.ToString("N2", CultureInfo.InvariantCulture) : "—";
+            var avgStr = sum30 is {WeightedAveragePrice:>0} ? sum30.WeightedAveragePrice.ToString("N2", CultureInfo.InvariantCulture) : "—";
             var volStr = sum30 is not null ? ProductAnalysisService.FormatCompact(sum30.DailyAverageVolume) : "—";
-            _historySummary.Text = $"本地缓存历史（{hubName}）：共 {cachedHistory.Count} 天 · 30 天加权均价 {avgStr} ISK · 日均量 {volStr}";
+            _historySummary.Text = $"历史（{hubName}）· {MarketFreshness.Label(MarketFreshness.Daily(fetched,now),fetched)} · 近30天有 {sum30?.RecordedDays??0} 天记录 · 30 天加权均价 {avgStr} ISK · 完整 UTC 日均 {sum30?.TotalVolume/30.0:N1} · 记录日均 {volStr}";
         }
         else
         {
             _historySummary.Text = "近 30 天历史：本地暂无缓存，可点击「近 30 天历史」从 ESI 拉取。";
         }
-    }
-
-    private Dictionary<int, Dictionary<int, HubQuote>> LoadHubQuotesBatch(IReadOnlyList<int> typeIds)
-    {
-        var result = new Dictionary<int, Dictionary<int, HubQuote>>();
-        if (typeIds.Count == 0) return result;
-
-        var csb = new SqliteConnectionStringBuilder
-        {
-            DataSource = _services.Db.DbPath,
-            Mode = SqliteOpenMode.ReadOnly,
-            Cache = SqliteCacheMode.Default,
-            DefaultTimeout = 10
-        };
-        using var conn = new SqliteConnection(csb.ToString());
-        conn.Open();
-
-        var inClause = string.Join(",", typeIds);
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = $"""
-            SELECT type_id, region_id, is_buy,
-                   CASE WHEN is_buy = 1 THEN MAX(price) ELSE MIN(price) END,
-                   SUM(qty)
-            FROM hub_orders
-            WHERE type_id IN ({inClause})
-              AND region_id IN (10000002, 10000043, 10000032, 10000030, 10000042)
-            GROUP BY type_id, region_id, is_buy;
-            """;
-
-        using var r = cmd.ExecuteReader();
-        while (r.Read())
-        {
-            var tid = r.GetInt32(0);
-            var reg = r.GetInt32(1);
-            var isBuy = r.GetInt32(2) != 0;
-            var price = r.IsDBNull(3) ? 0.0 : r.GetDouble(3);
-            var vol = r.IsDBNull(4) ? 0L : r.GetInt64(4);
-
-            if (!result.TryGetValue(tid, out var map))
-            {
-                map = new Dictionary<int, HubQuote>();
-                result[tid] = map;
-            }
-            map.TryGetValue(reg, out var cur);
-            map[reg] = isBuy
-                ? cur with { Buy = price, BuyVolume = vol }
-                : cur with { Sell = price, SellVolume = vol };
-        }
-        return result;
     }
 
     private static void AddColumn(DataGrid grid, string header, string bindingPath, double width, string sortMember, Style? elementStyle)

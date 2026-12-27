@@ -63,7 +63,18 @@ public sealed record IndustryJobRow(
     string Status,
     int DurationSeconds,
     string StartDate,
-    string EndDate);
+    string EndDate)
+{
+    public bool CostKnown {get;init;}=true;
+    public int? LicensedRuns {get;init;}
+    public int? SuccessfulRuns {get;init;}
+    public string RunNote=>ActivityId switch
+    {
+        5=>$" · {Runs} 份 × {LicensedRuns?.ToString()??"?"} 流程",
+        8=>$" · 尝试 {Runs}，成功 {SuccessfulRuns?.ToString()??"?"}",
+        _=>""
+    };
+}
 
 public sealed record CharacterOrderRow(
     long CharacterId,
@@ -74,12 +85,15 @@ public sealed record CharacterOrderRow(
     bool IsBuyOrder,
     bool IsCorporation,
     double Price,
-    int VolumeTotal,
-    int VolumeRemain,
-    int MinVolume,
+    long VolumeTotal,
+    long VolumeRemain,
+    long MinVolume,
     string Issued,
     int Duration,
-    string State);
+    string State)
+{
+    public bool IsPersonalWealthOrder => !IsCorporation && TypeId != 29668;
+}
 
 public sealed record WealthSnapshotRow(
     long CharacterId,

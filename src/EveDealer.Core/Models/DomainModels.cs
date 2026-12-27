@@ -32,6 +32,7 @@ public sealed record ItemCatalogRow(
     double? AveragePrice,
     double? AdjustedPrice)
 {
+    public long PriceStamp {get;init;}
     public string DisplayName => !string.IsNullOrWhiteSpace(NameZh) ? NameZh : (!string.IsNullOrWhiteSpace(NameEn) ? NameEn : $"Type #{TypeId}");
 }
 
@@ -43,10 +44,10 @@ public sealed record HubOrderRow(
     int TypeId,
     bool IsBuyOrder,
     double Price,
-    int VolumeRemain,
-    int MinVolume);
+    long VolumeRemain,
+    long MinVolume);
 
-public sealed record OrderLevel(double Price, int Remaining, int MinVolume);
+public sealed record OrderLevel(double Price, long Remaining, long MinVolume);
 
 public sealed record LegacyMarketSnapshotImport(int RegionId, long StampUnix, int Pages, IReadOnlyList<HubOrderRow> Orders);
 
@@ -70,8 +71,8 @@ public sealed record TradeParams
     public double Cash { get; init; } = 100_000_000;
     public double Cargo { get; init; } = 10_000;
     public double FreightPerM3 { get; init; } = 0;
-    public double SalesTaxPercent { get; init; } = 1.5;
-    public double BrokerFeePercent { get; init; } = 1.0;
+    public double SalesTaxPercent { get; init; } = 7.5;
+    public double BrokerFeePercent { get; init; } = 3.0;
     public double SlippagePercent { get; init; } = 1.0;
     public double MinProfit { get; init; } = 0;
     public double MinRoiPercent { get; init; } = 0;
@@ -120,7 +121,13 @@ public sealed record TradeOpportunity(
     string Note,
     bool ListingMode,
     IReadOnlyList<OrderLevel> Asks,
-    IReadOnlyList<OrderLevel> Bids);
+    IReadOnlyList<OrderLevel> Bids)
+{
+    public long ValidUntilUnix { get; init; } = SnapshotStampUnix+900;
+    public bool Synchronized { get; init; } = true;
+    public bool CanLoad(long now) => Synchronized && SnapshotStampUnix>0 && SnapshotStampUnix<=now &&
+        now<=ValidUntilUnix && !Note.Contains("异常价",StringComparison.Ordinal);
+}
 
 public sealed record TradeScanResult(
     IReadOnlyList<TradeOpportunity> Opportunities,
@@ -151,7 +158,7 @@ public sealed record ManifestItem(
 public sealed record OrderDepthRow(
     double Price,
     long Quantity,
-    int MinVolume,
+    long MinVolume,
     long CumulativeQty,
     double CumulativeValue,
     double WeightedAveragePrice,
@@ -218,7 +225,7 @@ public sealed record HistoryPeriodSummary(
     int Days,
     long TotalVolume,
     double DailyAverageVolume,
-    double WeightedAveragePrice);
+    double WeightedAveragePrice, int RecordedDays);
 
 public sealed record AppraisalLine(
     string RawInput,

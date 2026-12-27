@@ -30,6 +30,30 @@ public static class ManufacturingScheduler
 {
     public static int ManufacturingSlots(IReadOnlyDictionary<int,int> skills)=>1+skills.GetValueOrDefault(3387)+skills.GetValueOrDefault(24625);
 
+    // SDE typeDogma attribute 1982. Only skills required by this recipe contribute.
+    public static decimal SkillTime(IReadOnlyDictionary<int,int> skills,IEnumerable<int> required)
+    {
+        decimal factor=(1-.04m*skills.GetValueOrDefault(3380))*(1-.03m*skills.GetValueOrDefault(3388));
+        foreach(int id in required.Distinct())
+        {
+            decimal bonus=id switch
+            {
+                81896=>.02m,
+                3395 or 3396 or 3397 or 3398 or 3400 or 11433 or >=11441 and <=11455
+                    or 11529 or 52307 or 77725 or 81050=>.01m,
+                _=>0m
+            };
+            factor*=1-bonus*skills.GetValueOrDefault(id);
+        }
+        return factor;
+    }
+
+    internal static long Duration(long baseSeconds,int runs,int te,decimal timeFactor,IReadOnlyDictionary<int,int> skills,IEnumerable<int>? required=null)
+    {
+        decimal seconds=(decimal)baseSeconds*runs*(1-te/100m)*timeFactor;
+        return Math.Max(1,(long)decimal.Round(seconds*SkillTime(skills,required??[])));
+    }
+
     public static List<ScheduledOperation> Build(ScheduleSnapshot snapshot,IReadOnlyList<ScheduleOrder> orders,
         bool dependencies=false,decimal materialFactor=1m,bool useStock=false,List<SchedulePilotOption>? options=null)
     {
@@ -76,7 +100,6 @@ public static class ManufacturingScheduler
                 throw new InvalidOperationException(label+" 蓝图已变更或没有制造配方");
             long baseSeconds=blueprint.BaseTimeSeconds??0;
             if(baseSeconds<=0)throw new InvalidOperationException(label+" 缺少有效 TE 或工时");
-            decimal seconds=(decimal)baseSeconds*runs*(1-blueprint.TimeEfficiency.Value/100m)*factor;
             MutablePilot? chosen=null;
             long start=0,end=long.MaxValue;int slot=0;var reasons=new List<string>();
             foreach(var pilot in pilots)
@@ -96,8 +119,7 @@ public static class ManufacturingScheduler
                 }
                 long free=pilot.Free.Min();
                 long from=Math.Max(free,ready);
-                decimal duration=seconds*(1-.04m*skills.GetValueOrDefault(3380))*(1-.03m*skills.GetValueOrDefault(3388));
-                long finish=checked(from+Math.Max(1,(long)decimal.Round(duration)));
+                long finish=checked(from+Duration(baseSeconds,runs,blueprint.TimeEfficiency.Value,factor,skills,recipe.RequiredSkills.Select(s=>s.SkillId)));
                 options?.Add(new(name,pilot.Free.Length,TimeSpan.FromSeconds(finish-from),"必需技能满足"));
                 if(finish>=end)continue;
                 chosen=pilot;slot=Array.IndexOf(pilot.Free,free);start=from;end=finish;
@@ -116,10 +138,10 @@ public static class ManufacturingScheduler
 
     static void ValidateDependencies(ScheduleSnapshot snapshot,IReadOnlyList<ScheduleOrder> jobs,HashSet<int>[] parents,decimal materialFactor,bool useStock)
     {
-        var producers=new Dictionary<(string Scope,int TypeId),List<int>>();
+        var producers=new Dictionary<(string Scope,int TypeId),List<(int Job,long End)>>();
         var supply=new Dictionary<(string Scope,int TypeId),long>();
         var demand=new Dictionary<(string Scope,int TypeId),long>();
-        var materials=jobs.Select(_=>new List<int>()).ToArray();
+        var materials=jobs.Select(_=>new List<(int Type,long Start,long End)>()).ToArray();
         for(int i=0;i<jobs.Count;i++)
         {
             var order=jobs[i];
@@ -131,31 +153,44 @@ public static class ManufacturingScheduler
                 throw new ArgumentException("流程必须为正整数，ME 为 0 到 10，设施倍率须大于 0 且不超过 10。");
             foreach(var product in recipe.Products)
             {
-                if(!product.Deterministic)continue;
+                if(!product.Deterministic || product.QuantityPerRun<=0)continue;
                 int type=product.TypeId;
                 var key=(order.Scope,type);
                 supply[key]=checked(supply.GetValueOrDefault(key)+product.QuantityPerRun*order.Runs);
                 if(!producers.TryGetValue(key,out var list))producers[key]=list=[];
-                list.Add(i);
+                list.Add((i,supply[key]));
             }
             foreach(var material in recipe.Materials)
             {
                 int type=material.TypeId;
                 var key=(order.Scope,type);
                 if(blueprint.MaterialEfficiency is null)throw new InvalidOperationException(order.BlueprintName+" 缺少有效 ME，请重新打开蓝图库。");
-                long required=MaterialQuantity(material.QuantityPerRun,order.Runs,blueprint.MaterialEfficiency.Value,materialFactor);
-                demand[key]=checked(demand.GetValueOrDefault(key)+required);
-                materials[i].Add(type);
+                long required=MaterialQuantity(material.QuantityPerRun,order.Runs,blueprint.MaterialEfficiency.Value,materialFactor*order.MaterialFactor);
+                long start=demand.GetValueOrDefault(key);
+                demand[key]=checked(start+required);
+                materials[i].Add((type,start,demand[key]));
             }
         }
+        // Consume each scope's stock first, then only wait for producers covering this order's range.
+        long Stock((string Scope,int TypeId) key)=>useStock && snapshot.StockByScope.TryGetValue(key.Scope,out var balances)
+            ? Math.Max(0,balances.GetValueOrDefault(key.TypeId)):0;
         for(int i=0;i<jobs.Count;i++)
-            foreach(int type in materials[i])
-                if(producers.TryGetValue((jobs[i].Scope,type),out var list))parents[i].UnionWith(list);
+            foreach(var (type,start,end) in materials[i])
+            {
+                var key=(jobs[i].Scope,type);
+                if(!producers.TryGetValue(key,out var list))continue;
+                long stock=Stock(key),previous=0;
+                foreach(var producer in list)
+                {
+                    if(previous>=end-stock)break;
+                    if(producer.End>start-stock)parents[i].Add(producer.Job);
+                    previous=producer.End;
+                }
+            }
         foreach(var (key,required) in demand)
         {
             if(!supply.TryGetValue(key,out long made) || made>=required)continue;
-            long stock=0;
-            if(useStock && snapshot.StockByScope.TryGetValue(key.Scope,out var balances))stock=balances.GetValueOrDefault(key.TypeId);
+            long stock=Stock(key);
             if(stock>=required-made)continue;
             string name=snapshot.Recipes.Values.SelectMany(r=>r.Materials).FirstOrDefault(m=>m.TypeId==key.TypeId)?.Name??$"物品 #{key.TypeId}";
             throw new InvalidOperationException($"{key.Scope} · {name} #{key.TypeId} 前置产量不足：需求 {required}，产出 {made}，库存抵扣 {stock}，缺少 {required-made-stock}。请增加前置流程或移除该前置工单改为外购。");
@@ -166,7 +201,9 @@ public static class ManufacturingScheduler
     {
         if(units<=0 || runs<=0 || me is <0 or >10 || factor is <=0 or >10)
             throw new ArgumentException("流程必须为正整数，ME 为 0 到 10，设施倍率须大于 0 且不超过 10。");
-        return Math.Max(runs,checked((long)decimal.Ceiling((decimal)units*runs*(1m-me/100m)*factor)));
+        // Round the job total to hundredths before ceiling, with at least one unit per run.
+        var total=decimal.Round((decimal)units*runs*(1m-me/100m)*factor,2,MidpointRounding.AwayFromZero);
+        return Math.Max(runs,checked((long)decimal.Ceiling(total)));
     }
 
     sealed class MutablePilot(SchedulePilot source,long[] free)

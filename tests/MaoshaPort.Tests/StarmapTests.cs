@@ -51,6 +51,7 @@ internal static class StarmapTests
         var found = index.SearchSystems("  JiTa ");
         AssertEx.Equal(30000142L, found.Single().Id);
         AssertEx.Equal(30000142L, index.SearchSystems(" 吉他 ").Single().Id);
+        AssertEx.Equal(30000142L, index.SearchSystems("吉他 JITA").Single().Id);
         AssertEx.Equal(5485, index.SearchSystems("").Count);
         AssertEx.Equal(0, index.SearchSystems("no-such-system-xyz").Count);
         var neighbours = index.GetNeighboursBySecurity(jita.Id);

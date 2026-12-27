@@ -177,21 +177,47 @@ public sealed partial class AppraisalService
         "Buy"=>buy, "Sell"=>sell, "Split"=>(buy+sell)/2, _=>throw new ArgumentException(nameof(side))
     };
 
-    public static double? WalkDepth(IReadOnlyList<OrderLevel> levels, long qty)
+    public readonly record struct Depth(long Requested,long Covered,double Amount,double? Best,double? Highest)
     {
-        if (levels.Count == 0 || qty <= 0) return null;
-        var need = qty;
-        double sum = 0;
-        foreach (var l in levels)
-        {
-            if (need < Math.Min(l.Remaining, l.MinVolume)) continue;
-            var take = Math.Min(need, l.Remaining);
-            sum += take * l.Price;
-            need -= take;
-            if (need == 0) return sum;
-        }
-        return null;
+        public double? Estimate => Requested==0?0:Best*Requested;
+        public double? Filled => Requested==Covered?Amount:null;
+        public double? Budget => Requested==0?0:Requested==Covered?Highest*Requested:null;
     }
+
+    public static Depth MatchDepth(IReadOnlyList<OrderLevel> levels,long qty)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(qty);
+        long need=qty;
+        double sum=0;
+        double? best=null,highest=null;
+        foreach(var l in levels)
+        {
+            if(need==0)break;
+            if(l.Remaining<=0 || l.MinVolume<=0 || !(l.Price>0) || !double.IsFinite(l.Price))continue;
+            best??=l.Price;
+            if(need<Math.Min(l.Remaining,l.MinVolume))continue;
+            var take=Math.Min(need,l.Remaining);
+            sum+=take*l.Price;
+            highest=Math.Max(highest??0,l.Price);
+            need-=take;
+        }
+        if(!double.IsFinite(sum) || !double.IsFinite((highest??best??0)*qty))
+            throw new OverflowException("订单金额超出范围");
+        return new(qty,qty-need,sum,best,highest);
+    }
+
+    public static double? BudgetUnitPrice(IReadOnlyList<OrderLevel> asks,long quantity)
+    {
+        try
+        {
+            var depth=MatchDepth(asks,quantity);
+            return depth.Budget.HasValue?depth.Highest:null;
+        }
+        catch(OverflowException){return null;}
+    }
+
+    public static double? WalkDepth(IReadOnlyList<OrderLevel> levels,long qty)
+        => qty<=0?null:MatchDepth(levels,qty).Filled;
 
     private static bool TryParseQty(string text, out long qty)
     {

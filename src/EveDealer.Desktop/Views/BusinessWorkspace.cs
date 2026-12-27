@@ -9,6 +9,17 @@ namespace EveDealer.Desktop.Views;
 
 internal sealed class BusinessWorkspace : DockPanel
 {
+    // These read-only lists have neither row headers nor expandable details.
+    internal static void UseFlatRows(DataGrid grid)
+    {
+        grid.HeadersVisibility = DataGridHeadersVisibility.Column;
+        var border = new FrameworkElementFactory(typeof(Border));
+        border.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
+        border.AppendChild(new FrameworkElementFactory(typeof(DataGridCellsPresenter)));
+        var template = new ControlTemplate(typeof(DataGridRow)) { VisualTree = border };
+        grid.LoadingRow += (_, e) => e.Row.Template = template;
+    }
+
     // Related tasks are normal navigation, so detached pages and pending edits keep their original instance.
     static readonly Dictionary<string, (int Width, int Height, string Next, string Also)> Routes = new()
     {

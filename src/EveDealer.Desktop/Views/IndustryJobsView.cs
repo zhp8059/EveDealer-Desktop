@@ -21,6 +21,9 @@ public sealed class IndustryJobsView : UserControl
     private readonly DesktopServices _services;
     private readonly IHostNavigator _host;
 
+    private readonly System.Windows.Threading.DispatcherTimer _clock=new(){Interval=TimeSpan.FromSeconds(30)};
+    private List<IndustryJobRowVm> _rows=[];
+    private bool _hasLogin;
     private readonly Button _refreshEsiButton = new() { Content = "从 ESI 刷新" };
     private readonly ComboBox _scopeCombo = new() { Width = 178 };
     private readonly ComboBox _statusCombo = new() { Width = 96 };
@@ -104,6 +107,7 @@ public sealed class IndustryJobsView : UserControl
         string EndDateDisplay,
         DateTimeOffset? EndDateUtc)
     {
+        internal IndustryJobRow Source {get;init;}=null!;
         internal Func<int,BitmapImage?>? IconLoader {get;init;}
         public BitmapImage? Icon=>IconLoader?.Invoke(IconTypeId);
     }
@@ -138,7 +142,15 @@ public sealed class IndustryJobsView : UserControl
 
         BusinessWorkspace.Band(root, topBar);
         Content = root;
-        RefreshData();
+        _clock.Tick+=(_,_)=>{
+            if(Window.GetWindow(this) is {IsActive:true,WindowState:not WindowState.Minimized})
+                UpdateProgress(DateTimeOffset.UtcNow);
+        };
+        IsVisibleChanged+=(_,_)=>{
+            _clock.IsEnabled=IsVisible && _rows.Any(x=>x.StatusCode=="active");
+            if(_clock.IsEnabled)UpdateProgress(DateTimeOffset.UtcNow);
+        };
+        Unloaded+=(_,_)=>_clock.Stop();
     }
 
     private void InitFilters()
@@ -151,7 +163,9 @@ public sealed class IndustryJobsView : UserControl
             _statusCombo.Items.Add(new FilterOption("active", "进行中"));
             _statusCombo.Items.Add(new FilterOption("ready", "待交付"));
             _statusCombo.Items.Add(new FilterOption("paused", "已暂停"));
-            _statusCombo.Items.Add(new FilterOption("delivered", "已完成"));
+            _statusCombo.Items.Add(new FilterOption("delivered", "已交付"));
+            _statusCombo.Items.Add(new FilterOption("cancelled", "已取消"));
+            _statusCombo.Items.Add(new FilterOption("reverted", "已回退"));
             _statusCombo.SelectedIndex = 0;
 
             _activityCombo.Items.Add(new ActivityOption(null, "全部活动"));
@@ -178,7 +192,7 @@ public sealed class IndustryJobsView : UserControl
         bar.Children.Add(_refreshEsiButton);
 
         bar.Children.Add(CreateFieldLabel("范围", new Thickness(10, 0, 4, 0)));
-        _scopeCombo.SelectionChanged += (_, _) => OnFilterChanged();
+        _scopeCombo.SelectionChanged += (_, _) => OnFilterChanged(reload:true);
         bar.Children.Add(_scopeCombo);
 
         bar.Children.Add(CreateFieldLabel("状态", new Thickness(10, 0, 4, 0)));
@@ -403,12 +417,12 @@ public sealed class IndustryJobsView : UserControl
         finally { _suppressFilters = false; }
         LoadJobs();
     }
-    private void OnFilterChanged()
+    private void OnFilterChanged(bool reload=false)
     {
         if (_suppressFilters)
             return;
         _timelineMode = false;
-        LoadJobs();
+        if(reload)LoadJobs(); else RenderJobs();
     }
 
     private void ResetFilters()
@@ -437,7 +451,7 @@ public sealed class IndustryJobsView : UserControl
         _sortKey = "end_date";
         _sortDesc = false;
         UpdateColumnSortHeaders();
-        LoadJobs();
+        RenderJobs();
     }
 
     private void OnGridSorting(object sender, DataGridSortingEventArgs e)
@@ -464,7 +478,7 @@ public sealed class IndustryJobsView : UserControl
         }
 
         UpdateColumnSortHeaders();
-        LoadJobs();
+        RenderJobs();
     }
 
     private void UpdateColumnSortHeaders()
@@ -483,36 +497,15 @@ public sealed class IndustryJobsView : UserControl
     {
         try
         {
+            _clock.Stop();
+            _rows=[];
+            _grid.ItemsSource=null;
             if(_scopeCombo.SelectedItem is not ScopeOption scope)return;
-            var statusFilter = _statusCombo.SelectedItem as FilterOption ?? new FilterOption("all", "全部");
-            var activityFilter = _activityCombo.SelectedItem as ActivityOption ?? new ActivityOption(null, "全部活动");
-
-
-            IReadOnlyList<IndustryJobRow> rawJobs = _services.Characters.GetIndustryJobs(scope.OwnerId,scope.OwnerType);
-
+            var filtered=_services.Characters.GetIndustryJobs(scope.OwnerId,scope.OwnerType);
+        if(scope.OwnerType==null)
+            filtered=filtered.GroupBy(j=>j.JobId).Select(g=>g.OrderBy(j=>j.Status=="unconfirmed")
+                .ThenByDescending(j=>j.Status is "delivered" or "cancelled" or "reverted").ThenByDescending(j=>j.CostKnown).First()).ToArray();
             var nowUtc = DateTimeOffset.UtcNow;
-            var filtered = new List<IndustryJobRow>(rawJobs.Count);
-            foreach (var job in rawJobs)
-            {
-                var normStatus = NormalizeEffectiveStatus(job, nowUtc);
-
-                if (_timelineMode)
-                {
-                    if (normStatus is not ("active" or "ready" or "paused"))
-                        continue;
-                }
-                else if (statusFilter.Key != "all")
-                {
-                    if (!MatchesStatusFilter(normStatus, statusFilter.Key))
-                        continue;
-                }
-
-                if (activityFilter.ActivityId.HasValue && job.ActivityId != activityFilter.ActivityId.Value)
-                    continue;
-
-                filtered.Add(job);
-            }
-
             var typeIds = new HashSet<int>();
             var locationIds = new HashSet<long>();
             var installerIds = new HashSet<long>();
@@ -558,7 +551,7 @@ public sealed class IndustryJobsView : UserControl
                     prodName,
                     bpName,
                     j.ActivityId,
-                    GetActivityLabel(j.ActivityId),
+                    GetActivityLabel(j.ActivityId)+j.RunNote,
                     j.Runs,
                     remainingText,
                     remainingSort,
@@ -567,22 +560,53 @@ public sealed class IndustryJobsView : UserControl
                     facilityName,
                     installerName,
                     j.Cost,
-                    FormatIsk(j.Cost),
+                    j.CostKnown?FormatIsk(j.Cost):"未知",
                     FormatDateTimeDisplay(startUtc, j.StartDate),
                     startUtc,
                     FormatDateTimeDisplay(endUtc, j.EndDate),
-                    endUtc){IconLoader=_services.GetIconImage});
+                    endUtc){Source=j,IconLoader=_services.GetIconImage});
             }
 
-            var sorted = ApplySorting(rows);
-            _grid.ItemsSource = sorted;
-
-            UpdateHintAndSummary(sorted, scope, statusFilter, activityFilter);
+            _rows=rows;
+            _hasLogin=_services.Db.ListPilots().Count>0;
+            RenderJobs();
+            _clock.IsEnabled=IsVisible && rows.Any(r=>r.StatusCode=="active");
         }
         catch (Exception ex)
         {
             _hintText.Text = $"读取工业项目失败：{ex.Message}";
         }
+    }
+
+    internal void UpdateProgress(DateTimeOffset now)
+    {
+        bool changed=false;
+        for(int i=0;i<_rows.Count;i++)
+        {
+            var row=_rows[i];
+            if(row.StatusCode!="active")continue;
+            string status=NormalizeEffectiveStatus(row.Source,now);
+            var (text,remaining)=FormatRemainingAndProgress(row.Source,status,row.StartDateUtc,row.EndDateUtc,now);
+            if(text==row.RemainingAndProgress && status==row.StatusCode)continue;
+            _rows[i]=row with {StatusCode=status,StatusLabel=GetStatusLabel(status),
+                RemainingAndProgress=text,RemainingSortKey=remaining};
+            changed=true;
+        }
+        if(changed)RenderJobs();
+        if(!_rows.Any(r=>r.StatusCode=="active"))_clock.Stop();
+    }
+
+    private void RenderJobs()
+    {
+        if(_scopeCombo.SelectedItem is not ScopeOption scope || _statusCombo.SelectedItem is not FilterOption filter ||
+            _activityCombo.SelectedItem is not ActivityOption activity)return;
+        var selected=(_grid.SelectedItem as IndustryJobRowVm)?.JobId;
+        var rows=ApplySorting(_rows.Where(r=>
+            (activity.ActivityId==null || activity.ActivityId==r.ActivityId) &&
+            (_timelineMode?r.StatusCode is "active" or "ready" or "paused":filter.Key=="all" || filter.Key==r.StatusCode)).ToList());
+        _grid.ItemsSource=rows;
+        if(selected.HasValue)_grid.SelectedItem=rows.FirstOrDefault(r=>r.JobId==selected);
+        UpdateHintAndSummary(rows,scope,filter,activity);
     }
 
     private List<IndustryJobRowVm> ApplySorting(List<IndustryJobRowVm> rows)
@@ -645,25 +669,29 @@ public sealed class IndustryJobsView : UserControl
         FilterOption statusFilter,
         ActivityOption activityFilter)
     {
-        var hasLogin = _services.Db.ListPilots().Count > 0;
+        var hasLogin = _hasLogin;
         var totalCount = rows.Count;
         var activeCount = 0;
         var readyCount = 0;
         var pausedCount = 0;
-        var completedCount = 0;
+        int completedCount=0,cancelled=0,reverted=0,unknown=0;
+        int missingCosts=rows.Count(r=>r.Source is {CostKnown:false});
         double totalCost = 0;
         DateTimeOffset? lastEndUtc = null;
         var byActivity = new Dictionary<string, int>(StringComparer.Ordinal);
 
         foreach (var r in rows)
         {
-            totalCost += r.Cost;
+            if(r.Source is not {CostKnown:false})totalCost += r.Cost;
             switch (r.StatusCode)
             {
                 case "active": activeCount++; break;
                 case "ready": readyCount++; break;
                 case "paused": pausedCount++; break;
-                default: completedCount++; break;
+                case "delivered": completedCount++; break;
+                case "cancelled": cancelled++; break;
+                case "reverted": reverted++; break;
+                default: unknown++; break;
             }
 
             if (r.StatusCode is "active" or "ready" or "paused" && r.EndDateUtc.HasValue)
@@ -680,7 +708,7 @@ public sealed class IndustryJobsView : UserControl
 
         if (_timelineMode)
         {
-            _hintText.Text = $"时间线：{totalCount} 个未完成任务　总费用 {FormatIsk(totalCost)}　最后结束 {lastEndDisplay}"
+            _hintText.Text = $"时间线：{totalCount} 个未完成任务　总费用 {FormatIsk(totalCost)}{(missingCosts>0?$"（另有 {missingCosts} 笔费用未知）":"")}　最后结束 {lastEndDisplay}"
                 + (hasLogin ? "" : "　（未登录：显示的是本地缓存）");
         }
         else
@@ -694,8 +722,8 @@ public sealed class IndustryJobsView : UserControl
                 + (hasLogin ? "" : "　（未登录：显示的是本地缓存）");
         }
 
-        _summaryCountText.Text = $"共 {totalCount} 项（进行中 {activeCount} · 待交付 {readyCount} · 已暂停 {pausedCount} · 已完成 {completedCount}）";
-        _summaryCostText.Text = $"总费用：{FormatIsk(totalCost)}";
+        _summaryCountText.Text = $"共 {totalCount} 项（进行中 {activeCount} · 待交付 {readyCount} · 已暂停 {pausedCount} · 已交付 {completedCount} · 已取消 {cancelled} · 已回退 {reverted} · 其他 {unknown}）";
+        _summaryCostText.Text = $"总费用：{FormatIsk(totalCost)}{(missingCosts>0?$"（另有 {missingCosts} 笔费用未知）":"")}";
         _summaryActivityText.Text = byActivity.Count == 0
             ? "活动分布：—"
             : "活动分布：" + string.Join(" · ", byActivity.OrderByDescending(kv => kv.Value).Select(kv => $"{kv.Key} {kv.Value}"));
@@ -752,19 +780,6 @@ public sealed class IndustryJobsView : UserControl
         return string.IsNullOrEmpty(raw) ? "unknown" : raw;
     }
 
-    private static bool MatchesStatusFilter(string normalizedStatus, string filterKey)
-    {
-        return filterKey switch
-        {
-            "all" => true,
-            "active" => normalizedStatus == "active",
-            "ready" => normalizedStatus == "ready",
-            "paused" => normalizedStatus == "paused",
-            "delivered" => normalizedStatus is "delivered" or "cancelled" or "reverted",
-            _ => string.Equals(normalizedStatus, filterKey, StringComparison.OrdinalIgnoreCase)
-        };
-    }
-
     private static int GetStatusSortOrder(string statusCode) => statusCode switch
     {
         "ready" => 0,
@@ -780,8 +795,9 @@ public sealed class IndustryJobsView : UserControl
     {
         "active" => "进行中",
         "ready" => "待交付",
+        "unconfirmed"=>"本次未返回·待核对",
         "paused" => "已暂停",
-        "delivered" => "已完成",
+        "delivered" => "已交付",
         "cancelled" => "已取消",
         "reverted" => "已回退",
         _ => string.IsNullOrWhiteSpace(statusCode) ? "未知" : statusCode
@@ -807,13 +823,15 @@ public sealed class IndustryJobsView : UserControl
         DateTimeOffset nowUtc)
     {
         if (normalizedStatus == "delivered")
-            return ("已完成 (100%)", double.MaxValue);
+            return ("已交付 (100%)", double.MaxValue);
         if (normalizedStatus == "cancelled")
             return ("已取消", double.MaxValue);
         if (normalizedStatus == "reverted")
             return ("已回退", double.MaxValue);
         if (normalizedStatus == "ready")
-            return ("可交付 (100%)", 0);
+            return (job.Status.Equals("ready",StringComparison.OrdinalIgnoreCase)?"可交付 (100%)":"预计已结束 · 待同步",0);
+        if(normalizedStatus=="paused")return ("暂停中 · 待同步",double.MaxValue);
+        if(normalizedStatus!="active")return ("—",double.MaxValue);
 
         double totalSec = job.DurationSeconds;
         if (totalSec <= 0 && startUtc.HasValue && endUtc.HasValue)
@@ -832,9 +850,6 @@ public sealed class IndustryJobsView : UserControl
         }
 
         var durText = FormatDuration(clampedRem);
-        if (normalizedStatus == "paused")
-            return ($"已暂停 · {durText} ({pct:0}%)", clampedRem);
-
         return ($"{durText} ({pct:0}%)", clampedRem);
     }
 

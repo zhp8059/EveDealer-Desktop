@@ -70,6 +70,8 @@ internal record Appraisal(List<Valuation> Rows,string Source,decimal? Refined=nu
                 if(count<size)break;
                 if(profile!=null && products.Count==0)
                 {
+                    if(reader.GetInt32(4)==4168 || id is 49789 or 50015)
+                        throw new InvalidOperationException($"#{id} 为压缩气体或专精未确认，请单独按游戏净回收率手工试算。");
                     rate=profile.Rate(yieldPercent,reader.GetInt32(4),reader.GetInt32(5),out var note);
                     products.Add(note);
                 }
@@ -154,7 +156,7 @@ internal record Appraisal(List<Valuation> Rows,string Source,decimal? Refined=nu
                 if(time<=0 || time>now){stamp="快照时间异常，请检查系统时钟并重新同步";return costs;}
                 var age=now-time;
                 stamp=DateTimeOffset.FromUnixTimeSeconds(time).ToLocalTime().ToString("yyyy-MM-dd HH:mm")+
-                    (age>900?" 已过期":"");
+                    (age>EveDealer.Core.Services.MarketFreshness.CurrentSeconds(region)?" 已过期":"");
                 cmd.CommandText=$"""
                     SELECT price,qty,minimum FROM hub_orders WHERE region=$region AND buy={(buy?1:0)} AND type_id=$id
                     ORDER BY price {(buy?"DESC":"ASC")},minimum

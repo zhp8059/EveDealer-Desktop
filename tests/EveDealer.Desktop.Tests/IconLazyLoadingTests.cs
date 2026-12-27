@@ -1,4 +1,6 @@
 using System.IO;
+using System.IO.Compression;
+using EveDealer.Core.Services;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -45,6 +47,30 @@ public sealed class IconLazyLoadingTests
             await body(services);
         }
         finally { Directory.Delete(folder, true); }
+    }
+
+    [Fact]
+    public void Pack_resolves_shared_entries_and_falls_back_for_missing_files()
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            var path = Path.Combine(dir.FullName,"icons.pack");
+            using (var zip = ZipFile.Open(path, ZipArchiveMode.Create))
+            {
+                using (var writer = new StreamWriter(zip.CreateEntry("index.json").Open()))
+                    writer.Write("""{"34":"shared","35":"sh\u0061red","unknown":"bad","36":"missing","37":"LONG"}""".Replace("LONG",new string('a',180)));
+                using (var png = zip.CreateEntry("shared").Open()) png.Write([1,2,3]);
+                using (var png = zip.CreateEntry(new string('a',180)).Open()) png.Write([4,5]);
+            }
+            using var pack = new IconPackService(path,()=>typeof(Dealer.Shell).Assembly.GetManifestResourceStream("icons.pack"));
+            Assert.Equal(4,pack.IndexedCount);
+            Assert.Equal(new byte[]{4,5},pack.GetIconPngBytes(37));
+            Assert.Equal(new byte[]{1,2,3},pack.GetIconPngBytes(34));
+            Assert.Equal(pack.GetIconPngBytes(34),pack.GetIconPngBytes(35));
+            Assert.NotNull(pack.GetIconPngBytes(36));
+        }
+        finally { dir.Delete(true); }
     }
 
     [Fact]

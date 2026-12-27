@@ -37,7 +37,7 @@ internal sealed record ScopeOption(string Key, string Label, long? OwnerId, stri
             var seenCorp = new HashSet<long>();
 
             if (chars.Count > 0)
-                options.Add(new("all", "全部已同步库存", null, "all"));
+                options.Add(new("all", "全部机库和未锁容器（跨站需搬运）", null, "all"));
 
             foreach (var ch in chars)
             {
@@ -62,19 +62,7 @@ internal sealed record ScopeOption(string Key, string Label, long? OwnerId, stri
         var map = new Dictionary<int, long>();
         if (scope is null || scope.Key == "none") return map;
 
-        IReadOnlyList<AssetRow> assets = scope.Key == "all"
-            ? store.GetAssets()
-            : store.GetAssets(scope.OwnerId, scope.OwnerType);
-
-        foreach (var a in assets)
-        {
-            if (a.Quantity <= 0) continue;
-            if (locationFilter.HasValue && a.LocationId != locationFilter.Value)
-                continue;
-            map[a.TypeId] = map.GetValueOrDefault(a.TypeId) + a.Quantity;
-        }
-
-        return map;
+        return store.ProductionStock(scope.OwnerId,scope.Key=="all"?null:scope.OwnerType,locationFilter);
     }
 
 

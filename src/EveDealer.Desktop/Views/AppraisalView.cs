@@ -102,7 +102,7 @@ public sealed class AppraisalView : UserControl
     private bool _updatingPreset;
 
     // ------------------------------------------------------------------
-    // 双标签页 & 状态栏
+    // 标签页 & 状态栏
     // ------------------------------------------------------------------
     private readonly TabControl _tabs = new();
     private readonly TextBlock _statusText = new() { Margin = new Thickness(2, 4, 2, 0), Text = "就绪" };
@@ -432,12 +432,11 @@ public sealed class AppraisalView : UserControl
         RefreshOreList();
         RefreshMix();
         SetStatus("精炼设置已保存。");
-        if (_appraisalGrid.ItemsSource != null && !string.IsNullOrWhiteSpace(_appraisalInputBox.Text))
-            RunAppraisal();
     }
 
     private void PreviewRates()
     {
+        InvalidateQuote();
         if (!TryReadSettingsFromUi(out var s, out var error))
         {
             _ratePreview.Text = $"精炼设置    {error}";
@@ -681,8 +680,7 @@ public sealed class AppraisalView : UserControl
     {
         if (_oreGrid.SelectedItem is not OreRow ore) return;
         var portion = Math.Max(1, ore.PortionSize);
-        _mix[ore.TypeId] = _mix.GetValueOrDefault(ore.TypeId) + portion;
-        RefreshMix();
+        ChangeQuantity(ore.TypeId, portion);
     }
 
     private int? SelectedMixTypeId() => (_mixGrid.SelectedItem as MixRow)?.TypeId;
@@ -695,9 +693,16 @@ public sealed class AppraisalView : UserControl
             SetStatus("请先在配矿清单中选择一种矿石。");
             return;
         }
-        var next = Math.Max(0, _mix.GetValueOrDefault(typeId.Value) + delta);
-        if (next <= 0) _mix.Remove(typeId.Value);
-        else _mix[typeId.Value] = next;
+        ChangeQuantity(typeId.Value, delta);
+    }
+
+    private void ChangeQuantity(int id, long delta)
+    {
+        var current = _mix.GetValueOrDefault(id);
+        if (delta > long.MaxValue - current) { SetStatus("矿石数量超出范围。"); return; }
+        var next = current + delta;
+        if (next <= 0) _mix.Remove(id);
+        else _mix[id] = next;
         RefreshMix();
     }
 
@@ -713,13 +718,11 @@ public sealed class AppraisalView : UserControl
         var input = ShowQuantityDialog("设置数量", "输入要精炼的矿石数量：", current.ToString(CultureInfo.InvariantCulture));
         if (input is null) return;
 
-        if (!TryParseDouble(input, out var parsed) || parsed < 0)
+        if (!long.TryParse(input, NumberStyles.Integer | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out var qty) || qty < 0)
         {
-            ShowError("输入错误", "数量必须是非负数字。");
+            ShowError("输入错误", "数量必须是非负整数。");
             return;
         }
-
-        var qty = (long)Math.Floor(parsed);
         if (qty <= 0) _mix.Remove(typeId.Value);
         else _mix[typeId.Value] = qty;
         RefreshMix();
@@ -767,13 +770,23 @@ public sealed class AppraisalView : UserControl
 
     private void RefreshMix()
     {
+        try { CalculateMix(); }
+        catch (OverflowException)
+        {
+            _mixGrid.ItemsSource = _mixOutputGrid.ItemsSource = null;
+            _mixSummaryText.Text = "数量超出计算范围，请清空后重新输入。";
+        }
+    }
+
+    private void CalculateMix()
+    {
         var selectedId = SelectedMixTypeId();
         var regionId = _services.Config.DefaultOriginRegion;
-        var rate = Rates(_settings).Ore;
-
+        var rates = Rates(_settings);
         var prices = UnitPrices(regionId);
         var mixRows = new List<MixRow>();
-        double inputSell = 0, inputBuy = 0;
+        double inputSell = 0, inputBuy = 0, leftSell = 0, leftBuy = 0;
+        bool complete = true;
         long totalLeftover = 0;
         var producedMap = new Dictionary<int, long>();
         var recipes = _services.IndustryStore.RefiningRecipes(_mix.Keys);
@@ -781,16 +794,23 @@ public sealed class AppraisalView : UserControl
         foreach (var (tid, qty) in _mix)
         {
             if (qty <= 0) continue;
+            var (sellUnit, buyUnit, quoted) = prices(tid);
+            inputSell += qty * sellUnit;
+            inputBuy += qty * buyUnit;
+            complete &= quoted;
             if (!recipes.TryGetValue(tid, out var recipe) || !recipe.IsOre)
             {
                 mixRows.Add(new MixRow(tid, ResolveDisplayName(tid), qty.ToString("N0"), "—", qty.ToString("N0"), "缺配方"));
-                totalLeftover += qty;
+                totalLeftover = checked(totalLeftover + qty);
+                leftSell += qty * sellUnit;
+                leftBuy += qty * buyUnit;
+                complete = false;
                 continue;
             }
-            var portion = recipe.Portion;
-            var batches = qty / portion;
-            var leftover = qty - batches * portion;
-            totalLeftover += leftover;
+            var (batches, leftover, rate, products) = recipe.Process(qty, rates);
+            totalLeftover = checked(totalLeftover + leftover);
+            leftSell += leftover * sellUnit;
+            leftBuy += leftover * buyUnit;
 
             var name = ResolveDisplayName(tid);
             mixRows.Add(new MixRow(
@@ -801,19 +821,8 @@ public sealed class AppraisalView : UserControl
                 leftover.ToString("N0", CultureInfo.InvariantCulture),
                 $"{rate:F2}%"));
 
-            var (sellUnit, buyUnit, _) = prices(tid);
-            inputSell += qty * sellUnit;
-            inputBuy += qty * buyUnit;
-
-            if (batches > 0)
-            {
-                foreach (var (matId, baseQty) in recipe.Materials)
-                {
-                    var totalMat = RefiningRates.Output(baseQty, batches, rate);
-                    if (totalMat > 0)
-                        producedMap[matId] = producedMap.TryGetValue(matId, out var prev) ? prev + totalMat : totalMat;
-                }
-            }
+            foreach (var (matId, amount) in products)
+                producedMap[matId] = checked(producedMap.GetValueOrDefault(matId) + amount);
         }
 
         _mixGrid.ItemsSource = mixRows;
@@ -823,10 +832,11 @@ public sealed class AppraisalView : UserControl
             if (toSelect is not null) _mixGrid.SelectedItem = toSelect;
         }
 
-        double outputSell = 0, outputBuy = 0;
+        double outputSell = leftSell, outputBuy = leftBuy;
         foreach (var (matId, matQty) in producedMap)
         {
-            var (ms, mb, _) = prices(matId);
+            var (ms, mb, quoted) = prices(matId);
+            complete &= quoted;
             outputSell += matQty * ms;
             outputBuy += matQty * mb;
         }
@@ -846,8 +856,9 @@ public sealed class AppraisalView : UserControl
         {
             _mixSummaryText.Text =
                 $"精炼前：卖 {FormatCompactIsk(inputSell)} / 买 {FormatCompactIsk(inputBuy)}\n" +
-                $"精炼后：卖 {FormatCompactIsk(outputSell)} / 买 {FormatCompactIsk(outputBuy)}  (差额 卖 {FormatCompactIsk(outputSell - inputSell)} / 买 {FormatCompactIsk(outputBuy - inputBuy)})\n" +
-                $"产出矿物 {producedMap.Count} 种  |  未精炼余量合计：{totalLeftover:N0} 件";
+                $"精炼后含余料：卖 {FormatCompactIsk(outputSell)} / 买 {FormatCompactIsk(outputBuy)}  (差额 卖 {FormatCompactIsk(outputSell - inputSell)} / 买 {FormatCompactIsk(outputBuy - inputBuy)})\n" +
+                $"产出矿物 {producedMap.Count} 种  |  余料 {totalLeftover:N0} 件，余料价值 卖 {FormatCompactIsk(leftSell)} / 买 {FormatCompactIsk(leftBuy)}" +
+                (complete ? "" : "  ·  配方或报价不完整，仅供参考");
         }
 
         // 渲染产出与需求覆盖表
@@ -1029,7 +1040,8 @@ public sealed class AppraisalView : UserControl
                 string Format(decimal? value)=>value?.ToString("N2")??"缺价";
                 string Compare(string label,string key)
                 {
-                    var a=Total(before,key);var b=Total(after,key);
+                    var a=key==pricing?raw:Total(before,key);
+                    var b=key==pricing?processed:Total(after,key);
                     string delta=a>0 && b.HasValue?((b.Value/a.Value-1)*100).ToString("+0.00;-0.00;0.00")+"%":"—";
                     return $"{label}   {Format(a)}  →  {Format(b)}  {delta}";
                 }
@@ -1044,7 +1056,7 @@ public sealed class AppraisalView : UserControl
                 note.Text=$"{title} · "+(compression?"按 CCP SDE 1:1 压缩，未匹配物品原样保留":$"矿石 {rates.Ore:N2}% / 气体 {rates.Gas:N2}% / 装备 {rates.Scrap:N2}% · 化矿税 {taxRate:0.##}%（{Money(fee)}）")+
                     $"\n投入 → 税后产出（含余料）  {Compare("卖价","Sell")}　{mid}　{Compare("买价","Buy")}\n"+
                     $"投入 {Money(raw)}　产出含余料 {Money(processed)}　差额 {Money(processed-raw)}"+
-                    (skipped.Count==0?"":$" · 未识别或数量无效 {skipped.Count} 项 {string.Join("、",skipped.Take(3))}")+
+                    (skipped.Count==0?"":$" · 未计入 {skipped.Count} 项 {string.Join("、",skipped.Take(3))}")+
                     (rows.Any(r=>r.报价金额==null)?" · 缺少所选盘口报价":"");
                 if (_tabs.SelectedIndex==2) SetStatus($"化矿明细 · 投入 {before.Count:N0} 行 · 产出 {after.Count:N0} 行 · 悬停查看买卖单价");
                 if (amount.HasValue)
@@ -1062,15 +1074,10 @@ public sealed class AppraisalView : UserControl
 
     private (List<SmeltRow>,List<string>,long) Smelt(string text,RefiningRates rates,int region,string side,bool average,bool compression)
     {
-        var amounts=new Dictionary<int,long>();
-        var skipped=new List<string>();
-        foreach (var (raw,qty) in AppraisalService.ParseInput(text))
-        {
-            var item=_services.Db.FindItemByExactNameOrId(NormalizeItemName(raw));
-            if(item==null || qty<=0) { skipped.Add(raw); continue; }
-            amounts[item.TypeId]=checked(amounts.GetValueOrDefault(item.TypeId)+qty);
-        }
-        var recipes=_services.IndustryStore.RefiningRecipes(amounts.Keys);
+        var (merged, unresolved) = ReadManifest(text);
+        var skipped = unresolved.Select(x => x.Name).ToList();
+        var random=compression ? null : _services.IndustryStore.RandomOutputs(merged.Keys);
+        var recipes=compression ? null : _services.IndustryStore.RefiningRecipes(merged.Keys);
         var pairs=compression?_services.IndustryStore.CompressibleTypes():null;
         if(pairs?.Count==0)throw new InvalidDataException("缺少压缩映射，请导入含 compressibleTypes 的官方 SDE。");
         var rows=new List<SmeltRow>();
@@ -1093,25 +1100,29 @@ public sealed class AppraisalView : UserControl
                 }
                 prices[id]=pair;
             }
-            rows.Add(new(_services.GetIconImage(id),kind,ResolveDisplayName(id),qty,pair.Buy,pair.Sell,AppraisalService.QuoteUnit(pair.Buy,pair.Sell,side)));
+            var name = merged.TryGetValue(id, out var source) ? source.Item.DisplayName : ResolveDisplayName(id);
+            rows.Add(new(_services.GetIconImage(id),kind,name,qty,pair.Buy,pair.Sell,AppraisalService.QuoteUnit(pair.Buy,pair.Sell,side)));
         }
-        foreach(var (id,qty) in amounts) Add("投入",id,qty);
-        foreach(var (id,qty) in amounts)
+        foreach(var (id, entry) in merged) Add("投入",id,entry.Qty);
+        foreach(var (id,entry) in merged)
         {
+            long qty = entry.Qty;
             if(pairs!=null)
             {
                 if(pairs.TryGetValue(id,out var compact))products[compact]=checked(products.GetValueOrDefault(compact)+qty);
                 else Add("不压缩",id,qty);
                 continue;
             }
-            if (!recipes.TryGetValue(id,out var recipe)) { Add("原物品",id,qty); continue; }
-            var portions=qty/recipe.Portion;
-            Add(portions==0?"不足一份":"余料",id,qty%recipe.Portion);
-            foreach(var (mat,units) in recipe.Materials)
+            if(random!.TryGetValue(id,out var range))
             {
-                var n=RefiningRates.Output(units,portions,recipe.Gas?rates.Gas:recipe.IsOre?rates.Ore:rates.Scrap);
-                products[mat]=checked(products.GetValueOrDefault(mat)+n);
+                skipped.Add($"{entry.Item.DisplayName} 随机产出，原始每批 {range}");
+                continue;
             }
+            if (!recipes!.TryGetValue(id,out var recipe)) { Add("原物品",id,qty); continue; }
+            var result=recipe.Process(qty,rates);
+            Add(result.Batches==0?"不足一份":"余料",id,result.Leftover);
+            foreach(var (mat,n) in result.Products)
+                products[mat]=checked(products.GetValueOrDefault(mat)+n);
         }
         foreach(var (id,qty) in products) Add("产出",id,qty);
         return (rows,skipped,_services.Db.GetHubStamps().GetValueOrDefault(region));
@@ -1186,12 +1197,12 @@ public sealed class AppraisalView : UserControl
         };
 
         foreach (var inputBox in new[] { _discountBox, _freightBox, _freightPercent, _appraisalInputBox })
-            inputBox.TextChanged += (_, _) =>
-            {
-                if (_appraisalGrid.ItemsSource == null) return;
-                ResetQuote();
-                SetStatus("清单或报价参数已修改，请重新估价。");
-            };
+            inputBox.TextChanged += (_, _) => InvalidateQuote();
+        foreach (var check in new[] { _refineOresCheck, _refineOtherCheck })
+        {
+            check.Checked += (_, _) => InvalidateQuote();
+            check.Unchecked += (_, _) => InvalidateQuote();
+        }
 
         var summaryPanel = new StackPanel();
         for (int i = 0; i < 4; i++)
@@ -1341,6 +1352,13 @@ public sealed class AppraisalView : UserControl
         SetStatus("已清空。");
     }
 
+    private void InvalidateQuote()
+    {
+        if (_appraisalGrid.ItemsSource == null) return;
+        ResetQuote();
+        if (_tabs.SelectedIndex == 1) SetStatus("清单或报价参数已修改，请重新估价。");
+    }
+
     private void ResetQuote()
     {
         _appraisalGrid.ItemsSource = null;
@@ -1399,6 +1417,23 @@ public sealed class AppraisalView : UserControl
         catch (Exception ex) { ResetQuote(); ShowError("物资估价",ex.Message); }
     }
 
+    private (Dictionary<int,(ItemCatalogRow Item,long Qty)> Items, List<(string Name,long Qty)> Unknown) ReadManifest(string text)
+    {
+        var merged = new Dictionary<int,(ItemCatalogRow Item,long Qty)>();
+        var unresolved = new List<(string,long)>();
+        var lookup = new Dictionary<string, ItemCatalogRow?>();
+        foreach (var (raw, qty) in AppraisalService.ParseInput(text))
+        {
+            var token = NormalizeItemName(raw);
+            if (token.Length == 0 || qty <= 0) { unresolved.Add((raw,qty)); continue; }
+            if (!lookup.TryGetValue(token, out var item))
+                lookup[token] = item = _services.Db.FindItemByExactNameOrId(token);
+            if (item == null) unresolved.Add((token,qty));
+            else merged[item.TypeId] = (item, checked(merged.GetValueOrDefault(item.TypeId).Qty + qty));
+        }
+        return (merged, unresolved);
+    }
+
     private void CalculateAppraisal()
     {
         if (!TryParseDouble(_freightPercent.Text,out var percent) || !double.IsFinite(percent) || percent is <0 or >100)
@@ -1426,39 +1461,19 @@ public sealed class AppraisalView : UserControl
         }
 
         var regionId = _services.Config.DefaultOriginRegion;
-        var parsed = AppraisalService.ParseInput(text);
-
-        var merged = new Dictionary<int, (ItemCatalogRow Item, long Qty)>();
-        var unresolved = new List<(string Name, long Qty)>();
-
-        foreach (var (rawToken, qty) in parsed)
-        {
-            var token = NormalizeItemName(rawToken);
-            if (string.IsNullOrEmpty(token) || qty <= 0) { unresolved.Add((rawToken,qty)); continue; }
-
-            var item = _services.Db.FindItemByExactNameOrId(token);
-            if (item is null)
-            {
-                unresolved.Add((token, qty));
-                continue;
-            }
-
-            if (merged.TryGetValue(item.TypeId, out var prev))
-                merged[item.TypeId] = (prev.Item, checked(prev.Qty + qty));
-            else
-                merged[item.TypeId] = (item, qty);
-        }
-
+        var (merged, unresolved) = ReadManifest(text);
         var rows = new List<AppraisalGridRow>(merged.Count);
         var prices = UnitPrices(regionId);
         bool rawComplete = merged.Count > 0 && unresolved.Count == 0;
         decimal totalRawSell = 0, totalRawBuy = 0;
         double totalVolume = 0;
         long totalQty = 0;
-        var recipes = _services.IndustryStore.RefiningRecipes(merged.Keys);
         var rates = Rates(parsedSettings);
         var refineOres = _refineOresCheck.IsChecked == true;
         var refineOther = _refineOtherCheck.IsChecked == true;
+        var randomRanges = _services.IndustryStore.RandomOutputs(refineOres || refineOther ? merged.Keys : []);
+        var recipes = _services.IndustryStore.RefiningRecipes(refineOres || refineOther ? merged.Keys : []);
+        bool volumeKnown = true;
 
         foreach (var (typeId, (item, qty)) in merged)
         {
@@ -1467,51 +1482,44 @@ public sealed class AppraisalView : UserControl
             var rawSell = qty * sellUnit;
             var rawBuy = qty * buyUnit;
             var volume = item.EffectiveVolume * qty;
+            volumeKnown &= volume > 0 && double.IsFinite(volume);
 
             double? refSell = null, refBuy = null;
             recipes.TryGetValue(typeId, out var recipe);
-            var shouldRefine = recipe != null && qty >= recipe.Portion && (recipe.IsOre ? refineOres : refineOther);
-            var rate = recipe?.Gas==true ? rates.Gas : recipe?.IsOre == true ? rates.Ore : rates.Scrap;
-
-            if (recipe != null)
+            var methodText = "原物品";
+            var advice = "";
+            if(randomRanges.TryGetValue(typeId,out var range))
             {
-                var portion = recipe.Portion;
-                var batches = qty / portion;
-                var leftover = qty - batches * portion;
+                methodText="随机产出 · 未计入精炼";
+                advice="原始每批 "+range;
+            }
+            else if (recipe != null && (recipe.IsOre ? refineOres : refineOther))
+            {
+                var (batches, leftover, rate, products) = recipe.Process(qty, rates);
                 double rs = leftover * sellUnit, rb = leftover * buyUnit;
-                if (batches > 0)
+                bool comparable = quoted;
+                foreach (var (mid, amount) in products)
                 {
-                    foreach (var (mid, baseQty) in recipe.Materials)
-                    {
-                        var outQty = RefiningRates.Output(baseQty, batches, rate);
-                        if (outQty <= 0) continue;
-                        var (ms, mb, _) = prices(mid);
-                        rs += outQty * ms;
-                        rb += outQty * mb;
-                    }
+                    var (ms, mb, priced) = prices(mid);
+                    comparable &= priced;
+                    rs += amount * ms;
+                    rb += amount * mb;
                 }
                 refSell = rs;
                 refBuy = rb;
-            }
-
-            var useRefined = shouldRefine && refSell.HasValue;
-            var chosenSell = useRefined ? refSell!.Value : rawSell;
-            var methodText = useRefined ? $"精炼 {rate:F2}%" : "原物品";
-            var advice = "";
-            if (refSell.HasValue)
-            {
-                var diff = refSell.Value - rawSell;
-                advice = qty < recipe!.Portion ? $"不足一份（{recipe.Portion}）" :
-                    rawSell <= 0 || refSell <= 0 ? "缺少报价" :
+                var diff = rs - rawSell;
+                methodText = $"{batches:N0} 批 · 余 {leftover:N0} · {rate:F2}%";
+                advice = batches == 0 ? $"不足一份（{recipe.Portion}）" :
+                    !comparable ? "报价不完整，仅供参考" :
                     diff > 0 ? $"建议精炼(+{FormatCompactIsk(diff)})" : $"建议直卖({FormatCompactIsk(diff)})";
             }
 
             totalRawSell += qty * (decimal)sellUnit;
             totalRawBuy += qty * (decimal)buyUnit;
-            totalVolume += volume;
+            if (volume > 0 && double.IsFinite(volume)) totalVolume += volume;
             totalQty = checked(totalQty + qty);
 
-            var perM3 = volume > 0 ? chosenSell / volume : 0.0;
+            var perM3 = volume > 0 ? FormatIsk(rawSell / volume) : "—";
             rows.Add(new AppraisalGridRow(
                 typeId,
                 item.DisplayName,
@@ -1522,7 +1530,7 @@ public sealed class AppraisalView : UserControl
                 refBuy.HasValue ? FormatIsk(refBuy.Value) : "-",
                 methodText,
                 advice,
-                FormatIsk(perM3),
+                perM3,
                 rawSell));
         }
 
@@ -1536,7 +1544,9 @@ public sealed class AppraisalView : UserControl
             _appraisalSummaryText.Text = $"估价汇总　{rows.Count:N0} 种 / {totalQty:N0} 件　{totalVolume:N2} m³　基础运费 {cost:N2} ISK"
                 + (unresolved.Count > 0 ? "　仅计已识别物品" : "")
                 + (rawComplete ? "" : "　报价不完整");
-            ShowQuote(totalRawSell, totalRawBuy, (decimal)discount, cost, (decimal)percent, rawComplete);
+            if (!volumeKnown) _appraisalSummaryText.Text += "　部分体积未知";
+            if (freight > 0 && !volumeKnown) _appraisalSummaryText.Text += "，无法核算最终运费";
+            else ShowQuote(totalRawSell, totalRawBuy, (decimal)discount, cost, (decimal)percent, rawComplete);
         }
 
         if (unresolved.Count > 0)
@@ -1801,16 +1811,17 @@ public sealed class AppraisalView : UserControl
     // ------------------------------------------------------------------
     private Func<int,(double Sell,double Buy,bool Complete)> UnitPrices(int regionId)
     {
-        var custom = _services.ExtendedStore.GetCustomPriceMap();
+        Dictionary<int, double>? custom = null;
         var cache = new Dictionary<int,(double Sell,double Buy,bool Complete)>();
         return id =>
         {
             if (cache.TryGetValue(id,out var value)) return value;
+            custom ??= _services.ExtendedStore.GetCustomPriceMap();
             if (custom.TryGetValue(id,out var price) && price>0) return (price,price,true);
             var (sell,buy) = _services.Db.BestQuotes(regionId,id);
             if (sell.HasValue && buy.HasValue) return cache[id] = (sell.Value,buy.Value,true);
             var item = _services.Db.FindItemByExactNameOrId(id.ToString(CultureInfo.InvariantCulture));
-            var fallback = item?.AveragePrice ?? item?.AdjustedPrice ?? 0.0;
+            var fallback = item?.AveragePrice is > 0 ? item.AveragePrice.Value : item?.AdjustedPrice ?? 0.0;
             return cache[id] = (sell ?? fallback,buy ?? fallback,false);
         };
     }

@@ -40,7 +40,7 @@ public sealed class DealerDb : IDisposable
     {
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
+        cmd.CommandText = $"""
             PRAGMA journal_mode=WAL;
             PRAGMA synchronous=NORMAL;
             PRAGMA busy_timeout=10000;
@@ -76,6 +76,8 @@ public sealed class DealerDb : IDisposable
                 base_price      REAL    NOT NULL DEFAULT 0,
                 meta_group_id   INTEGER
             );
+            CREATE INDEX IF NOT EXISTS idx_catalog_groups ON sde_types(group_id)
+                WHERE published=1 AND market_group_id>0;
             CREATE INDEX IF NOT EXISTS idx_sde_types_name_zh ON sde_types (name_zh);
             CREATE INDEX IF NOT EXISTS idx_sde_types_name_en ON sde_types (name_en);
 
@@ -87,6 +89,8 @@ public sealed class DealerDb : IDisposable
                 security  REAL    NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS sde_industry_attributes(type_id INTEGER PRIMARY KEY,tech_level INTEGER,fuel_hour REAL,fuel_online REAL,fuel_bonus REAL,specialist INTEGER);
+            CREATE TABLE IF NOT EXISTS sde_random_materials(type_id INTEGER,material_type_id INTEGER,minimum INTEGER NOT NULL,maximum INTEGER NOT NULL,PRIMARY KEY(type_id,material_type_id));
             CREATE TABLE IF NOT EXISTS sde_compression(type_id INTEGER PRIMARY KEY, compressed_id INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS sde_landmarks (
                 system_id INTEGER NOT NULL, object_id INTEGER NOT NULL, kind TEXT NOT NULL,
@@ -113,7 +117,14 @@ public sealed class DealerDb : IDisposable
                 updated_at     INTEGER NOT NULL
             );
 
+            CREATE VIEW IF NOT EXISTS current_market_prices AS
+                SELECT * FROM market_prices
+                WHERE updated_at>0 AND updated_at BETWEEN unixepoch()-{Services.MarketFreshness.DailySeconds} AND unixepoch();
+
             CREATE VIEW IF NOT EXISTS active_item_types AS SELECT * FROM sde_types WHERE type_id<>29668;
+            CREATE VIEW IF NOT EXISTS catalog_item_types AS
+                SELECT * FROM active_item_types WHERE published=1 AND group_id NOT IN
+                    (SELECT group_id FROM sde_groups WHERE category_id IN (1,11,26,54));
             CREATE TABLE IF NOT EXISTS manual_vault (
                 label TEXT PRIMARY KEY COLLATE NOCASE, qty INTEGER NOT NULL CHECK(qty>=0), stamp INTEGER NOT NULL
             );
@@ -145,6 +156,11 @@ public sealed class DealerDb : IDisposable
                 stamp       INTEGER NOT NULL,
                 pages       INTEGER NOT NULL,
                 order_count INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS hub_item_sync (
+                region_id INTEGER NOT NULL, type_id INTEGER NOT NULL, stamp INTEGER NOT NULL,
+                PRIMARY KEY(region_id,type_id)
             );
 
             CREATE TABLE IF NOT EXISTS market_history (
@@ -234,7 +250,8 @@ public sealed class DealerDb : IDisposable
             return false;
 
         var fileName = File.ReadAllText(pendingPath).Trim();
-        if (fileName != Path.GetFileName(fileName) || fileName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+        if (fileName.StartsWith(Services.LegacyDataBackupService.BackupPrefix, StringComparison.OrdinalIgnoreCase) ||
+            fileName != Path.GetFileName(fileName) || fileName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
             !fileName.EndsWith(".db", StringComparison.OrdinalIgnoreCase))
         {
             File.Delete(pendingPath);
@@ -315,6 +332,10 @@ public sealed class DealerDb : IDisposable
         return cmd.ExecuteScalar()?.ToString() ?? fallback;
     }
 
+    private int _sdeVersion;
+    public int SdeVersion=>Volatile.Read(ref _sdeVersion);
+    internal void SdeCommitted()=>Interlocked.Increment(ref _sdeVersion);
+
     public void ReplaceSdeData(
         string buildNumber,
         IReadOnlyList<SdeGroupRecord> groups,
@@ -328,6 +349,7 @@ public sealed class DealerDb : IDisposable
 
         WriteSdeData(tx,buildNumber,groups,types,systems,gates,categories,atlas);
         tx.Commit();
+        SdeCommitted();
     }
 
     internal static void WriteSdeData(SqliteTransaction tx,
@@ -353,7 +375,7 @@ public sealed class DealerDb : IDisposable
         Exec("DELETE FROM sde_station_names;");
         Exec("DELETE FROM sde_npc_names;");
         Exec("DELETE FROM sde_landmarks;");
-        Exec("DELETE FROM sde_compression;");
+        Exec("DELETE FROM sde_compression;DELETE FROM sde_industry_attributes;DELETE FROM sde_random_materials;");
         Exec("DELETE FROM sde_solar_systems;");
         Exec("DELETE FROM sde_stargates;");
 
@@ -485,8 +507,8 @@ public sealed class DealerDb : IDisposable
             cmd.CommandText = """
                 SELECT t.type_id, t.name_zh, t.name_en, COALESCE(g.name_zh, g.name_en, ''),
                        CASE WHEN t.packaged_volume > 0 THEN t.packaged_volume ELSE t.volume END,
-                       p.average_price, p.adjusted_price
-                FROM active_item_types t
+                       p.average_price, p.adjusted_price, p.updated_at
+                FROM catalog_item_types t
                 LEFT JOIN sde_groups g ON g.group_id = t.group_id
                 LEFT JOIN market_prices p ON p.type_id = t.type_id
                 WHERE t.published = 1
@@ -500,8 +522,8 @@ public sealed class DealerDb : IDisposable
             cmd.CommandText = """
                 SELECT t.type_id, t.name_zh, t.name_en, COALESCE(g.name_zh, g.name_en, ''),
                        CASE WHEN t.packaged_volume > 0 THEN t.packaged_volume ELSE t.volume END,
-                       p.average_price, p.adjusted_price
-                FROM active_item_types t
+                       p.average_price, p.adjusted_price, p.updated_at
+                FROM catalog_item_types t
                 LEFT JOIN sde_groups g ON g.group_id = t.group_id
                 LEFT JOIN market_prices p ON p.type_id = t.type_id
                 WHERE t.type_id = $id OR t.name_zh LIKE $like OR t.name_en LIKE $like
@@ -517,8 +539,8 @@ public sealed class DealerDb : IDisposable
             cmd.CommandText = """
                 SELECT t.type_id, t.name_zh, t.name_en, COALESCE(g.name_zh, g.name_en, ''),
                        CASE WHEN t.packaged_volume > 0 THEN t.packaged_volume ELSE t.volume END,
-                       p.average_price, p.adjusted_price
-                FROM active_item_types t
+                       p.average_price, p.adjusted_price, p.updated_at
+                FROM catalog_item_types t
                 LEFT JOIN sde_groups g ON g.group_id = t.group_id
                 LEFT JOIN market_prices p ON p.type_id = t.type_id
                 WHERE t.name_zh LIKE $like OR t.name_en LIKE $like OR g.name_zh LIKE $like OR g.name_en LIKE $like
@@ -540,7 +562,7 @@ public sealed class DealerDb : IDisposable
                 r.GetString(3),
                 r.GetDouble(4),
                 r.IsDBNull(5) ? null : r.GetDouble(5),
-                r.IsDBNull(6) ? null : r.GetDouble(6)));
+                r.IsDBNull(6) ? null : r.GetDouble(6)){PriceStamp=r.IsDBNull(7)?0:r.GetInt64(7)});
         }
         return list;
     }
@@ -554,7 +576,7 @@ public sealed class DealerDb : IDisposable
             cmd.CommandText = """
                 SELECT t.type_id, t.name_zh, t.name_en, COALESCE(g.name_zh, g.name_en, ''),
                        CASE WHEN t.packaged_volume > 0 THEN t.packaged_volume ELSE t.volume END,
-                       p.average_price, p.adjusted_price
+                       p.average_price, p.adjusted_price, p.updated_at
                 FROM active_item_types t
                 LEFT JOIN sde_groups g ON g.group_id = t.group_id
                 LEFT JOIN market_prices p ON p.type_id = t.type_id
@@ -567,7 +589,7 @@ public sealed class DealerDb : IDisposable
             cmd.CommandText = """
                 SELECT t.type_id, t.name_zh, t.name_en, COALESCE(g.name_zh, g.name_en, ''),
                        CASE WHEN t.packaged_volume > 0 THEN t.packaged_volume ELSE t.volume END,
-                       p.average_price, p.adjusted_price
+                       p.average_price, p.adjusted_price, p.updated_at
                 FROM active_item_types t
                 LEFT JOIN sde_groups g ON g.group_id = t.group_id
                 LEFT JOIN market_prices p ON p.type_id = t.type_id
@@ -586,8 +608,11 @@ public sealed class DealerDb : IDisposable
             r.GetString(3),
             r.GetDouble(4),
             r.IsDBNull(5) ? null : r.GetDouble(5),
-            r.IsDBNull(6) ? null : r.GetDouble(6));
+            r.IsDBNull(6) ? null : r.GetDouble(6)){PriceStamp=r.IsDBNull(7)?0:r.GetInt64(7)};
     }
+
+    private int _marketVersion;
+    public int MarketVersion => Volatile.Read(ref _marketVersion);
 
     public void ReplaceGlobalPrices(IReadOnlyList<GlobalPriceRow> rows)
     {
@@ -625,6 +650,7 @@ public sealed class DealerDb : IDisposable
         }
 
         tx.Commit();
+        Interlocked.Increment(ref _marketVersion);
     }
 
     public (double? Sell,double? Buy,long Time) PlexBook()
@@ -688,15 +714,99 @@ public sealed class DealerDb : IDisposable
         using(var reader=verify.ExecuteReader())
             if(!reader.Read() || reader.GetInt64(0)!=rows.Count || reader.GetInt64(1)!=fetchedUnix || reader.GetInt64(2)!=fetchedUnix)throw new InvalidDataException("旧参考价事务内校验失败，全部回滚。");
         tx.Commit();
+        Interlocked.Increment(ref _marketVersion);
+    }
+
+    public readonly record struct HubQuote(long Stamp,double Sell,long SellVolume,int SellCount,double Buy,long BuyVolume,int BuyCount,long BestSellVolume=0,long BestBuyVolume=0);
+
+    public Dictionary<int,Dictionary<int,HubQuote>> LoadHubQuotes(IReadOnlyList<int> types,IReadOnlyList<int> regions,bool detail=false)
+    {
+        var result=new Dictionary<int,Dictionary<int,HubQuote>>();
+        if(types.Count==0 || regions.Count==0)return result;
+        using var db=OpenConnection();
+        using var cmd=db.CreateCommand();
+        cmd.CommandText="""
+            WITH items(tid) AS (SELECT DISTINCT value FROM json_each($types) WHERE value NOT IN (29668,44992)),
+                 hubs(reg) AS (SELECT DISTINCT value FROM json_each($regions))
+            SELECT tid,reg,COALESCE(i.stamp,s.stamp,0),
+                   COALESCE(MIN(price) FILTER(WHERE is_buy=0),0),COALESCE(SUM(qty) FILTER(WHERE is_buy=0),0),COUNT(*) FILTER(WHERE is_buy=0),
+                   COALESCE(MAX(price) FILTER(WHERE is_buy=1),0),COALESCE(SUM(qty) FILTER(WHERE is_buy=1),0),COUNT(*) FILTER(WHERE is_buy=1),
+                CASE WHEN $detail THEN (SELECT SUM(qty) FROM hub_orders WHERE region_id=reg AND type_id=tid AND is_buy=0
+                    AND price=(SELECT MIN(price) FROM hub_orders WHERE region_id=reg AND type_id=tid AND is_buy=0)) END,
+                CASE WHEN $detail THEN (SELECT SUM(qty) FROM hub_orders WHERE region_id=reg AND type_id=tid AND is_buy=1
+                    AND price=(SELECT MAX(price) FROM hub_orders WHERE region_id=reg AND type_id=tid AND is_buy=1)) END
+            FROM items CROSS JOIN hubs
+            LEFT JOIN hub_item_sync i ON i.region_id=reg AND i.type_id=tid
+            LEFT JOIN hub_sync s ON s.region_id=reg
+            LEFT JOIN hub_orders o ON o.region_id=reg AND o.type_id=tid
+            GROUP BY tid,reg;
+            """;
+        cmd.Parameters.AddWithValue("$types",System.Text.Json.JsonSerializer.Serialize(types));
+        cmd.Parameters.AddWithValue("$detail",detail);
+        cmd.Parameters.AddWithValue("$regions",System.Text.Json.JsonSerializer.Serialize(regions));
+        using var r=cmd.ExecuteReader();
+        while(r.Read())
+        {
+            var id=r.GetInt32(0);
+            if(!result.TryGetValue(id,out var quotes))result[id]=quotes=[];
+            quotes[r.GetInt32(1)]=new(r.GetInt64(2),r.GetDouble(3),r.GetInt64(4),r.GetInt32(5),r.GetDouble(6),r.GetInt64(7),r.GetInt32(8),r.IsDBNull(9)?0:r.GetInt64(9),r.IsDBNull(10)?0:r.GetInt64(10));
+        }
+        return result;
+    }
+
+    // Compare under the same transaction as the sync stamp. Large replacements use the bulk delete below.
+    static bool TryHubDelta(SqliteTransaction tx,int region,IReadOnlyCollection<HubOrderRow> rows,
+        CancellationToken ct,out IReadOnlyCollection<HubOrderRow> changes)
+    {
+        changes=rows;
+        using var cmd=tx.Connection!.CreateCommand();
+        cmd.Transaction=tx;
+        cmd.Parameters.AddWithValue("$r",region);
+        cmd.CommandText="SELECT order_id,type_id,is_buy,price,qty,min_volume FROM hub_orders WHERE region_id=$r";
+        var obsolete=new List<long>();
+        using(var r=cmd.ExecuteReader())
+        {
+            if(!r.Read())return true;
+            var pending=rows.ToDictionary(o=>o.OrderId);
+            int read=0;
+            do
+            {
+                if((read++ & 511)==0)ct.ThrowIfCancellationRequested();
+                var id=r.GetInt64(0);
+                if(pending.TryGetValue(id,out var row) && row.TypeId==r.GetInt32(1) &&
+                   row.IsBuyOrder==r.GetBoolean(2) && row.Price==r.GetDouble(3) &&
+                   row.VolumeRemain==r.GetInt64(4) && row.MinVolume==r.GetInt64(5))
+                    pending.Remove(id);
+                else if(obsolete.Count>=rows.Count/3)return false;
+                else obsolete.Add(id);
+            }while(r.Read());
+            changes=pending.Values;
+        }
+        if(obsolete.Count==0)return true;
+        cmd.CommandText="DELETE FROM hub_orders WHERE region_id=$r AND order_id=$id";
+        var key=cmd.Parameters.Add("$id",SqliteType.Integer);
+        foreach(var id in obsolete)
+        {
+            ct.ThrowIfCancellationRequested();
+            key.Value=id;
+            cmd.ExecuteNonQuery();
+        }
+        return true;
     }
 
     public void ReplaceHubOrders(int regionId, int pages, IReadOnlyCollection<HubOrderRow> rows,int? typeId=null, CancellationToken ct=default)
     {
+        ct.ThrowIfCancellationRequested();
+        if(rows.Any(r=>r.RegionId!=regionId))throw new InvalidDataException("星域不匹配，保留原盘口。");
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         using var conn = OpenConnection();
         using var tx = conn.BeginTransaction();
 
-        using (var del = conn.CreateCommand())
+        int removed=0;
+        var writes=rows;
+        if(typeId==null && TryHubDelta(tx,regionId,rows,ct,out var changes))
+            writes=changes;
+        else using (var del = conn.CreateCommand())
         {
             del.Transaction = tx;
             del.CommandText = "DELETE FROM hub_orders WHERE region_id = $region";
@@ -707,7 +817,7 @@ public sealed class DealerDb : IDisposable
                 del.Parameters.AddWithValue("$type",selected);
             }
             del.Parameters.AddWithValue("$region", regionId);
-            del.ExecuteNonQuery();
+            removed=del.ExecuteNonQuery();
         }
 
         using (var ins = conn.CreateCommand())
@@ -727,7 +837,7 @@ public sealed class DealerDb : IDisposable
 
             pRegion.Value = regionId;
             int written = 0;
-            foreach (var r in rows)
+            foreach (var r in writes)
             {
                 if ((written++ & 511) == 0) ct.ThrowIfCancellationRequested();
                 pOid.Value = r.OrderId;
@@ -745,7 +855,14 @@ public sealed class DealerDb : IDisposable
         {
             using var update=conn.CreateCommand();
             update.Transaction=tx;
-            update.CommandText="UPDATE hub_sync SET order_count=(SELECT COUNT(*) FROM hub_orders WHERE region_id=$region) WHERE region_id=$region";
+            update.CommandText="""
+                UPDATE hub_sync SET order_count=order_count+$delta WHERE region_id=$region AND $delta<>0;
+                INSERT INTO hub_item_sync(region_id,type_id,stamp) VALUES($region,$type,$stamp)
+                ON CONFLICT(region_id,type_id) DO UPDATE SET stamp=excluded.stamp;
+                """;
+            update.Parameters.AddWithValue("$type",typeId);
+            update.Parameters.AddWithValue("$stamp",now);
+            update.Parameters.AddWithValue("$delta",rows.Count-removed);
             update.Parameters.AddWithValue("$region",regionId);
             update.ExecuteNonQuery();
         }
@@ -753,6 +870,7 @@ public sealed class DealerDb : IDisposable
         {
             sync.Transaction = tx;
             sync.CommandText = """
+                DELETE FROM hub_item_sync WHERE region_id=$region;
                 INSERT INTO hub_sync (region_id, stamp, pages, order_count)
                 VALUES ($region, $stamp, $pages, $cnt)
                 ON CONFLICT(region_id) DO UPDATE SET
@@ -769,9 +887,10 @@ public sealed class DealerDb : IDisposable
 
         ct.ThrowIfCancellationRequested();
         tx.Commit();
+        Interlocked.Increment(ref _marketVersion);
     }
 
-    public void ImportLegacyPublicMarketSnapshots(IReadOnlyList<LegacyMarketSnapshotImport> snapshots)
+    public void ImportLegacyPublicMarketSnapshots(IReadOnlyList<LegacyMarketSnapshotImport> snapshots, CancellationToken ct=default)
     {
         ArgumentNullException.ThrowIfNull(snapshots);
         if(snapshots.Count==0)throw new ArgumentException("没有可导入的公开行情快照。");
@@ -786,7 +905,7 @@ public sealed class DealerDb : IDisposable
         using var conn=OpenConnection();
         using var tx=conn.BeginTransaction();
         using var del=conn.CreateCommand();del.Transaction=tx;
-        del.CommandText="DELETE FROM hub_orders WHERE region_id=$region;";
+        del.CommandText="DELETE FROM hub_orders WHERE region_id=$region; DELETE FROM hub_item_sync WHERE region_id=$region;";
         var delRegion=del.Parameters.Add("$region",SqliteType.Integer);
         using var ins=conn.CreateCommand();ins.Transaction=tx;
         ins.CommandText="INSERT INTO hub_orders(region_id,order_id,type_id,is_buy,price,qty,min_volume) VALUES($region,$oid,$tid,$buy,$price,$qty,$min);";
@@ -799,7 +918,7 @@ public sealed class DealerDb : IDisposable
             """;
         sync.Parameters.AddWithValue("$region",0);sync.Parameters.AddWithValue("$stamp",0L);sync.Parameters.AddWithValue("$pages",0);sync.Parameters.AddWithValue("$cnt",0);
         using var verify=conn.CreateCommand();verify.Transaction=tx;
-        verify.CommandText="SELECT (SELECT stamp FROM hub_sync WHERE region_id=$region),(SELECT count(*) FROM hub_orders WHERE region_id=$region);";
+        verify.CommandText="SELECT stamp,pages,order_count,(SELECT count(*) FROM hub_orders WHERE region_id=$region) FROM hub_sync WHERE region_id=$region;";
         verify.Parameters.AddWithValue("$region",0);
         foreach(var snapshot in snapshots)
         {
@@ -807,20 +926,26 @@ public sealed class DealerDb : IDisposable
             pRegion.Value=snapshot.RegionId;
             foreach(var row in snapshot.Orders)
             {
+                ct.ThrowIfCancellationRequested();
                 pOid.Value=row.OrderId;pTid.Value=row.TypeId;pBuy.Value=row.IsBuyOrder?1:0;pPrice.Value=row.Price;pQty.Value=row.VolumeRemain;pMin.Value=row.MinVolume;ins.ExecuteNonQuery();
             }
             sync.Parameters["$region"].Value=snapshot.RegionId;sync.Parameters["$stamp"].Value=snapshot.StampUnix;sync.Parameters["$pages"].Value=snapshot.Pages;sync.Parameters["$cnt"].Value=snapshot.Orders.Count;sync.ExecuteNonQuery();
             verify.Parameters["$region"].Value=snapshot.RegionId;
             using var r=verify.ExecuteReader();
-            if(!r.Read() || r.IsDBNull(0) || r.GetInt64(0)!=snapshot.StampUnix || r.GetInt64(1)!=snapshot.Orders.Count)
+            if(!r.Read() || r.IsDBNull(0) || r.GetInt64(0)!=snapshot.StampUnix || r.GetInt32(1)!=snapshot.Pages ||
+                r.GetInt32(2)!=snapshot.Orders.Count || r.GetInt64(3)!=snapshot.Orders.Count)
                 throw new InvalidDataException($"星域 {snapshot.RegionId} 导入后事务内校验失败，全部回滚。");
         }
+        ct.ThrowIfCancellationRequested();
         tx.Commit();
+        Interlocked.Increment(ref _marketVersion);
     }
 
     public void UpsertMarketHistory(int regionId, int typeId, IReadOnlyList<MarketHistoryRow> rows,
         long? fetchedUnix = null, long? expiresUnix = null)
     {
+        if(rows.Any(r=>r.RegionId!=regionId || r.TypeId!=typeId || r.Volume<0 || !DateOnly.TryParseExact(r.Date,"yyyy-MM-dd",out _)))
+            throw new InvalidDataException("历史记录的星域、物品、成交量或日期无效。");
         if (fetchedUnix.HasValue != expiresUnix.HasValue)
             throw new ArgumentException("历史抓取时间与过期时间必须同时提供。");
         if (fetchedUnix is <= 0 || fetchedUnix.HasValue && expiresUnix!.Value <= fetchedUnix.Value)
@@ -833,7 +958,8 @@ public sealed class DealerDb : IDisposable
         {
             using var replace = conn.CreateCommand();
             replace.Transaction = tx;
-            replace.CommandText = "DELETE FROM market_history WHERE region_id = $region AND type_id = $tid;";
+            replace.CommandText = "DELETE FROM market_history WHERE region_id=$region AND type_id=$tid AND date NOT IN (SELECT value FROM json_each($dates));";
+            replace.Parameters.AddWithValue("$dates",System.Text.Json.JsonSerializer.Serialize(rows.Select(r=>r.Date)));
             replace.Parameters.AddWithValue("$region", regionId);
             replace.Parameters.AddWithValue("$tid", typeId);
             replace.ExecuteNonQuery();
@@ -848,7 +974,9 @@ public sealed class DealerDb : IDisposable
                 highest = excluded.highest,
                 lowest = excluded.lowest,
                 order_count = excluded.order_count,
-                volume = excluded.volume;
+                volume = excluded.volume
+            WHERE (average,highest,lowest,order_count,volume) <>
+                  (excluded.average,excluded.highest,excluded.lowest,excluded.order_count,excluded.volume);
             """;
         var pRegion = ins.Parameters.Add("$region", SqliteType.Integer);
         var pTid = ins.Parameters.Add("$tid", SqliteType.Integer);
@@ -928,31 +1056,97 @@ public sealed class DealerDb : IDisposable
         return map;
     }
 
-    public Dictionary<int, List<OrderLevel>> LoadOrderBookByType(int regionId, bool isBuy)
+    internal const string CurrentOrders = """
+        WITH fresh AS (
+            SELECT o.*,coalesce(i.stamp,s.stamp,0) AS sampled
+            FROM hub_orders o LEFT JOIN hub_item_sync i USING(region_id,type_id)
+            LEFT JOIN hub_sync s USING(region_id)
+            WHERE o.region_id=$reg AND o.qty>0 AND o.price>0 AND o.min_volume>0
+              AND coalesce(i.stamp,s.stamp,0) BETWEEN unixepoch()-$life AND unixepoch()
+        )
+        """;
+
+    public Dictionary<int,List<OrderLevel>> LoadCurrentOrders(int regionId,bool isBuy,out long validThrough,IEnumerable<int>? types=null)
+    {
+        using var conn=OpenConnection();
+        using var cmd=conn.CreateCommand();
+        var life=Services.MarketFreshness.CurrentSeconds(regionId);
+        var filter=types==null?"":" AND type_id IN (SELECT value FROM json_each($ids))";
+        cmd.CommandText=CurrentOrders+$"""
+            SELECT type_id,price,qty,min_volume,sampled FROM fresh WHERE is_buy=$buy{filter}
+            ORDER BY type_id,price {(isBuy?"DESC":"ASC")},min_volume,order_id
+            """;
+        cmd.Parameters.AddWithValue("$buy",isBuy);
+        if(types!=null)cmd.Parameters.AddWithValue("$ids",System.Text.Json.JsonSerializer.Serialize(types));
+        cmd.Parameters.AddWithValue("$reg",regionId);
+        cmd.Parameters.AddWithValue("$life",life);
+        using var reader=cmd.ExecuteReader();
+        var orders=new Dictionary<int,List<OrderLevel>>();
+        validThrough=long.MaxValue;
+        while(reader.Read())
+        {
+            int type=reader.GetInt32(0);
+            double price=reader.GetDouble(1);
+            if(!double.IsFinite(price))continue;
+            if(!orders.TryGetValue(type,out var book))orders[type]=book=[];
+            book.Add(new(price,reader.GetInt64(2),reader.GetInt64(3)));
+            validThrough=Math.Min(validThrough,reader.GetInt64(4)+life);
+        }
+        return orders;
+    }
+
+    public Dictionary<int, List<OrderLevel>> LoadOrderBookByType(int regionId, bool isBuy,
+        IEnumerable<int>? types=null, CancellationToken ct=default)
     {
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
-        var dir = isBuy ? "DESC" : "ASC";
         cmd.CommandText = $"""
             SELECT type_id, price, qty, min_volume
-            FROM hub_orders
+            FROM hub_orders {(types==null ? "" : "INDEXED BY idx_hub_orders_lookup")}
             WHERE region_id = $reg AND is_buy = $buy
-            ORDER BY type_id, price {dir}, min_volume ASC;
+              {(types==null ? "" : "AND type_id IN (SELECT value FROM json_each($ids))")}
+            ORDER BY order_id;
             """;
         cmd.Parameters.AddWithValue("$reg", regionId);
         cmd.Parameters.AddWithValue("$buy", isBuy ? 1 : 0);
 
+        if(types!=null)cmd.Parameters.AddWithValue("$ids",System.Text.Json.JsonSerializer.Serialize(types));
         using var r = cmd.ExecuteReader();
         var map = new Dictionary<int, List<OrderLevel>>();
         while (r.Read())
         {
+            ct.ThrowIfCancellationRequested();
             var tid = r.GetInt32(0);
             if (!map.TryGetValue(tid, out var list))
             {
                 list = [];
                 map[tid] = list;
             }
-            list.Add(new OrderLevel(r.GetDouble(1), r.GetInt32(2), r.GetInt32(3)));
+            var order=new OrderLevel(r.GetDouble(1), r.GetInt64(2), r.GetInt64(3));
+            if(order.Price<=0 || !double.IsFinite(order.Price) || order.Remaining<=0 || order.MinVolume<=0)
+                throw new InvalidDataException("订单数据无效，请重新同步。");
+            list.Add(order);
+        }
+        // Keep order_id priority for equal prices and minimums. Small books can sort in place.
+        bool After(OrderLevel a, OrderLevel b) => a.Price==b.Price ? a.MinVolume>b.MinVolume :
+            isBuy ? a.Price<b.Price : a.Price>b.Price;
+        foreach(var (id,orders) in map)
+        {
+            ct.ThrowIfCancellationRequested();
+            for(int i=1;i<orders.Count;i++)
+            {
+                var current=orders[i];
+                if(!After(orders[i-1],current))continue;
+                if(orders.Count>16)
+                {
+                    var sorted=isBuy ? orders.OrderByDescending(o=>o.Price) : orders.OrderBy(o=>o.Price);
+                    map[id]=sorted.ThenBy(o=>o.MinVolume).ToList();
+                    break;
+                }
+                int j=i;
+                do { orders[j]=orders[j-1]; j--; } while(j>0 && After(orders[j-1],current));
+                orders[j]=current;
+            }
         }
         return map;
     }
@@ -994,7 +1188,7 @@ public sealed class DealerDb : IDisposable
         using var r = cmd.ExecuteReader();
         var list = new List<OrderLevel>();
         while (r.Read())
-            list.Add(new OrderLevel(r.GetDouble(0), r.GetInt32(1), r.GetInt32(2)));
+            list.Add(new OrderLevel(r.GetDouble(0), r.GetInt64(1), r.GetInt64(2)));
         return list;
     }
 
@@ -1008,7 +1202,7 @@ public sealed class DealerDb : IDisposable
                    SUM(volume * average) / NULLIF(SUM(volume), 0)
             FROM market_history
             WHERE region_id = $reg
-              AND date BETWEEN date('now', '-29 days') AND date('now')
+              AND date >= date('now', '-30 days') AND date < date('now')
             GROUP BY type_id;
             """;
         cmd.Parameters.AddWithValue("$reg", regionId);
@@ -1021,12 +1215,15 @@ public sealed class DealerDb : IDisposable
         return map;
     }
 
-    public IReadOnlyList<MarketHistoryRow> GetTypeHistory(int regionId, int typeId)
+    public IReadOnlyList<MarketHistoryRow> GetTypeHistory(int regionId, int typeId)=>GetTypeHistory(regionId,typeId,out _);
+
+    public IReadOnlyList<MarketHistoryRow> GetTypeHistory(int regionId,int typeId,out long fetched)
     {
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            SELECT region_id, type_id, date, average, highest, lowest, order_count, volume
+            SELECT region_id, type_id, date, average, highest, lowest, order_count, volume,
+                   (SELECT fetched FROM market_history_sync WHERE region_id=$reg AND type_id=$tid)
             FROM market_history
             WHERE region_id = $reg AND type_id = $tid
             ORDER BY date DESC;
@@ -1035,8 +1232,10 @@ public sealed class DealerDb : IDisposable
         cmd.Parameters.AddWithValue("$tid", typeId);
         using var r = cmd.ExecuteReader();
         var list = new List<MarketHistoryRow>();
+        fetched=0;
         while (r.Read())
         {
+            if(list.Count==0 && !r.IsDBNull(8))fetched=r.GetInt64(8);
             list.Add(new MarketHistoryRow(
                 r.GetInt32(0), r.GetInt32(1), r.GetString(2),
                 r.GetDouble(3), r.GetDouble(4), r.GetDouble(5),
@@ -1072,7 +1271,11 @@ public sealed class DealerDb : IDisposable
         return map;
     }
 
-    public void SaveToken(AuthTokenRecord record)
+    public event Action<long>? AuthorizationChanged;
+
+    public void SaveToken(AuthTokenRecord record) => SaveToken(record,null);
+
+    internal void SaveToken(AuthTokenRecord record,AuthTokenRecord? previous)
     {
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
@@ -1080,8 +1283,9 @@ public sealed class DealerDb : IDisposable
             INSERT INTO auth_tokens (
                 character_id, character_name, scopes,
                 protected_refresh_token, access_token, expires_at, needs_relogin
-            ) VALUES (
-                $cid, $name, $scopes, $rt, $at, $exp, $relogin
+            ) SELECT $cid, $name, $scopes, $rt, $at, $exp, $relogin
+            WHERE $previous IS NULL OR EXISTS (
+                SELECT 1 FROM auth_tokens WHERE character_id=$cid AND needs_relogin=0 AND protected_refresh_token=$previous
             )
             ON CONFLICT(character_id) DO UPDATE SET
                 character_name = excluded.character_name,
@@ -1098,7 +1302,11 @@ public sealed class DealerDb : IDisposable
         cmd.Parameters.AddWithValue("$at", record.AccessToken);
         cmd.Parameters.AddWithValue("$exp", record.ExpiresAtUnix);
         cmd.Parameters.AddWithValue("$relogin", record.NeedsRelogin ? 1 : 0);
-        cmd.ExecuteNonQuery();
+        // A refresh that finishes after removal must never recreate the login.
+        cmd.Parameters.AddWithValue("$previous",(object?)previous?.ProtectedRefreshToken??DBNull.Value);
+        if(cmd.ExecuteNonQuery()!=1)throw new InvalidDataException("角色授权已更改，请重新登录。");
+        if(previous==null || previous.Scopes!=record.Scopes || previous.CharacterName!=record.CharacterName)
+            AuthorizationChanged?.Invoke(record.CharacterId);
     }
 
     public AuthTokenRecord? GetToken(long? characterId = null)
@@ -1126,7 +1334,7 @@ public sealed class DealerDb : IDisposable
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "UPDATE auth_tokens SET needs_relogin = 1 WHERE character_id = $cid;";
         cmd.Parameters.AddWithValue("$cid", characterId);
-        cmd.ExecuteNonQuery();
+        if(cmd.ExecuteNonQuery()>0)AuthorizationChanged?.Invoke(characterId);
     }
 
     public void DeleteToken(long characterId)
@@ -1135,7 +1343,7 @@ public sealed class DealerDb : IDisposable
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "DELETE FROM auth_tokens WHERE character_id = $cid;";
         cmd.Parameters.AddWithValue("$cid", characterId);
-        cmd.ExecuteNonQuery();
+        if(cmd.ExecuteNonQuery()>0)AuthorizationChanged?.Invoke(characterId);
     }
 
     public string BackupToDirectory(string backupDir, string reason = "manual")
@@ -1248,6 +1456,24 @@ public sealed class DealerDb : IDisposable
         var pilots = new List<(long,string,string)>();
         while (r.Read()) pilots.Add((r.GetInt64(0),r.GetString(1),r.GetString(2)));
         return pilots;
+    }
+
+    public (string Build,bool HasTypes,long Origin,long Destination,int Pilots) DashboardStatus(int origin,int destination)
+    {
+        using var conn=OpenConnection();
+        using var cmd=conn.CreateCommand();
+        cmd.CommandText="""
+            SELECT COALESCE((SELECT value FROM sde_meta WHERE key='build_number'),'未导入'),
+                   EXISTS(SELECT 1 FROM sde_types),
+                   COALESCE((SELECT stamp FROM hub_sync WHERE region_id=$a),0),
+                   COALESCE((SELECT stamp FROM hub_sync WHERE region_id=$b),0),
+                   (SELECT count(*) FROM auth_tokens);
+            """;
+        cmd.Parameters.AddWithValue("$a",origin);
+        cmd.Parameters.AddWithValue("$b",destination);
+        using var r=cmd.ExecuteReader();
+        r.Read();
+        return (r.GetString(0),r.GetBoolean(1),r.GetInt64(2),r.GetInt64(3),r.GetInt32(4));
     }
 
     public (int Types,int Groups) SdeCounts()

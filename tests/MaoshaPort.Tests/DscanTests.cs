@@ -30,6 +30,12 @@ internal static class DscanTests
         AssertEx.Equal(6, result.LineCount);
         AssertEx.True(result.IsShipScan);
         AssertEx.Equal(3, result.OnGridCount);
+        AssertEx.SequenceEqual(new[] { "Huginn", "Huginn", "Curse", "Jita" }, result.Entries);
+        var mixed=DscanAnalyzer.AnalyzeInput("1\t\tName\t-\r\t1\t\tWrong\t1 km\r2\tX\tEmpty\t\r0\tA\tB\t2 km");
+        AssertEx.Equal(4, mixed.LineCount);
+        AssertEx.Equal(0, mixed.OnGridCount);
+        AssertEx.SequenceEqual(new[] { "Name" }, mixed.Entries);
+        AssertEx.SequenceEqual(new[] { "Ada", "Scout" }, DscanAnalyzer.AnalyzeInput(" Ada \rada\nScout").Entries);
         var local = DscanAnalyzer.AnalyzeInput("\n Alice \r\nBob\n\n");
         AssertEx.Equal(2, local.LineCount);
         AssertEx.False(local.IsShipScan);
@@ -40,11 +46,11 @@ internal static class DscanTests
 
     private static void ManualPayload()
     {
-        var counts = new Dictionary<long, int> { [11959] = 2, [11961] = 3, [20125] = 0, [999] = 5 };
+        var counts = new Dictionary<long, int> { [11959] = 2, [11961] = 3, [20125] = 0, [97904] = 4, [999] = 5 };
         var payload = DscanAnalyzer.BuildManualPayload(counts);
-        AssertEx.SequenceEqual(new long[] { 11961, 11959 }, payload.Select(entry => entry.TypeId));
-        AssertEx.SequenceEqual(new[] { 3, 2 }, payload.Select(entry => entry.Count));
-        AssertEx.SequenceEqual(new long[] { 11961, 11971, 11959, 20125 }, DscanAnalyzer.ReconShips.Select(ship => ship.TypeId));
+        AssertEx.SequenceEqual(new long[] { 11961, 11959, 97904 }, payload.Select(entry => entry.TypeId));
+        AssertEx.SequenceEqual(new[] { 3, 2, 4 }, payload.Select(entry => entry.Count));
+        AssertEx.SequenceEqual(new long[] { 11961, 11971, 11959, 20125, 97904 }, DscanAnalyzer.ReconShips.Select(ship => ship.TypeId));
     }
 
     private static void AggregateRules()

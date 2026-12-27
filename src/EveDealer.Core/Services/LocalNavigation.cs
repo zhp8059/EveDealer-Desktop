@@ -20,47 +20,72 @@ public static class LocalNavigation
         return ids;
     }
 
+    // The atlas uses astronomical ly. The jump drive uses the CCP value from the map data guide.
+    const double JumpLy=9_460_000_000_000_000d/SdeAtlas.MetersPerLy;
+
     public static double Distance(StarSystem a,StarSystem b)
     {
         var p=a.Position; var q=b.Position;
         if(p.Length<3 || q.Length<3)return double.PositiveInfinity;
         var x=p[0]-q[0]; var y=p[1]-q[1]; var z=p[2]-q[2];
-        // Stored atlases use astronomical ly. Jump drives use CCP's shorter ly (developers.eveonline.com/docs/guides/map-data/).
-        const double jumpLy=9_460_000_000_000_000d/SdeAtlas.MetersPerLy;
-        return Math.Sqrt(x*x+y*y+z*z)/jumpLy;
+        return Math.Sqrt(x*x+y*y+z*z)/JumpLy;
     }
 
     // Static reachability only. A valid cyno, system access and the pilot's timers are not in the SDE.
     public static JumpRouteResponse Jump(StarmapIndex map,JumpShip ship,JumpRouteQuery query,CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         var radius=StarmapAnalyzer.GetDisplayedRangeLy(ship,query.Jdc);
+        if (query.Jdc is <0 or >5 || query.Jfc is <0 or >5 || query.Jf is <0 or >5 ||
+            !double.IsFinite(radius) || radius<=0 || !double.IsFinite(ship.FuelPerLy) || ship.FuelPerLy<=0 ||
+            !double.IsFinite(ship.FatigueMultiplier) || ship.FatigueMultiplier<0)
+            throw new InvalidDataException("请核对跳跃技能和舰船参数。");
         var blocked=query.Avoid?.ToHashSet()??[];
         var result=new JumpRouteResponse{RangeLy=radius,FuelName=ship.FuelName,FuelTypeId=ship.FuelTypeId};
-        var from=map.SystemsById[query.From];
-        if(blocked.Contains(from.Id)||from.RegionId==10000070) throw new InvalidDataException("起点在避开列表或属于特殊空间。");
+        static bool Located(StarSystem s) => s.Position is [var x,var y,var z,..] &&
+            double.IsFinite(x) && double.IsFinite(y) && double.IsFinite(z);
+        if (!map.SystemsById.TryGetValue(query.From,out var from) || !Located(from))
+            throw new InvalidDataException("起点或坐标无效。");
+        if(blocked.Contains(from.Id)||from.RegionId is 10000070 or >=11000000) throw new InvalidDataException("起点在避开列表或属于特殊空间。");
         var candidates=map.SystemsById.Values.Where(s=>s.Security<0.45 && !blocked.Contains(s.Id)
-            && s.RegionId!=10000070 && s.RegionId<11000000 && map.GetNeighbourIds(s.Id).Count>0).ToArray();
+            && s.RegionId!=10000070 && s.RegionId<11000000 && map.GetNeighbourIds(s.Id).Count>0 && Located(s)).ToArray();
+        // Nearby X/Z cells only narrow the search. Each edge still uses the full 3D distance.
+        double size=Math.BitIncrement(radius*JumpLy);
+        (int X,int Z) Cell(StarSystem s) => ((int)Math.Floor(s.Position[0]/size),(int)Math.Floor(s.Position[2]/size));
+        var cells=Enumerable.Range(0,candidates.Length).ToLookup(i=>Cell(candidates[i]));
+        var nextIds=new List<int>();
         double fatigue=0,waitBeforeNext=0;
         foreach(var end in (query.Waypoints??[]).Append(query.To))
         {
             if(end==from.Id)continue;
-            var open=candidates.ToDictionary(s=>s.Id);
-            if(!open.ContainsKey(end))throw new InvalidDataException("途经或终点位于高安、特殊空间或避开列表。");
-            open.Remove(from.Id);
+            if(!candidates.Any(s=>s.Id==end))throw new InvalidDataException("途经或终点无效、位于高安、特殊空间或避开列表。");
+            var visited=new bool[candidates.Length];
             var queue=new Queue<StarSystem>();
             queue.Enqueue(from);
             var previous=new Dictionary<long,StarSystem>();
             while(!previous.ContainsKey(end) && queue.TryDequeue(out var current))
             {
                 ct.ThrowIfCancellationRequested();
-                foreach(var next in open.Values)
+                var (x,z)=Cell(current);
+                nextIds.Clear();
+                for(int dx=-1;dx<=1;dx++)
+                for(int dz=-1;dz<=1;dz++)
+                foreach(int i in cells[(x+dx,z+dz)])
                 {
-                    var distance=Distance(current,next);
+                    if(visited[i] || candidates[i].Id==from.Id)continue;
+                    var distance=Distance(current,candidates[i]);
                     if(!(distance>0 && distance<=radius))continue;
+                    visited[i]=true;
+                    nextIds.Add(i);
+                }
+                // Preserve atlas order when multiple shortest paths exist.
+                nextIds.Sort();
+                foreach(int i in nextIds)
+                {
+                    var next=candidates[i];
                     previous.Add(next.Id,current);
-                    queue.Enqueue(next);
-                    open.Remove(next.Id);
                     if(next.Id==end)break;
+                    queue.Enqueue(next);
                 }
             }
             if(!previous.ContainsKey(end))throw new InvalidDataException("当前射程和避开条件下没有可用的跳跃路线。");

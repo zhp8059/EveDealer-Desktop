@@ -41,13 +41,13 @@ public sealed class IndustryEngine
     public static long CalcRequiredMaterial(long baseQtyPerRun, int runs, int me, double facilityMaterialBonusPercent, bool isReaction)
     {
         if (baseQtyPerRun <= 0 || runs <= 0) return 0;
-        var meFactor = isReaction ? 1.0 : Math.Max(0.0, 1.0 - Math.Clamp(me, 0, 10) / 100.0);
-        var facFactor = Math.Max(0.0, 1.0 - facilityMaterialBonusPercent / 100.0);
-        var raw = runs * baseQtyPerRun * meFactor * facFactor;
-        return Math.Max(runs, (long)Math.Ceiling(raw - 1e-9));
+        if (!double.IsFinite(facilityMaterialBonusPercent) || facilityMaterialBonusPercent is < -900 or >=100)
+            throw new ArgumentOutOfRangeException(nameof(facilityMaterialBonusPercent));
+        return ManufacturingScheduler.MaterialQuantity(baseQtyPerRun,runs,isReaction?0:Math.Clamp(me,0,10),
+            1m-(decimal)facilityMaterialBonusPercent/100m);
     }
 
-    public enum Pricing { Auto,Sell,Midpoint,Buy }
+    public enum Pricing { Auto,Sell,Midpoint,Buy,Average,Adjusted,Custom }
 
     public BlueprintCalcResult? CalculateBlueprint(
         int blueprintTypeId,
@@ -57,14 +57,27 @@ public sealed class IndustryEngine
         int te = 0,
         double facilityMaterialBonusPercent = 0,
         double facilityTimeBonusPercent = 0,
-        double systemCostIndexPercent = 5.0,
+        double? systemCostIndexPercent = null,
         double facilityTaxPercent = 0.25,
         double sccTaxPercent = 4.0,
-        double salesTaxPercent = 1.5,
-        double brokerFeePercent = 1.0,
+        double salesTaxPercent = 7.5,
+        double brokerFeePercent = 3.0,
         int priceRegionId = 10000002, Pricing materials=Pricing.Auto, Pricing product=Pricing.Auto,
-        double materialPercent=100,double productPercent=100)
+        double materialPercent=100,double productPercent=100,double systemFeeBonusPercent=0,IReadOnlyDictionary<int,int>? activeSkills=null,double alphaPercent=0,IndustryIndex? index=null)
     {
+        if(activity is not ("manufacturing" or "reaction"))return null;
+        if(runs<=0 || !double.IsFinite(facilityTimeBonusPercent) || facilityTimeBonusPercent is < -900 or >=100)
+            throw new ArgumentException("流程数或工时加成无效");
+        index??=systemCostIndexPercent is double manualIndex
+            ? new IndustryIndex(0,activity,manualIndex/100,null,"手工指数",true)
+            : _industry.Index(activity:activity);
+        if(index.Activity!=activity)throw new ArgumentException("活动与指数不匹配");
+        var sci=index.Rate*100;
+        if(!MarketFees.Valid(salesTaxPercent,brokerFeePercent) || !double.IsFinite(facilityTaxPercent+sccTaxPercent+sci+alphaPercent) ||
+           facilityTaxPercent+sccTaxPercent+alphaPercent>=100 || facilityTaxPercent is <0 or >10 || sccTaxPercent is <0 or >=100 || alphaPercent is <0 or >.25 || sci is <0 or >100)
+            throw new ArgumentException("税费或指数超出范围");
+        if(!double.IsFinite(systemFeeBonusPercent) || systemFeeBonusPercent is <0 or >100)
+            throw new ArgumentOutOfRangeException(nameof(systemFeeBonusPercent));
         if(!double.IsFinite(materialPercent) || !double.IsFinite(productPercent) ||
             materialPercent is <=0 or >1000 || productPercent is <=0 or >1000)
             throw new ArgumentOutOfRangeException(nameof(materialPercent));
@@ -73,18 +86,19 @@ public sealed class IndustryEngine
         cmd.CommandText="SELECT 1 FROM sqlite_master WHERE type='table' AND name='custom_prices'";
         string custom=cmd.ExecuteScalar()==null?"NULL":"(SELECT price FROM custom_prices WHERE type_id=i.id AND price>0)";
         // A production tree may call this for every component. Only the ranking needs full market maps.
-        cmd.CommandText=$"""
-            WITH ids(id) AS (
+        cmd.CommandText=DealerDb.CurrentOrders+$"""
+            , ids(id) AS (
                 SELECT material_type_id FROM sde_activity_materials WHERE blueprint_type_id=$bp AND activity=$act
                 UNION SELECT product_type_id FROM sde_activity_products WHERE blueprint_type_id=$bp AND activity=$act
             )
-            SELECT i.id, COALESCE(p.average_price,p.adjusted_price,0), COALESCE(p.adjusted_price,p.average_price),
-              (SELECT min(price) FROM hub_orders WHERE region_id=$reg AND type_id=i.id AND is_buy=0),
-              (SELECT max(price) FROM hub_orders WHERE region_id=$reg AND type_id=i.id AND is_buy=1),
+            SELECT i.id, p.average_price, p.adjusted_price,
+              (SELECT min(price) FROM fresh WHERE type_id=i.id AND is_buy=0),
+              (SELECT max(price) FROM fresh WHERE type_id=i.id AND is_buy=1),
               {custom}, EXISTS(SELECT 1 FROM sde_activity_products WHERE product_type_id=i.id AND activity IN ('manufacturing','reaction'))
-            FROM ids i LEFT JOIN market_prices p ON p.type_id=i.id
+            FROM ids i LEFT JOIN current_market_prices p ON p.type_id=i.id
             """;
         cmd.Parameters.AddWithValue("$reg",priceRegionId);
+        cmd.Parameters.AddWithValue("$life",MarketFreshness.CurrentSeconds(priceRegionId));
         cmd.Parameters.AddWithValue("$bp",blueprintTypeId);
         cmd.Parameters.AddWithValue("$act",activity);
         Dictionary<int,double> inputs=[],outputs=[],adjusted=[];
@@ -95,26 +109,30 @@ public sealed class IndustryEngine
             int id=r.GetInt32(0);
             double Value(int i)=>r.IsDBNull(i)?0:Math.Max(0,r.GetDouble(i));
             double sell=Value(3),buy=Value(4),manual=Value(5);
-            var fallback=manual>0?manual:sell>0?sell:Value(1);
+            var fallback=manual>0?manual:sell>0?sell:Value(1)>0?Value(1):Value(2);
             double Price(Pricing mode)=>manual>0?manual:mode switch
             {
-                Pricing.Sell=>sell,Pricing.Buy=>buy,Pricing.Midpoint=>buy>0 && sell>0?(sell+buy)/2:0,_=>fallback
+                Pricing.Average=>Value(1),Pricing.Adjusted=>Value(2),Pricing.Custom=>0,Pricing.Sell=>sell,Pricing.Buy=>buy,Pricing.Midpoint=>buy>0 && sell>0?(sell+buy)/2:0,_=>fallback
             };
-            inputs[id]=Price(materials)*(materialPercent/100);
-            outputs[id]=Price(product)*(productPercent/100);
-            adjusted[id]=r.IsDBNull(2)?fallback:r.GetDouble(2);
+            inputs[id]=Price(materials)*(materialPercent/100)*(materials==Pricing.Buy?1+brokerFeePercent/100:1);
+            outputs[id]=product==Pricing.Buy?manual:Price(product);
+            adjusted[id]=Value(2);
             if(r.GetBoolean(6))craftable.Add(id);
         }
-        return CalculateBlueprint(conn, inputs, adjusted, craftable,
+        var result=CalculateBlueprint(conn, inputs, adjusted, craftable,
             blueprintTypeId, activity, runs, me, te, facilityMaterialBonusPercent, facilityTimeBonusPercent,
-            systemCostIndexPercent, facilityTaxPercent, sccTaxPercent, salesTaxPercent, brokerFeePercent,outputs);
+            sci*(1-systemFeeBonusPercent/100), facilityTaxPercent+alphaPercent, sccTaxPercent, salesTaxPercent, product==Pricing.Buy?0:brokerFeePercent,outputs,activeSkills,
+            bids:product==Pricing.Buy?id=>_db.LoadCurrentOrders(priceRegionId,true,out _,[id]).GetValueOrDefault(id)??[]:null,
+            productPercent:productPercent);
+        return result is null ? null : result with {Index=index};
     }
 
     private static BlueprintCalcResult? CalculateBlueprint(Microsoft.Data.Sqlite.SqliteConnection conn,
         Dictionary<int,double> priceMap, Dictionary<int,double> adjMap, HashSet<int> craftable,
         int blueprintTypeId, string activity, int runs, int me, int te, double facilityMaterialBonusPercent,
         double facilityTimeBonusPercent, double systemCostIndexPercent, double facilityTaxPercent,
-        double sccTaxPercent, double salesTaxPercent, double brokerFeePercent,Dictionary<int,double>? productPrices=null)
+        double sccTaxPercent, double salesTaxPercent, double brokerFeePercent,Dictionary<int,double>? productPrices=null,IReadOnlyDictionary<int,int>? activeSkills=null,
+        Dictionary<int,List<OrderLevel>>? asks=null,Func<int,IReadOnlyList<OrderLevel>>? bids=null,double productPercent=100)
     {
         runs = Math.Max(1, runs);
         var isReaction = activity.Equals("reaction", StringComparison.OrdinalIgnoreCase);
@@ -135,17 +153,22 @@ public sealed class IndustryEngine
         long prodQtyPerRun = 1;
         using (var cmd = conn.CreateCommand())
         {
-            cmd.CommandText = "SELECT product_type_id, quantity FROM sde_activity_products WHERE blueprint_type_id = $bp AND activity = $act LIMIT 1;";
+            cmd.CommandText = "SELECT product_type_id, quantity, COALESCE(probability,1) FROM sde_activity_products WHERE blueprint_type_id = $bp AND activity = $act LIMIT 2;";
             cmd.Parameters.AddWithValue("$bp", blueprintTypeId);
             cmd.Parameters.AddWithValue("$act", activity);
             using var r = cmd.ExecuteReader();
-            if (r.Read()) { prodTypeId = r.GetInt32(0); prodQtyPerRun = r.GetInt64(1); }
+            if(!r.Read() || r.GetDouble(2)!=1)return null;
+            prodTypeId = r.GetInt32(0);
+            prodQtyPerRun = r.GetInt64(1);
+            if(r.Read())return null;
         }
         var prodName = prodTypeId > 0 ? GetTypeName(conn, prodTypeId) : "-";
-        var totalProdQty = prodQtyPerRun * runs;
+        if(prodTypeId<=0 || prodQtyPerRun<=0 || baseTime<=0)return null;
+        var totalProdQty = checked(prodQtyPerRun * runs);
 
         var materials = new List<BlueprintMaterialLine>();
         double eiv = 0;
+        bool adjustedComplete=true;
         double matCost = 0;
 
         using (var cmd = conn.CreateCommand())
@@ -170,7 +193,17 @@ public sealed class IndustryEngine
                 var vol = r.GetDouble(3);
                 var reqQty = CalcRequiredMaterial(baseQty, runs, me, facilityMaterialBonusPercent, isReaction);
                 var unitPrice = priceMap.TryGetValue(mid, out var p) ? p : 0;
-                var adj = adjMap.TryGetValue(mid, out var a) ? a : unitPrice;
+                if(baseQty<=0)return null;
+                if(asks!=null)
+                {
+                    if(AppraisalService.BudgetUnitPrice(asks.GetValueOrDefault(mid)??[],reqQty) is not double price)return null;
+                    unitPrice=price;
+                }
+                if(!adjMap.TryGetValue(mid,out var adj) || adj<=0)
+                {
+                    adjustedComplete=false;
+                    adj=unitPrice;
+                }
                 eiv += adj * baseQty * runs;
                 var lineCost = unitPrice * reqQty;
                 matCost += lineCost;
@@ -178,6 +211,7 @@ public sealed class IndustryEngine
             }
         }
 
+        if(materials.Count==0)return null;
         var skills = new List<(int, string, int)>();
         using (var cmd = conn.CreateCommand())
         {
@@ -195,13 +229,25 @@ public sealed class IndustryEngine
 
         var teFactor = isReaction ? 1.0 : Math.Max(0.0, 1.0 - Math.Clamp(te, 0, 20) / 100.0);
         var timeBonusFactor = Math.Max(0.0, 1.0 - facilityTimeBonusPercent / 100.0);
-        var totalSeconds = baseTime * runs * teFactor * timeBonusFactor;
+        var skillFactor=activeSkills==null?1.0:isReaction?1-.04*activeSkills.GetValueOrDefault(45746):
+            (double)ManufacturingScheduler.SkillTime(activeSkills,skills.Select(s=>s.Item1));
+        var totalSeconds = (double)baseTime * runs * teFactor * timeBonusFactor*skillFactor;
 
-        var installFee = eiv * ((systemCostIndexPercent + facilityTaxPercent + sccTaxPercent) / 100.0);
+        var installationRate = (systemCostIndexPercent + facilityTaxPercent + sccTaxPercent) / 100.0;
+        var installFee = installationRate==0 ? 0 : eiv * installationRate;
         var totalCost = matCost + installFee;
 
         var unitProdPrice = prodTypeId > 0 && (productPrices??priceMap).TryGetValue(prodTypeId, out var pp) ? pp : 0;
         var grossRev = unitProdPrice * totalProdQty;
+        // 即时出售只允许手工价覆盖盘口，买一不能代表整批收入。
+        if(bids!=null && unitProdPrice<=0)
+        {
+            try{grossRev=AppraisalService.WalkDepth(bids(prodTypeId),totalProdQty)??0;}
+            catch(OverflowException){grossRev=0;}
+            unitProdPrice=grossRev/totalProdQty;
+        }
+        grossRev*=productPercent/100;
+        unitProdPrice*=productPercent/100;
         var netRev = grossRev * (1.0 - (salesTaxPercent + brokerFeePercent) / 100.0);
         var profit = netRev - totalCost;
         var roi = totalCost > 0 ? profit / totalCost * 100.0 : 0;
@@ -209,9 +255,84 @@ public sealed class IndustryEngine
 
         return new BlueprintCalcResult(
             blueprintTypeId, bpName, activity, prodTypeId, prodName, totalProdQty,
-            runs, me, te, totalSeconds, eiv, matCost, installFee, totalCost,
-            unitProdPrice, grossRev, netRev, profit, roi, iskPerHour, materials, skills);
+            runs, isReaction?0:Math.Clamp(me,0,10), isReaction?0:Math.Clamp(te,0,20), totalSeconds, eiv, matCost, installFee, totalCost,
+            unitProdPrice, grossRev, netRev, profit, roi, iskPerHour, materials, skills){HasAdjustedPrices=adjustedComplete,RequiresAdjustedPrices=installationRate>0};
     }
+
+    public (List<(int Depth,BlueprintCalcResult Job)> Jobs,Dictionary<int,long> Purchases,List<string> Notes)
+        ExpandProduction(BlueprintCalcResult root,int depthLimit,int region,double materialBonus,double timeBonus,
+            Func<int,string,int,BlueprintCalcResult?>? childQuote=null)
+    {
+        if(depthLimit is <1 or >10)throw new ArgumentOutOfRangeException(nameof(depthLimit));
+        var jobs=new List<(int,BlueprintCalcResult)>{(0,root)};
+        var purchases=new Dictionary<int,long>();
+        var surplus=new Dictionary<int,long>();
+        var names=new Dictionary<int,string>();
+        var frontier=new List<(BlueprintCalcResult Job,HashSet<int> Path)>{(root,[root.ProductTypeId])};
+        using var conn=_db.OpenConnection();
+        using var find=conn.CreateCommand();
+        find.CommandText="""
+            SELECT p.blueprint_type_id,p.activity,p.quantity
+            FROM sde_activity_products p
+            WHERE p.product_type_id=$id AND p.activity IN ('manufacturing','reaction')
+              AND coalesce(p.probability,1)=1 AND p.quantity>0
+              AND NOT EXISTS (SELECT 1 FROM sde_activity_products q WHERE q.blueprint_type_id=p.blueprint_type_id
+                              AND q.activity=p.activity AND q.product_type_id<>p.product_type_id)
+            LIMIT 2
+            """;
+        var id=find.Parameters.Add("$id",Microsoft.Data.Sqlite.SqliteType.Integer);
+        // Round once per shared component at this level. A deeper branch may consume the surplus.
+        for(int depth=1;frontier.Count>0;depth++)
+        {
+            var demand=frontier.SelectMany(x=>x.Job.Materials.Select(m=>(Material:m,x.Path)))
+                .GroupBy(x=>x.Material.TypeId).ToList();
+            frontier.Clear();
+            foreach(var group in demand)
+            {
+                int type=group.Key;
+                var material=group.First().Material;
+                long needed=group.Sum(x=>x.Material.RequiredQty);
+                long held=Math.Min(needed,surplus.GetValueOrDefault(type));
+                if(held>0)surplus[type]-=held;
+                needed-=held;
+                if(needed==0)continue;
+                if(depth<depthLimit && material.HasBlueprint)
+                {
+                    var path=group.SelectMany(x=>x.Path).ToHashSet();
+                    if(!path.Add(type))throw new InvalidOperationException($"{material.Name} 配方循环，请改为外购或降低层数。");
+                    id.Value=type;
+                    using var r=find.ExecuteReader();
+                    if(r.Read())
+                    {
+                        int bp=r.GetInt32(0);
+                        string activity=r.GetString(1);
+                        int runs=checked((int)(1+(needed-1)/r.GetInt64(2)));
+                        if(!r.Read() && (childQuote==null?CalculateBlueprint(bp,activity,runs,priceRegionId:region):childQuote(bp,activity,runs)) is {} child)
+                        {
+                            jobs.Add((depth,child));
+                            frontier.Add((child,path));
+                            surplus[type]=child.ProductQuantity-needed;
+                            names[type]=child.ProductName;
+                            continue;
+                        }
+                    }
+                }
+                purchases[type]=checked(purchases.GetValueOrDefault(type)+needed);
+            }
+        }
+        return (jobs,purchases,surplus.Where(kv=>kv.Value>0).Take(4)
+            .Select(kv=>$"中间产物 {names[kv.Key]} 盈余 {kv.Value:N0}").ToList());
+    }
+
+    public static decimal ResearchBaseSeconds(long firstLevel,int level)
+    {
+        if(firstLevel<=0 || level is <1 or >10)throw new ArgumentOutOfRangeException();
+        return (decimal)firstLevel*(ResearchSeconds[level]-ResearchSeconds[level-1])/105;
+    }
+
+    // Match preview line items before summing. Keep the PTV/JCB and the discounted index unrounded.
+    public static double ScienceJobFee(double basis, double index, double scc, double facility, double alpha = 0) =>
+        Math.Round(basis * index) + Math.Round(basis * scc) + Math.Round(basis * facility) + Math.Round(basis * alpha);
 
     public ResearchSimResult? SimulateResearch(
         int blueprintTypeId,
@@ -221,9 +342,14 @@ public sealed class IndustryEngine
         double timeMultiplier = 1.0,
         double eiv = 0,
         double systemIndexPercent = 5.0,
-        double sccTaxPercent = 4.0,
-        double facilityTaxPercent = 0.25)
+        double sccTaxPercent = 2.0,
+        double facilityTaxPercent = 0.25,
+        double alphaTaxPercent = 0)
     {
+        if(!double.IsFinite(timeMultiplier+eiv+systemIndexPercent+sccTaxPercent+facilityTaxPercent+alphaTaxPercent) ||
+           timeMultiplier<=0 || eiv<0 || systemIndexPercent is <0 or >100 || sccTaxPercent<0 ||
+           facilityTaxPercent is <0 or >10 || alphaTaxPercent is <0 or >.25 || facilityTaxPercent+sccTaxPercent+alphaTaxPercent>=100)
+            throw new ArgumentException("研究工时、费用或指数无效");
         var activity = isTimeEfficiency ? "research_time" : "research_material";
         startLevel = Math.Clamp(startLevel, 0, 9);
         targetLevel = Math.Clamp(targetLevel, startLevel + 1, 10);
@@ -240,23 +366,23 @@ public sealed class IndustryEngine
             baseTime = Convert.ToInt32(v);
         }
 
+        if(baseTime<=0)return null;
         var bpName = GetTypeName(conn, blueprintTypeId);
-        var feeRate = (systemIndexPercent + sccTaxPercent + facilityTaxPercent) / 100.0;
         var steps = new List<ResearchStepRow>();
         double totalSec = 0, totalCost = 0;
 
         for (var lvl = startLevel; lvl < targetLevel; lvl++)
         {
-            var deltaBase = baseTime * (double)(ResearchSeconds[lvl + 1] - ResearchSeconds[lvl]) / ResearchSeconds[1];
-            var effSec = deltaBase * Math.Max(0.01, timeMultiplier);
-            // EVE 官方研究费用公式：EIV * 2% * 该级基础秒数 / 105 * (系统指数 + SCC + 设施税)
-            var stepCost = eiv * 0.02 * (deltaBase / 105.0) * feeRate;
+            var deltaBase = (double)ResearchBaseSeconds(baseTime,lvl+1);
+            var effSec = deltaBase * timeMultiplier;
+            var ptv = eiv * .02 * (deltaBase / baseTime);
+            var stepCost = ScienceJobFee(ptv, systemIndexPercent / 100, sccTaxPercent / 100, facilityTaxPercent / 100, alphaTaxPercent / 100);
             totalSec += effSec;
             totalCost += stepCost;
-            steps.Add(new ResearchStepRow(lvl, lvl + 1, deltaBase, effSec, stepCost));
+            steps.Add(new ResearchStepRow(lvl, lvl + 1, deltaBase, effSec, stepCost) { Ptv = ptv });
         }
 
-        return new ResearchSimResult(blueprintTypeId, bpName, isTimeEfficiency ? "TE 研究" : "ME 研究", startLevel, targetLevel, totalSec, totalCost, steps);
+        return new ResearchSimResult(blueprintTypeId, bpName, isTimeEfficiency ? "TE 研究" : "ME 研究", startLevel, targetLevel, totalSec, totalCost, steps){FirstLevelSeconds=baseTime};
     }
 
     public static IReadOnlyList<InventionOptionRow> SimulateInvention(
@@ -267,68 +393,84 @@ public sealed class IndustryEngine
         int targetManufacturingRuns,
         IReadOnlyDictionary<int, double>? decryptorPrices = null)
     {
+        if(!double.IsFinite(baseProbability*skillMultiplier) || baseProbability is <=0 or >1 || skillMultiplier<=0 ||
+           !double.IsFinite(datacoreAndInstallCost) || datacoreAndInstallCost<0 || baseOutputRuns<=0 || targetManufacturingRuns<=0)
+            throw new ArgumentException("发明概率、成本或流程未知或无效");
         var list = new List<InventionOptionRow>(Decryptors.Count);
         foreach (var d in Decryptors)
         {
-            var prob = Math.Clamp(baseProbability * skillMultiplier * d.ProbMultiplier, 0.0001, 1.0);
-            var outRuns = Math.Max(1, baseOutputRuns + d.RunsMod);
+            var prob = Math.Min(baseProbability * skillMultiplier * d.ProbMultiplier, 1.0);
+            var outRuns = checked(baseOutputRuns + d.RunsMod);
             var outMe = 2 + d.MeMod;
             var outTe = 4 + d.TeMod;
-            var decPrice = d.TypeId > 0 && decryptorPrices is not null && decryptorPrices.TryGetValue(d.TypeId, out var dp) ? dp : 0;
+            var decPrice = decryptorPrices?.GetValueOrDefault(d.TypeId) ?? 0;
+            bool priced = d.TypeId==0 || (decPrice>0 && double.IsFinite(decPrice));
             var attemptCost = datacoreAndInstallCost + decPrice;
             var expectedPerBpc = attemptCost / prob;
             var neededBpcs = (int)Math.Ceiling(Math.Max(1, targetManufacturingRuns) / (double)outRuns);
             var expectedAttempts = neededBpcs / prob;
 
             // 达到 >= 95% 成功取得 neededBpcs 张 BPC 所需最少尝试次数（二项分布累求）
+            priced &= prob>0 && double.IsFinite(expectedPerBpc*neededBpcs) && double.IsFinite(attemptCost*10000);
             var n95 = FindAttemptsForConfidence(prob, neededBpcs, 0.95, 10000);
             var budget95 = n95 > 0 ? n95 * attemptCost : 0;
 
-            list.Add(new InventionOptionRow(d.Name, d.TypeId, prob * 100.0, outRuns, outMe, outTe, attemptCost, expectedPerBpc, expectedAttempts, n95, budget95));
+            list.Add(new InventionOptionRow(d.Name, d.TypeId, prob * 100.0, outRuns, outMe, outTe, attemptCost, expectedPerBpc, expectedAttempts, n95, budget95){HasPrice=priced});
         }
-        return list.OrderBy(x => x.ExpectedCostPerBpc).ToList();
+        return list.OrderByDescending(x=>x.HasPrice).ThenBy(x => x.ExpectedCostPerBpc).ToList();
     }
 
     private static int FindAttemptsForConfidence(double p, int k, double target, int maxN)
     {
+        if (k>maxN) return -1;
         if (p >= 1.0) return k;
-        // 递推二项分布尾概率: dp[j] = P(X == j) (j < k), dp[k] = P(X >= k)（吸收态）
-        var dp = new double[k + 1];
-        dp[0] = 1.0;
-        for (var n = 1; n <= maxN; n++)
+        // P(the kth success occurs on trial n). Log space avoids p^k underflow for large orders.
+        double logMass=k*Math.Log(p), cumulative=0;
+        for(int n=k;n<=maxN;n++)
         {
-            dp[k] += dp[k - 1] * p;
-            for (var j = Math.Min(n, k - 1); j >= 1; j--)
-                dp[j] = dp[j] * (1.0 - p) + dp[j - 1] * p;
-            dp[0] *= (1.0 - p);
-            if (dp[k] >= target) return n;
+            cumulative+=Math.Exp(logMass);
+            if(cumulative>=target)return n;
+            logMass+=Math.Log(n*(1-p)/(n-k+1));
         }
         return -1;
     }
 
     public IReadOnlyList<ProfitRankRow> ComputeProfitRanking(
         string query = "",
-        int me = 10,
-        int te = 20,
-        double salesTaxPercent = 1.5,
-        double brokerFeePercent = 1.0,
+        int me = 0,
+        int te = 0,
+        double salesTaxPercent = 7.5,
+        double brokerFeePercent = 3.0,
         int priceRegionId = 10000002,
-        int limit = 200, CancellationToken ct = default)
+        int limit = 200, CancellationToken ct = default,IReadOnlyDictionary<int,int>? activeSkills=null,
+        double facilityPercent=.25,double sccPercent=4,bool includeIndex=true,int systemId=30000142,
+        Pricing materialMode=Pricing.Auto,Pricing productMode=Pricing.Auto)
     {
         ct.ThrowIfCancellationRequested();
         using var conn = _db.OpenConnection();
-        var priceMap = LoadPriceMap(conn, priceRegionId);
+        if(!MarketFees.Valid(salesTaxPercent,brokerFeePercent) || !double.IsFinite(facilityPercent+sccPercent) ||
+           facilityPercent is <0 or >10.25 || sccPercent<0 || facilityPercent+sccPercent>=100)
+            throw new ArgumentException("销售税、经纪费或安装费率无效");
+        var index=_industry.Index(systemId,enabled:includeIndex);
+        if(!index.Reliable)return [];
+        Dictionary<int,List<OrderLevel>>? asks=materialMode is Pricing.Sell or Pricing.Auto?new():null;
+        var priceMap = LoadPriceMap(conn,priceRegionId,materialMode,brokerFeePercent,asks);
+        var bids=productMode==Pricing.Buy?_db.LoadCurrentOrders(priceRegionId,true,out _):null;
+        var outputMap = bids!=null?LoadPriceMap(conn,priceRegionId,Pricing.Custom,0)
+            :productMode==materialMode?priceMap:LoadPriceMap(conn,priceRegionId,productMode,0);
         if (priceMap.Count == 0) return [];
         var adjMap = LoadAdjustedPriceMap(conn);
         var craftable = LoadCraftableProducts(conn);
 
-        var bps = _industry.SearchBlueprints(query, Math.Max(limit * 3, 500));
+        Func<int,IReadOnlyList<OrderLevel>>? readBids=bids==null?null:id=>bids.GetValueOrDefault(id)??[];
+        var bps = _industry.SearchBlueprints(query, int.MaxValue,true);
+        var sci=100*index.Rate;
         var rows = new List<ProfitRankRow>();
         foreach (var (bpId, _, act) in bps)
         {
             if (!act.Equals("manufacturing", StringComparison.OrdinalIgnoreCase)) continue;
             ct.ThrowIfCancellationRequested();
-            var res = CalculateBlueprint(conn, priceMap, adjMap, craftable, bpId, act, 1, me, te, 0, 0, 5.0, 0.25, 4.0, salesTaxPercent, brokerFeePercent);
+            var res = CalculateBlueprint(conn, priceMap, adjMap, craftable, bpId, act, 1, me, te, 0, 0, sci, facilityPercent, sccPercent, salesTaxPercent, productMode==Pricing.Buy?0:brokerFeePercent,outputMap,activeSkills,asks,readBids);
             if (res is null || !res.CanEstimateProfit || res.TotalCost <= 0) continue;
             rows.Add(new ProfitRankRow(
                 bpId, res.ProductTypeId, res.ProductName, "",
@@ -336,7 +478,7 @@ public sealed class IndustryEngine
                 res.UnitProductPrice, res.NetRevenue, res.Profit, res.RoiPercent, res.IskPerHour));
         }
 
-        return rows.OrderByDescending(r => r.Profit).Take(limit).ToList();
+        return rows.OrderByDescending(r => r.Profit).ThenBy(r=>r.BlueprintTypeId).Take(limit).ToList();
     }
 
     public async Task<int> SyncCostIndicesAsync(CancellationToken ct = default)
@@ -365,12 +507,17 @@ public sealed class IndustryEngine
         return cmd.ExecuteScalar()?.ToString() ?? $"Type #{typeId}";
     }
 
-    private static Dictionary<int, double> LoadPriceMap(Microsoft.Data.Sqlite.SqliteConnection conn, int regionId)
+    private static Dictionary<int, double> LoadPriceMap(Microsoft.Data.Sqlite.SqliteConnection conn, int regionId,Pricing mode,double procurementFee,Dictionary<int,List<OrderLevel>>? asks=null)
     {
         var map = new Dictionary<int, double>();
         using (var cmd = conn.CreateCommand())
         {
-            cmd.CommandText = "SELECT type_id, COALESCE(average_price, adjusted_price, 0) FROM market_prices;";
+            cmd.CommandText = mode switch
+            {
+                Pricing.Adjusted=>"SELECT type_id, adjusted_price FROM current_market_prices WHERE adjusted_price>0",
+                Pricing.Average=>"SELECT type_id, average_price FROM current_market_prices WHERE average_price>0",
+                _=>"SELECT 0,0 WHERE 0"
+            };
             using var r = cmd.ExecuteReader();
             while (r.Read())
             {
@@ -380,13 +527,27 @@ public sealed class IndustryEngine
         }
         using (var cmd = conn.CreateCommand())
         {
-            cmd.CommandText = "SELECT type_id, MIN(price) FROM hub_orders WHERE region_id = $reg AND is_buy = 0 GROUP BY type_id;";
-            cmd.Parameters.AddWithValue("$reg", regionId);
-            using var r = cmd.ExecuteReader();
-            while (r.Read())
+            var sql=mode switch
             {
-                var p = r.GetDouble(1);
-                if (p > 0) map[r.GetInt32(0)] = p;
+                Pricing.Sell or Pricing.Auto when asks!=null=>"SELECT type_id,price,qty,min_volume FROM fresh WHERE is_buy=0 ORDER BY type_id,price,min_volume,order_id",
+                Pricing.Sell or Pricing.Auto=>"SELECT type_id,MIN(price) FROM fresh WHERE is_buy=0 GROUP BY type_id",
+                Pricing.Buy=>"SELECT type_id,MAX(price) FROM fresh WHERE is_buy=1 GROUP BY type_id",
+                Pricing.Midpoint=>"SELECT type_id,(MIN(price) FILTER(WHERE is_buy=0)+MAX(price) FILTER(WHERE is_buy=1))/2.0 FROM fresh GROUP BY type_id HAVING COUNT(DISTINCT is_buy)=2",
+                _=>"SELECT 0,0 WHERE 0"
+            };
+            cmd.CommandText=DealerDb.CurrentOrders+sql;
+            cmd.Parameters.AddWithValue("$reg",regionId);
+            cmd.Parameters.AddWithValue("$life",MarketFreshness.CurrentSeconds(regionId));
+            using var r=cmd.ExecuteReader();
+            while(r.Read())
+            {
+                var id=r.GetInt32(0);
+                double p=r.GetDouble(1);
+                if(!double.IsFinite(p) || p<=0)continue;
+                map.TryAdd(id,p);
+                if(asks==null)continue;
+                if(!asks.TryGetValue(id,out var book))asks[id]=book=[];
+                book.Add(new(p,r.GetInt64(2),r.GetInt64(3)));
             }
         }
         // 自定义价格始终最高优先级（对齐原版口径）
@@ -401,6 +562,8 @@ public sealed class IndustryEngine
                 while (r.Read()) map[r.GetInt32(0)] = r.GetDouble(1);
             }
         }
+        if(mode==Pricing.Buy && procurementFee!=0)
+            foreach(int id in map.Keys)map[id]*=1+procurementFee/100;
         return map;
     }
 
@@ -408,7 +571,7 @@ public sealed class IndustryEngine
     {
         var map = new Dictionary<int, double>();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT type_id, COALESCE(adjusted_price, average_price, 0) FROM market_prices;";
+        cmd.CommandText = "SELECT type_id, COALESCE(adjusted_price, 0) FROM current_market_prices;";
         using var r = cmd.ExecuteReader();
         while (r.Read()) map[r.GetInt32(0)] = r.GetDouble(1);
         return map;

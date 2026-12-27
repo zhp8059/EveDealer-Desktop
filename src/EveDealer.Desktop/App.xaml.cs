@@ -12,15 +12,17 @@ namespace EveDealer.Desktop;
 
 public partial class App : Application
 {
-    public static string VersionLabel { get; } = "v" + (typeof(App).Assembly
+    internal static string ReleaseVersion { get; } = typeof(App).Assembly
         .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion.Split('+')[0]
-        ?? typeof(App).Assembly.GetName().Version?.ToString() ?? "未知");
+        ?? typeof(App).Assembly.GetName().Version?.ToString() ?? "未知";
+    public static string VersionLabel { get; } = ReleaseVersion.Replace("-R", " R", StringComparison.Ordinal);
 
     public DesktopServices Services { get; private set; } = null!;
 
     private bool loweredPriority;
     private void SetBackgroundPriority(bool background)
     {
+        Services?.Esi.SetBackground(background);
         if (background==loweredPriority) return;
         try
         {
@@ -108,6 +110,7 @@ public partial class App : Application
         }
         catch (Exception ex)
         {
+            RecordStage("startup",ex);
             if (e.Args.Contains("--verify-all-views")) Console.Error.WriteLine(ex);
             else MessageBox.Show(ex.Message, "EVE 工具集启动失败", MessageBoxButton.OK, MessageBoxImage.Error);
             Shutdown(1);
@@ -136,8 +139,13 @@ public partial class App : Application
             main.Opacity = 0;
             lines.Add($"VERIFY START {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
             lines.Add($"VERSION={VersionLabel}");
-            lines.Add($"DB_QUICK_CHECK={Services.Db.QuickCheck()}");
+            var dbCheck=Services.Db.QuickCheck();
+            lines.Add($"DB_QUICK_CHECK={dbCheck}");
+            if(dbCheck!="ok")throw new InvalidDataException("数据库快速检查失败");
             lines.Add($"CLR={Environment.Version} logical={Environment.ProcessorCount}");
+            lines.Add($"RUNTIME pid={Environment.ProcessId} serverGC={System.Runtime.GCSettings.IsServerGC} " +
+                $"tiered={AppContext.GetData("System.Runtime.TieredCompilation")} pgo={AppContext.GetData("System.Runtime.TieredPGO")} " +
+                $"heapLimit={AppContext.GetData("System.GC.HeapCount")} adaptation={AppContext.GetData("System.GC.DynamicAdaptationMode")}");
             // Preserve the last attempted step if a native failure prevents the final report.
             Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(logPath))!);
             File.WriteAllLines(logPath, lines);
@@ -165,7 +173,9 @@ public partial class App : Application
             var visited = new HashSet<object>();
             foreach (var r in routes)
             {
-                Step(r);
+                Step(r == "物品" ? $"{r} thread={Environment.CurrentManagedThreadId} cpuSample={Thread.GetCurrentProcessorId()}" : r);
+                var pauseBefore = GC.GetTotalPauseDuration();
+                var bytesBefore = GC.GetTotalAllocatedBytes();
                 start.Restart(); main.NavigateToImmediate(r);
                 if (main.PageHost.Content is CombatView or PortalView && main.StatusText.Text != $"战况情报 · {r}")
                     throw new InvalidDataException($"情报页状态栏不符 {r}");
@@ -212,6 +222,7 @@ public partial class App : Application
                     if (main.PageHost.Content is not UserControl { Content: BusinessWorkspace workspace } ||
                         workspace.ActualWidth <= 0 || workspace.ActualHeight <= 0)
                         throw new InvalidDataException($"业务页面布局异常 {r}");
+                    if (r == "蓝图计算") lines.Add($"FIRST blueprint ms={start.Elapsed.TotalMilliseconds:F2}");
                     if (r == "routes")
                     {
                         main.VerifyNavigation();
@@ -231,7 +242,10 @@ public partial class App : Application
                         main.UpdateLayout();
                     }
                 }
-                lines.Add($"OK route={r} ms={start.Elapsed.TotalMilliseconds:F2} content={main.PageHost.Content.GetType().Name}");
+                var elapsedMs = start.Elapsed.TotalMilliseconds;
+                var pauseMs = (GC.GetTotalPauseDuration() - pauseBefore).TotalMilliseconds;
+                var allocated = GC.GetTotalAllocatedBytes() - bytesBefore;
+                lines.Add($"OK route={r} ms={elapsedMs:F2} content={main.PageHost.Content.GetType().Name} pauseMs={pauseMs:F2} allocatedBytes={allocated}");
             }
 
             Step("shared tabs");
@@ -273,7 +287,14 @@ public partial class App : Application
             lines.Add("PASS multi-window / shared tabs / remembered size");
 
             Step("workbench and themes");
-            foreach(var r in routes.Take(5)){start.Restart();main.NavigateTo(r);main.UpdateLayout();lines.Add($"repeat {r} ms={start.Elapsed.TotalMilliseconds:F2}");} var bench = new Dealer.Shell { Owner = main, ShowInTaskbar = false, Opacity = 0 };
+            foreach(var r in routes.Take(5).Concat(["refining","planets"]))
+            {
+                start.Restart();
+                main.NavigateTo(r);
+                main.UpdateLayout();
+                lines.Add($"repeat {r} ms={start.Elapsed.TotalMilliseconds:F2}");
+            }
+            var bench = new Dealer.Shell { Owner = main, ShowInTaskbar = false, Opacity = 0 };
             bench.Show();
             bench.UpdateLayout();
             if (bench.Content == null || Services.Icons.IndexedCount == 0) throw new InvalidDataException("工作台或图标缺失");
@@ -312,7 +333,11 @@ public partial class App : Application
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                 File.WriteAllLines(logPath, lines);
             }
-            catch { }
+            catch(Exception ex)
+            {
+                exitCode=1;
+                RecordStage("verify-log",ex);
+            }
             Shutdown(exitCode);
         }
     }
@@ -346,14 +371,21 @@ public partial class App : Application
         }
     }
 
+    private Style? _alignedDefault;
     private void ConfigureTable(object sender,RoutedEventArgs e)
     {
         if(sender is not DataGrid grid)return;
         ApplyDensityToGrid(grid);
         {
-            static void Align(DataGridColumn col)
+            void Align(DataGridColumn col)
             {
                 if (col is not DataGridTextColumn text) return;
+                bool standard = text.ElementStyle == DataGridTextColumn.DefaultElementStyle;
+                if (standard && _alignedDefault != null)
+                {
+                    text.ElementStyle = _alignedDefault;
+                    return;
+                }
                 if (text.ElementStyle?.Setters.OfType<Setter>().Any(s=>s.Property==FrameworkElement.VerticalAlignmentProperty && Equals(s.Value,VerticalAlignment.Center))==true &&
                     text.ElementStyle.Setters.OfType<Setter>().Any(s=>s.Property==TextBlock.TextAlignmentProperty && Equals(s.Value,TextAlignment.Center))==true) return;
                 var style=new Style(typeof(TextBlock),text.ElementStyle);
@@ -365,12 +397,13 @@ public partial class App : Application
                 style.Setters.Add(new Setter(TextBlock.TextTrimmingProperty,TextTrimming.CharacterEllipsis));
                 if (text.ElementStyle?.Setters.OfType<Setter>().Any(s=>s.Property==FrameworkElement.ToolTipProperty)!=true)
                     style.Setters.Add(new Setter(FrameworkElement.ToolTipProperty,new System.Windows.Data.Binding("Text"){RelativeSource=System.Windows.Data.RelativeSource.Self}));
+                if (standard) _alignedDefault = style;
                 text.ElementStyle=style;
             }
             foreach(var col in grid.Columns) Align(col);
             grid.Columns.CollectionChanged -= AlignAdded;
             grid.Columns.CollectionChanged += AlignAdded;
-            static void AlignAdded(object? sender,System.Collections.Specialized.NotifyCollectionChangedEventArgs args)
+            void AlignAdded(object? sender,System.Collections.Specialized.NotifyCollectionChangedEventArgs args)
             {
                 if (args.NewItems!=null) foreach(DataGridColumn col in args.NewItems) Align(col);
             }
@@ -379,7 +412,24 @@ public partial class App : Application
             if(parent is BusinessWorkspace workspace){workspace.Observe(grid);break;}
         if(grid.ContextMenu!=null || !grid.IsReadOnly ||
             Window.GetWindow(grid) is not EveDealer.Desktop.MainWindow && Window.GetWindow(grid)?.Tag is not EveDealer.Desktop.MainWindow)return;
-        var menu=new ContextMenu();
+        grid.ContextMenu = TableMenu(grid);
+    }
+
+    internal static ContextMenu TableMenu(DataGrid grid)
+    {
+        var menu = new ContextMenu();
+        menu.Opened += Populate;
+        return menu;
+
+        void Populate(object sender, RoutedEventArgs args)
+        {
+            menu.Opened -= Populate;
+            PopulateTableMenu(grid, menu);
+        }
+    }
+
+    private static void PopulateTableMenu(DataGrid grid, ContextMenu menu)
+    {
         var widths=new Dictionary<string,DataGridLength>();
         if(grid.ClipboardCopyMode!=DataGridClipboardCopyMode.None)
             menu.Items.Add(new MenuItem{Header="复制选中内容",Command=ApplicationCommands.Copy,CommandTarget=grid,InputGestureText="Ctrl+C"});
@@ -397,13 +447,12 @@ public partial class App : Application
             }});
         Add("恢复列宽",()=>{foreach(var column in grid.Columns)
             if(column.Header!=null && widths.TryGetValue(column.Header.ToString()!,out var width))column.Width=width;});
-        grid.ContextMenu=menu;
     }
 
     public void ApplyTheme(bool dark)
     {
         Services.Config.DarkTheme = dark;
-        var uri = new Uri(dark ? "Themes/DarkTheme.xaml" : "Themes/LightTheme.xaml", UriKind.Relative);
+        var uri = new Uri($"/EveDealer.Desktop;component/Themes/{(dark ? "Dark" : "Light")}Theme.xaml", UriKind.Relative);
         Resources.MergedDictionaries.Clear();
         var theme = new ResourceDictionary { Source = uri };
         // A class handler alone does not request WPF Loaded notifications on every table.

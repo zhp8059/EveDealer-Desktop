@@ -32,107 +32,64 @@ public sealed class TradeEngine
             throw new ArgumentException("旧工作台挂单口径：计划天数须为 1 至 30，预计占星域成交量份额须大于 0 且不超过 100%。");
     }
 
-    public static MatchResult? Match(
-        IReadOnlyList<OrderLevel> asks,
-        IReadOnlyList<OrderLevel> bids,
-        double unitVolume,
-        TradeParams p)
+    public static MatchResult? Match(IReadOnlyList<OrderLevel> asks,IReadOnlyList<OrderLevel> bids,
+        double unitVolume,TradeParams p) => MatchPrefix(asks,bids,unitVolume,p,-1,[]);
+
+    // Full scans and marginal loading use the same decimal budget and minimum-volume rollback.
+    internal static MatchResult? MatchPrefix(IReadOnlyList<OrderLevel> asks,IReadOnlyList<OrderLevel> bids,
+        double unitVolume,TradeParams p,int afterQuantity=-1,List<FillSlice>? fills=null)
     {
-        if (asks.Count == 0 || bids.Count == 0 || unitVolume <= 0 || !double.IsFinite(unitVolume))
-            return null;
-
-        var slip = p.SlippagePercent / 100.0;
-        var fees = (p.SalesTaxPercent + (p.ListingMode ? p.BrokerFeePercent : 0.0)) / 100.0;
-        var cash = p.Cash;
-        var room = (int)Math.Floor(p.Cargo / unitVolume);
-        if (room <= 0 || cash <= 0) return null;
-
-        var i = 0;
-        var remaining = asks[0].Remaining;
-        var fills = new List<FillSlice>();
-
-        foreach (var bidLevel in bids)
+        if(asks.Count==0 || bids.Count==0 || !double.IsFinite(unitVolume) || unitVolume<=0 ||
+            p.Cash<=0 || p.Cargo<unitVolume) return null;
+        decimal size=(decimal)unitVolume, slip=(decimal)p.SlippagePercent/100m;
+        decimal cash=double.IsPositiveInfinity(p.Cash) ? decimal.MaxValue : (decimal)p.Cash;
+        decimal fees=((decimal)p.SalesTaxPercent+(p.ListingMode?(decimal)p.BrokerFeePercent:0))/100m;
+        decimal freight=size*(decimal)p.FreightPerM3;
+        if(size<=0)return null;
+        int room=(int)Math.Min(int.MaxValue,decimal.Floor((decimal)p.Cargo/size));
+        decimal cost=0,net=0,purchases=0,sales=0;
+        int quantity=0,i=0;
+        long left=asks[0].Remaining;
+        foreach(var bid in bids)
         {
-            var startI = i;
-            var startRem = remaining;
-            var startCash = cash;
-            var startRoom = room;
-            var startFillPos = fills.Count;
-
-            var need = bidLevel.Remaining;
-            var targetMin = Math.Min(need, bidLevel.MinVolume);
-
-            while (need > 0 && room > 0 && i < asks.Count)
+            var before=(i,left,quantity,cost,net,purchases,sales);
+            int start=fills?.Count??0;
+            long need=bid.Remaining;
+            if(need<=0)continue;
+            decimal bidPrice=(decimal)bid.Price;
+            decimal revenue=bidPrice*(1-slip)*(1-fees);
+            while(need>0 && quantity<room && i<asks.Count)
             {
-                var ask = asks[i];
-                var unitCost = ask.Price * (1.0 + slip) + unitVolume * p.FreightPerM3;
-                if (unitCost <= 0) break;
-                var unitMargin = bidLevel.Price * (1.0 - slip) * (1.0 - fees) - unitCost;
-                var affordable = (int)Math.Floor(cash / unitCost);
-                var n = Math.Min(Math.Min(remaining, need), Math.Min(room, affordable));
-
-                if (n < Math.Min(remaining, ask.MinVolume) || unitMargin <= 0 || n <= 0)
-                    break;
-
-                cash -= n * unitCost;
-                room -= n;
-                remaining -= n;
-                need -= n;
-                fills.Add(new FillSlice(n, unitCost, unitMargin, ask.Price, bidLevel.Price));
-
-                if (remaining == 0)
-                {
-                    i++;
-                    if (i < asks.Count)
-                        remaining = asks[i].Remaining;
-                }
+                var ask=asks[i];
+                decimal askPrice=(decimal)ask.Price;
+                decimal unit=askPrice*(1+slip)+freight;
+                decimal gain=revenue-unit;
+                if(unit<=0 || gain<=0)break;
+                int n=(int)Math.Min(Math.Min(need,left),room-quantity);
+                if(n*unit>cash-cost)n=(int)decimal.Floor((cash-cost)/unit);
+                if(n<=0 || n<Math.Min(left,ask.MinVolume))break;
+                quantity+=n;need-=n;cost+=n*unit;net+=n*gain;
+                purchases+=n*askPrice;sales+=n*bidPrice;left-=n;
+                fills?.Add(new(n,(double)unit,(double)gain,ask.Price,bid.Price));
+                if(left==0 && ++i<asks.Count)left=asks[i].Remaining;
+                if(afterQuantity>=0 && quantity>afterQuantity && quantity-before.quantity>=Math.Min(bid.Remaining,bid.MinVolume) &&
+                   net>=(decimal)p.MinProfit)return Result();
             }
-
-            var filledThisBid = 0;
-            for (var k = startFillPos; k < fills.Count; k++)
-                filledThisBid += fills[k].Quantity;
-
-            if (filledThisBid < targetMin)
+            if(quantity-before.quantity<Math.Min(bid.Remaining,bid.MinVolume))
             {
-                i = startI;
-                remaining = startRem;
-                cash = startCash;
-                room = startRoom;
-                fills.RemoveRange(startFillPos, fills.Count - startFillPos);
+                (i,left,quantity,cost,net,purchases,sales)=before;
+                fills?.RemoveRange(start,fills.Count-start);
             }
-
-            if (room <= 0 || i >= asks.Count)
-                break;
+            if(room<=quantity || i==asks.Count || cost>=cash)break;
         }
+        return quantity==0?null:Result();
 
-        if (fills.Count == 0)
-            return null;
-
-        var totalQty = 0;
-        double totalCost = 0, totalNet = 0, totalBuy = 0, totalSell = 0;
-        foreach (var f in fills)
+        MatchResult Result()
         {
-            totalQty += f.Quantity;
-            totalCost += f.Quantity * f.UnitCost;
-            totalNet += f.Quantity * f.UnitMargin;
-            totalBuy += f.Quantity * f.AskPrice;
-            totalSell += f.Quantity * f.BidPrice;
+            decimal space=quantity*size;
+            return new(quantity,(double)(purchases/quantity),(double)(sales/quantity),(double)cost,(double)net,
+                (double)(net/cost*100),(double)(net/space),(double)space,fills??[]);
         }
-
-        if (totalQty <= 0 || totalCost <= 0)
-            return null;
-
-        var totalSpace = totalQty * unitVolume;
-        return new MatchResult(
-            totalQty,
-            totalBuy / totalQty,
-            totalSell / totalQty,
-            totalCost,
-            totalNet,
-            100.0 * totalNet / totalCost,
-            totalNet / totalSpace,
-            totalSpace,
-            fills);
     }
 
     public TradeScanResult Scan(int originRegion, int destinationRegion, TradeParams p, string query = "", CancellationToken cancel = default)
@@ -142,42 +99,49 @@ public sealed class TradeEngine
         if (originRegion == destinationRegion || !AppConfig.Hubs.ContainsKey(originRegion) || !AppConfig.Hubs.ContainsKey(destinationRegion))
             throw new ArgumentException("请选择两个不同的贸易中心。");
 
-        var stamps = _db.GetHubStamps();
-        if (!stamps.TryGetValue(originRegion, out var sA) || !stamps.TryGetValue(destinationRegion, out var sB))
+        var stamps = _db.GetHubSyncInfos();
+        if (!stamps.TryGetValue(originRegion, out var a) || !stamps.TryGetValue(destinationRegion, out var b) ||
+            a.OrderCount<=0 || b.OrderCount<=0 || a.OrderCount!=a.StoredOrderCount || b.OrderCount!=b.StoredOrderCount)
             return new TradeScanResult([], "缺少完整空间站订单，请先点击「同步当前路线」。", false);
 
-        var stamp = Math.Min(sA, sB);
+        var stamp = Math.Min(a.StampUnix,b.StampUnix);
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        if (stamp <= 0 || stamp > now + 300)
+        if (stamp <= 0 || Math.Max(a.StampUnix,b.StampUnix) > now)
             return new TradeScanResult([], "快照时间戳异常（未来时间或无效），请校正系统时间并重新同步。", true);
 
-        var stale = now - stamp > 900;
+        long validUntil=Math.Min(a.StampUnix+MarketFreshness.CurrentSeconds(originRegion),
+            b.StampUnix+MarketFreshness.CurrentSeconds(destinationRegion));
+        bool synchronized=Math.Abs(a.StampUnix-b.StampUnix)<=300;
+        var stale = now>validUntil;
         if (stale && !p.AllowStale)
-            return new TradeScanResult([], "报价超过 15 分钟，请重新同步路线或勾选「允许过期回放」。", true);
+            return new TradeScanResult([], "报价已过期（吉他 10 分钟，其他星域 30 分钟），请重新同步路线或勾选「允许过期回放」。", true);
         var legacyListing = p.ListingMode && p.LegacyListingCompatibility;
 
-        var askBook = _db.LoadOrderBookByType(originRegion, isBuy: false);
-        var bidBook = _db.LoadOrderBookByType(destinationRegion, isBuy: !p.ListingMode);
-        var hist = _db.LoadRecent30DayHistory(destinationRegion);
-        var historyFreshness = legacyListing ? _db.LoadMarketHistoryFreshness(destinationRegion) : null;
         var items = _db.LoadActiveMarketItems(originRegion, destinationRegion);
-
+        var q = (query ?? "").Trim();
+        if (q.Length>0)
+        {
+            items=items.Where(x=>$"{x.Key} {x.Value.NameZh} {x.Value.NameEn} {x.Value.GroupName}"
+                .Contains(q,StringComparison.OrdinalIgnoreCase)).ToDictionary();
+            if(items.Count==0)return new([], "命中 0 项", stale);
+        }
+        cancel.ThrowIfCancellationRequested();
+        var ids=q.Length>0 ? items.Keys : null;
+        var askBook = _db.LoadOrderBookByType(originRegion,false,ids,cancel);
+        var bidBook = _db.LoadOrderBookByType(destinationRegion,!p.ListingMode,ids,cancel);
+        var hist = _db.LoadRecent30DayHistory(destinationRegion);
+        var historyFreshness = p.ListingMode ? _db.LoadMarketHistoryFreshness(destinationRegion) : null;
+        var latest=_db.GetHubStamps();
+        if(latest.GetValueOrDefault(originRegion)!=a.StampUnix || latest.GetValueOrDefault(destinationRegion)!=b.StampUnix)
+            return new([], "扫描期间盘口已更新，请重新扫描。",true);
         var stats = new Dictionary<string, int>();
         void Inc(string k) => stats[k] = stats.TryGetValue(k, out var c) ? c + 1 : 1;
 
-        var q = (query ?? "").Trim();
         var results = new List<TradeOpportunity>();
 
         foreach (var (tid, item) in items)
         {
             cancel.ThrowIfCancellationRequested();
-            if (!string.IsNullOrEmpty(q))
-            {
-                var hay = $"{tid} {item.NameZh} {item.NameEn} {item.GroupName}";
-                if (!hay.Contains(q, StringComparison.OrdinalIgnoreCase))
-                    continue;
-            }
-
             if (!askBook.TryGetValue(tid, out var asks) || asks.Count == 0)
             {
                 Inc("缺起点卖单");
@@ -203,6 +167,16 @@ public sealed class TradeEngine
             if (p.ListingMode)
             {
                 int capQty;
+                if (!legacyListing)
+                {
+                    bool known=historyFreshness!.TryGetValue(tid,out var source) && source.Fetched>0 &&
+                        source.Fetched<=now && source.Expires>source.Fetched;
+                    if(!known || source.Expires<=now && !p.AllowStale)
+                    {
+                        Inc("挂单成交历史缺失或过期");
+                        continue;
+                    }
+                }
                 if (legacyListing)
                 {
                     if (!historyFreshness!.TryGetValue(tid, out var provenance))
@@ -239,7 +213,7 @@ public sealed class TradeEngine
                         continue;
                     }
                     var capDays = p.MaxSellDays > 0 ? Math.Min(30, p.MaxSellDays) : 30;
-                    capQty = (int)Math.Floor(daily.Value * capDays);
+                    capQty = (int)Math.Min(int.MaxValue, Math.Floor(daily.Value * capDays));
                     if (capQty <= 0)
                     {
                         Inc("挂单容量不足");
@@ -249,7 +223,7 @@ public sealed class TradeEngine
                 effectiveBids = [new OrderLevel(rawBids[0].Price, capQty, 1)];
             }
 
-            var matched = Match(asks, effectiveBids, item.EffectiveVolume, p);
+            var matched = MatchPrefix(asks, effectiveBids, item.EffectiveVolume, p);
             if (matched is null)
             {
                 Inc(asks[0].Price >= effectiveBids[0].Price ? "价差不足" : "费用或数量限制");
@@ -274,7 +248,14 @@ public sealed class TradeEngine
             }
 
             var notes = new List<string>();
+            long itemValidUntil=validUntil;
+            if(p.ListingMode)
+            {
+                itemValidUntil=Math.Min(validUntil,historyFreshness![tid].Expires);
+                if(!legacyListing && itemValidUntil<=now)notes.Add("历史过期·仅回放");
+            }
             if (p.ListingMode) notes.Add("挂单估算");
+            if (!synchronized) notes.Add("两站不同步");
             if (stale && !legacyListing) notes.Add("过期");
             if (abnormal && !legacyListing) notes.Add("异常价");
             if (!daily.HasValue && !legacyListing) notes.Add("缺历史");
@@ -299,12 +280,14 @@ public sealed class TradeEngine
                 string.Join(" · ", notes),
                 p.ListingMode,
                 asks,
-                effectiveBids));
+                effectiveBids) {ValidUntilUnix=itemValidUntil,Synchronized=synchronized});
         }
 
-        results.Sort((x, y) => y.NetProfit.CompareTo(x.NetProfit));
+        results.Sort((x,y)=>x.NetProfit==y.NetProfit ? x.TypeId.CompareTo(y.TypeId) : y.NetProfit.CompareTo(x.NetProfit));
         var summary = $"命中 {results.Count:N0} 项" +
                       (stats.Count > 0 ? " | " + string.Join(" · ", stats.Select(kv => $"{kv.Key} {kv.Value:N0}")) : "");
+        if (stale) summary+=" · 已过期，仅供回放";
+        if (!synchronized) summary+=" · 采集相差超过 5 分钟，暂停装货";
         if (legacyListing)
             summary += $" | 旧工作台挂单口径：计划 {p.ListingPlanDays} 天，预计占星域成交量 {p.ListingVolumeSharePercent:0.##}%";
         return new TradeScanResult(results, summary, stale);
@@ -332,13 +315,12 @@ public sealed class TradeEngine
 
         foreach (var c in ordered)
         {
-            if (!p.AllowStale && now - c.SnapshotStampUnix > 900) continue;
-            if (c.Note.Contains("异常价", StringComparison.Ordinal)) continue;
+            if (!c.CanLoad(now)) continue;
             if (strategy == ManifestStrategy.SafeLiquidityFirst && (!c.DailyVolume.HasValue || c.OrderCount < 2))
                 continue;
 
             var sliceParams = p with { Cash = remainingCash, Cargo = remainingCargo, ListingMode = c.ListingMode };
-            var take = Match(c.Asks, c.Bids, c.UnitVolume, sliceParams);
+            var take = MatchPrefix(c.Asks, c.Bids, c.UnitVolume, sliceParams);
             if (take is null) continue;
             if (take.NetProfit < p.MinProfit || take.RoiPercent < p.MinRoiPercent || take.ProfitPerM3 < p.MinDensity)
                 continue;
@@ -362,7 +344,7 @@ public sealed class TradeEngine
         var queue=new PriorityQueue<(TradeOpportunity Candidate,MatchResult Match),(double Priority,int TypeId)>();
         foreach(var c in candidates)
         {
-            if(c.ListingMode || now-c.SnapshotStampUnix>900 || c.Note.Contains("异常价",StringComparison.Ordinal))continue;
+            if(c.ListingMode || !c.CanLoad(now))continue;
             var first=MatchPrefix(c.Asks,c.Bids,c.UnitVolume,p,0);
             if(first is null || !MeetsMarginalThreshold(first,p))continue;
             queue.Enqueue((c,first),(-(first.NetProfit/first.TotalVolume),c.TypeId));
@@ -397,52 +379,12 @@ public sealed class TradeEngine
     static bool MeetsMarginalThreshold(MatchResult result,TradeParams p)=>
         result.NetProfit>=p.MinProfit && result.RoiPercent>=p.MinRoiPercent && result.ProfitPerM3>=p.MinDensity;
 
-    // Marginal loading requotes a growing prefix; afterQuantity<=0 returns the first bid-qualified prefix, -1 the full match.
-    static MatchResult? MatchPrefix(IReadOnlyList<OrderLevel> asks,IReadOnlyList<OrderLevel> bids,double unitVolume,TradeParams p,int afterQuantity)
-    {
-        if(asks.Count==0 || bids.Count==0 || unitVolume<=0 || !double.IsFinite(unitVolume))return null;
-        double slip=p.SlippagePercent/100.0,tax=p.SalesTaxPercent/100.0;
-        double room=Math.Floor(p.Cargo/unitVolume);
-        if(room<=0 || p.Cash<=0)return null;
-        double cost=0,net=0,purchases=0,sales=0;
-        long quantity=0,left=asks[0].Remaining;
-        int i=0;
-        foreach(var bid in bids)
-        {
-            var before=(i,left,quantity,cost,net,purchases,sales);
-            long need=bid.Remaining;
-            while(need>0 && room>quantity && i<asks.Count)
-            {
-                var ask=asks[i];
-                double unit=ask.Price*(1+slip)+unitVolume*p.FreightPerM3;
-                double gain=bid.Price*(1-slip)*(1-tax)-unit;
-                if(gain<=0)break;
-                double paid=Math.Min(Math.Floor((p.Cash-cost)/unit),room-quantity);
-                long n=(long)Math.Min(Math.Min(need,left),(long)Math.Min(paid,long.MaxValue));
-                if(n<=0 || n<Math.Min(left,ask.MinVolume))break;
-                quantity+=n;need-=n;cost+=n*unit;net+=n*gain;purchases+=n*ask.Price;sales+=n*bid.Price;left-=n;
-                if(left==0 && ++i<asks.Count)left=asks[i].Remaining;
-                if(afterQuantity>=0 && quantity>afterQuantity && quantity-before.quantity>=Math.Min(bid.Remaining,bid.MinVolume) && net>=p.MinProfit)
-                    return Result();
-            }
-            if(quantity-before.quantity<Math.Min(bid.Remaining,bid.MinVolume))
-                (i,left,quantity,cost,net,purchases,sales)=before;
-            if(room<=quantity || i==asks.Count)break;
-        }
-        return quantity==0?null:Result();
-        MatchResult Result()
-        {
-            double space=quantity*unitVolume;
-            return new((int)quantity,purchases/quantity,sales/quantity,cost,net,net/cost*100.0,net/space,space,[]);
-        }
-    }
-
     public static IReadOnlyList<OrderDepthRow> BuildOrderDepth(IReadOnlyList<OrderLevel> levels)
     {
-        var merged = new List<(double Price, long Qty, int MinVol, int Orders)>();
+        var merged = new List<(double Price, long Qty, long MinVol, int Orders)>();
         foreach (var l in levels)
         {
-            var effectiveMinimum = (int)Math.Min(l.Remaining, l.MinVolume);
+            var effectiveMinimum = Math.Min(l.Remaining, l.MinVolume);
             if (merged.Count > 0 && Math.Abs(merged[^1].Price - l.Price) < 1e-9)
             {
                 var last = merged[^1];
@@ -481,7 +423,7 @@ public sealed class TradeEngine
             stamps.Add(info.StampUnix);
             var asks=BuildOrderDepth(_db.GetTypeOrders(region,typeId,false));
             var bids=BuildOrderDepth(_db.GetTypeOrders(region,typeId,true));
-            return new(region,name,now-info.StampUnix>900?MarketDepthStatus.Expired:MarketDepthStatus.Available,info.StampUnix,asks,bids);
+            return new(region,name,now-info.StampUnix>MarketFreshness.CurrentSeconds(region)?MarketDepthStatus.Expired:MarketDepthStatus.Available,info.StampUnix,asks,bids);
         }
         var from=Station(originRegion);var to=Station(destinationRegion);
         var risk=stamps.Count<2?"快照缺失或订单数不符，请同步":stamps.Max()-stamps.Min()>300?"两站采集相差超过 5 分钟":"";
@@ -497,7 +439,7 @@ public sealed class TradeEngine
         var today=DateOnly.FromDateTime(now.UtcDateTime);
         var cutoff=today.AddDays(-days);
         var rows=new List<RegionalHistoryRow>();
-        foreach(var hub in AppConfig.Hubs.Values)
+        foreach(var hub in MarketSyncService.HistoryHubs(typeId))
         {
             var freshness=_db.LoadMarketHistoryFreshness(hub.RegionId);
             if(!freshness.TryGetValue(typeId,out var provenance))
@@ -513,7 +455,7 @@ public sealed class TradeEngine
             long volume=0;double value=0;
             foreach(var r in _db.GetTypeHistory(hub.RegionId,typeId))
             {
-                if(!DateOnly.TryParse(r.Date,out var date) || date>today || date<=cutoff)continue;
+                if(!DateOnly.TryParse(r.Date,out var date) || date>=today || date<cutoff)continue;
                 volume+=r.Volume;value+=r.Volume*r.Average;
             }
             double? average=volume>0?value/volume:null;
@@ -531,18 +473,20 @@ public sealed class TradeEngine
 
         foreach (var days in windows)
         {
-            var cutoff = today.AddDays(-(days - 1));
+            var cutoff = today.AddDays(-days);
+            int recorded=0;
             long vol = 0;
             double valueSum = 0;
             foreach (var r in rows)
             {
-                if (DateOnly.TryParse(r.Date, out var d) && d >= cutoff)
+                if (DateOnly.TryParse(r.Date, out var d) && d >= cutoff && d < today)
                 {
+                    recorded++;
                     vol += r.Volume;
                     valueSum += r.Volume * r.Average;
                 }
             }
-            result.Add(new HistoryPeriodSummary(days, vol, vol / (double)days, vol > 0 ? valueSum / vol : 0));
+            if(recorded>0)result.Add(new HistoryPeriodSummary(days,vol,vol/(double)recorded,vol>0 ? valueSum/vol : 0,recorded));
         }
         return result;
     }

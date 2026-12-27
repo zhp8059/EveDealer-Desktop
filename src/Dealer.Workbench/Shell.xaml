@@ -99,7 +99,7 @@
     <WrapPanel Margin="0,8,0,0">
      <StackPanel><TextBlock Text="可用资金 ISK"/><TextBox x:Name="Cash" Width="156" Text="100000000"/></StackPanel>
      <StackPanel><TextBlock Text="货舱 m³"/><TextBox x:Name="Cargo" Width="115" Text="10000"/></StackPanel>
-     <StackPanel><TextBlock Text="销售税 %"/><TextBox x:Name="Tax" Width="94" Text="1.5"/></StackPanel>
+     <StackPanel><TextBlock Text="销售税 %"/><TextBox x:Name="Tax" Width="94" Text="7.5"/></StackPanel>
      <StackPanel><TextBlock Text="双边滑点 %"/><TextBox x:Name="Slip" Width="94" Text="1"/></StackPanel>
      <StackPanel><TextBlock Text="运费 ISK/m³"/><TextBox x:Name="Freight" Width="115" Text="0"/></StackPanel>
     </WrapPanel>
@@ -115,7 +115,7 @@
      </StackPanel>
     </WrapPanel>
     <WrapPanel x:Name="ListingOptions" Visibility="Collapsed">
-     <StackPanel><TextBlock Text="中介费 %"/><TextBox x:Name="Broker" Width="95" Text="1"/></StackPanel>
+     <StackPanel><TextBlock Text="中介费 %"/><TextBox x:Name="Broker" Width="95" Text="3"/></StackPanel>
      <StackPanel><TextBlock Text="计划天数"/><TextBox x:Name="Days" Width="95" Text="7"/></StackPanel>
      <StackPanel><TextBlock Text="预计占星域成交量 %"/><TextBox x:Name="Share" Width="160" Text="10"/></StackPanel>
      <TextBlock Width="390" TextWrapping="Wrap" Foreground="{DynamicResource BF0B44C}" Text="按目的站最低卖价估算，无法保证售出。每行独立使用预算，份额为手动假设。默认计划7天、占星域成交10%，与主程序默认最多30天的挂单容量不同；以本页实际输入为准。"/>

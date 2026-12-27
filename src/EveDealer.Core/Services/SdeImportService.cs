@@ -44,6 +44,27 @@ public sealed partial class SdeImportService
     {
         // Skip only a successful recent check for this exact local build. Manual updates always check CCP.
         var build = _db.GetSdeMeta("build_number");
+        if(long.TryParse(build,out var number) && number>0 && !HasIndustryData())
+        {
+            string path=Path.Combine(cacheDir,$"sde-{number}.zip");
+            if(File.Exists(path))
+            {
+                await otherWriters.WaitAsync(ct);
+                await Task.Run(()=>
+                {
+                    using var zip=ZipFile.OpenRead(path);
+                    if(ReadBuildFromZip(zip) is string version && version!=build)return;
+                    using var db=_db.OpenConnection();
+                    using var tx=db.BeginTransaction();
+                    using var check=db.CreateCommand();
+                    check.Transaction=tx;
+                    check.CommandText="SELECT value FROM sde_meta WHERE key='build_number'";
+                    if(check.ExecuteScalar() as string!=build)return;
+                    WriteIndustryAttributes(zip,tx,ct);
+                    tx.Commit();
+                },ct);
+            }
+        }
         var checkedAt = _db.GetSdeMeta("startup_checked").Split('/');
         if (build.Length > 0 && checkedAt.Length == 2 && checkedAt[0] == build &&
             long.TryParse(checkedAt[1], out var stamp) && StartupMarketSync.Fresh(stamp) && _db.SdeCounts().Types > 1000)
@@ -55,6 +76,14 @@ public sealed partial class SdeImportService
         cmd.CommandText = "INSERT OR REPLACE INTO sde_meta(key,value) VALUES('startup_checked',$stamp)";
         cmd.Parameters.AddWithValue("$stamp", $"{result.BuildNumber}/{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}");
         cmd.ExecuteNonQuery();
+    }
+
+    private bool HasIndustryData()
+    {
+        using var conn=_db.OpenConnection();
+        using var cmd=conn.CreateCommand();
+        cmd.CommandText="SELECT 1 FROM sde_industry_attributes LIMIT 1";
+        return cmd.ExecuteScalar()!=null;
     }
 
     public Task<SdeImportResult> DownloadAndImportLatestAsync(
@@ -79,7 +108,7 @@ public sealed partial class SdeImportService
         if (!string.IsNullOrEmpty(currentBuild) && currentBuild == latestBuild)
         {
             var stats = _db.SdeCounts();
-            if (stats.Types > 1000)
+            if (stats.Types > 1000 && (File.Exists(zipPath) || HasIndustryData()))
             {
                 // Backfill newly indexed SDE sections without importing the full archive again.
                 if (File.Exists(zipPath))
@@ -96,7 +125,9 @@ public sealed partial class SdeImportService
                     bool noGates=check.ExecuteScalar() is null;
                     check.CommandText = "SELECT 1 FROM sde_npc_names LIMIT 1";
                     bool noNpcs=check.ExecuteScalar() is null;
-                    if (noNames || noNpcs || noCompression || noLandmarks || noGates)
+                    check.CommandText = "SELECT 1 FROM sde_industry_attributes LIMIT 1";
+                    bool noAttributes=check.ExecuteScalar() is null;
+                    if (noAttributes || noNames || noNpcs || noCompression || noLandmarks || noGates)
                     {
                         if (otherWriters != null) await otherWriters.WaitAsync(ct);
                         await Task.Run(async () =>
@@ -108,6 +139,7 @@ public sealed partial class SdeImportService
                             if(names!=null)WriteStations(tx, names, ct);
                             if(noNpcs)WriteNpcNames(zip,tx,ParseFactions(zip,ct),ParseNpcCorporations(zip,ct),ct);
                             if(noCompression)WriteCompression(zip,tx,ct);
+                            if(noAttributes)WriteIndustryAttributes(zip,tx,ct);
                             if(noLandmarks || noGates)await WriteLandmarks(zip,tx,ct,gatesOnly:!noLandmarks);
                             ct.ThrowIfCancellationRequested();
                             tx.Commit();
@@ -226,6 +258,7 @@ public sealed partial class SdeImportService
             WriteNpcNames(zip,tx,factions,npcCorps,ct);
             await WriteLandmarks(zip,tx,ct);
             WriteCompression(zip,tx,ct);
+        WriteIndustryAttributes(zip,tx,ct);
             ct.ThrowIfCancellationRequested();
             if (_industry is not null && (bpActs.Count > 0 || typeMats.Count > 0))
             {
@@ -246,6 +279,7 @@ public sealed partial class SdeImportService
 
             ct.ThrowIfCancellationRequested();
             tx.Commit();
+            _db.SdeCommitted();
             progress?.Report(($"SDE 导入完成：{types.Count:N0} 物品，{groups.Count:N0} 分组 (Build {build})", 100));
             return new SdeImportResult(build, groups.Count, types.Count, systems.Count, gates.Count);
         }, ct);
@@ -618,6 +652,55 @@ public sealed partial class SdeImportService
             if(!TryGetInt(doc.RootElement,"_key",out var key))continue;
             var (zh,en)=ReadLocalized(doc.RootElement,"name");
             Add(key,zh,en);
+        }
+    }
+
+    private static void WriteIndustryAttributes(ZipArchive zip, Microsoft.Data.Sqlite.SqliteTransaction tx, CancellationToken ct)
+    {
+        using var cmd=tx.Connection!.CreateCommand();
+        cmd.Transaction=tx;
+        foreach(var dogma in new[]{true,false})
+        {
+            if(FindEntry(zip,dogma?"typeDogma.jsonl":"typeMaterials.jsonl") is not {} entry) continue;
+            using var reader=new StreamReader(entry.Open());
+            cmd.CommandText=dogma
+                ? "INSERT OR REPLACE INTO sde_industry_attributes VALUES ($id,$a,$b,$c,$d,$e)"
+                : "INSERT OR REPLACE INTO sde_random_materials VALUES ($id,$a,$b,$c)";
+            cmd.Parameters.Clear();
+            var id=cmd.Parameters.AddWithValue("$id",0);
+            int[] keys=[422,2109,2110,2339,790];
+            var values="abcde".Take(dogma?5:3).Select(k=>cmd.Parameters.AddWithValue("$"+k,DBNull.Value)).ToArray();
+            while(reader.ReadLine() is {} line)
+            {
+                ct.ThrowIfCancellationRequested();
+                if(string.IsNullOrWhiteSpace(line))continue;
+                using var doc=JsonDocument.Parse(line);
+                var root=doc.RootElement;
+                if(!root.TryGetProperty(dogma?"dogmaAttributes":"randomizedMaterials",out var attributes) ||
+                    attributes.ValueKind!=JsonValueKind.Array)continue;
+                id.Value=root.GetProperty("_key").GetInt32();
+                if(!dogma)
+                {
+                    foreach(var item in attributes.EnumerateArray())
+                    {
+                        values[0].Value=item.GetProperty("materialTypeID").GetInt32();
+                        values[1].Value=item.GetProperty("quantityMin").GetInt32();
+                        values[2].Value=item.GetProperty("quantityMax").GetInt32();
+                        cmd.ExecuteNonQuery();
+                    }
+                    continue;
+                }
+                foreach(var value in values)value.Value=DBNull.Value;
+                bool found=false;
+                foreach(var attr in attributes.EnumerateArray())
+                {
+                    int i=Array.IndexOf(keys,attr.GetProperty("attributeID").GetInt32());
+                    if(i<0)continue;
+                    values[i].Value=attr.GetProperty("value").GetDouble();
+                    found=true;
+                }
+                if(found)cmd.ExecuteNonQuery();
+            }
         }
     }
 

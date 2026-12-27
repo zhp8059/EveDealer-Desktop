@@ -131,9 +131,7 @@ public sealed class CharacterSyncService
         string accessToken;
         try
         {
-            accessToken = await _sso.GetValidAccessTokenAsync(characterId, ct);
-            tokenRec = _db.GetToken(characterId)
-                ?? throw new InvalidOperationException($"角色 {characterId} 尚未登录。");
+            (accessToken,tokenRec) = await _sso.GetSessionAsync(characterId,ct);
         }
         catch
         {
@@ -142,15 +140,26 @@ public sealed class CharacterSyncService
         }
         // Cancellation before or during pagination must not promote an old balance.
         bool assetsFinished=false;
+        using var read=CancellationTokenSource.CreateLinkedTokenSource(ct);
+        void Changed(long id)
+        {
+            if(id!=characterId)return;
+            try { read.Cancel(); }
+            catch(ObjectDisposedException) { } // The last request already completed.
+        }
+        _db.AuthorizationChanged+=Changed;
         try
         {
-            return await SyncWithTokenAsync(characterId, tokenRec, accessToken, progress, ct, ()=>assetsFinished=true, pricesReady, readName);
+            if(tokenRec.NeedsRelogin || _db.GetToken(characterId)!=tokenRec)
+                throw new InvalidDataException("角色授权已变更，请重新同步。");
+            return await SyncWithTokenAsync(characterId, tokenRec, accessToken, progress, read.Token, ()=>assetsFinished=true, pricesReady, readName);
         }
         catch (Exception) when(ct.IsCancellationRequested && !assetsFinished)
         {
             _chars.MarkAssetFailure(characterId,true);
             throw;
         }
+        finally { _db.AuthorizationChanged-=Changed; }
     }
 
     sealed record Affiliation(long character_id,long corporation_id);
@@ -227,11 +236,12 @@ public sealed class CharacterSyncService
         var response=await _esi.GetAsync($"/characters/{characterId}/industry/jobs/",
             new Dictionary<string,string>{["include_completed"]="true"},accessToken,ct:ct);
         var dtos=EsiClient.Deserialize<List<EsiJobDto>>(response.Body);
-        if(dtos.Any(j=>j.JobId<=0 || j.ActivityId<=0 || string.IsNullOrWhiteSpace(j.Status)))
+        if(dtos.Any(j=>j.JobId<=0 || j.ActivityId<=0 || string.IsNullOrWhiteSpace(j.Status)) ||
+           dtos.DistinctBy(j=>j.JobId).Count()!=dtos.Count)
             throw new InvalidDataException("工业任务记录不完整");
         var jobs=dtos.Select(j=>new IndustryJobRow(characterId,"character",j.JobId,j.InstallerId,j.FacilityId,j.StationId,
             j.ActivityId,j.BlueprintId,j.BlueprintTypeId,j.ProductTypeId,j.Runs,j.Cost??0,j.Status!,j.Duration,
-            j.StartDate??"",j.EndDate??"")).ToList();
+            j.StartDate??"",j.EndDate??""){CostKnown=j.Cost.HasValue,LicensedRuns=j.LicensedRuns,SuccessfulRuns=j.SuccessfulRuns}).ToList();
         ct.ThrowIfCancellationRequested();
         _chars.ReplaceIndustryJobs(characterId,"character",jobs,merge:true);
         return jobs.Count;
@@ -322,6 +332,7 @@ public sealed class CharacterSyncService
                 var sDto = EsiClient.Deserialize<CharSkillsRespDto>(sResp.Body);
                 foreach (var sk in sDto.Skills ?? throw new InvalidDataException("缺少技能列表"))
                     skills.Add(new CharacterSkillRow(characterId, sk.SkillId, sk.ActiveSkillLevel, sk.TrainedSkillLevel, sk.SkillpointsInSkill));
+                ct.ThrowIfCancellationRequested();
                 _chars.ReplaceSkills(characterId, skills);
             }
             catch (Exception ex) when(!ct.IsCancellationRequested) { Warn($"技能：{ex.Message}"); }
@@ -340,6 +351,7 @@ public sealed class CharacterSyncService
             try
             {
                 assets = await ReadAssetsAsync(_esi,characterId,false,accessToken,ct);
+                ct.ThrowIfCancellationRequested();
                 _chars.ReplaceAssets(characterId, "character", assets);
                 assetsSynced = true;
             }
@@ -354,10 +366,11 @@ public sealed class CharacterSyncService
             try
             {
                 blueprints = await ReadBlueprintsAsync(_esi,characterId,false,accessToken,ct);
+                ct.ThrowIfCancellationRequested();
                 _chars.ReplaceBlueprints(characterId, "character", blueprints);
                 blueprintsSynced=true;
             }
-            catch (Exception ex) when(!ct.IsCancellationRequested) { Warn($"蓝图：{ex.Message}"); }
+            catch (Exception ex) when(!ct.IsCancellationRequested) { _chars.MarkModuleFailure(characterId,"blueprints"); Warn($"蓝图：{ex.Message}"); }
         }
 
         async Task OrdersAsync()
@@ -371,6 +384,7 @@ public sealed class CharacterSyncService
                 if(activeOrders.Any(o=>o.OrderId<=0 || o.TypeId<=0 || o.VolumeRemain<0 || o.Price<=0 || !double.IsFinite(o.Price)) ||
                    activeOrders.DistinctBy(o=>o.OrderId).Count()!=activeOrders.Count)
                     throw new InvalidDataException("当前订单存在无效或重复记录");
+                ct.ThrowIfCancellationRequested();
                 _chars.ReplaceCharacterOrders(characterId, true, activeOrders);
                 ordersSynced = true;
 
@@ -379,9 +393,13 @@ public sealed class CharacterSyncService
                    history.DistinctBy(o=>o.OrderId).Count()!=history.Count)
                     throw new InvalidDataException("订单历史存在无效或重复记录，保留上次历史");
                 var histOrders = history.Select(o => NormalizeOrder(characterId, o, false)).ToList();
+                ct.ThrowIfCancellationRequested();
                 _chars.ReplaceCharacterOrders(characterId, false, histOrders);
             }
-            catch (Exception ex) when(!ct.IsCancellationRequested) { Warn($"个人挂单：{ex.Message}"); }
+            catch (Exception ex) when(!ct.IsCancellationRequested) {
+                if(!ordersSynced) _chars.MarkModuleFailure(characterId,"orders");
+                Warn($"个人挂单：{ex.Message}");
+            }
         }
 
         async Task WalletAsync()
@@ -391,7 +409,7 @@ public sealed class CharacterSyncService
                 try
                 {
                     var wResp = await _esi.GetAsync($"/characters/{characterId}/wallet/", bearerToken: accessToken, ct: ct);
-                    wallet = EsiClient.Deserialize<double>(wResp.Body);
+                    wallet = (double)EsiClient.Deserialize<decimal>(wResp.Body);
                     walletSynced = true;
                 }
                 catch(Exception ex) when(!ct.IsCancellationRequested){Warn($"钱包：{ex.Message}");}
@@ -401,7 +419,7 @@ public sealed class CharacterSyncService
         // 9. 保存角色资料与当日财富快照
         _chars.UpsertCharacter(new CharacterProfileRecord(
             characterId, tokenRec.CharacterName, corpId, corpName, allyId,
-            wallet, rolesJson, sysId, staId, DateTimeOffset.UtcNow.ToUnixTimeSeconds()), walletSynced);
+            wallet, rolesJson, sysId, staId, DateTimeOffset.UtcNow.ToUnixTimeSeconds()), walletSynced, walletGranted && !walletSynced);
 
         string? snapshotNotice = null;
         var missing = new List<string>();
@@ -418,11 +436,11 @@ public sealed class CharacterSyncService
             if (gaps > 0 && value == 0 && _db.GetGlobalPricesUpdatedAt()==null) missing.Add("全部资产物价");
             else
             {
-                var personal = activeOrders.Where(o=>!o.IsCorporation);
+                var personal = activeOrders.Where(o=>o.IsPersonalWealthOrder);
                 var sell = personal.Where(o=>!o.IsBuyOrder).Sum(o=>o.Price*o.VolumeRemain);
                 var escrow = personal.Where(o=>o.IsBuyOrder).Sum(o=>o.Price*o.VolumeRemain);
                 var cash = walletSynced ? wallet : 0;
-                var snap = new WealthSnapshotRow(characterId,DateTime.UtcNow.ToString("yyyy-MM-dd"),
+                var snap = new WealthSnapshotRow(characterId,DateTime.UtcNow.ToString("yyyy-MM-dd",System.Globalization.CultureInfo.InvariantCulture),
                     cash,value,escrow,sell,cash+value+sell,gaps,walletSynced);
                 ct.ThrowIfCancellationRequested();
                 if (!_chars.UpsertWealthSnapshot(snap,automatic:true))
@@ -441,7 +459,7 @@ public sealed class CharacterSyncService
             assets.Count(a=>a.TypeId!=29668), blueprints.Count, jobs, activeOrders.Count(o=>!o.IsCorporation), skills.Count, wallet, warnings, snapshotNotice);
     }
 
-    internal static async Task<List<T>> ReadPagesAsync<T>(IEsiClient esi,string path,string token,CancellationToken ct,bool completed=false,bool requirePages=false)
+    internal static async Task<List<T>> ReadPagesAsync<T>(IEsiClient esi,string path,string? token,CancellationToken ct,bool completed=false,bool requirePages=false)
     {
         async Task<(List<T> Rows,int Pages)> Page(int page,int? expected)
         {
@@ -583,8 +601,9 @@ public sealed class CharacterSyncService
     {
         var owner=corp?"corporation":"character";
         var rows=await ReadPagesAsync<EsiBlueprintDto>(esi,$"/{owner}s/{id}/blueprints/",token,ct);
-        if(rows.Any(b=>b.ItemId<=0 || b.TypeId<=0 || b.LocationId<=0 || b.Quantity==0))
-            throw new InvalidDataException("蓝图记录不完整");
+        if(rows.Any(b=>b.ItemId<=0 || b.TypeId<=0 || b.LocationId<=0 || b.Quantity==0) ||
+           rows.DistinctBy(b=>b.ItemId).Count()!=rows.Count)
+            throw new InvalidDataException("蓝图记录不完整或分页重复");
         return rows.Select(b=>new BlueprintInstanceRow(id,owner,b.ItemId,b.TypeId,b.LocationId,
             b.LocationFlag??"",b.Quantity,b.TimeEfficiency,b.MaterialEfficiency,b.Runs)).ToList();
     }
@@ -659,6 +678,8 @@ public sealed class CharacterSyncService
         [JsonPropertyName("blueprint_type_id")] public int BlueprintTypeId { get; set; }
         [JsonPropertyName("product_type_id")] public int? ProductTypeId { get; set; }
         [JsonPropertyName("runs")] public int Runs { get; set; }
+        [JsonPropertyName("licensed_runs")] public int? LicensedRuns {get;set;}
+        [JsonPropertyName("successful_runs")] public int? SuccessfulRuns {get;set;}
         [JsonPropertyName("cost")] public double? Cost { get; set; }
         [JsonPropertyName("status")] public string? Status { get; set; }
         [JsonPropertyName("duration")] public int Duration { get; set; }
@@ -674,9 +695,9 @@ public sealed class CharacterSyncService
         [JsonPropertyName("is_buy_order")] public bool IsBuyOrder { get; set; }
         [JsonPropertyName("is_corporation")] public bool IsCorporation { get; set; }
         [JsonPropertyName("price")] public double Price { get; set; }
-        [JsonPropertyName("volume_total")] public int VolumeTotal { get; set; }
-        [JsonPropertyName("volume_remain")] public int VolumeRemain { get; set; }
-        [JsonPropertyName("min_volume")] public int MinVolume { get; set; }
+        [JsonPropertyName("volume_total")] public long VolumeTotal { get; set; }
+        [JsonPropertyName("volume_remain")] public long VolumeRemain { get; set; }
+        [JsonPropertyName("min_volume")] public long MinVolume { get; set; }
         [JsonPropertyName("issued")] public string? Issued { get; set; }
         [JsonPropertyName("duration")] public int Duration { get; set; }
         [JsonPropertyName("state")] public string? State { get; set; }

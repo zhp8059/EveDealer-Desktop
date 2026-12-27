@@ -6,7 +6,10 @@ public sealed record ShoppingMaterial(int TypeId,string Name,long Needed,long St
     public long Buy=>Needed-Stock-Planned-Incoming;
 }
 
-public sealed record ShoppingStockLocation(string Scope,int TypeId,long SiteId,long Quantity);
+public sealed record ShoppingStockLocation(string Scope,int TypeId,long SiteId,long Quantity)
+{
+    public long Assembled {get;init;}
+}
 public sealed record ShoppingTransfer(string Scope,string MaterialName,int TypeId,long FromSiteId,long ToSiteId,long Quantity);
 public sealed record ManufacturingShoppingResult(IReadOnlyList<ShoppingMaterial> Materials,IReadOnlyList<ShoppingTransfer> Transfers);
 
@@ -17,18 +20,24 @@ public static class ManufacturingShoppingCalculator
     public static List<ShoppingMaterial> Calculate(ScheduleSnapshot inventory,IReadOnlyList<ShoppingOrder> orders,bool useStock=false,bool usePlannedOutput=false)
         =>CalculateWithTransfers(inventory,orders,useStock,usePlannedOutput).Materials.ToList();
 
-    public static ManufacturingShoppingResult CalculateWithTransfers(ScheduleSnapshot inventory,IReadOnlyList<ShoppingOrder> orders,bool useStock=false,bool usePlannedOutput=false,IReadOnlyList<ShoppingStockLocation>? otherLocations=null,long? targetSite=null)
+    public static ManufacturingShoppingResult CalculateWithTransfers(ScheduleSnapshot inventory,IReadOnlyList<ShoppingOrder> orders,bool useStock=false,bool usePlannedOutput=false,IReadOnlyList<ShoppingStockLocation>? otherLocations=null,long? targetSite=null,bool sequentialJobs=false)
     {
         if(otherLocations is not null && (!useStock || targetSite is not >0))throw new ArgumentException("调拨模拟需要启用库存抵扣并指定正数库存目的地。");
         ArgumentNullException.ThrowIfNull(inventory);ArgumentNullException.ThrowIfNull(orders);
         var needs=new Dictionary<(string Scope,int TypeId),Demand>();
         var supply=new Dictionary<(string Scope,int TypeId),long>();
         var inputs=new Dictionary<(string Scope,int TypeId),HashSet<int>>();
-        var seen=new HashSet<(string Scope,long InstanceId)>();
+        var used=new Dictionary<(string Scope,long InstanceId),long>();
         foreach(var order in orders)
         {
-            if(!seen.Add((order.Scope,order.InstanceId)))throw new ArgumentException("同一蓝图实例请合并流程后计算。");
+            var instance=(order.Scope,order.InstanceId);
+            if(!sequentialJobs && used.ContainsKey(instance))throw new ArgumentException("同一蓝图实例请合并流程后计算。");
+            if(order.Runs<=0)throw new ArgumentException("流程须为正整数。");
+            used[instance]=checked(used.GetValueOrDefault(instance)+order.Runs);
             if(!inventory.Blueprints.TryGetValue(new BlueprintKey(order.Scope,order.BlueprintTypeId,order.InstanceId),out var blueprint))throw new ArgumentException($"找不到物理蓝图实例 #{order.InstanceId}。");
+            if(blueprint.HasUndeliveredJob)throw new ArgumentException($"蓝图 #{order.InstanceId} 仍有未交付任务。");
+            if((blueprint.Quantity==-2 || blueprint.RunsRemaining>=0) && used[instance]>(blueprint.RunsRemaining??-1))
+                throw new ArgumentException($"蓝图 #{order.InstanceId} 拷贝流程不足或未知。");
             if(blueprint.MaterialEfficiency is not int me)throw new ArgumentException($"{order.Scope} 蓝图 #{order.InstanceId} 缺少 ME。");
             if(!inventory.Recipes.TryGetValue(order.BlueprintTypeId,out var recipe))throw new ArgumentException($"主SDE缺少蓝图 #{order.BlueprintTypeId} 的配方。");
             var required=recipe.Materials.Select(m=>(m.TypeId,m.Name,Quantity:ManufacturingScheduler.MaterialQuantity(m.QuantityPerRun,order.Runs,me,order.MaterialFactor))).ToList();
@@ -79,7 +88,7 @@ public static class ManufacturingShoppingCalculator
                 transfers.Add(new(source.Scope,demand.Name,source.TypeId,source.SiteId,targetSite!.Value,take));
             }
         }
-        var materials=needs.GroupBy(pair=>pair.Value).Select(group=>group.First()).GroupBy(pair=>pair.Key.TypeId)
+        var materials=needs.GroupBy(pair=>pair.Key.TypeId)
             .Select(group=>new ShoppingMaterial(group.Key,group.First().Value.Name,checked(group.Sum(p=>p.Value.Needed)),checked(group.Sum(p=>p.Value.Stock)),checked(group.Sum(p=>p.Value.Planned)),checked(group.Sum(p=>p.Value.Incoming))))
             .OrderBy(row=>row.TypeId).ToList();
         return new(materials,transfers);

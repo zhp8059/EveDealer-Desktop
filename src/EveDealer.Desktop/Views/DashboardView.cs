@@ -9,6 +9,7 @@ using System.Windows.Media;
 using System.Windows.Shapes;
 using EveDealer.Core.Configuration;
 using EveDealer.Core.Models;
+using EveDealer.Core.Services;
 using EveDealer.Desktop.Services;
 
 namespace EveDealer.Desktop.Views;
@@ -75,7 +76,7 @@ public sealed class DashboardView : UserControl
     // 持久化偏好与缓存数据
     private DashboardPrefs _prefs = new();
     private bool _suppressPrefEvents;
-    private IReadOnlyList<(string Date, double Value, bool Partial)> _trendSeries = [];
+    private IReadOnlyList<(string Date, double Value)> _trendSeries = [];
     private readonly List<Button> restrictedFeeds=[];
     internal void ShowIntel(bool visible)
     {
@@ -87,12 +88,17 @@ public sealed class DashboardView : UserControl
     private CancellationTokenSource? _refreshCts;
     private bool _refreshInterrupted;
     private bool _hasRendered;
+    private readonly StackPanel _notes=new();
     private List<TodoRow> _rawTodos=[];
     private OwnerDashboardData? _lastOwners;
     private bool _marketLoaded;
     private List<TradeOpportunity> _lastMarketRows=[];
-    private string _lastMarketSuffix="",_lastRouteDesc="";
+    private static readonly TradeParams DefaultTrade = new();
+    private (int Origin, int Destination, long Stamp) _marketRoute;
+    private string _lastMarketSuffix="";
     private bool _lastMarketStale;
+    private string? _marketError;
+    private readonly ControlTemplate _cardTemplate = BuildMetricCardTemplate();
     internal int OwnerLoadCount {get;private set;}
     internal int MarketScanCount {get;private set;}
     internal int OwnerRenderCount {get;private set;}
@@ -221,7 +227,7 @@ public sealed class DashboardView : UserControl
         var trendHeader = new DockPanel { LastChildFill = false };
         var trendTitle = new TextBlock
         {
-            Text = "个人资产趋势  ·  仅统计所有角色均有快照的日期",
+            Text = "个人资产趋势  ·  仅统计所有角色估值完整的日期",
             VerticalAlignment = VerticalAlignment.Center
         };
         DockPanel.SetDock(trendTitle, Dock.Left);
@@ -317,13 +323,11 @@ public sealed class DashboardView : UserControl
 
         // 5. 底部 8 标签页 TabControl（对照 desktop/dealer_ui/dashboard.py L55-75）
         var tabs = new TabControl { Margin = new Thickness(2, 0, 2, 2) };
-        AddTab(tabs, "notes", "待办",
-        [
-            ("所属", nameof(TodoRow.Owner), 120),
-            ("事项", nameof(TodoRow.Action), 260),
-            ("对象", nameof(TodoRow.Target), 180),
-            ("时间", nameof(TodoRow.Time), 130)
-        ]);
+        var noteHint=new TextBlock{Margin=new Thickness(6,5,6,5),TextWrapping=TextWrapping.Wrap};
+        noteHint.SetResourceReference(TextBlock.ForegroundProperty,"TextMutedBrush");
+        _hints["notes"]=noteHint;
+        tabs.Items.Add(new TabItem{Header="待办",Content=new ScrollViewer{
+            Content=new StackPanel{Children={noteHint,_notes}},VerticalScrollBarVisibility=ScrollBarVisibility.Auto}});
         AddTab(tabs, "rank", "生产候选",
         [
             ("产品", nameof(ProductionCandidateRow.Product), 220),
@@ -331,7 +335,7 @@ public sealed class DashboardView : UserControl
             ("税费后收入", nameof(ProductionCandidateRow.NetRevenue), 130),
             ("预计利润", nameof(ProductionCandidateRow.Profit), 130),
             ("回报率", nameof(ProductionCandidateRow.Roi), 100)
-        ]);
+        ], "请在利润排行中扫描产品，按预计利润展示正收益候选");
         AddTab(tabs, "market", "贸易候选",
         [
             ("商品", nameof(MarketCandidateRow.Name), 240),
@@ -357,7 +361,7 @@ public sealed class DashboardView : UserControl
             ("物品", nameof(StagnantRow.Item), 240),
             ("数量", nameof(StagnantRow.Qty), 110),
             ("未变天数", nameof(StagnantRow.UnchangedDays), 110)
-        ]);
+        ], "自本版首次同步起，比较各次同步的库存总量。列出连续 30 天以上数量未变的前 500 项，期间交易可能未被观测。");
         AddTab(tabs, "plans", "运输计划",
         [
             ("保存时间", nameof(TransportPlanRow.SavedAt), 120),
@@ -367,24 +371,25 @@ public sealed class DashboardView : UserControl
             ("资金", nameof(TransportPlanRow.Capital), 130),
             ("体积 m³", nameof(TransportPlanRow.VolumeM3), 110),
             ("预计利润", nameof(TransportPlanRow.ExpectedProfit), 130)
-        ]);
+        ], "最近 50 份装货方案 · 双击查看历史清单，出发前请刷新行情");
         AddTab(tabs, "favorites", "我的收藏",
         [
             ("类型 ID", nameof(TypeRefRow.TypeId), 110),
             ("名称", nameof(TypeRefRow.Name), 240),
             ("英文名", nameof(TypeRefRow.NameEn), 260)
-        ]);
+        ], "在物品页收藏商品或打开蓝图计算，双击此处记录返回物品页");
         AddTab(tabs, "recent", "最近查看",
         [
             ("类型 ID", nameof(TypeRefRow.TypeId), 110),
             ("名称", nameof(TypeRefRow.Name), 240),
             ("英文名", nameof(TypeRefRow.NameEn), 260)
-        ]);
+        ], "在物品页收藏商品或打开蓝图计算，双击此处记录返回物品页");
 
         Grid.SetRow(tabs, 4);
         root.Children.Add(tabs);
 
         ApplyPrefsToControls();
+        noteHint.Text="正在读取本地待办…";
         Content = root;
     }
 
@@ -419,10 +424,10 @@ public sealed class DashboardView : UserControl
         bool wasRunning=pulse.IsEnabled;
         pulse.IsEnabled=_observedWindow is { IsActive:true, WindowState:not WindowState.Minimized };
         if (pulse.IsEnabled && _refreshInterrupted) RefreshStats();
+        if(pulse.IsEnabled)ExpireSlots();
         if(wasRunning || DateTime.UtcNow<nextFeedResume)return;
         if(PublicIntel.Testing || !pulse.IsEnabled || !IsVisible)return;
         nextFeedResume=DateTime.UtcNow.AddMinutes(2);
-        ExpireSlots();
         foreach(var update in _feedUpdates.ToArray())_=update();
     }
     void CancelRefresh(bool markInterrupted)
@@ -433,10 +438,17 @@ public sealed class DashboardView : UserControl
         if(previous!=null && markInterrupted)_refreshInterrupted=true;
         try{previous?.Cancel();}catch(ObjectDisposedException){}
     }
-    long expiry;
+    long expiry,marketUntil;
     string staleSummary="";
     void ExpireSlots()
     {
+        if(!_lastMarketStale && marketUntil>0 && DateTimeOffset.UtcNow.ToUnixTimeSeconds()>marketUntil)
+        {
+            _lastMarketStale=true;
+            _lastMarketRows=[];
+            _lastMarketSuffix=" · 暂停推荐";
+            RenderMarket(_prefs.HideMoney);
+        }
         if(expiry>0 && DateTimeOffset.UtcNow.ToUnixTimeSeconds()>=expiry)
         {
             summary.Text=staleSummary;
@@ -466,57 +478,12 @@ public sealed class DashboardView : UserControl
         var generation=++version;
         expiry=0;
         if(!_hasRendered)summary.Text="正在读取本地快照…";
-        var hide = _prefs.HideMoney;
-
-        var personalCount = _services.Db.ListPilots().Count;
-        var pilot=_host.ActiveCharacterId??0;
-
-        var sdeBuild = _services.Db.GetSdeMeta("build_number","未导入");
-        _infoText.Text = $"SDE {sdeBuild}  ·  已登录 {personalCount}";
-
-        // 构建待办清单（对齐 app/dealer/dashboard.py summary）
         var originId = _services.Config.DefaultOriginRegion;
         var destId = _services.Config.DefaultDestinationRegion;
-        var stamps = _services.Db.GetHubStamps();
-        var hasOrigin = stamps.TryGetValue(originId, out var originStamp);
-        var hasDest = stamps.TryGetValue(destId, out var destStamp);
-        var pairStamp = hasOrigin && hasDest ? Math.Min(originStamp, destStamp) : 0L;
-        var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        var marketStaleOrMissing = pairStamp <= 0 || nowUnix - pairStamp > 900;
-
-        var rawTodos = new List<TodoRow>();
-        if (_services.Db.SdeCounts().Types == 0)
-            rawTodos.Add(new TodoRow("设置与维护", "请先导入 SDE", "设置", "", "设置"));
-        if (personalCount == 0)
-            rawTodos.Add(new TodoRow("角色", "登录后自动同步角色和今日净值", "可先使用离线工具", "", "overview"));
-        if (marketStaleOrMissing)
-            rawTodos.Add(new TodoRow("设置与维护", "路线行情待刷新", "跨星域交易", "—", "routes"));
-        _rawTodos=rawTodos;
-
-        // 首次进入先显示占位；后续刷新保留上次成功指标，直到新结果就绪。
-        if(!_hasRendered)for(var i=0;i<_cards.Count && i<4;i++)_cards[i].ValueText.Text="—";
-        if(_cards.Count>4)_cards[4].ValueText.Text=rawTodos.Count.ToString();
-        // Tab 1: 待办
-        _hints["notes"].Text = rawTodos.Count > 0
-            ? "本地缓存 · 可在角色与军团总览记录资产快照"
-            : "暂无待办事项";
-        RenderNotes(hide);
-
-        // Tab 2: 生产候选
-        _hints["rank"].Text = "请在利润排行中扫描产品，按预计利润展示正收益候选";
-        _tables["rank"].ItemsSource = Array.Empty<ProductionCandidateRow>();
+        var (originStamp,destStamp,marketStaleOrMissing)=UpdateNotes(originId,destId);
+        var pairStamp=Math.Min(originStamp,destStamp);
 
         // Tab 3: 贸易候选（实时扫描本地已同步双站快照）
-        var originName = AppConfig.Hubs.TryGetValue(originId, out var oh) ? oh.Name : originId.ToString();
-        var destName = AppConfig.Hubs.TryGetValue(destId, out var dh) ? dh.Name : destId.ToString();
-        var defaultParams = new TradeParams();
-        var routeDesc = $"{originName} → {destName} · {defaultParams.Cash:N0} ISK / {defaultParams.Cargo:N0} m³ · 运费 {defaultParams.FreightPerM3:G}/m³ · 滑点 {defaultParams.SlippagePercent:G}%";
-        if (!marketStaleOrMissing)
-        {
-            var localDt = DateTimeOffset.FromUnixTimeSeconds(pairStamp).ToLocalTime();
-            routeDesc += $" · ESI {localDt:MM-dd HH:mm}";
-        }
-
         bool marketSucceeded=false;
         List<TradeOpportunity> rawMarket=[];
         string suffix="";
@@ -524,25 +491,29 @@ public sealed class DashboardView : UserControl
         try
         {
             MarketScanCount++;
-            if(hasOrigin && hasDest)
+            if(!marketStaleOrMissing)
             {
-                var scan = await Task.Run(()=>_services.Trade.Scan(originId,destId,defaultParams,"",cancel),cancel);
+                var scan = await Task.Run(()=>_services.Trade.Scan(originId,destId,DefaultTrade,"",cancel),cancel);
                 if(generation!=version||cancel.IsCancellationRequested)return;
                 if(scan.Opportunities.Count>0){rawMarket=scan.Opportunities.Take(5).ToList();suffix=" · 即时成交估算";}
                 else suffix=" · "+scan.SummaryText;
             }
-            else suffix=" · 行情缺失";
+            else suffix=" · 暂停推荐";
             marketSucceeded=true;
         }
         catch(OperationCanceledException) when(cancel.IsCancellationRequested){return;}
         catch(Exception ex){marketError=ex.Message;}
         if(generation!=version||cancel.IsCancellationRequested)return;
+        _marketRoute=(originId,destId,marketStaleOrMissing ? 0 : pairStamp);
         if(marketSucceeded)
         {
-            _marketLoaded=true;_lastMarketRows=rawMarket;_lastMarketSuffix=suffix;_lastMarketStale=marketStaleOrMissing;_lastRouteDesc=routeDesc;
+            marketUntil=Math.Min(originStamp+MarketFreshness.CurrentSeconds(originId),destStamp+MarketFreshness.CurrentSeconds(destId));
+            if(DateTimeOffset.UtcNow.ToUnixTimeSeconds()>marketUntil){marketStaleOrMissing=true;rawMarket=[];suffix=" · 暂停推荐";}
+            _marketLoaded=true;_lastMarketRows=rawMarket;_lastMarketSuffix=suffix;_lastMarketStale=marketStaleOrMissing;
         }
-        else if(!_marketLoaded){_lastRouteDesc=routeDesc;_lastMarketStale=true;}
-        RenderMarket(_prefs.HideMoney,marketError);
+        else {_lastMarketRows=[];_lastMarketSuffix="";_lastMarketStale=true;}
+        _marketError=marketError;
+        RenderMarket(_prefs.HideMoney);
 
         // Tab 4: 资产与资金
         _hints["owners"].Text = "资金占用率 =（库存估值 + 在售估值）÷（库存估值 + 在售估值 + 钱包）。个人估值不完整或总额不为正时不计算。军团只统计库存。";
@@ -553,14 +524,16 @@ public sealed class DashboardView : UserControl
             OwnerLoadCount++;
             var owners=await Task.Run(()=>{
                 cancel.ThrowIfCancellationRequested();
+                var pilots=_services.Db.ListPilots();
                 var times=store.SnapshotTimes();
                 cancel.ThrowIfCancellationRequested();
-                var snapshot=OverviewView.BuildOverviewSnapshot(_services);
+                var jobs=store.GetIndustryJobs();
+                var snapshot=OverviewView.BuildOverviewSnapshot(_services,pilots,times,jobs);
                 cancel.ThrowIfCancellationRequested();
-                var jobs=store.GetIndustryJobs(pilot,"character");
                 var trend=store.GetWealthSnapshots(days:90);
                 cancel.ThrowIfCancellationRequested();
-                return new OwnerDashboardData(times,snapshot.Rows,snapshot.Notes.Count(x=>x.Event=="待核对交付"),jobs,trend);
+                return new OwnerDashboardData(times,snapshot.Rows,snapshot.Notes.Count(x=>x.Event=="待核对交付"),
+                    jobs.Where(j=>j.OwnerType=="character" && j.Status is "active" or "ready" or "paused").ToArray(),trend);
             },cancel);
             if(version!=generation||cancel.IsCancellationRequested)return;
             _lastOwners=owners;
@@ -576,35 +549,78 @@ public sealed class DashboardView : UserControl
             if(!_hasRendered)summary.Text=failure;
             else{_infoText.Text="上次有效数据 · "+failure;_infoText.ToolTip=e.ToString();}
         }
-        // Tab 5: 积压观察
-        _hints["stagnant"].Text = "自本版首次同步起，比较各次同步的库存总量。列出连续 30 天以上数量未变的前 500 项，期间交易可能未被观测。";
-        _tables["stagnant"].ItemsSource = Array.Empty<StagnantRow>();
-
-        // Tab 6: 运输计划
-        _hints["plans"].Text = "最近 50 份装货方案 · 双击查看历史清单，出发前请刷新行情";
-        _tables["plans"].ItemsSource = Array.Empty<TransportPlanRow>();
-
-        // Tab 7 & 8: 我的收藏 / 最近查看
-        _hints["favorites"].Text = "在物品页收藏商品或打开蓝图计算，双击此处记录返回物品页";
-        _tables["favorites"].ItemsSource = Array.Empty<TypeRefRow>();
-        _hints["recent"].Text = "在物品页收藏商品或打开蓝图计算，双击此处记录返回物品页";
-        _tables["recent"].ItemsSource = Array.Empty<TypeRefRow>();
         }finally{if(ReferenceEquals(_refreshCts,source))_refreshCts=null;}
+    }
+
+    private void SetRows<T>(string key,List<T> rows)
+    {
+        var table=_tables[key];
+        if(table.ItemsSource is not List<T> previous || !previous.SequenceEqual(rows))
+            table.ItemsSource=rows;
+    }
+
+    private (long Origin,long Destination,bool Stale) UpdateNotes(int originId,int destId)
+    {
+        var hide = _prefs.HideMoney;
+
+        var (sdeBuild,hasTypes,originStamp,destStamp,personalCount)=_services.Db.DashboardStatus(originId,destId);
+        _infoText.Text = $"SDE {sdeBuild}  ·  已登录 {personalCount}";
+        var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var marketStaleOrMissing = MarketFreshness.Hub(originId,originStamp,nowUnix)!=QuoteState.Current
+            || MarketFreshness.Hub(destId,destStamp,nowUnix)!=QuoteState.Current;
+
+        var rawTodos = new List<TodoRow>();
+        if (!hasTypes)
+            rawTodos.Add(new TodoRow("设置与维护", "请先导入 SDE", "设置", "", "设置"));
+        if (personalCount == 0)
+            rawTodos.Add(new TodoRow("角色", "登录后自动同步角色和今日净值", "可先使用离线工具", "", "overview"));
+        if (marketStaleOrMissing)
+            rawTodos.Add(new TodoRow("设置与维护", "路线行情待刷新", "跨星域交易", "—", "routes"));
+        _rawTodos=rawTodos;
+
+        // 首次进入先显示占位；后续刷新保留上次成功指标，直到新结果就绪。
+        if(_cards.Count>4)_cards[4].ValueText.Text=rawTodos.Count.ToString();
+        // Tab 1: 待办
+        _hints["notes"].Text = rawTodos.Count > 0
+            ? "本地缓存 · 可在角色与军团总览记录资产快照"
+            : "暂无待办事项";
+        RenderNotes(hide);
+
+        return (originStamp,destStamp,marketStaleOrMissing);
     }
 
     private void RenderNotes(bool hide)
     {
-        _tables["notes"].ItemsSource=hide
-            ? _rawTodos.Select(r=>new TodoRow("—",r.Action,"—","—",r.RouteKey)).ToList()
-            : _rawTodos;
+        // At most three local reminders. Keep keyboard navigation without loading a data grid at startup.
+        var rows=hide?_rawTodos.Select(r=>new TodoRow("—",r.Action,"—","—",r.RouteKey)).ToList():_rawTodos;
+        if(_notes.Tag is List<TodoRow> old && old.SequenceEqual(rows))return;
+        _notes.Children.Clear();
+        foreach(var row in rows)
+        {
+            var button=new Button{Content=hide?row.Action:$"{row.Owner}　·　{row.Action}　　{row.Target}",
+                Margin=new Thickness(4,2,4,2),HorizontalContentAlignment=HorizontalAlignment.Left};
+            button.Click+=(_,_)=>_host.NavigateTo(row.RouteKey??"overview");
+            _notes.Children.Add(button);
+        }
+        _notes.Tag=rows;
     }
 
-    private void RenderMarket(bool hide,string? error)
+    private string DescribeRoute()
     {
+        var (origin, destination, stamp) = _marketRoute;
+        static string Name(int id) => AppConfig.Hubs.TryGetValue(id, out var hub) ? hub.Name : id.ToString();
+        var text = $"{Name(origin)} → {Name(destination)} · {DefaultTrade.Cash:N0} ISK / {DefaultTrade.Cargo:N0} m³ · 运费 {DefaultTrade.FreightPerM3:G}/m³ · 滑点 {DefaultTrade.SlippagePercent:G}%";
+        return stamp > 0 ? text + $" · ESI {DateTimeOffset.FromUnixTimeSeconds(stamp).ToLocalTime():MM-dd HH:mm}" : text;
+    }
+
+    private void RenderMarket(bool hide)
+    {
+        if(!_tables.ContainsKey("market") || _marketRoute == default)return;
+        var error=_marketError;
         string Money(double value)=>hide?"••••":value.ToString("N0");
-        if(_marketLoaded)_tables["market"].ItemsSource=_lastMarketRows.Select(o=>new MarketCandidateRow(
-            o.TypeId,o.Name,Money(o.AvgAsk),Money(o.AvgBid),o.Quantity.ToString("N0"),Money(o.NetProfit))).ToList();
-        _hints["market"].Text=(_lastMarketStale?"行情待刷新 · ":"")+(hide?"当前路线":_lastRouteDesc)+_lastMarketSuffix+
+        if(_marketLoaded)SetRows("market",_lastMarketRows.Select(o=>new MarketCandidateRow(
+            o.TypeId,o.Name,Money(o.AvgAsk),Money(o.AvgBid),o.Quantity.ToString("N0"),Money(o.NetProfit))).ToList());
+        _hints["market"].Text=(_lastMarketStale?"行情待刷新 · ":"")+(hide?"当前路线":DescribeRoute())+_lastMarketSuffix+
             (error==null?"":" · 刷新失败："+error);
     }
 
@@ -625,17 +641,17 @@ public sealed class DashboardView : UserControl
         _cards[1].ValueText.Text=Money(wallets.Count==0?null:wallets.Sum(x=>x.Cash));
         _cards[2].ValueText.Text=orders.Count==0?"—":orders.Sum(x=>x.Orders).ToString();
         _cards[3].ValueText.Text=jobs.Count==0?"—":jobs.Sum(x=>x.RunningJobs).ToString();
-        _tables["owners"].ItemsSource=rows.Select(x=>new OwnerAssetRow(
+        SetRows("owners",rows.Select(x=>new OwnerAssetRow(
             x.ScopeLabel+" · "+x.Name,Money(x.KnownCash?x.Cash:null),
             Money(x.HasAssetValue?x.AssetsValue:null),Money(x.KnownOrders?x.OrdersValue:null),
             x.KnownOrders?x.Orders.ToString():"—",x.RunningText,x.FreeText,
-            hide?"••••":x.CapitalRatioText)).ToList();
+            hide?"••••":x.CapitalRatioText)).ToList());
         var active=people.Find(x=>x.OwnerId==_host.ActiveCharacterId);
         var slots="技能与槽位未同步";
         if(active!=null && active.Skills.Count>0)
         {
             var stamp=data.Times.GetValueOrDefault((active.OwnerId,"jobs"));
-            var used=data.Jobs.Where(x=>x.Status is "active" or "ready" or "paused").DistinctBy(x=>x.JobId).ToList();
+            var used=data.Jobs.Where(x=>x.OwnerId==active.OwnerId).DistinctBy(x=>x.JobId).ToList();
             bool fresh=DateTimeOffset.UtcNow.ToUnixTimeSeconds()-stamp is >=0 and <300 && used.All(x=>x.ActivityId is 1 or 3 or 4 or 5 or 7 or 8 or 9 or 11);
             expiry=0;
             if(fresh)expiry=stamp+300;
@@ -660,8 +676,8 @@ public sealed class DashboardView : UserControl
             if(people.Count>0)
             {
                 var ids=people.Select(x=>x.OwnerId).ToHashSet();
-                _trendSeries=data.Trend.Where(x=>ids.Contains(x.CharacterId)).GroupBy(x=>x.DateUtc).Where(g=>g.Count()==ids.Count).OrderBy(g=>g.Key)
-                    .Select(g=>(g.Key,g.Sum(x=>x.TotalWealth),g.Any(x=>x.Partial))).ToList();
+                _trendSeries=data.Trend.Where(x=>!x.Partial && ids.Contains(x.CharacterId)).GroupBy(x=>x.DateUtc).Where(g=>g.Count()==ids.Count).OrderBy(g=>g.Key)
+                    .Select(g=>(g.Key,g.Sum(x=>x.TotalWealth))).ToList();
             }
             else _trendSeries=[];
             RedrawTrendChart();
@@ -677,7 +693,7 @@ public sealed class DashboardView : UserControl
     {
         var hide=_prefs.HideMoney;
         RenderNotes(hide);
-        RenderMarket(hide,null);
+        RenderMarket(hide);
         RenderOwnerData();
     }
 
@@ -700,7 +716,7 @@ public sealed class DashboardView : UserControl
             Padding = new Thickness(8, 10, 8, 10),
             Cursor = Cursors.Hand,
             BorderThickness = new Thickness(0),
-            Template = BuildMetricCardTemplate()
+            Template = _cardTemplate
         };
         btn.Click += (_, _) => _host.NavigateTo(routeKey);
         return (btn, valueBlock);
@@ -843,7 +859,20 @@ public sealed class DashboardView : UserControl
         ArrangeCards();
     }
 
-    private void AddTab(TabControl tabs, string key, string title, (string Header, string BindingPath, double Width)[] columns)
+    private void AddTab(TabControl tabs, string key, string title, (string Header, string BindingPath, double Width)[] columns, string? description=null)
+    {
+        var tab = new TabItem { Header = title };
+        if(key=="owners")tab.Content=BuildTable(key,columns);
+        else tab.AddHandler(Selector.SelectedEvent,new RoutedEventHandler((_,_)=>
+        {
+            if(tab.Content!=null)return;
+            tab.Content=BuildTable(key,columns,description);
+            if(key=="market")RenderMarket(_prefs.HideMoney);
+        }));
+        tabs.Items.Add(tab);
+    }
+
+    private Grid BuildTable(string key, (string Header, string BindingPath, double Width)[] columns, string? description=null)
     {
         var grid = new Grid();
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -857,15 +886,16 @@ public sealed class DashboardView : UserControl
         hint.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
         Grid.SetRow(hint, 0);
         grid.Children.Add(hint);
+        if(description!=null)hint.Text=description;
         _hints[key] = hint;
 
-        var table = new DataGrid();
+        var table = new DataGrid { AutoGenerateColumns=false, IsReadOnly=true };
         foreach (var (header, bindingPath, width) in columns)
         {
             table.Columns.Add(new DataGridTextColumn
             {
                 Header = header,
-                Binding = new Binding(bindingPath),
+                Binding = new Binding(bindingPath){Mode=BindingMode.OneWay},
                 Width = width
             });
         }
@@ -874,7 +904,7 @@ public sealed class DashboardView : UserControl
         grid.Children.Add(table);
         _tables[key] = table;
 
-        tabs.Items.Add(new TabItem { Header = title, Content = grid });
+        return grid;
     }
 
     private void ActivateTableRow(string key)
@@ -884,12 +914,6 @@ public sealed class DashboardView : UserControl
 
         switch (key)
         {
-            case "notes":
-                if (selected is TodoRow todo && !string.IsNullOrEmpty(todo.RouteKey))
-                    _host.NavigateTo(todo.RouteKey);
-                else
-                    _host.NavigateTo("overview");
-                break;
             case "rank":
                 _host.NavigateTo("利润排行");
                 break;
@@ -905,20 +929,21 @@ public sealed class DashboardView : UserControl
 
     private void RedrawTrendChart()
     {
-        _trendCanvas.Children.Clear();
         var w = Math.Max(300.0, _trendCanvas.ActualWidth);
         var h = Math.Max(90.0, _trendCanvas.ActualHeight);
 
-        var cutoff = DateOnly.FromDateTime(DateTime.Today.AddDays(-(_prefs.TrendDays - 1))).ToString("yyyy-MM-dd");
+        var cutoff = DateOnly.FromDateTime(DateTime.UtcNow.Date.AddDays(-(_prefs.TrendDays - 1))).ToString("yyyy-MM-dd",System.Globalization.CultureInfo.InvariantCulture);
         var points = _prefs.HideMoney
             ? []
             : _trendSeries.Where(p => string.CompareOrdinal(p.Date, cutoff) >= 0).ToList();
 
+        if(points.Count==0 && _trendCanvas.Children.Count==1 && _trendCanvas.Children[0] is TextBlock)return;
+        _trendCanvas.Children.Clear();
         if (points.Count == 0)
         {
             var emptyText = new TextBlock
             {
-                Text = "当前周期暂无数据",
+                Text = "当前周期暂无全员完整估值",
                 FontSize = 12
             };
             Canvas.SetLeft(emptyText, 18);
@@ -960,8 +985,7 @@ public sealed class DashboardView : UserControl
 
         var summary = new TextBlock
         {
-            Text = $"ISK    最新 {values[^1]:N2}     最低 {lo:N2}     最高 {hi:N2}     {points.Count} 个记录日" +
-                (points.Any(p=>p.Partial) ? " · 含部分估值" : ""),
+            Text = $"ISK    最新 {values[^1]:N2}     最低 {lo:N2}     最高 {hi:N2}     {points.Count} 个全员完整估值日",
             FontSize = 12
         };
         Canvas.SetLeft(summary, 18);

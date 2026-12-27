@@ -7,6 +7,7 @@ namespace EveDealer.Desktop;
 
 public partial class MainWindow
 {
+    internal bool OfflineImages=>_services.Config.OfflineImages;
     internal bool IntelVisible {get;private set;}
     internal Task? StartupSovereignty {get;private set;}
     readonly System.Windows.Threading.DispatcherTimer observations=new(System.Windows.Threading.DispatcherPriority.ApplicationIdle)
@@ -120,6 +121,7 @@ public partial class MainWindow
             return;
         }
         observations.Stop();
+        if(_viewCache.GetValueOrDefault("战场复盘") is BattleView battle)battle.CloseReport();
         foreach(var pair in _floating.Where(p=>Restricted(p.Key)).ToArray())pair.Value.Close();
         if(_currentRoute!=null && Restricted(_currentRoute))NavigateTo("home",false);
     }

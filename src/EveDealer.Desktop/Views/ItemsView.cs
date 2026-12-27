@@ -5,6 +5,9 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using EveDealer.Desktop.Services;
+using EveDealer.Core.Services;
+using EveDealer.Core.Configuration;
+using HubQuote=EveDealer.Core.Storage.DealerDb.HubQuote;
 using Microsoft.Data.Sqlite;
 
 namespace EveDealer.Desktop.Views;
@@ -18,7 +21,9 @@ public sealed class ItemsView : UserControl
     private const int JitaRegionId = 10000002;
     private const int AmarrRegionId = 10000043;
     private const int MaxRows = 300;
-    private static readonly object LazyDummyTag = new();
+    private readonly TextBox _filter = new() { ToolTip="筛选分类或分组", Margin=new(0,0,0,6) };
+    private readonly List<(int Category,string Title,int Group,string Name,int Count)> _groups=[];
+    private string? _build;
 
     private readonly DesktopServices _services;
 
@@ -47,10 +52,20 @@ public sealed class ItemsView : UserControl
     };
     private readonly DataGrid _grid = new()
     {
-        RowHeight = 32
+        AutoGenerateColumns = false, IsReadOnly = true, EnableColumnVirtualization = true, RowHeight = 32
     };
 
     // 右侧下方：物品详情面板
+    private readonly GroupBox _detailBox = new()
+    {
+        Header = "物品详情", Margin = new Thickness(0, 8, 0, 0), Padding = new Thickness(10, 8, 10, 8)
+    };
+    private readonly TextBlock _emptyDetail = new()
+    {
+        Text = "选中一行查看物品属性、打包体积和市场报价。\n按 Ctrl+F 可按名称、分组或 Type ID 搜索。",
+        TextAlignment = TextAlignment.Center, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap
+    };
+    private Grid? _details;
     private readonly Image _detailIcon = new()
     {
         Width = 64,
@@ -97,7 +112,6 @@ public sealed class ItemsView : UserControl
     private readonly TextBlock _amarrBuyText = new() { Text = "买一：—" };
     private readonly TextBlock _amarrMetaText = new() { Text = "尚未同步盘口", FontSize = 11 };
 
-    private long _lastLoadedTypeCount = -1;
     private TreeNodeTag? _selectedNode;
     private bool _suppressTreeSelection;
     private ItemVm? _currentItem;
@@ -128,22 +142,32 @@ public sealed class ItemsView : UserControl
         double? AveragePrice,
         double? AdjustedPrice)
     {
+        internal long PriceStamp {get;init;}
         internal Func<int,BitmapImage?>? IconLoader {get;init;}
         public BitmapImage? Icon=>IconLoader?.Invoke(TypeId);
+        public override string ToString() => $"{TypeId} {NameZh} {NameEn}";
     }
 
-    private sealed record HubSnapshot(
-        bool HasSynced,
-        double? LowestSell,
-        long SellQty,
-        int SellCount,
-        double? HighestBuy,
-        long BuyQty,
-        int BuyCount);
+    private readonly TextBlock _source=new(){TextWrapping=TextWrapping.Wrap,Opacity=.85};
+
+    private Task<(string Build,List<(int Category,string Title,int Group,string Name,int Count)> Groups,List<ItemVm> Items)>? _firstPage;
+    private int _firstMarket;
+
+    internal static ItemsView OpenCatalog(DesktopServices services,IHostNavigator host)
+    {
+        // Overlap the first local read with WPF construction. Direct global search never reads this page.
+        var market=services.Db.MarketVersion;
+        var load=Task.Run(()=>(services.Db.GetSdeMeta("build_number"),ReadCatalog(services),Search(services,"",MaxRows)));
+        return new ItemsView(services,host){_firstPage=load,_firstMarket=market};
+    }
 
     public ItemsView(DesktopServices services, IHostNavigator host)
     {
         _services = services;
+        VirtualizingStackPanel.SetIsVirtualizing(_categoryTree,true);
+        VirtualizingStackPanel.SetVirtualizationMode(_categoryTree,VirtualizationMode.Recycling);
+        VirtualizingPanel.SetCacheLength(_categoryTree, new VirtualizationCacheLength(0));
+        ScrollViewer.SetCanContentScroll(_categoryTree,true);
 
         // 快捷键：Ctrl+F 聚焦搜索框（对齐 desktop/main.py L306-L310）
         KeyDown += (_, e) =>
@@ -157,7 +181,7 @@ public sealed class ItemsView : UserControl
         };
 
         var root = new Grid();
-        root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(230), MinWidth = 200 });
+        root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(264), MinWidth = 200 });
         root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
         root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star), MinWidth = 420 });
 
@@ -185,7 +209,7 @@ public sealed class ItemsView : UserControl
         root.Children.Add(rightPanel);
 
         Content = root;
-        LoadTreeRoots(force: true);
+
     }
 
     private UIElement BuildLeftTreePane()
@@ -194,18 +218,22 @@ public sealed class ItemsView : UserControl
         leftGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         leftGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
-        var header = new TextBlock
-        {
-            Text = "市场目录    ·    Ctrl+F 搜索中英文",
-            Margin = new Thickness(2, 2, 2, 6),
-            FontWeight = FontWeights.SemiBold
+        var fold=new Button { Content="全部收起",Padding=new(6,2,6,2),Margin=new(0,0,0,5) };
+        fold.Click+=(_,_)=>{
+            _filter.Clear();
+            foreach(var row in _categoryTree.Items.OfType<TreeViewItem>())row.IsExpanded=false;
         };
+        var title=new DockPanel { Children={fold,new TextBlock {Text="市场目录",FontWeight=FontWeights.SemiBold,Margin=new(4)}} };
+        DockPanel.SetDock(fold,Dock.Right);
+        var label=new Label{Content="筛选",Target=_filter,Padding=new(2,4,6,2)};
+        var header=new StackPanel {Children={title,new DockPanel{Children={label,_filter}}}};
+        _filter.TextChanged+=(_,_)=>ShowGroups();
         Grid.SetRow(header, 0);
         leftGrid.Children.Add(header);
 
         _categoryTree.SetResourceReference(Control.BackgroundProperty, "PanelBgBrush");
         _categoryTree.SetResourceReference(Control.BorderBrushProperty, "BorderBrushMain");
-        _categoryTree.SetResourceReference(ItemsControl.ItemContainerStyleProperty, "NavTreeItemStyle");
+        ScrollViewer.SetHorizontalScrollBarVisibility(_categoryTree,ScrollBarVisibility.Disabled);
         _categoryTree.SelectedItemChanged += OnTreeSelectedItemChanged;
         Grid.SetRow(_categoryTree, 1);
         leftGrid.Children.Add(_categoryTree);
@@ -230,6 +258,8 @@ public sealed class ItemsView : UserControl
             Margin = new Thickness(0, 0, 6, 0)
         });
 
+        _searchBox.ToolTip="Ctrl+F 搜索物品 · ↑↓ 选择 · Enter 确认";
+        AttachSuggestions(_searchBox,_services,ExecuteSearch);
         _searchBox.KeyDown += (_, e) =>
         {
             if (e.Key == Key.Enter)
@@ -296,59 +326,71 @@ public sealed class ItemsView : UserControl
         rightGrid.Children.Add(_titleLabel);
 
         // 3. 物品列表 DataGrid
+        BusinessWorkspace.UseFlatRows(_grid);
+        // Prefetch a few rows ahead without retaining a second set behind the viewport.
+        VirtualizingPanel.SetCacheLength(_grid, new VirtualizationCacheLength(0, 0.25));
         BuildItemsGridColumns();
+        var cell=PilotHubView.CenteredCell();
+        foreach(var column in _grid.Columns.OfType<DataGridTextColumn>())column.ElementStyle=cell;
         _grid.SelectionChanged += (_, _) => UpdateDetailPanel(_grid.SelectedItem as ItemVm);
         Grid.SetRow(_grid, 2);
         rightGrid.Children.Add(_grid);
 
         // 4. 底部内嵌「物品详情」面板（禁止双击跳转自造页）
-        var detailBox = BuildDetailPanel();
-        Grid.SetRow(detailBox, 3);
-        rightGrid.Children.Add(detailBox);
+        // Keep the table viewport stable while the first selection builds the detail controls.
+        _detailBox.MinHeight = 208;
+        _emptyDetail.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+        _detailBox.Content = _emptyDetail;
+        Grid.SetRow(_detailBox, 3);
+        rightGrid.Children.Add(_detailBox);
 
         return rightGrid;
     }
 
     private void BuildItemsGridColumns()
     {
-        var iconCol = new DataGridTemplateColumn { Header = "", Width = 36, CanUserSort = false };
+        static Binding Value(string name) => new(name) { Mode = BindingMode.OneTime };
+        var identity = new FrameworkElementFactory(typeof(StackPanel));
+        identity.SetValue(StackPanel.OrientationProperty, Orientation.Horizontal);
+        identity.SetValue(HorizontalAlignmentProperty, HorizontalAlignment.Center);
         var imgFactory = new FrameworkElementFactory(typeof(Image));
-        imgFactory.SetBinding(Image.SourceProperty, new Binding(nameof(ItemVm.Icon)));
+        imgFactory.SetBinding(Image.SourceProperty, Value(nameof(ItemVm.Icon)));
         imgFactory.SetValue(FrameworkElement.WidthProperty, 24.0);
         imgFactory.SetValue(FrameworkElement.HeightProperty, 24.0);
         imgFactory.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
         imgFactory.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
         imgFactory.SetValue(RenderOptions.BitmapScalingModeProperty, BitmapScalingMode.HighQuality);
-        iconCol.CellTemplate = new DataTemplate { VisualTree = imgFactory };
-        _grid.Columns.Add(iconCol);
-
-        _grid.Columns.Add(new DataGridTextColumn { Header = "Type ID", Binding = new Binding(nameof(ItemVm.TypeId)), Width = 85 });
-        _grid.Columns.Add(new DataGridTextColumn { Header = "中文名", Binding = new Binding(nameof(ItemVm.NameZh)), Width = 220 });
-        _grid.Columns.Add(new DataGridTextColumn { Header = "英文名", Binding = new Binding(nameof(ItemVm.NameEn)), Width = 220 });
-        _grid.Columns.Add(new DataGridTextColumn { Header = "所属分组", Binding = new Binding(nameof(ItemVm.GroupName)), Width = 160 });
+        identity.AppendChild(imgFactory);
+        var id = new FrameworkElementFactory(typeof(TextBlock));
+        id.SetBinding(TextBlock.TextProperty, Value(nameof(ItemVm.TypeId)));
+        id.SetValue(MarginProperty, new Thickness(6,0,0,0));
+        id.SetValue(VerticalAlignmentProperty, VerticalAlignment.Center);
+        identity.AppendChild(id);
+        _grid.Columns.Add(new DataGridTemplateColumn
+        {
+            Header = "Type ID", Width = 121, SortMemberPath = nameof(ItemVm.TypeId),
+            ClipboardContentBinding = new Binding(nameof(ItemVm.TypeId)),
+            CellTemplate = new DataTemplate { VisualTree = identity }
+        });
+        _grid.Columns.Add(new DataGridTextColumn { Header = "中文名", Binding = Value(nameof(ItemVm.NameZh)), Width = 220 });
+        _grid.Columns.Add(new DataGridTextColumn { Header = "英文名", Binding = Value(nameof(ItemVm.NameEn)), Width = 220 });
+        _grid.Columns.Add(new DataGridTextColumn { Header = "所属分组", Binding = Value(nameof(ItemVm.GroupName)), Width = 160 });
         _grid.Columns.Add(new DataGridTextColumn
         {
             Header = "体积 (m³)",
-            Binding = new Binding(nameof(ItemVm.EffectiveVolume)) { StringFormat = "N2" },
+            Binding = new Binding(nameof(ItemVm.EffectiveVolume)) { Mode = BindingMode.OneTime, StringFormat = "N2" },
             Width = 100
         });
         _grid.Columns.Add(new DataGridTextColumn
         {
             Header = "全服均价 (ISK)",
-            Binding = new Binding(nameof(ItemVm.AveragePrice)) { StringFormat = "N2", TargetNullValue = "—" },
+            Binding = new Binding(nameof(ItemVm.AveragePrice)) { Mode = BindingMode.OneTime, StringFormat = "N2", TargetNullValue = "—" },
             Width = 135
         });
     }
 
-    private GroupBox BuildDetailPanel()
+    private Grid BuildDetailPanel()
     {
-        var box = new GroupBox
-        {
-            Header = "物品详情",
-            Margin = new Thickness(0, 8, 0, 0),
-            Padding = new Thickness(10, 8, 10, 8)
-        };
-
         var outer = new Grid();
         outer.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         outer.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -415,6 +457,7 @@ public sealed class ItemsView : UserControl
         Grid.SetColumnSpan(prices, 3);
         propsGrid.Children.Add(prices);
         infoStack.Children.Add(propsGrid);
+        infoStack.Children.Add(_source);
 
         // 吉他 / 艾玛 本地盘口快照
         var hubGrid = new Grid();
@@ -436,8 +479,7 @@ public sealed class ItemsView : UserControl
         infoStack.Children.Add(hubGrid);
         infoStack.Children.Add(_plexCard);
 
-        box.Content = outer;
-        return box;
+        return outer;
     }
 
     private static void AddPropCell(Grid grid, int row, int col, string label, TextBlock valueBlock)
@@ -481,13 +523,46 @@ public sealed class ItemsView : UserControl
 
     public void SearchWith(string query)
     {
+        _firstPage=null;
+        LoadTreeRoots();
         _searchBox.Text = query ?? "";
         ExecuteSearch();
     }
 
+    internal async void ShowCatalog()
+    {
+        if(_firstPage is {IsCompleted:false} first)
+        {
+            _titleLabel.Text="正在读取本地市场目录…";
+            try { await first; }
+            catch(SqliteException) { /* RefreshList retries through the normal query path. */ }
+            if(_firstPage!=first)return;
+        }
+        RefreshList();
+    }
+
     public void RefreshList()
     {
-        LoadTreeRoots(force: false);
+        if(_firstPage is {} first)
+        {
+            _firstPage=null;
+            try
+            {
+                var page=first.GetAwaiter().GetResult();
+                if(_selectedNode==null && _searchBox.Text.Length==0 && _firstMarket==_services.Db.MarketVersion &&
+                    page.Build==_services.Db.GetSdeMeta("build_number"))
+                {
+                    _groups.Clear();
+                    _groups.AddRange(page.Groups);
+                    _build=page.Build;
+                    ShowGroups();
+                    BindDefault(page.Items);
+                    return;
+                }
+            }
+            catch(SqliteException) { /* Retry using the normal per-query error displays. */ }
+        }
+        LoadTreeRoots();
 
         var q = (_searchBox.Text ?? "").Trim();
         if (!string.IsNullOrEmpty(q))
@@ -514,8 +589,11 @@ public sealed class ItemsView : UserControl
         }
 
         _searchQueryCount++;
-        var items = QueryItemsBySearch(query, MaxRows);
+        List<ItemVm> items;
+        try {items=Search(_services,query,MaxRows);}
+        catch(SqliteException){BindItems([]);_titleLabel.Text="物品查询失败，请检查本地数据库后重试。";_countText.Text="";return;}
         BindItems(items);
+        if(items.Count==1 || (items.Count>0 && items[0].TypeId.ToString()==query))_grid.SelectedIndex=0;
 
         _titleLabel.Text = items.Count > 0
             ? $"搜索「{query}」· 找到 {items.Count:N0} 个物品（显示最多 {MaxRows} 个）"
@@ -538,168 +616,92 @@ public sealed class ItemsView : UserControl
         }
     }
 
-    private void LoadTreeRoots(bool force)
+    private void LoadTreeRoots()
     {
-        long typeCount;
-        long catCount;
-        long groupCount;
-        try
+        try { ReadGroups(); }
+        catch(SqliteException)
         {
-            using var conn = OpenReadOnly();
-            typeCount = ExecuteScalarLong(conn, "SELECT COUNT(*) FROM active_item_types;");
-            catCount = ExecuteScalarLong(conn, "SELECT COUNT(*) FROM sde_categories;");
-            groupCount = ExecuteScalarLong(conn, "SELECT COUNT(*) FROM sde_groups;");
-        }
-        catch
-        {
-            typeCount = 0;
-            catCount = 0;
-            groupCount = 0;
-        }
-
-        if (!force && typeCount == _lastLoadedTypeCount && _categoryTree.Items.Count > 0)
-            return;
-
-        _lastLoadedTypeCount = typeCount;
-        _suppressTreeSelection = true;
-        try
-        {
-            _categoryTree.Items.Clear();
-            _selectedNode = null;
-
-            if (typeCount == 0 && catCount == 0 && groupCount == 0)
-            {
-                // 对齐原版 desktop/main.py load_roots() L1048-L1055
-                var emptyRoot = new TreeViewItem
-                {
-                    Header = "（还没有 SDE 数据）",
-                    IsExpanded = true
-                };
-                emptyRoot.Items.Add(new TreeViewItem
-                {
-                    Header = "→ 到「设置」点「检查并更新 SDE」"
-                });
-                _categoryTree.Items.Add(emptyRoot);
-                return;
-            }
-
-            using var conn = OpenReadOnly();
-            var publishedCount = (int)ExecuteScalarLong(conn, "SELECT COUNT(*) FROM active_item_types WHERE published = 1;");
-            var allTag = new TreeNodeTag(TreeNodeKind.All, 0, "全部物品", publishedCount);
-            _categoryTree.Items.Add(new TreeViewItem
-            {
-                Header = $"全部物品 ({publishedCount:N0})",
-                Tag = allTag
-            });
-
-            if (catCount > 0)
-            {
-                using var cmd = conn.CreateCommand();
-                cmd.CommandText = """
-                    SELECT c.category_id,
-                           COALESCE(NULLIF(TRIM(c.name_zh), ''), NULLIF(TRIM(c.name_en), ''), '分类 #' || c.category_id) AS display_name,
-                           COUNT(t.type_id) AS item_count
-                    FROM sde_categories c
-                    LEFT JOIN sde_groups g ON g.category_id = c.category_id
-                    LEFT JOIN sde_types t ON t.group_id = g.group_id AND t.published = 1
-                    GROUP BY c.category_id, c.name_zh, c.name_en
-                    HAVING COUNT(t.type_id) > 0
-                    ORDER BY display_name;
-                    """;
-                using var r = cmd.ExecuteReader();
-                while (r.Read())
-                {
-                    var cid = r.GetInt32(0);
-                    var name = r.GetString(1);
-                    var cnt = r.GetInt32(2);
-                    var catNode = new TreeViewItem
-                    {
-                        Header = $"{name} ({cnt:N0})",
-                        Tag = new TreeNodeTag(TreeNodeKind.Category, cid, name, cnt)
-                    };
-                    catNode.Items.Add(new TreeViewItem { Header = "…", Tag = LazyDummyTag });
-                    catNode.Expanded += OnCategoryNodeExpanded;
-                    _categoryTree.Items.Add(catNode);
-                }
-            }
-            else
-            {
-                using var cmd = conn.CreateCommand();
-                cmd.CommandText = """
-                    SELECT g.group_id,
-                           COALESCE(NULLIF(TRIM(g.name_zh), ''), NULLIF(TRIM(g.name_en), ''), '分组 #' || g.group_id) AS display_name,
-                           COUNT(t.type_id) AS item_count
-                    FROM sde_groups g
-                    LEFT JOIN sde_types t ON t.group_id = g.group_id AND t.published = 1
-                    GROUP BY g.group_id, g.name_zh, g.name_en
-                    HAVING COUNT(t.type_id) > 0
-                    ORDER BY display_name;
-                    """;
-                using var r = cmd.ExecuteReader();
-                while (r.Read())
-                {
-                    var gid = r.GetInt32(0);
-                    var name = r.GetString(1);
-                    var cnt = r.GetInt32(2);
-                    _categoryTree.Items.Add(new TreeViewItem
-                    {
-                        Header = $"{name} ({cnt:N0})",
-                        Tag = new TreeNodeTag(TreeNodeKind.Group, gid, name, cnt)
-                    });
-                }
-            }
-        }
-        catch
-        {
-            // 数据库读取异常时保持界面不崩溃
-        }
-        finally
-        {
-            _suppressTreeSelection = false;
+            _build=null;
+            _groups.Clear();
+            _categoryTree.ItemsSource = new[] { "目录读取失败，请重试" };
         }
     }
 
-    private void OnCategoryNodeExpanded(object sender, RoutedEventArgs e)
+    private void ReadGroups()
     {
-        if (sender is not TreeViewItem catItem || catItem.Tag is not TreeNodeTag tag || tag.Kind != TreeNodeKind.Category)
-            return;
-        if (catItem.Items.Count != 1 || catItem.Items[0] is not TreeViewItem first || !ReferenceEquals(first.Tag, LazyDummyTag))
-            return;
+        var build=_services.Db.GetSdeMeta("build_number");
+        if(_build==build && _groups.Count>0)return;
+        var groups=ReadCatalog(_services);
+        _groups.Clear();
+        _groups.AddRange(groups);
+        _build=build;
+        _selectedNode=null;
+        ShowGroups();
+    }
 
-        catItem.Items.Clear();
+    private static List<(int,string,int,string,int)> ReadCatalog(DesktopServices services)
+    {
+        using var conn=OpenReadOnly(services);
+        using var cmd=conn.CreateCommand();
+        cmd.CommandText="""
+            SELECT g.category_id,COALESCE(NULLIF(c.name_zh,''),NULLIF(c.name_en,''),'其他'),
+                   g.group_id,COALESCE(NULLIF(g.name_zh,''),NULLIF(g.name_en,''),'#'||g.group_id),t.items
+            FROM (SELECT group_id,COUNT(*) AS items FROM active_item_types
+                  WHERE published=1 AND market_group_id>0 GROUP BY group_id) t
+            JOIN sde_groups g ON g.group_id=t.group_id
+            LEFT JOIN sde_categories c ON c.category_id=g.category_id
+            -- Apply the catalog_item_types exclusions once per group, after the covering index scan.
+            WHERE g.category_id NOT IN (1,11,26,54)
+            ORDER BY 2,4
+            """;
+        using var rows=cmd.ExecuteReader();
+        var groups=new List<(int,string,int,string,int)>();
+        while(rows.Read())groups.Add((rows.GetInt32(0),rows.GetString(1),rows.GetInt32(2),rows.GetString(3),rows.GetInt32(4)));
+        return groups;
+    }
+
+    private void ShowGroups()
+    {
+        var query=_filter.Text.Trim();
+        _suppressTreeSelection=true;
         try
         {
-            using var conn = OpenReadOnly();
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = """
-                SELECT g.group_id,
-                       COALESCE(NULLIF(TRIM(g.name_zh), ''), NULLIF(TRIM(g.name_en), ''), '分组 #' || g.group_id) AS display_name,
-                       COUNT(t.type_id) AS item_count
-                FROM sde_groups g
-                LEFT JOIN sde_types t ON t.group_id = g.group_id AND t.published = 1
-                WHERE g.category_id = $cid
-                GROUP BY g.group_id, g.name_zh, g.name_en
-                HAVING COUNT(t.type_id) > 0
-                ORDER BY display_name;
-                """;
-            cmd.Parameters.AddWithValue("$cid", tag.Id);
-            using var r = cmd.ExecuteReader();
-            while (r.Read())
+            var roots = new List<TreeViewItem>();
+            TreeViewItem Node(TreeNodeTag tag)
             {
-                var gid = r.GetInt32(0);
-                var name = r.GetString(1);
-                var cnt = r.GetInt32(2);
-                catItem.Items.Add(new TreeViewItem
-                {
-                    Header = $"{name} ({cnt:N0})",
-                    Tag = new TreeNodeTag(TreeNodeKind.Group, gid, name, cnt, tag.DisplayName)
-                });
+                bool child=tag.Kind==TreeNodeKind.Group;
+                var row=new TextBlock{Text=$"{tag.DisplayName}    {tag.ItemCount:N0}",TextTrimming=TextTrimming.CharacterEllipsis,
+                    FontWeight=child?FontWeights.Normal:FontWeights.SemiBold,VerticalAlignment=VerticalAlignment.Center};
+                var item=new TreeViewItem{Header=row,Tag=tag,ToolTip=$"{tag.DisplayName}  ·  {tag.ItemCount:N0}",
+                    Padding=new(4,5,4,5),HorizontalContentAlignment=HorizontalAlignment.Stretch};
+                System.Windows.Automation.AutomationProperties.SetName(item,tag.DisplayName);
+                return item;
             }
+            if (_groups.Count == 0) { _categoryTree.ItemsSource = new[] { "暂无市场目录，请在设置中更新 SDE" }; return; }
+            if(query.Length==0)roots.Add(Node(new(TreeNodeKind.All,0,"全部市场物品",_groups.Sum(g=>g.Count))));
+            foreach(var category in _groups.GroupBy(g=>g.Category))
+            {
+                var title=category.First().Title;
+                IEnumerable<(int Category,string Title,int Group,string Name,int Count)> matches=category;
+                if(query.Length>0 && !title.Contains(query,StringComparison.OrdinalIgnoreCase))
+                {
+                    var filtered=category.Where(g=>g.Name.Contains(query,StringComparison.OrdinalIgnoreCase)).ToArray();
+                    if(filtered.Length==0)continue;
+                    matches=filtered;
+                }
+                var root=Node(new(TreeNodeKind.Category,category.Key,title,category.Sum(g=>g.Count)));
+                root.Items.Add("…");
+                root.Expanded+=(_,e)=>{
+                    if(e.OriginalSource!=root || root.Items[0] is not string)return;
+                    root.Items.Clear();
+                    foreach(var g in matches)root.Items.Add(Node(new(TreeNodeKind.Group,g.Group,g.Name,g.Count,title)));
+                };
+                roots.Add(root);
+                root.IsExpanded=query.Length!=0;
+            }
+            _categoryTree.ItemsSource = roots.Count == 0 ? new[] { "没有匹配的分类或分组" } : roots;
         }
-        catch
-        {
-            // 忽略单次展开失败
-        }
+        finally{_suppressTreeSelection=false;}
     }
 
     private void OnTreeSelectedItemChanged(object sender, RoutedPropertyChangedEventArgs<object> e)
@@ -744,7 +746,14 @@ public sealed class ItemsView : UserControl
 
     private void LoadDefaultItems()
     {
-        var items = QueryItemsBySearch("", MaxRows);
+        List<ItemVm> items;
+        try {items=Search(_services,"",MaxRows);}
+        catch(SqliteException){BindItems([]);_titleLabel.Text="市场目录读取失败，请检查本地数据库后重试。";_countText.Text="";return;}
+        BindDefault(items);
+    }
+
+    private void BindDefault(List<ItemVm> items)
+    {
         BindItems(items);
 
         if (items.Count == 0)
@@ -784,32 +793,18 @@ public sealed class ItemsView : UserControl
     private void UpdateDetailPanel(ItemVm? vm)
     {
         _currentItem = vm;
-        _hubCards.Visibility=vm?.TypeId==44992?Visibility.Collapsed:Visibility.Visible;
-        _plexCard.Visibility=vm?.TypeId==44992?Visibility.Visible:Visibility.Collapsed;
-        _copyHint.Text = "";
-
         if (vm is null)
         {
             _detailIcon.Source = null;
-            _detailNameZh.Text = "未选中物品";
-            _detailNameEn.Text = "选择物品查看属性与吉他、艾玛盘口。伊甸币显示全球专用市场。";
-            _btnCopyName.IsEnabled = false;
-            _btnCopyEn.IsEnabled = false;
-            _btnCopyId.IsEnabled = false;
-            _valTypeId.Text = "—";
-            _valCategoryGroup.Text = "—";
-            _valVolume.Text = "—";
-            _valAvgPrice.Text = "—";
-            _valAdjPrice.Text = "—";
-            _jitaSellText.Text = "卖一：—";
-            _jitaBuyText.Text = "买一：—";
-            _jitaMetaText.Text = "未选中";
-            _amarrSellText.Text = "卖一：—";
-            _amarrBuyText.Text = "买一：—";
-            _amarrMetaText.Text = "未选中";
+            _detailBox.Content = _emptyDetail;
             return;
         }
 
+        _details ??= BuildDetailPanel();
+        _detailBox.Content = _details;
+        _hubCards.Visibility=vm.TypeId==44992?Visibility.Collapsed:Visibility.Visible;
+        _plexCard.Visibility=vm.TypeId==44992?Visibility.Visible:Visibility.Collapsed;
+        _copyHint.Text = "";
         _detailIcon.Source = vm.Icon;
         _detailNameZh.Text = string.IsNullOrWhiteSpace(vm.NameZh) ? vm.NameEn : vm.NameZh;
         _detailNameEn.Text = string.IsNullOrWhiteSpace(vm.NameEn) ? "—" : vm.NameEn;
@@ -828,23 +823,37 @@ public sealed class ItemsView : UserControl
 
         _valAvgPrice.Text = FormatIskWithShort(vm.AveragePrice);
         _valAdjPrice.Text = FormatIskWithShort(vm.AdjustedPrice);
+        var now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        _source.Text="全服 · "+MarketFreshness.Label(MarketFreshness.Daily(vm.PriceStamp,now),vm.PriceStamp);
+        if(_services.ExtendedStore.GetCustomPrice(vm.TypeId) is double custom)
+            _source.Text+=$"    手动估价 {custom:N2} ISK（不替代盘口）";
 
         if(vm.TypeId==44992)
         {
             var book=_services.Db.PlexBook();
-            _plexSell.Text=book.Sell is double sell?$"卖一：{sell:N2} ISK":"卖一：暂无数据";
-            _plexBuy.Text=book.Buy is double buy?$"买一：{buy:N2} ISK":"买一：暂无数据";
-            _plexTime.Text=book.Time>0?DateTimeOffset.FromUnixTimeSeconds(book.Time).ToLocalTime().ToString("MM-dd HH:mm"):"未同步";
+            _plexSell.Text=PlexQuote("卖一",book.Sell);
+            _plexBuy.Text=PlexQuote("买一",book.Buy);
+            _plexSell.TextWrapping=_plexBuy.TextWrapping=TextWrapping.Wrap;
+            _plexCard.ToolTip="按当前单价乘以 500 估算，未计订单深度和税费。";
+            _plexTime.Text=MarketFreshness.Label(MarketFreshness.Hub(JitaRegionId,book.Time,now),book.Time);
             return;
         }
-        var (jita, amarr) = QueryHubSnapshots(vm.TypeId);
-        RenderHubSnapshot(jita, _jitaSellText, _jitaBuyText, _jitaMetaText);
-        RenderHubSnapshot(amarr, _amarrSellText, _amarrBuyText, _amarrMetaText);
+        try
+        {
+            var quotes=_services.Db.LoadHubQuotes([vm.TypeId],[JitaRegionId,AmarrRegionId],detail:true)[vm.TypeId];
+            RenderHubSnapshot(quotes[JitaRegionId],JitaRegionId,_jitaSellText,_jitaBuyText,_jitaMetaText);
+            RenderHubSnapshot(quotes[AmarrRegionId],AmarrRegionId,_amarrSellText,_amarrBuyText,_amarrMetaText);
+        }
+        catch(SqliteException)
+        {
+            _jitaSellText.Text=_jitaBuyText.Text=_amarrSellText.Text=_amarrBuyText.Text="—";
+            _jitaMetaText.Text=_amarrMetaText.Text="盘口读取失败";
+        }
     }
 
-    private static void RenderHubSnapshot(HubSnapshot snap, TextBlock sellBlock, TextBlock buyBlock, TextBlock metaBlock)
+    private static void RenderHubSnapshot(HubQuote snap,int region, TextBlock sellBlock, TextBlock buyBlock, TextBlock metaBlock)
     {
-        if (!snap.HasSynced)
+        if (snap.Stamp<=0 && snap.SellCount+snap.BuyCount==0)
         {
             sellBlock.Text = "卖一：—";
             buyBlock.Text = "买一：—";
@@ -852,13 +861,14 @@ public sealed class ItemsView : UserControl
             return;
         }
 
-        sellBlock.Text = snap.LowestSell.HasValue
-            ? $"卖一：{FormatIskShort(snap.LowestSell.Value)}  （余 {snap.SellQty:N0} · {snap.SellCount} 单）"
+        sellBlock.Text = snap.Sell>0
+            ? $"卖一：{FormatIskShort(snap.Sell)}  （同价 {snap.BestSellVolume:N0} · 全盘 {snap.SellVolume:N0} · {snap.SellCount} 单）"
             : "卖一：当前无卖单";
-        buyBlock.Text = snap.HighestBuy.HasValue
-            ? $"买一：{FormatIskShort(snap.HighestBuy.Value)}  （求 {snap.BuyQty:N0} · {snap.BuyCount} 单）"
+        buyBlock.Text = snap.Buy>0
+            ? $"买一：{FormatIskShort(snap.Buy)}  （同价 {snap.BestBuyVolume:N0} · 全盘 {snap.BuyVolume:N0} · {snap.BuyCount} 单）"
             : "买一：当前无买单";
-        metaBlock.Text = $"本地盘口 · 共 {snap.SellCount + snap.BuyCount} 单";
+        metaBlock.Text=MarketFreshness.Label(MarketFreshness.Hub(region,snap.Stamp,DateTimeOffset.UtcNow.ToUnixTimeSeconds()),snap.Stamp);
+        metaBlock.ToolTip=$"星域 {region} · 站点 {AppConfig.Hubs[region].StationId} · 仅本站发单，成交还受最小数量限制";
     }
 
     private void CopyCurrentText(string? text, string hint)
@@ -875,90 +885,55 @@ public sealed class ItemsView : UserControl
         }
     }
 
-    private List<ItemVm> QueryItemsBySearch(string query, int limit)
+    internal static string PlexQuote(string side,double? price)=>price is >0 && double.IsFinite(price.Value)
+        ? $"{side}：{price:N2} ISK    ·    月卡（500 枚）：{price.Value*500:N2} ISK"
+        : $"{side}：暂无数据    ·    月卡（500 枚）：—";
+
+    internal static void AttachSuggestions(TextBox input,DesktopServices services,Action accepted)
+        =>_=new Dealer.SystemSuggestions(input,null,false,accepted,null,mixed:true,
+            items:q=>Search(services,q,8).Select(x=>new Dealer.SystemSuggestions.Candidate(
+                x.NameZh==x.NameEn?x.NameZh:$"{x.NameZh}   {x.NameEn}",$"ID {x.TypeId}",x.TypeId.ToString())).ToArray());
+
+    internal static List<ItemVm> Search(DesktopServices services,string query,int limit)
     {
-        try
+        using var conn=OpenReadOnly(services);
+        using var cmd=conn.CreateCommand();
+        cmd.CommandText="""
+            SELECT t.type_id,t.name_zh,t.name_en,COALESCE(NULLIF(g.name_zh,''),g.name_en,''),
+                   COALESCE(NULLIF(c.name_zh,''),c.name_en,''),t.volume,t.packaged_volume,
+                   CASE WHEN t.packaged_volume>0 THEN t.packaged_volume ELSE t.volume END,
+                   p.average_price,p.adjusted_price,p.updated_at
+            FROM catalog_item_types t
+            LEFT JOIN sde_groups g ON g.group_id=t.group_id
+            LEFT JOIN sde_categories c ON c.category_id=g.category_id
+            LEFT JOIN market_prices p ON p.type_id=t.type_id
+            """;
+        cmd.Parameters.AddWithValue("$lim",limit);
+        if(query.Length==0)
         {
-            using var conn = OpenReadOnly();
-            using var cmd = conn.CreateCommand();
-            var trimmed = (query ?? "").Trim();
-
-            if (string.IsNullOrEmpty(trimmed))
-            {
-                cmd.CommandText = """
-                    SELECT t.type_id, t.name_zh, t.name_en,
-                           COALESCE(NULLIF(TRIM(g.name_zh), ''), NULLIF(TRIM(g.name_en), ''), ''),
-                           COALESCE(NULLIF(TRIM(c.name_zh), ''), NULLIF(TRIM(c.name_en), ''), ''),
-                           t.volume, t.packaged_volume,
-                           CASE WHEN t.packaged_volume > 0 THEN t.packaged_volume ELSE t.volume END,
-                           p.average_price, p.adjusted_price
-                    FROM active_item_types t
-                    LEFT JOIN sde_groups g ON g.group_id = t.group_id
-                    LEFT JOIN sde_categories c ON c.category_id = g.category_id
-                    LEFT JOIN market_prices p ON p.type_id = t.type_id
-                    WHERE t.published = 1
-                    ORDER BY t.type_id
-                    LIMIT $lim;
-                    """;
-                cmd.Parameters.AddWithValue("$lim", limit);
-            }
-            else if (int.TryParse(trimmed, out var exactId))
-            {
-                cmd.CommandText = """
-                    SELECT t.type_id, t.name_zh, t.name_en,
-                           COALESCE(NULLIF(TRIM(g.name_zh), ''), NULLIF(TRIM(g.name_en), ''), ''),
-                           COALESCE(NULLIF(TRIM(c.name_zh), ''), NULLIF(TRIM(c.name_en), ''), ''),
-                           t.volume, t.packaged_volume,
-                           CASE WHEN t.packaged_volume > 0 THEN t.packaged_volume ELSE t.volume END,
-                           p.average_price, p.adjusted_price
-                    FROM active_item_types t
-                    LEFT JOIN sde_groups g ON g.group_id = t.group_id
-                    LEFT JOIN sde_categories c ON c.category_id = g.category_id
-                    LEFT JOIN market_prices p ON p.type_id = t.type_id
-                    WHERE t.type_id = $id OR t.name_zh LIKE $like OR t.name_en LIKE $like
-                    ORDER BY CASE WHEN t.type_id = $id THEN 0 ELSE 1 END, t.published DESC, t.type_id
-                    LIMIT $lim;
-                    """;
-                cmd.Parameters.AddWithValue("$id", exactId);
-                cmd.Parameters.AddWithValue("$like", $"%{trimmed}%");
-                cmd.Parameters.AddWithValue("$lim", limit);
-            }
-            else
-            {
-                cmd.CommandText = """
-                    SELECT t.type_id, t.name_zh, t.name_en,
-                           COALESCE(NULLIF(TRIM(g.name_zh), ''), NULLIF(TRIM(g.name_en), ''), ''),
-                           COALESCE(NULLIF(TRIM(c.name_zh), ''), NULLIF(TRIM(c.name_en), ''), ''),
-                           t.volume, t.packaged_volume,
-                           CASE WHEN t.packaged_volume > 0 THEN t.packaged_volume ELSE t.volume END,
-                           p.average_price, p.adjusted_price
-                    FROM active_item_types t
-                    LEFT JOIN sde_groups g ON g.group_id = t.group_id
-                    LEFT JOIN sde_categories c ON c.category_id = g.category_id
-                    LEFT JOIN market_prices p ON p.type_id = t.type_id
-                    WHERE t.name_zh LIKE $like OR t.name_en LIKE $like
-                       OR g.name_zh LIKE $like OR g.name_en LIKE $like
-                       OR c.name_zh LIKE $like OR c.name_en LIKE $like
-                    ORDER BY t.published DESC, t.type_id
-                    LIMIT $lim;
-                    """;
-                cmd.Parameters.AddWithValue("$like", $"%{trimmed}%");
-                cmd.Parameters.AddWithValue("$lim", limit);
-            }
-
-            return ReadItemVms(cmd);
+            cmd.CommandText+=" WHERE t.market_group_id>0 ORDER BY t.type_id LIMIT $lim";
+            return ReadItemVms(cmd,services);
         }
-        catch
-        {
-            return [];
-        }
+        cmd.CommandText+=" " + """
+            WHERE t.type_id=$id OR CAST(t.type_id AS TEXT) LIKE $prefix OR
+                   t.name_zh LIKE $like OR t.name_en LIKE $like OR g.name_zh LIKE $like OR
+                   g.name_en LIKE $like OR c.name_zh LIKE $like OR c.name_en LIKE $like
+            ORDER BY CASE WHEN t.type_id=$id THEN 0 WHEN t.name_zh=$q OR t.name_en=$q COLLATE NOCASE THEN 1
+                     WHEN t.name_zh LIKE $prefix OR t.name_en LIKE $prefix OR CAST(t.type_id AS TEXT) LIKE $prefix THEN 2
+                     ELSE 3 END,t.type_id LIMIT $lim
+            """;
+        cmd.Parameters.AddWithValue("$q",query);
+        cmd.Parameters.AddWithValue("$id",int.TryParse(query,out var id)?id:-1);
+        cmd.Parameters.AddWithValue("$prefix",query+"%");
+        cmd.Parameters.AddWithValue("$like","%"+query+"%");
+        return ReadItemVms(cmd,services);
     }
 
     private List<ItemVm> QueryItemsByCategory(int categoryId, int limit)
     {
         try
         {
-            using var conn = OpenReadOnly();
+            using var conn = OpenReadOnly(_services);
             using var cmd = conn.CreateCommand();
             cmd.CommandText = """
                 SELECT t.type_id, t.name_zh, t.name_en,
@@ -966,18 +941,18 @@ public sealed class ItemsView : UserControl
                        COALESCE(NULLIF(TRIM(c.name_zh), ''), NULLIF(TRIM(c.name_en), ''), ''),
                        t.volume, t.packaged_volume,
                        CASE WHEN t.packaged_volume > 0 THEN t.packaged_volume ELSE t.volume END,
-                       p.average_price, p.adjusted_price
-                FROM active_item_types t
+                       p.average_price, p.adjusted_price,p.updated_at
+                FROM catalog_item_types t
                 INNER JOIN sde_groups g ON g.group_id = t.group_id
                 LEFT JOIN sde_categories c ON c.category_id = g.category_id
                 LEFT JOIN market_prices p ON p.type_id = t.type_id
-                WHERE t.published = 1 AND g.category_id = $cid
+                WHERE t.market_group_id>0 AND g.category_id = $cid
                 ORDER BY g.name_zh, t.name_zh, t.type_id
                 LIMIT $lim;
                 """;
             cmd.Parameters.AddWithValue("$cid", categoryId);
             cmd.Parameters.AddWithValue("$lim", limit);
-            return ReadItemVms(cmd);
+            return ReadItemVms(cmd,_services);
         }
         catch
         {
@@ -989,7 +964,7 @@ public sealed class ItemsView : UserControl
     {
         try
         {
-            using var conn = OpenReadOnly();
+            using var conn = OpenReadOnly(_services);
             using var cmd = conn.CreateCommand();
             cmd.CommandText = """
                 SELECT t.type_id, t.name_zh, t.name_en,
@@ -997,18 +972,18 @@ public sealed class ItemsView : UserControl
                        COALESCE(NULLIF(TRIM(c.name_zh), ''), NULLIF(TRIM(c.name_en), ''), ''),
                        t.volume, t.packaged_volume,
                        CASE WHEN t.packaged_volume > 0 THEN t.packaged_volume ELSE t.volume END,
-                       p.average_price, p.adjusted_price
-                FROM active_item_types t
+                       p.average_price, p.adjusted_price,p.updated_at
+                FROM catalog_item_types t
                 LEFT JOIN sde_groups g ON g.group_id = t.group_id
                 LEFT JOIN sde_categories c ON c.category_id = g.category_id
                 LEFT JOIN market_prices p ON p.type_id = t.type_id
-                WHERE t.published = 1 AND t.group_id = $gid
+                WHERE t.market_group_id>0 AND t.group_id = $gid
                 ORDER BY t.name_zh, t.type_id
                 LIMIT $lim;
                 """;
             cmd.Parameters.AddWithValue("$gid", groupId);
             cmd.Parameters.AddWithValue("$lim", limit);
-            return ReadItemVms(cmd);
+            return ReadItemVms(cmd,_services);
         }
         catch
         {
@@ -1016,9 +991,10 @@ public sealed class ItemsView : UserControl
         }
     }
 
-    private List<ItemVm> ReadItemVms(SqliteCommand cmd)
+    private static List<ItemVm> ReadItemVms(SqliteCommand cmd,DesktopServices services)
     {
         var list = new List<ItemVm>();
+        Func<int,BitmapImage?> loader=services.GetIconImage;
         using var r = cmd.ExecuteReader();
         while (r.Read())
         {
@@ -1033,86 +1009,16 @@ public sealed class ItemsView : UserControl
                 r.GetDouble(6),
                 r.GetDouble(7),
                 r.IsDBNull(8) ? null : r.GetDouble(8),
-                r.IsDBNull(9) ? null : r.GetDouble(9)){IconLoader=_services.GetIconImage});
+                r.IsDBNull(9) ? null : r.GetDouble(9)){IconLoader=loader,PriceStamp=r.IsDBNull(10)?0:r.GetInt64(10)});
         }
         return list;
     }
 
-    private (HubSnapshot Jita, HubSnapshot Amarr) QueryHubSnapshots(int typeId)
-    {
-        var empty = new HubSnapshot(false, null, 0, 0, null, 0, 0);
-        try
-        {
-            using var conn = OpenReadOnly();
-
-            var synced = new HashSet<int>();
-            using (var syncCmd = conn.CreateCommand())
-            {
-                syncCmd.CommandText = "SELECT region_id FROM hub_sync WHERE region_id IN ($jita, $amarr);";
-                syncCmd.Parameters.AddWithValue("$jita", JitaRegionId);
-                syncCmd.Parameters.AddWithValue("$amarr", AmarrRegionId);
-                using var sr = syncCmd.ExecuteReader();
-                while (sr.Read()) synced.Add(sr.GetInt32(0));
-            }
-
-            var sellMap = new Dictionary<int, (double Price, long Qty, int Count)>();
-            var buyMap = new Dictionary<int, (double Price, long Qty, int Count)>();
-
-            using (var cmd = conn.CreateCommand())
-            {
-                cmd.CommandText = """
-                    SELECT region_id, is_buy, MIN(price), MAX(price), SUM(qty), COUNT(*)
-                    FROM hub_orders
-                    WHERE type_id = $tid AND region_id IN ($jita, $amarr)
-                    GROUP BY region_id, is_buy;
-                    """;
-                cmd.Parameters.AddWithValue("$tid", typeId);
-                cmd.Parameters.AddWithValue("$jita", JitaRegionId);
-                cmd.Parameters.AddWithValue("$amarr", AmarrRegionId);
-                using var r = cmd.ExecuteReader();
-                while (r.Read())
-                {
-                    var reg = r.GetInt32(0);
-                    var isBuy = r.GetInt32(1) != 0;
-                    var minP = r.GetDouble(2);
-                    var maxP = r.GetDouble(3);
-                    var qty = r.GetInt64(4);
-                    var cnt = r.GetInt32(5);
-                    if (isBuy)
-                        buyMap[reg] = (maxP, qty, cnt);
-                    else
-                        sellMap[reg] = (minP, qty, cnt);
-                }
-            }
-
-            HubSnapshot Build(int reg)
-            {
-                var hasSell = sellMap.TryGetValue(reg, out var s);
-                var hasBuy = buyMap.TryGetValue(reg, out var b);
-                var hasSynced = synced.Contains(reg) || hasSell || hasBuy;
-                return new HubSnapshot(
-                    hasSynced,
-                    hasSell ? s.Price : null,
-                    hasSell ? s.Qty : 0,
-                    hasSell ? s.Count : 0,
-                    hasBuy ? b.Price : null,
-                    hasBuy ? b.Qty : 0,
-                    hasBuy ? b.Count : 0);
-            }
-
-            return (Build(JitaRegionId), Build(AmarrRegionId));
-        }
-        catch
-        {
-            return (empty, empty);
-        }
-    }
-
-    private SqliteConnection OpenReadOnly()
+    private static SqliteConnection OpenReadOnly(DesktopServices services)
     {
         var cs = new SqliteConnectionStringBuilder
         {
-            DataSource = _services.Db.DbPath,
+            DataSource = services.Db.DbPath,
             Mode = SqliteOpenMode.ReadOnly,
             Cache = SqliteCacheMode.Default,
             DefaultTimeout = 10
@@ -1120,14 +1026,6 @@ public sealed class ItemsView : UserControl
         var conn = new SqliteConnection(cs);
         conn.Open();
         return conn;
-    }
-
-    private static long ExecuteScalarLong(SqliteConnection conn, string sql)
-    {
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = sql;
-        var val = cmd.ExecuteScalar();
-        return val is null || val is DBNull ? 0L : Convert.ToInt64(val);
     }
 
     private static string FormatIskWithShort(double? value)

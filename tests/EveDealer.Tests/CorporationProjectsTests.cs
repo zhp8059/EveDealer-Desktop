@@ -53,6 +53,30 @@ public sealed class CorporationProjectsTests
         Assert.Equal(0m,detail.reward.remaining);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task EmptyIntermediatePageDoesNotTruncateEitherList(bool freelance)
+    {
+        var key=freelance?"freelance_jobs":"projects";
+        int calls=0;
+        var api=Api(uri=>{
+            calls++;
+            var (rows,cursor)=calls switch
+            {
+                1=>(Row,"next"),
+                2=>("","end"),
+                3=>(Row+","+Row.Replace(Id,"40f87afd-327c-4d2b-9421-c87809f6d11d"),""),
+                _=>throw new InvalidOperationException()
+            };
+            return $$$"""{"{{{key}}}":[{{{rows}}}],"cursor":{"before":"{{{cursor}}}"}}""";
+        });
+        var items=await api.ListAsync(123,freelance,"test",default);
+        Assert.Equal(3,calls);
+        Assert.Equal(2,items.Length);
+        Assert.NotEqual(items[0].id,items[1].id);
+    }
+
     [Fact]
     public async Task RepeatedCursorMissingListAndAbsentAuthorizationAreNotEmptySuccesses()
     {

@@ -81,18 +81,18 @@ internal sealed class CorpProjectsView:UserControl
         Col("状态","State",88);
         grid.LoadingRow+=(_,e)=>e.Row.ToolTip=(e.Row.Item as Row)?.Hint;
         Content=root;
-        Loaded+=(_,_)=>{EnsurePilot(false);if(lists[tab]==null)_=Reload();else _=ShowPage();};
+        Loaded+=(_,_)=>{EnsurePilot(false);if(lists[tab]==null)_=Reload(false);else _=ShowPage();};
         Unloaded+=(_,_)=>pending?.Cancel();
         UpdateBar();
     }
 
-    internal void EnsurePilot(bool refresh=true)
+    internal void EnsurePilot(bool refresh=true,bool reset=false)
     {
         var current=identity();
         var snapshot=services.Corporations.Find(current.Corporation,current.Viewer);
         var currentProjects=current.Projects?snapshot?.Projects:null;
         var currentFreelance=current.Freelance?snapshot?.Freelance:null;
-        if(current==bound && currentProjects==lists[0] && currentFreelance==lists[1])return;
+        if(!reset && current==bound && currentProjects==lists[0] && currentFreelance==lists[1])return;
         pending?.Cancel();
         bound=current;
         lists[0]=currentProjects;
@@ -103,7 +103,7 @@ internal sealed class CorpProjectsView:UserControl
         page.Text=status.Text="";
         index=0;
         UpdateBar();
-        if(refresh&&IsLoaded){if(lists[tab]==null)_=Reload();else _=ShowPage();}
+        if(refresh&&IsLoaded){if(lists[tab]==null)_=Reload(false);else _=ShowPage();}
     }
     void Filter(int selected,bool current)
     {
@@ -111,7 +111,7 @@ internal sealed class CorpProjectsView:UserControl
         onlyActive=current;
         index=0;
         UpdateBar();
-        if(lists[tab]==null && messages[tab]=="")_=Reload();else _=ShowPage();
+        if(lists[tab]==null && messages[tab]=="")_=Reload(false);else _=ShowPage();
     }
     static void Select(Button b,bool selected)
     {
@@ -134,7 +134,7 @@ internal sealed class CorpProjectsView:UserControl
         EsiHttpException e=>$"ESI 请求失败（HTTP {(int)e.StatusCode}）",
         OperationCanceledException=>"ESI 请求超时。",_=>"读取失败，请检查网络或重新登录。"
     };
-    internal async Task Reload()
+    internal async Task Reload(bool force=true)
     {
         EnsurePilot(false);
         pending?.Cancel();
@@ -149,6 +149,7 @@ internal sealed class CorpProjectsView:UserControl
                 ?await services.Sso.GetValidAccessTokenAsync(viewer,read.Token):"";
             async Task Load(int n,string scope)
             {
+                if(!force && lists[n]!=null)return;
                 if(!(n==0?check.Projects:check.Freelance))
                 {
                     lists[n]=null;
@@ -165,6 +166,7 @@ internal sealed class CorpProjectsView:UserControl
                 }
                 catch(Exception ex)when(!read.IsCancellationRequested)
                 {
+                    if(check!=identity())return;
                     if(ex is EsiHttpException http && (int)http.StatusCode is 401 or 403)
                     {
                         lists[n]=null;

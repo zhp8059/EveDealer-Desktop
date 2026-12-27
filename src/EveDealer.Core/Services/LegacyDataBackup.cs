@@ -6,6 +6,8 @@ public sealed record LegacyDataBackupResult(string BackupPath,long Bytes);
 
 public static class LegacyDataBackupService
 {
+    public const string BackupPrefix = "legacy-workbench-";
+
     public static LegacyDataBackupResult BackupSqlite(string sourcePath,string backupDirectory,DateTimeOffset? at=null)
     {
         if(string.IsNullOrWhiteSpace(sourcePath)||string.IsNullOrWhiteSpace(backupDirectory))throw new ArgumentException("旧库路径和备份目录不能为空。");
@@ -14,7 +16,7 @@ public static class LegacyDataBackupService
         if(!File.Exists(source))throw new FileNotFoundException("找不到旧工作台数据库，未执行备份。",source);
         Directory.CreateDirectory(folder);
         string stamp=(at??DateTimeOffset.UtcNow).UtcDateTime.ToString("yyyyMMdd-HHmmss-fffffff");
-        string destination=Path.Combine(folder,$"legacy-workbench-{stamp}-{Guid.NewGuid():N}.db");
+        string destination=Path.Combine(folder,$"{BackupPrefix}{stamp}-{Guid.NewGuid():N}.db");
         if(source.Equals(destination,StringComparison.OrdinalIgnoreCase))throw new ArgumentException("旧库与备份目标不能是同一文件。");
         string temp=Path.Combine(folder,Path.GetRandomFileName());
         try

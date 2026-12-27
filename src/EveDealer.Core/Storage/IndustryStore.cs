@@ -1,4 +1,5 @@
 using EveDealer.Core.Models;
+using EveDealer.Core.Services;
 using Microsoft.Data.Sqlite;
 
 namespace EveDealer.Core.Storage;
@@ -24,7 +25,7 @@ public sealed class IndustryStore
             SELECT t.type_id, COALESCE(NULLIF(t.name_zh,''),t.name_en), t.name_en,
                    COALESCE(NULLIF(g.name_zh,''),g.name_en), t.group_id, t.portion_size
               FROM sde_groups g JOIN sde_types t ON t.group_id = g.group_id
-             WHERE g.category_id = 25 AND t.published = 1 AND t.portion_size > 0
+             WHERE g.category_id = 25 AND t.published = 1 AND t.portion_size > 0 AND NOT EXISTS(SELECT 1 FROM sde_random_materials r WHERE r.type_id=t.type_id)
                AND EXISTS (SELECT 1 FROM sde_type_materials m WHERE m.type_id = t.type_id)
              ORDER BY t.group_id, t.type_id
             """;
@@ -55,6 +56,37 @@ public sealed class IndustryStore
         return names;
     }
 
+    public Dictionary<int,(int Group,double? Hour,double? Online,double? Bonus)> FuelAttributes()
+    {
+        using var conn=_db.OpenConnection();
+        using var cmd=conn.CreateCommand();
+        cmd.CommandText="""
+            SELECT a.type_id,t.group_id,a.fuel_hour,a.fuel_online,a.fuel_bonus
+            FROM sde_industry_attributes a JOIN sde_types t ON t.type_id=a.type_id
+            WHERE a.fuel_hour IS NOT NULL OR a.fuel_bonus IS NOT NULL
+            """;
+        using var reader=cmd.ExecuteReader();
+        var result=new Dictionary<int,(int,double?,double?,double?)>();
+        double? Read(int i)=>reader.IsDBNull(i)?null:reader.GetDouble(i);
+        while(reader.Read())result[reader.GetInt32(0)]=(reader.GetInt32(1),Read(2),Read(3),Read(4));
+        return result;
+    }
+
+    public Dictionary<int,string> RandomOutputs(IEnumerable<int> ids)
+    {
+        using var conn=_db.OpenConnection();
+        using var cmd=conn.CreateCommand();
+        cmd.CommandText="""
+            SELECT m.type_id,group_concat('#'||material_type_id||' '||minimum||'–'||maximum,'，')
+            FROM sde_random_materials m WHERE type_id IN (SELECT value FROM json_each($ids)) GROUP BY m.type_id
+            """;
+        cmd.Parameters.AddWithValue("$ids",System.Text.Json.JsonSerializer.Serialize(ids.Distinct()));
+        using var reader=cmd.ExecuteReader();
+        var result=new Dictionary<int,string>();
+        while(reader.Read())result[reader.GetInt32(0)]=reader.GetString(1);
+        return result;
+    }
+
     public Dictionary<int,int> CompressibleTypes()
     {
         var result=new Dictionary<int,int>();
@@ -66,7 +98,24 @@ public sealed class IndustryStore
         return result;
     }
 
-    public sealed record RefiningRecipe(bool IsOre, int Portion, List<(int MaterialId, int Qty)> Materials, bool Gas=false);
+    public sealed record RefiningRecipe(bool IsOre, int Portion, List<(int MaterialId, int Qty)> Materials, bool Gas=false)
+    {
+        public (long Batches, long Leftover, decimal Rate, List<(int Id,long Quantity)> Products) Process(long quantity, RefiningRates rates)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(quantity);
+            if (Portion <= 0) throw new InvalidDataException("精炼批量必须为正数。");
+            var rate = Gas ? rates.Gas : IsOre ? rates.Ore : rates.Scrap;
+            long batches = Math.DivRem(quantity, Portion, out long leftover);
+            var products = new List<(int,long)>();
+            if (batches > 0)
+                foreach (var (id, units) in Materials)
+                {
+                    long amount = RefiningRates.Output(units, batches, rate);
+                    if (amount > 0) products.Add((id, amount));
+                }
+            return (batches, leftover, rate, products);
+        }
+    }
 
     public Dictionary<int, RefiningRecipe> RefiningRecipes(IEnumerable<int> typeIds)
     {
@@ -79,7 +128,7 @@ public sealed class IndustryStore
             SELECT m.type_id, g.category_id, t.portion_size, m.material_type_id, m.quantity, t.group_id
               FROM sde_type_materials m JOIN sde_types t ON t.type_id = m.type_id
               JOIN sde_groups g ON g.group_id = t.group_id
-             WHERE m.type_id IN (SELECT value FROM json_each($ids)) AND t.portion_size > 0
+             WHERE m.type_id IN (SELECT value FROM json_each($ids)) AND t.portion_size > 0 AND NOT EXISTS(SELECT 1 FROM sde_random_materials r WHERE r.type_id=m.type_id)
             """;
         cmd.Parameters.AddWithValue("$ids", System.Text.Json.JsonSerializer.Serialize(ids));
         using var r = cmd.ExecuteReader();
@@ -196,6 +245,7 @@ public sealed class IndustryStore
 
         WriteSdeIndustryData(tx,activities,materials,products,skills,typeMaterials);
         tx.Commit();
+        _db.SdeCommitted();
     }
 
     internal static void WriteSdeIndustryData(SqliteTransaction tx,
@@ -319,7 +369,87 @@ public sealed class IndustryStore
         return Convert.ToInt64(cmd.ExecuteScalar());
     }
 
-    public IReadOnlyList<(int BlueprintTypeId, string Name, string Activity)> SearchBlueprints(string query, int limit = 200)
+    public sealed record InventionTarget(int Source,int Target,string Name,int Runs,double? Probability,int Seconds,string SourceName="")
+    {
+        public override string ToString()=>$"#{Source} → {Name} #{Target}";
+    }
+
+    public List<InventionTarget> InventionTargets()
+    {
+        using var conn=_db.OpenConnection();
+        using var cmd=conn.CreateCommand();
+        cmd.CommandText="""
+            SELECT p.blueprint_type_id,p.product_type_id,coalesce(nullif(t.name_zh,''),t.name_en,''),p.quantity,p.probability,coalesce(a.time_seconds,0),coalesce(s.name_zh,'')
+            FROM sde_activity_products p JOIN sde_types s ON s.type_id=p.blueprint_type_id
+            JOIN sde_types t ON t.type_id=p.product_type_id
+            LEFT JOIN sde_blueprint_activities a ON a.blueprint_type_id=p.blueprint_type_id AND a.activity=p.activity
+            WHERE p.activity='invention' AND s.published=1 AND t.published=1
+            ORDER BY 3,1,2
+            """;
+        using var r=cmd.ExecuteReader();
+        var list=new List<InventionTarget>();
+        while(r.Read())list.Add(new(r.GetInt32(0),r.GetInt32(1),r.GetString(2),r.GetInt32(3),r.IsDBNull(4)?null:r.GetDouble(4),r.GetInt32(5),r.GetString(6)));
+        return list;
+    }
+
+    public List<(int Id,string Name,long Units,double? Price,bool Skill)> ActivityInputs(int bp,string activity)
+    {
+        using var conn=_db.OpenConnection();
+        using var cmd=conn.CreateCommand();
+        cmd.CommandText="""
+            WITH inputs(id,n,skill) AS (
+                SELECT material_type_id,quantity,0 FROM sde_activity_materials WHERE blueprint_type_id=$bp AND activity=$act
+                UNION ALL SELECT skill_type_id,level,1 FROM sde_activity_skills WHERE blueprint_type_id=$bp AND activity=$act)
+            SELECT id,coalesce(nullif(t.name_zh,''),t.name_en,'#'||id),n,m.average_price,skill
+            FROM inputs LEFT JOIN sde_types t ON t.type_id=id LEFT JOIN current_market_prices m ON m.type_id=id
+            ORDER BY skill,id
+            """;
+        cmd.Parameters.AddWithValue("$bp",bp);
+        cmd.Parameters.AddWithValue("$act",activity);
+        var rows=new List<(int,string,long,double?,bool)>();
+        using var r=cmd.ExecuteReader();
+        while(r.Read())rows.Add((r.GetInt32(0),r.GetString(1),r.GetInt64(2),r.IsDBNull(3)||r.GetDouble(3)<=0?null:r.GetDouble(3),r.GetBoolean(4)));
+        return rows;
+    }
+
+    public double? InventionBasis(int source, int target)
+    {
+        using var conn=_db.OpenConnection();
+        using var cmd=conn.CreateCommand();
+        cmd.CommandText="""
+            SELECT SUM(m.quantity * a.adjusted_price),
+                MIN(CASE WHEN m.quantity>0 AND a.adjusted_price>0 THEN 1 ELSE 0 END)
+            FROM sde_activity_products p LEFT JOIN sde_activity_materials m
+              ON m.blueprint_type_id=p.product_type_id AND m.activity='manufacturing'
+            LEFT JOIN current_market_prices a ON a.type_id=m.material_type_id
+            WHERE p.blueprint_type_id=$bp AND p.activity='invention' AND p.product_type_id=$target GROUP BY p.product_type_id
+            """;
+        cmd.Parameters.AddWithValue("$bp",source);
+        cmd.Parameters.AddWithValue("$target",target);
+        using var r=cmd.ExecuteReader();
+        if(!r.Read() || !r.GetBoolean(1))return null;
+        var eiv=r.GetDouble(0);
+        return double.IsFinite(eiv) && eiv>0 ? .02*eiv : null;
+    }
+
+    public List<(string Activity,int Seconds,int? Product,double? Probability)> ResearchActivities(int blueprint)
+    {
+        using var conn=_db.OpenConnection();
+        using var cmd=conn.CreateCommand();
+        cmd.CommandText="""
+            SELECT a.activity,a.time_seconds,p.product_type_id,p.probability
+            FROM sde_blueprint_activities a LEFT JOIN sde_activity_products p USING(blueprint_type_id,activity)
+            WHERE a.blueprint_type_id=$bp AND a.activity IN ('copying','invention')
+            ORDER BY a.activity,p.product_type_id
+            """;
+        cmd.Parameters.AddWithValue("$bp",blueprint);
+        using var r=cmd.ExecuteReader();
+        var rows=new List<(string,int,int?,double?)>();
+        while(r.Read())rows.Add((r.GetString(0),r.GetInt32(1),r.IsDBNull(2)?null:r.GetInt32(2),r.IsDBNull(3)?null:r.GetDouble(3)));
+        return rows;
+    }
+
+    public IReadOnlyList<(int BlueprintTypeId, string Name, string Activity)> SearchBlueprints(string query, int limit = 200,bool publishedOnly=false)
     {
         using var conn = _db.OpenConnection();
         using var cmd = conn.CreateCommand();
@@ -331,6 +461,12 @@ public sealed class IndustryStore
             FROM sde_blueprint_activities a
             LEFT JOIN sde_types t ON t.type_id = a.blueprint_type_id
             WHERE a.activity IN ('manufacturing', 'reaction')
+            """;
+        if(publishedOnly)sql+="""
+             AND t.published=1 AND EXISTS (
+                 SELECT 1 FROM sde_activity_products p JOIN sde_types product ON product.type_id=p.product_type_id
+                 WHERE p.blueprint_type_id=a.blueprint_type_id AND p.activity=a.activity AND product.published=1
+             )
             """;
         if (!string.IsNullOrEmpty(q))
         {
@@ -346,7 +482,7 @@ public sealed class IndustryStore
                 cmd.Parameters.AddWithValue("$like", $"%{q}%");
             }
         }
-        sql += " ORDER BY bname LIMIT $lim;";
+        sql += cmd.Parameters.Contains("$id") ? " ORDER BY a.blueprint_type_id=$id DESC,bname LIMIT $lim;" : " ORDER BY bname LIMIT $lim;";
         cmd.Parameters.AddWithValue("$lim", limit);
         cmd.CommandText = sql;
 
@@ -482,7 +618,7 @@ public sealed class IndustryStore
     public void ReplaceCostIndices(IReadOnlyList<SystemCostIndexRow> rows, CancellationToken ct=default)
     {
         if (rows.Count==0 || rows.Any(x=>x.SolarSystemId<=0 || string.IsNullOrWhiteSpace(x.Activity)
-            || !double.IsFinite(x.CostIndex) || x.CostIndex<0))
+            || !double.IsFinite(x.CostIndex) || x.CostIndex is <0 or >1))
             throw new InvalidDataException("工业系数为空或无效，保留上次扫描。");
         using var conn = _db.OpenConnection();
         using var tx = conn.BeginTransaction();
@@ -567,14 +703,32 @@ public sealed class IndustryStore
         return (r.IsDBNull(0)?null:r.GetDouble(0),r.IsDBNull(1)?null:r.GetDouble(1));
     }
 
-    public double GetCostIndex(int solarSystemId, string activity, double fallback = 0.05)
+    public IndustryIndex Index(int systemId=30000142,string activity="manufacturing",bool enabled=true,long? now=null)
     {
-        using var conn = _db.OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT cost_index FROM cost_indices WHERE solar_system_id = $s AND activity = $a;";
-        cmd.Parameters.AddWithValue("$s", solarSystemId);
-        cmd.Parameters.AddWithValue("$a", activity);
-        var v = cmd.ExecuteScalar();
-        return v is null || v is DBNull ? fallback : Convert.ToDouble(v);
+        if(!enabled)return new(systemId,activity,0,null,"设置已关闭 SCI",true);
+        using var conn=_db.OpenConnection();
+        using var cmd=conn.CreateCommand();
+        cmd.CommandText="""
+            SELECT i.cost_index,d.observed,CASE i.activity
+                WHEN 'manufacturing' THEN d.manufacturing WHEN 'reaction' THEN d.reaction
+                WHEN 'invention' THEN d.invention WHEN 'copying' THEN d.copying
+                WHEN 'researching_material_efficiency' THEN d.material
+                WHEN 'researching_time_efficiency' THEN d.duration END
+            FROM cost_indices i LEFT JOIN cost_daily d ON d.system=i.solar_system_id
+            WHERE i.solar_system_id=$s AND i.activity=$a ORDER BY d.day DESC LIMIT 1
+            """;
+        cmd.Parameters.AddWithValue("$s",systemId);
+        cmd.Parameters.AddWithValue("$a",activity);
+        using var r=cmd.ExecuteReader();
+        if(!r.Read() || r.IsDBNull(0) || !(r.GetDouble(0) is >=0 and <=1))
+            return new(systemId,activity,activity=="invention"?.02:.05,null,"缺指数，默认示例待核",false);
+        var rate=r.GetDouble(0);
+        if(r.IsDBNull(1) || r.IsDBNull(2) || rate!=r.GetDouble(2) || r.GetInt64(1) is <=0 or >253402300799)
+            return new(systemId,activity,rate,null,"采样时间未核",false);
+        long stamp=r.GetInt64(1),utc=now??DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        bool current=stamp<=utc && stamp/86400==utc/86400;
+        return new(systemId,activity,rate,stamp,current?"ESI":stamp>utc?"未来时间待核":"过期参考",current);
     }
+
+    public double GetCostIndex(int solarSystemId,string activity) => Index(solarSystemId,activity).Rate;
 }

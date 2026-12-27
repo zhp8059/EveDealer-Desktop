@@ -8,15 +8,338 @@ using System.Windows.Threading;
 using EveDealer.Core.Configuration;
 using EveDealer.Core.Services;
 using EveDealer.Core.Models;
+using EveDealer.Core.Networking;
 using EveDealer.Desktop;
 using EveDealer.Desktop.Services;
 using EveDealer.Desktop.Views;
+using InventionQuote = EveDealer.Desktop.Views.InventionScreenshot.Quote;
 using Xunit;
 
 namespace EveDealer.Desktop.Tests;
 
-public sealed class DashboardRefreshTests
+public sealed partial class DashboardRefreshTests
 {
+    [Fact]
+    public Task GateRouteSurvivesBrowsingButNotAChangedAvoidList()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        var view=new PortalView(s.Portal,new Host(),"星图与跳跃");
+        var atlas=await s.Portal.Atlas();
+        const BindingFlags flags=BindingFlags.Instance|BindingFlags.NonPublic;
+        typeof(PortalView).GetMethod("ApplyAtlas",flags)!.Invoke(view,[atlas]);
+        view.Modes.SelectedIndex=1;
+        view.Start.Text="30000142";
+        view.End.Text="30002187";
+        await (Task)typeof(PortalView).GetMethod("Calculate",flags)!.Invoke(view,[CancellationToken.None])!;
+        var path=Field<IReadOnlyList<long>>(view,"currentPath");
+        Assert.True(path.Count>1);
+        view.Modes.SelectedIndex=2;
+        Assert.Empty(Field<IReadOnlyList<long>>(view,"currentPath"));
+        view.FocusStar(30002187);
+        Assert.Single(Field<DataGrid>(view,"grid").Items.Cast<object>());
+        view.Modes.SelectedIndex=1;
+        Assert.Equal(path,Field<IReadOnlyList<long>>(view,"currentPath"));
+        Assert.Equal(path.Count,Field<DataGrid>(view,"grid").Items.Count);
+        view.Modes.SelectedIndex=2;
+        view.Avoid.Text=path[1].ToString();
+        view.Modes.SelectedIndex=1;
+        Assert.Empty(Field<IReadOnlyList<long>>(view,"currentPath"));
+        Assert.Equal(Visibility.Collapsed,view.Results.Visibility);
+    }));
+
+    [Fact]
+    public Task JumpReportRestoresUnchangedHopsAndRejectsChangedInput()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        var view=new PortalView(s.Portal,new Host(),"星图与跳跃");
+        var atlas=await s.Portal.Atlas();
+        typeof(PortalView).GetMethod("ApplyAtlas",BindingFlags.Instance|BindingFlags.NonPublic)!.Invoke(view,[atlas]);
+        var window=new Window{Content=view,Width=1150,Height=760,Opacity=0,ShowInTaskbar=false,ShowActivated=false};
+        try
+        {
+            window.Show();
+            view.Start.Text="30000240";
+            view.End.Text="30000247";
+            view.Modes.SelectedIndex=2;
+            await WaitUntil(()=>view.Hops.Items.Count==1,"旗舰跳跃");
+            var rows=view.Hops.ItemsSource;
+            Assert.Contains("通行条件未验证",view.HopTime.Text);
+            view.Modes.SelectedIndex=1;
+            Assert.Empty(Field<IReadOnlyList<long>>(view,"currentPath"));
+            view.Modes.SelectedIndex=2;
+            Assert.Same(rows,view.Hops.ItemsSource);
+            Assert.Equal(new long[]{30000240,30000247},Field<IReadOnlyList<long>>(view,"currentPath"));
+            view.Jfc.SelectedIndex=3;
+            Assert.Empty(view.Hops.Items);
+            await WaitUntil(()=>view.Hops.Items.Count==1,"重新计算燃料");
+            Assert.NotSame(rows,view.Hops.ItemsSource);
+            view.Avoid.Text="30000247";
+            Assert.Empty(view.Hops.Items);
+            await WaitUntil(()=>view.JumpReport.IsVisible,"不可达提示");
+            Assert.Contains("避开",view.HopTime.Text);
+            Assert.Empty(Field<IReadOnlyList<long>>(view,"currentPath"));
+        }
+        finally{window.Close();}
+    }));
+
+    [Fact]
+    public Task LocalScanCountsOnlyDisplayableTargetsAndTrimsTheRoster()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        var view=new PortalView(s.Portal,new Host(),"定向扫描");
+        var editor=Assert.Single(((DockPanel)view.Content).Children.OfType<TextBox>());
+        var button=(Button)Field<WrapPanel>(view,"bar").Children[0];
+        var table=Field<DataGrid>(view,"grid");
+        var status=Field<TextBlock>(view,"status");
+        editor.Text="987654321987654321987654321\tA\tBad\t9 km\r\n34\tA\tShip\t-\n34\tB\tShip\t1 km\n34\tshort";
+        button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Assert.Single(table.Items.Cast<object>());
+        Assert.Contains("2 个目标",status.Text);
+        Assert.Contains("可见距离 1",status.Text);
+        Assert.Contains("跳过 2 行",status.Text);
+        editor.Text="  Pilot  \r\npILOt\nScout  ";
+        Assert.Empty(table.Items);
+        button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Assert.Equal(2,table.Items.Count);
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public Task HoldingsReloadPreservesNestedLocationsAndClearsAnEmptySnapshot()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        var view=new HoldingsView(s,new Host());
+        var grid=Field<DataGrid>(view,"_grid");
+        async Task Reload()
+        {
+            view.RefreshData();
+            await WaitUntil(()=>!Field<bool>(view,"_isLoading"),"读取蓝图实物");
+        }
+        await Reload();
+        Assert.Equal(Visibility.Collapsed,grid.Visibility);
+        s.Characters.ReplaceAssets(7,"character",[new(7,"character",100,35,55000,"station","Hangar",1,true,false),
+            new(7,"character",101,36,100,"item","Cargo",1,true,false)]);
+        s.Characters.UpsertUniverseNames([(55000,"Station","station"),(35,"Outer","inventory_type"),(36,"Inner","inventory_type")]);
+        s.Characters.ReplaceBlueprints(7,"character",[new(7,"character",102,691,101,"Cargo",-2,20,10,3)]);
+        await Reload();
+        Assert.Equal(Visibility.Visible,grid.Visibility);
+        var row=Assert.Single(grid.Items.Cast<object>());
+        var place=(string)row.GetType().GetProperty("PlaceDetails")!.GetValue(row)!;
+        Assert.Contains("Outer #100",place);
+        Assert.Contains("Inner #101",place);
+        grid.SelectedIndex=0;
+        s.Characters.ReplaceBlueprints(7,"character",[]);
+        await Reload();
+        Assert.Empty(grid.Items);
+        Assert.Null(grid.SelectedItem);
+        Assert.Equal(Visibility.Collapsed,grid.Visibility);
+    }));
+
+    [Fact]
+    public Task Preview96DetachedRefiningTabsKeepDistinctInputs()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        var shell=new MainWindow(s){SuppressStartupAutomation=true,Opacity=0,ShowInTaskbar=false,ShowActivated=false};
+        try
+        {
+            shell.Show();
+            shell.NavigateToImmediate("appraisal");
+            var view=Assert.IsType<AppraisalView>(shell.PageHost.Content);
+            var quote=Field<TextBox>(view,"_appraisalInputBox");
+            quote.Text="34 x12";
+            var mix=Field<Dictionary<int,long>>(view,"_mix");
+            mix[1230]=250;
+            shell.Detach(null,new RoutedEventArgs());
+            var window=Window.GetWindow(view);
+            Assert.NotSame(shell,window);
+            shell.NavigateTo("smelting");
+            var tab=Assert.IsType<TabItem>(Field<TabControl>(view,"_tabs").SelectedItem);
+            var ore=Assert.Single(Assert.IsType<DockPanel>(tab.Content).Children.OfType<TextBox>());
+            ore.Text="1230 x99";
+            shell.NavigateTo("refining");
+            Assert.Equal("refining",view.SelectedRoute);
+            shell.NavigateTo("appraisal");
+            window.Close();
+            Assert.Same(view,shell.PageHost.Content);
+            Assert.Equal("appraisal",view.SelectedRoute);
+            Assert.Equal("34 x12",quote.Text);
+            Assert.Equal("1230 x99",ore.Text);
+            Assert.Equal(250,mix[1230]);
+        }
+        finally{shell.Close();}
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public Task Preview96PlanetSearchReusesPlansAndKeepsMissingPricesOutOfProfit()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        s.ExtendedStore.ReplaceSdeExtendedData([
+            new(1,"水","Water",1800,20,20,"""[{"type_id":10,"quantity":3000}]""","[]"),
+            new(2,"冷却剂","Coolant",3600,30,5,"""[{"type_id":20,"quantity":40}]""","[]")
+        ],[],[]);
+        s.ExtendedStore.UpsertCustomPrice(30,"冷却剂",1000);
+        var view=new PlanetsView(s,new Host());
+        view.RefreshData();
+        var plans=Field<object>(view,"_plans");
+        var query=Field<TextBox>(view,"_planSearchBox");
+        query.Text="Coolant";
+        Assert.Same(plans,Field<object>(view,"_plans"));
+        var details=Field<TextBox>(view,"_planDetailBox");
+        Assert.Contains("暂不计算利润",details.Text);
+        Assert.Contains("1,000",details.Text);
+        s.ExtendedStore.UpsertCustomPrice(20,"水",10);
+        view.RefreshData();
+        Assert.DoesNotContain("暂不计算利润",details.Text);
+        Assert.Contains("产出 5/小时",details.Text);
+        Assert.Contains("1,212.00",details.Text);
+        Assert.Contains("875.00",details.Text);
+        Assert.Contains("337.00",details.Text);
+        Field<TextBox>(view,"_hoursBox").Text="48";
+        Assert.Empty(Field<DataGrid>(view,"_planGrid").Items);
+        Assert.Contains("重新计算",details.Text);
+        s.ExtendedStore.ReplaceSdeExtendedData([
+            new(1,"环","Loop",3600,20,1,"""[{"type_id":20,"quantity":1}]""","[]")
+        ],[],[]);
+        view.RefreshData();
+        Assert.Empty(Field<DataGrid>(view,"_planGrid").Items);
+        Assert.Contains("循环",details.Text);
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public Task Preview96AppraisalKeepsRemaindersAndOriginalFreightBasis()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        using var db=new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={s.Db.DbPath};Pooling=False");
+        db.Open();
+        using var cmd=db.CreateCommand();
+        cmd.CommandText="""
+            INSERT INTO sde_groups VALUES(1,25,'矿石','Ore');
+            INSERT INTO sde_types(type_id,group_id,name_zh,name_en,volume,packaged_volume,published,market_group_id,portion_size)
+            VALUES(1230,1,'测试矿','Rock',0.2,0.1,1,5,100),(34,1,'测试矿物','Mineral',1,1,1,5,1);
+            INSERT INTO sde_type_materials VALUES(1230,34,400);
+            """;
+        cmd.ExecuteNonQuery();
+        s.ExtendedStore.UpsertCustomPrice(1230,"测试矿",10);
+        s.ExtendedStore.UpsertCustomPrice(34,"测试矿物",3);
+        var view=new AppraisalView(s,new Host());
+        void Set(string name,string value)=>Field<TextBox>(view,name).Text=value;
+        void Run(string name)=>typeof(AppraisalView).GetMethod(name,BindingFlags.NonPublic|BindingFlags.Instance)!.Invoke(view,null);
+        Set("_appraisalInputBox","测试矿\t99\n1230\t151");
+        Set("_discountBox","0.8");
+        Set("_freightBox","2");
+        Set("_freightPercent","5");
+        Run("RunAppraisal");
+        var grid=Field<DataGrid>(view,"_appraisalGrid");
+        var first=Assert.Single(grid.Items.Cast<object>());
+        Assert.Contains("2 批 · 余 50",first.ToString());
+        var smelt = typeof(AppraisalView).GetMethod("Smelt",BindingFlags.NonPublic|BindingFlags.Instance)!;
+        var result = (System.Runtime.CompilerServices.ITuple)smelt.Invoke(view,
+            ["1230\t99\n测试矿\t151",new RefiningRates(50m,30m),10000002,"Buy",false,false])!;
+        var quantities = ((System.Collections.IEnumerable)result[0]!).Cast<object>().ToDictionary(
+            x => (string)x.GetType().GetProperty("类别")!.GetValue(x)!,
+            x => (long)x.GetType().GetProperty("数量")!.GetValue(x)!);
+        Assert.Equal(250,quantities["投入"]);
+        Assert.Equal(400,quantities["产出"]);
+        Assert.Equal(50,quantities["余料"]);
+        string[] Totals()=>Field<Grid>(view,"_appraisalTotals").Children.OfType<TextBlock>().Select(x=>x.Text).ToArray();
+        Assert.Equal("2,500.00",Totals()[5]);
+        Assert.Equal("125.00",Totals()[13]);
+        Assert.Equal("2,175.00",Totals()[17]);
+        view.SelectTab(0);
+        var mix=Field<Dictionary<int,long>>(view,"_mix");
+        mix[1230]=99;
+        Run("RefreshMix");
+        Assert.Empty(Field<DataGrid>(view,"_mixOutputGrid").Items);
+        Assert.Contains("余料价值",Field<TextBlock>(view,"_mixSummaryText").Text);
+        Assert.Contains("990",Field<TextBlock>(view,"_mixSummaryText").Text);
+        view.SelectTab(2);
+        view.SelectTab(1);
+        Assert.Equal("2,175.00",Totals()[17]);
+        Field<CheckBox>(view,"_refineOresCheck").IsChecked=false;
+        Assert.Empty(Totals());
+        Run("RunAppraisal");
+        Assert.Equal("2,175.00",Totals()[17]);
+        var row=grid.Items[0];
+        Assert.Equal("-",row.GetType().GetProperty("RefinedSellDisplay")!.GetValue(row));
+        Set("_facilityBox","51");
+        Assert.Empty(Totals());
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public Task PlanetSellModeCannotFallbackToAverageOrExpiredOrders()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        s.Db.ReplaceSdeData("test",[new(1,4,"原料","Material")],[new(20,1,"水","Water",1,1,true,1)],[],[]);
+        foreach(var term in new[]{"水","Water","20"})
+            Assert.Equal(20,Assert.Single(ItemsView.Search(s,term,5)).TypeId);
+        s.ExtendedStore.ReplaceSdeExtendedData([
+            new(1,"水","Water",1800,20,20,"""[{"type_id":10,"quantity":3000}]""","[]")
+        ],[],[]);
+        s.Db.ReplaceGlobalPrices([new(20,80,100)]);
+        var view=new PlanetsView(s,new Host());
+        var detail=Field<TextBox>(view,"_planDetailBox");
+        view.RefreshData();
+        Assert.Contains("暂不计算利润",detail.Text);
+        const int region=10000002;
+        s.Db.ReplaceHubOrders(region,1,[new(region,1,20,false,110,500,1)]);
+        view.RefreshData();
+        Assert.Contains("利润/小时",detail.Text);
+        using var conn=new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={s.Db.DbPath};Pooling=False");
+        conn.Open();
+        using var cmd=conn.CreateCommand();
+        cmd.CommandText="UPDATE hub_sync SET stamp=unixepoch()-601";
+        cmd.ExecuteNonQuery();
+        view.RefreshData();
+        Assert.Contains("暂不计算利润",detail.Text);
+        Field<ComboBox>(view,"_outputModeBox").SelectedIndex=2;
+        view.RefreshData();
+        Assert.Contains("利润/小时",detail.Text);
+        cmd.CommandText="UPDATE market_prices SET updated_at=1";
+        cmd.ExecuteNonQuery();
+        view.RefreshData();
+        Assert.Contains("暂不计算利润",detail.Text);
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public Task Preview96PlanetReplacesSameSizeRecipesAndRejectsInvalidCycles()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        void Load(int seconds)=>s.ExtendedStore.ReplaceSdeExtendedData([
+            new(1,"水","Water",seconds,20,20,"""[{"type_id":10,"quantity":3000}]""","[]")
+        ],[],[]);
+        Load(1800);
+        s.ExtendedStore.UpsertCustomPrice(20,"水",100);
+        var view=new PlanetsView(s,new Host());
+        view.RefreshData();
+        var detail=Field<TextBox>(view,"_planDetailBox");
+        Assert.Contains("产出 40/小时",detail.Text);
+        Assert.Contains("150,000",detail.Text);
+        Load(3600);
+        view.RefreshData();
+        Assert.Contains("产出 20/小时",detail.Text);
+        Assert.Contains("75,000",detail.Text);
+        Load(0);
+        view.RefreshData();
+        Assert.Empty(Field<DataGrid>(view,"_planGrid").Items);
+        Assert.DoesNotContain("产出 20/小时",detail.Text);
+        return Task.CompletedTask;
+    }));
+
+    [Theory]
+    [InlineData("[")]
+    [InlineData("[null]")]
+    [InlineData("""[{"type_id":35,"quantity":0}]""")]
+    public void LpInvalidMaterialCannotOutrankCompleteOffer(string invalid)
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var s=new DesktopServices(dir.FullName);
+            // 旧版自定义税率仍应优先于新角色默认值。
+            File.WriteAllText(Path.Combine(s.Config.DataDirectory,"settings-prefs.json"),"""{"SalesTaxPercent":1.5,"BrokerFeePercent":1}""");
+            s.Db.ReplaceSdeData("test",[new(1,6,"物品","Item")],[new(34,1,"成品","Product",1,1,true,1)],[],[]);
+            s.ExtendedStore.UpsertCustomPrice(34,"成品",10000);
+            s.ExtendedStore.ReplaceLpOffers(101,[new(101,1,34,1,10,0,0,invalid),new(101,2,34,1,10,850,0,"[]")]);
+            Assert.Equal(900d,LpStoreView.BestRate(s,101,10,"buy","sell").Rate);
+        }
+        finally{dir.Delete(true);}
+    }
+
     [Fact]
     public Task BattleReportLeavesDashboardEnabledAndFollowsItsLifetime()=>RunOnSta(async ()=>
     {
@@ -28,13 +351,25 @@ public sealed class DashboardRefreshTests
         try
         {
             var report=Open();
+            var requested=new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var response=new TaskCompletionSource<System.Windows.Media.ImageSource?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var images=new BattleReportImages((_,ct)=>{requested.TrySetResult(ct);return response.Task;});
+            report.ConfigurePictures(null,images);
+            var thumb=new BattleThumb();
+            images.Attach(new(101,false),thumb);
             var first=report.ShowAlongsideAsync(dashboard);
+            var token=await requested.Task.WaitAsync(TimeSpan.FromSeconds(3));
             Assert.False(first.IsCompleted);
             Assert.True(report.IsVisible && dashboard.IsEnabled);
             Assert.Null(report.Owner);
             dashboard.Content=new TextBox{Text="综合驾驶舱"};
             report.Close();
+            try { Assert.True(token.IsCancellationRequested); }
+            finally { response.TrySetResult(new System.Windows.Media.DrawingImage()); }
             await first.WaitAsync(TimeSpan.FromSeconds(3));
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Assert.Null(thumb.Source);
+            Assert.Null(report.GetValue(BattleThumb.CatalogProperty));
             Assert.True(dashboard.IsVisible);
             report=Open();
             var next=report.ShowAlongsideAsync(dashboard);
@@ -80,6 +415,948 @@ public sealed class DashboardRefreshTests
             finally{shell.Close();}
         }
         finally{dir.Delete(true);}
+    });
+
+    [Fact]
+    public Task LpBlueprintUsesFinishedVolumeAndRejectsIncompleteCosts()=>RunOnSta(async ()=>
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var s=new DesktopServices(dir.FullName);
+            // 旧版自定义税率仍应优先于新角色默认值。
+            File.WriteAllText(Path.Combine(s.Config.DataDirectory,"settings-prefs.json"),"""{"SalesTaxPercent":1.5,"BrokerFeePercent":1}""");
+            s.Config.OfflineImages=true;
+            const int region=10000002;
+            s.Db.ReplaceSdeData("test",[new(1,9,"蓝图","Blueprint"),new(2,6,"物品","Item")],
+                [new(10,1,"成品蓝图","BP",1,1,true,null),new(22,2,"成品","Product",1,1,true,1),new(23,2,"无成交","Other",1,1,true,1)],[],[]);
+            s.IndustryStore.ReplaceSdeIndustryData([new(10,"manufacturing",10,1)],
+                [new(10,"manufacturing",34,3)],[new(10,"manufacturing",22,5,null)],[],[]);
+            var store=s.ExtendedStore;
+            store.ReplaceSdeExtendedData([],[],[new(101,"商店","Store",null,"A","[]",true,false)]);
+            const string req="""[{"type_id":35,"quantity":2}]""";
+            var offer=new LpOfferRow(101,1,10,2,100,50,0,req);
+            store.ReplaceLpOffers(101,[offer,offer with {OfferId=2,AkCost=1},offer with {OfferId=3,RequiredItemsJson="["},
+                offer with {OfferId=4,RequiredItemsJson="""[{"type_id":99,"quantity":1}]"""},
+                offer with {OfferId=5,TypeId=23,RequiredItemsJson="[]",Quantity=1}]);
+            store.UpsertCustomPrice(22,"成品",1000);
+            store.UpsertCustomPrice(23,"无成交",20000);
+            store.UpsertCustomPrice(35,"兑换材料",20);
+            double? Pilot()=>LpStoreView.BestRate(s,101,100,"buy","sell").Rate;
+            Assert.Equal(196.5,Pilot());
+            var now=DateTimeOffset.UtcNow;
+            string Day(int n)=>now.UtcDateTime.AddDays(n).ToString("yyyy-MM-dd");
+            s.Db.UpsertMarketHistory(region,22,new[]{-31,-30,-1,0}.Select(n=>
+                new MarketHistoryRow(region,22,Day(n),1,1,1,1,n== -30?0:n== -1?20:800)).ToArray(),
+                now.ToUnixTimeSeconds(),now.ToUnixTimeSeconds()+600);
+            var view=new LpStoreView(s,new Host()){FetchHistoryAsync=(_,_,_)=>Task.CompletedTask};
+            view.RefreshData();
+            var grid=Field<DataGrid>(view,"_offerGrid");
+            object? Read(int id,string key)
+            {
+                var row=grid.Items.Cast<object>().Single(x=>Equals(id,x.GetType().GetProperty("OfferId")!.GetValue(x)));
+                return row.GetType().GetProperty(key)!.GetValue(row);
+            }
+            await WaitUntil(()=>grid.Items.Count==5,"蓝图报价");
+            Assert.Null(Read(1,"ProfitPerLp"));
+            store.UpsertCustomPrice(34,"制造材料",10);
+            s.Db.ReplaceGlobalPrices([new(34,10,10)]);
+            s.IndustryStore.ReplaceCostIndices([new(30000142,"manufacturing",.05)]);
+            view.RefreshData();
+            await WaitUntil(()=>grid.Items.Count==5 && Read(1,"ValuationNote")!.ToString()!.Contains("97.00"),"补齐制造材料");
+            // 10 × 1000 × 98.5% − 6 × 10 − 2 × 20 − 50 = 9700 ISK.
+            Assert.Null(Read(1,"ProfitPerLp"));
+            Assert.Equal("10",Read(1,"DailyText"));
+            Assert.Equal(false,Read(1,"Recommended"));
+            Assert.Equal("无成交",Field<TextBlock>(view,"BestItem").Text);
+            Assert.Equal(5.55,(double)Read(1,"JobCost")!,6);
+            Assert.Contains("96.94",Read(1,"ValuationNote")!.ToString());
+            foreach(int id in new[]{2,3,4})Assert.Null(Read(id,"ProfitPerLp"));
+            Assert.Equal("需 AK",Read(2,"Warning"));
+            Assert.Equal("—",Read(5,"DailyText"));
+            Assert.Equal(false,Read(5,"Recommended"));
+            Field<CheckBox>(view,"_lpCapCheck").IsChecked=true;
+            var cap=Field<TextBox>(view,"_lpCapBox");
+            cap.Text="99";
+            Assert.Equal("LP 上限不足",Field<TextBlock>(view,"BestItem").Text);
+            cap.Text="100";
+            Assert.Null(Read(1,"ProfitPerLp"));
+            Assert.Equal("LP 余额不足",LpStoreView.BestRate(s,101,99,"buy","sell").Item);
+            store.ReplaceLpOffers(101,[offer with {AkCost=1}]);
+            Assert.Equal("另需 AK",LpStoreView.BestRate(s,101,100,"buy","sell").Item);
+            store.ReplaceLpOffers(101,[offer]);
+            Assert.Null(Pilot());
+            grid.SelectedItem=grid.Items.Cast<object>().Single(x=>Equals(1,x.GetType().GetProperty("OfferId")!.GetValue(x)));
+            Field<TextBox>(view,"Licensed").Text="2";
+            typeof(LpStoreView).GetMethod("ConfirmTerms",BindingFlags.Instance|BindingFlags.NonPublic)!.Invoke(view,[view,new RoutedEventArgs()]);
+            await WaitUntil(()=>grid.Items.Count==5 && Read(1,"ProfitPerLp")!=null,"核实拷贝流程");
+            Assert.Equal(96.9445,(double)Read(1,"ProfitPerLp")!,6);
+            Assert.Equal(96.9445,Pilot()!.Value,6);
+            Assert.Equal("1 张 × 2 流程",Read(1,"QuantityLabel"));
+            Assert.Equal(10L,Read(1,"OutputCount"));
+            Assert.Equal("成品蓝图 · 1 张 × 2 流程",Read(1,"Title"));
+            Assert.Equal("1 张 × 2 流程",Read(1,"Suffix"));
+            Assert.Contains("ME 0% / TE 0%",Read(1,"ValuationNote")!.ToString());
+            Assert.Equal(true,Read(1,"Recommended")); // 一张 2 流程，共 10 件，日均 10 件
+            s.Db.UpsertMarketHistory(region,22,[new(region,22,Day(-1),1,1,1,1,40)],now.ToUnixTimeSeconds(),now.ToUnixTimeSeconds()+600);
+            view.RefreshData();
+            await WaitUntil(()=>grid.Items.Count==1 && Equals(true,Read(1,"Recommended")),"成交量恢复");
+            Assert.Equal("成品蓝图",Field<TextBlock>(view,"BestItem").Text);
+            store.ReplaceLpOffers(102,[offer with {CorporationId=102}]);
+            Assert.Null(LpStoreView.BestRate(s,102,100,"buy","sell").Rate);
+            store.ReplaceLpOffers(101,[offer with {IskCost=55}]);
+            Assert.Null(Pilot());
+        }
+        finally{dir.Delete(true);}
+    });
+
+    [Fact]
+    public Task LpSharesDepthAcrossRedemptionAndRecipeAndWalksBids()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        const int j=10000002;
+        File.WriteAllText(Path.Combine(s.Config.DataDirectory,"settings-prefs.json"),"""{"SalesTaxPercent":0,"BrokerFeePercent":0,"IncludeJobCost":false,"IncludeJobTax":false}""");
+        s.Db.ReplaceSdeData("depth",[new(1,9,"蓝图","Blueprint"),new(2,6,"物品","Item")],
+            [new(10,1,"成品蓝图","BP",1,1,true,null),new(22,2,"成品","Product",1,1,true,1),new(34,2,"材料","Material",1,1,true,1)],[],[]);
+        s.IndustryStore.ReplaceSdeIndustryData([new(10,"manufacturing",60,1)],
+            [new(10,"manufacturing",34,2)],[new(10,"manufacturing",22,2,null)],[],[]);
+        s.ExtendedStore.ReplaceSdeExtendedData([],[],[new(101,"模拟","Sim",null,"A","[]",true,false)]);
+        var offer=new LpOfferRow(101,1,10,1,10,0,0,"""[{"type_id":34,"quantity":2}]""");
+        s.ExtendedStore.ReplaceLpOffers(101,[offer]);
+        s.VerifiedLpCopies[(s.Db.GetSdeMeta("build_number",""),offer)]=1;
+        void Book(long last,long second,long min=1)
+        {
+            var levels=new List<HubOrderRow>{new(j,1,34,false,6,1,1),new(j,2,34,false,8,2,1),new(j,3,22,true,120,1,1)};
+            if(last>0)levels.Add(new(j,4,34,false,10,last,1));
+            if(second>0)levels.Add(new(j,5,22,true,55,second,min));
+            s.Db.ReplaceHubOrders(j,1,levels);
+        }
+        double? Rate()=>LpStoreView.BestRate(s,101,10,"buy","sell").Rate;
+        Book(1,1);
+        Assert.Equal(13.5,Rate()); // (120 + 55 - 4*10)/10
+        var now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        s.Db.UpsertMarketHistory(j,22,[new(j,22,DateTime.UtcNow.AddDays(-1).ToString("yyyy-MM-dd"),1,1,1,1,4)],now,now+3600);
+        var store=new LpStoreView(s,new Host()){FetchHistoryAsync=(_,_,_)=>Task.CompletedTask};
+        var grid=Field<DataGrid>(store,"_offerGrid");
+        object? Read(string property)=>grid.Items.Count!=1?null:grid.Items[0].GetType().GetProperty(property)!.GetValue(grid.Items[0]);
+        store.RefreshData();
+        await WaitUntil(()=>Equals(true,Read("Recommended")),"足量报价参与推荐");
+        Assert.Equal(13.5,Read("ProfitPerLp"));
+        Assert.Equal(20d,Read("RequiredCost"));
+        Assert.Equal(20d,Read("ManufacturingCost"));
+        Assert.Equal(175d,Read("Income"));
+        Book(0,1);
+        Assert.Null(Rate());
+        store.RefreshData();
+        await WaitUntil(()=>Equals(false,Read("Recommended")),"共用材料不能重复吃首档");
+        Assert.Null(Read("ProfitPerLp"));
+        Assert.Equal("深度不足",Read("Warning"));
+        Assert.Contains("卖盘不足，覆盖 3/4",(string)Read("Summary")!);
+        Assert.Equal("—",Field<TextBlock>(store,"BestValue").Text);
+        Book(1,0);
+        Assert.Null(Rate());
+        Book(1,10,2);
+        Assert.Null(Rate());
+        Book(1,1);
+        Assert.Equal(13.5,Rate());
+        s.IndustryStore.ReplaceSdeIndustryData([new(10,"manufacturing",60,1)],
+            [new(10,"manufacturing",34,2)],[new(10,"manufacturing",22,2,.5)],[],[]);
+        Assert.Null(Rate());
+        s.IndustryStore.ReplaceSdeIndustryData([new(10,"manufacturing",60,1)],
+            [new(10,"manufacturing",34,2)],[new(10,"manufacturing",22,2,null),new(10,"manufacturing",34,1,null)],[],[]);
+        Assert.Null(Rate());
+        s.ExtendedStore.ReplaceLpOffers(101,[offer with {TypeId=22,Quantity=2,RequiredItemsJson="[]"}]);
+        Assert.Equal(17.5,Rate());
+        Book(1,0);
+        Assert.Null(Rate());
+    }));
+
+    [Fact]
+    public Task LpStoreAndPilotUseSameNetRateButDifferentEligibility()=>RunOnSta(async ()=>
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var s=new DesktopServices(dir.FullName);
+            // 旧版自定义税率仍应优先于新角色默认值。
+            File.WriteAllText(Path.Combine(s.Config.DataDirectory,"settings-prefs.json"),"""{"SalesTaxPercent":1.5,"BrokerFeePercent":1}""");
+            s.Config.OfflineImages=true;
+            const int region=10000002;
+            s.ExtendedStore.ReplaceSdeExtendedData([],[],[new(101,"商店","Store",null,"A","[]",true,false)]);
+            s.Db.ReplaceSdeData("test",[new(1,6,"物品","Item")],[new(34,1,"成品","Product",1,1,true,1)],[],[]);
+            s.ExtendedStore.ReplaceLpOffers(101,[new(101,1,34,1,1000,1900000,0,"[]")]);
+            s.Db.ReplaceHubOrders(region,1,[new(region,1,34,true,4000000,100,1),new(region,2,34,false,4000000,100,1)]);
+            var day=DateTime.UtcNow.AddDays(-1).ToString("yyyy-MM-dd");
+            void Volume(int n)=>s.Db.UpsertMarketHistory(region,34,[new(region,34,day,1,1,1,1,n)]);
+            Volume(1);
+            var store=new LpStoreView(s,new Host()){FetchHistoryAsync=(_,_,_)=>Task.CompletedTask};
+            store.RefreshData();
+            var list=Field<DataGrid>(store,"_offerGrid");
+            var best=Field<TextBlock>(store,"BestValue");
+            double? Rate()=>list.Items.Count==1?(double?)list.Items[0].GetType().GetProperty("ProfitPerLp")!.GetValue(list.Items[0]):null;
+            double? Pilot(long lp=1000,string mode="sell")=>LpStoreView.BestRate(s,101,lp,mode,"sell").Rate;
+            void Click(string button)=>Field<Button>(store,button).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            // 4,000,000 less 60,000 sales tax, 40,000 listing fee and 1,900,000 redemption.
+            await WaitUntil(()=>Rate()==2040,"即时出售只扣销售税");
+            Assert.Equal(2040,Pilot(mode:"buy"));
+            Field<RadioButton>(store,"SellToSell").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await WaitUntil(()=>Rate()==2000,"挂卖单");
+            Assert.Equal(2000,Pilot());
+            Assert.Equal($"{2000:N0}",best.Text);
+            var cap=Field<TextBox>(store,"_lpCapBox");
+            Field<CheckBox>(store,"_lpCapCheck").IsChecked=true;
+            cap.Text="1000";
+            Assert.Equal(2000,Rate());
+            foreach(var bad in new[]{"","-1","NaN","1,00","10.5","9223372036854775808"})
+            {
+                cap.Text=bad;
+                Assert.Empty(list.Items);
+                Assert.Equal("—",best.Text);
+                cap.Text="1,000";
+                Assert.Equal(2000,Rate());
+            }
+            Field<TextBox>(store,"_salesTaxBox").Text="4";
+            Assert.Empty(list.Items);
+            Assert.Equal("—",best.Text);
+            Click("_recalcBtn");
+            await WaitUntil(()=>Rate()==1900,"商店单独增加十万费用");
+            Assert.Equal(2000,Pilot());
+            Assert.Null(Pilot(999));
+            Field<TextBox>(store,"_salesTaxBox").Text="1.5";
+            Volume(0);
+            Click("_recalcBtn");
+            await WaitUntil(()=>Rate()==2000 && best.Text=="—","成交不足不影响单笔收益");
+            Assert.Equal(2000,Pilot());
+        }
+        finally{dir.Delete(true);}
+    });
+
+    [Fact]
+    public Task ResearchMissingIndexOnlySuspendsAffectedFee()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        s.Db.ReplaceSdeData("test",[new(1,9,"蓝图","BP"),new(2,6,"物品","Item")],
+            [new(10,1,"研究蓝图","BP",1,1,true,null),new(22,2,"产品","Output",1,1,true,1),new(34,2,"材料","Input",1,1,true,1)],[],[]);
+        s.IndustryStore.ReplaceSdeIndustryData([new(10,"manufacturing",60,1),new(10,"research_time",2100,1),new(10,"research_material",2100,1)],
+            [new(10,"manufacturing",34,4)],[new(10,"manufacturing",22,1,null)],[],[]);
+        s.IndustryStore.ReplaceCostIndices([new(30000142,"researching_material_efficiency",0)]);
+        s.Db.ReplaceGlobalPrices([new(34,100000,1),new(22,500000,500000)]);
+        var view=new ResearchView(s,new Host());
+        view.RefreshData();
+        TextBox Box(string name)=>Field<TextBox>(view,name);
+        Box("_toMeBox").Text=Box("_toTeBox").Text="1";
+        Box("_facTaxBox").Text="0";
+        var grid=Field<DataGrid>(view,"_facilityGrid");
+        var summary=Field<TextBlock>(view,"_resSummary");
+        void Run()=>typeof(ResearchView).GetMethod("RunResearchSimulation",BindingFlags.NonPublic|BindingFlags.Instance)!.Invoke(view,null);
+        object? Value(string key)=>grid.Items[0].GetType().GetProperty(key)!.GetValue(grid.Items[0]);
+        Run();
+        Assert.Equal(160d,Value("MeCost"));
+        Assert.Null(Value("TeCost"));
+        Assert.Contains("安装费待核",summary.Text);
+        var step=Field<DataGrid>(view,"_stepGrid").Items[1];
+        Assert.Equal("—",step.GetType().GetProperty("StepCostText")!.GetValue(step));
+        Assert.Equal(8000d.ToString("N0"),step.GetType().GetProperty("CumulativePtv")!.GetValue(step));
+        Box("_toTeBox").Text="0";
+        Run();
+        Assert.Contains("最快方案安装费估算",summary.Text);
+        Assert.Contains("TE 未研究",summary.Text);
+        Box("_toTeBox").Text="1";
+        Box("_teIndexBox").Text="2.06";
+        Run();
+        Assert.NotNull(Value("TeCost"));
+        Assert.Contains("TE 手工指数",summary.Text);
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public void InventionScreenshotUsesBeforeDiscountAmountAndValidatesTotals()
+    {
+        InventionScreenshot.Line[] lines=[
+            new("预估物品价值(EIV)",0,200,20,20),new("129,533,400星币",400,560,20,20),
+            new("基础项目成本(JCB)",0,200,70,20),new("2.0%EIV",250,350,70,20),new("2,590,668星币",410,560,70,20),
+            new("星系成本指数",0,200,180,20),new("7.15%JCB",250,350,180,20),new("185,250星币",410,560,180,20),
+            new("项目总计毛成本",0,200,330,20),new("175,987星币",410,560,330,20),
+            new("税总额",0,200,490,20),new("103,627星币",410,560,490,20),
+            new("目总费用",25,200,550,20),new("279,614星",410,560,550,20)];
+        Assert.Equal(new InventionQuote(7.1506653882m,2590668,null,279614),InventionScreenshot.Parse(lines));
+        Assert.Equal("巨鸟级蓝图",InventionScreenshot.Parse([..lines,new("巨鸟级蓝图*",-500,0,40,20)]).SourceName);
+        Assert.Throws<InvalidOperationException>(()=>InventionScreenshot.Parse(lines[..^1]));
+        Assert.Throws<InvalidOperationException>(()=>InventionScreenshot.Parse([..lines,lines[7]]));
+        lines[7]=lines[7] with {Text="195,250星币"};
+        Assert.Throws<InvalidDataException>(()=>InventionScreenshot.Parse(lines));
+        lines[7]=lines[7] with {Text="185,250星币"};
+        lines[^1]=lines[^1] with {Text="279,615星"};
+        Assert.Throws<InvalidDataException>(()=>InventionScreenshot.Parse(lines));
+    }
+
+    [Fact]
+    public Task InventionPasteKeepsTextPasteAndRejectsLateResults()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        var data=new DataObject();
+        data.SetText("7.15");
+        Assert.Null(InventionScreenshot.Image(data));
+        var view=new ResearchView(s,new Host());
+        var tab=Field<TabItem>(view,"_invention");
+        var idx=Field<TextBox>(view,"_invIndexBox");
+        var paste=Field<Button>(view,"_pasteScreenshot");
+        await view.ApplyScreenshotAsync(()=>throw new Exception("Inactive tab"));
+        tab.IsSelected=true;
+        idx.Text="7.15";
+        var late=new TaskCompletionSource<InventionQuote>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var task=view.ApplyScreenshotAsync(()=>late.Task);
+        Assert.False(paste.IsEnabled);
+        idx.Text="4.2";
+        late.SetResult(new(7.1506653882m,2590668,null,279614));
+        await task;
+        Assert.True(paste.IsEnabled);
+        Assert.Equal("4.2",idx.Text);
+        await view.ApplyScreenshotAsync(()=>Task.FromException<InventionQuote>(new InvalidOperationException()));
+        Assert.Equal("4.2",idx.Text);
+        Assert.Contains("保留",Field<TextBlock>(view,"_inventionStatus").Text);
+        var ui=SynchronizationContext.Current;
+        try {
+            SynchronizationContext.SetSynchronizationContext(null);
+            task=view.ApplyScreenshotAsync(()=>Task.Run(()=>new InventionQuote(7.1506570242m,3761962,null,406033)));
+        }
+        finally {SynchronizationContext.SetSynchronizationContext(ui);}
+        await task;
+        Assert.Equal("7.1506570242",idx.Text);
+        Assert.True(paste.IsEnabled);
+        Assert.Null(idx.Tag);
+    }));
+
+    [Fact]
+    public Task InventionLatestPasteWinsWhileOcrIsBusy()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        var view=new ResearchView(s,new Host());
+        Field<TabItem>(view,"_invention").IsSelected=true;
+        var index=Field<TextBox>(view,"_invIndexBox");
+        var status=Field<TextBlock>(view,"_inventionStatus");
+        var active=new TaskCompletionSource<InventionQuote>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var first=view.ApplyScreenshotAsync(()=>{started.SetResult();return active.Task;});
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        int calls=0;
+        var second=view.ApplyScreenshotAsync(()=>{calls++;return Task.FromResult(new InventionQuote(6m,1,null,1));});
+        var third=view.ApplyScreenshotAsync(()=>{calls++;return Task.FromResult(new InventionQuote(7.1506570242m,3761962,null,406033));});
+        Assert.Equal(0,calls);
+        active.SetResult(new(7.1506653882m,2590668,null,279614));
+        await Task.WhenAll(first,second,third);
+        Assert.Equal(1,calls);
+        Assert.Equal("7.1506570242",index.Text);
+
+        var old=new TaskCompletionSource<InventionQuote>(TaskCreationOptions.RunContinuationsAsynchronously);
+        first=view.ApplyScreenshotAsync(()=>old.Task);
+        var invalid=view.ApplyScreenshotAsync(()=>throw new InvalidOperationException());
+        old.SetResult(new(4m,1,null,1));
+        await Task.WhenAll(first,invalid);
+        Assert.Equal("7.1506570242",index.Text);
+        Assert.Contains("保留",status.Text);
+
+        index.Clear();
+        var late=new TaskCompletionSource<InventionQuote>(TaskCreationOptions.RunContinuationsAsynchronously);
+        first=view.ApplyScreenshotAsync(()=>late.Task);
+        var pending=view.ApplyScreenshotAsync(()=>Task.FromResult(new InventionQuote(9m,1,null,1)));
+        var system=Field<IndustrySystemPicker>(view,"_invSystem");
+        system.RaiseEvent(new TextChangedEventArgs(TextBox.TextChangedEvent,UndoAction.None));
+        late.SetResult(new(4m,1,null,1));
+        await Task.WhenAll(first,pending);
+        Assert.Empty(index.Text);
+        var began=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stale=new TaskCompletionSource<InventionQuote>(TaskCreationOptions.RunContinuationsAsynchronously);
+        first=view.ApplyScreenshotAsync(()=>{began.SetResult();return stale.Task;});
+        await began.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        s.Db.ReplaceGlobalPrices([new(34,100000,1)]);
+        stale.SetResult(new(4m,1,null,1));
+        await first;
+        Assert.Empty(index.Text);
+    }));
+
+    [Fact]
+    public Task SameSizeSdeRefreshReplacesBlueprintAndInventionOptions()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        s.Db.ReplaceSdeData("test",[new(1,9,"蓝图","Blueprint")],[
+            new(10,1,"源图","Source",1,1,true,1),new(20,1,"甲蓝图","A",1,1,true,1),
+            new(21,1,"乙蓝图","B",1,1,true,1)],[],[]);
+        void Replace(int target)=>s.IndustryStore.ReplaceSdeIndustryData(
+            [new(10,"invention",60,1),new(target,"manufacturing",60,1)],[],
+            [new(10,"invention",target,1,.26)],[],[]);
+        Replace(20);
+        var calc=new BlueprintCalcView(s,new Host());
+        calc.RefreshData();
+        var options=Field<ComboBox>(calc,"_blueprintCombo");
+        var view=new ResearchView(s,new Host());
+        Field<TabItem>(view,"_invention").IsSelected=true;
+        var targets=Field<ComboBox>(view,"_invTarget");
+        targets.SelectedIndex=0;
+        Assert.Contains("甲蓝图",options.Items[0].ToString());
+        Assert.Contains("甲蓝图",targets.Text);
+        Replace(21);
+        calc.RefreshData();
+        view.RefreshData();
+        Assert.Contains("乙蓝图",options.Items[0].ToString());
+        Assert.Contains("乙蓝图",targets.Items[0].ToString());
+        Assert.Null(targets.SelectedItem);
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public Task InventionPasteSelectsOnlyUniqueSourceAndJobCostAndSwitchesTarget()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        s.Db.ReplaceSdeData("test",[new(1,9,"蓝图","Blueprint")],[
+            new(10,1,"源图","Source",1,1,true,1),new(11,1,"其他图","Other",1,1,true,1),
+            new(20,1,"甲蓝图","A",1,1,true,1),new(21,1,"乙蓝图","B",1,1,true,1),
+            new(22,1,"丙蓝图","C",1,1,true,1)],[],[]);
+        s.IndustryStore.ReplaceSdeIndustryData([new(10,"invention",60,1),new(11,"invention",60,1)],
+            [new(10,"invention",35,2),new(20,"manufacturing",34,4),new(21,"manufacturing",36,2),
+             new(22,"manufacturing",34,4)],
+            [new(10,"invention",20,1,.26),new(10,"invention",21,1,.26),new(11,"invention",22,1,.26)],[],[]);
+        s.Db.ReplaceGlobalPrices([new(34,100000,1),new(35,1,10),new(36,249990,1)]);
+        var view=new ResearchView(s,new Host());
+        Field<TabItem>(view,"_invention").IsSelected=true;
+        var target=Field<ComboBox>(view,"_invTarget");
+        var grid=Field<DataGrid>(view,"_inventionGrid");
+        Task Paste(decimal jcb)=>view.ApplyScreenshotAsync(()=>Task.FromResult(new InventionQuote(7.15m,jcb,"源图",912)));
+        Assert.Null(target.SelectedItem);
+        await Paste(8000);
+        Assert.Contains("甲蓝图",target.Text);
+        Assert.Equal(9,grid.Items.Count);
+        var delayed=new TaskCompletionSource<InventionQuote>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var first=view.ApplyScreenshotAsync(()=>{started.SetResult();return delayed.Task;});
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var last=Paste(10000);
+        delayed.SetResult(new(4m,8000,"源图",912));
+        await Task.WhenAll(first,last);
+        Assert.Contains("乙蓝图",target.Text);
+        Assert.Equal(9,grid.Items.Count);
+        Assert.Contains("乙蓝图",Field<TextBlock>(view,"_inventionStatus").Text);
+        await Paste(8000);
+        Assert.Contains("甲蓝图",target.Text);
+        await Paste(8001);
+        Assert.Null(target.SelectedItem);
+        Assert.Empty(grid.Items);
+        s.Db.ReplaceGlobalPrices([new(34,100000,1),new(35,1,10),new(36,199990,1)]);
+        await Paste(8000);
+        Assert.Null(target.SelectedItem);
+        Assert.Contains("无法唯一确定",Field<TextBlock>(view,"_inventionStatus").Text);
+    }));
+
+    [Fact]
+    public Task InventionCroppedQuoteCannotUseAnUnrelatedTarget()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        s.Db.ReplaceSdeData("test",[new(1,9,"蓝图","Blueprint")],[
+            new(10,1,"源图","Source",1,1,true,1),new(20,1,"甲蓝图","A",1,1,true,1)],[],[]);
+        s.IndustryStore.ReplaceSdeIndustryData([new(10,"invention",60,1)],
+            [new(10,"invention",35,2),new(20,"manufacturing",34,4)],[new(10,"invention",20,1,.26)],[],[]);
+        s.Db.ReplaceGlobalPrices([new(34,100000,1),new(35,1,10)]);
+        var view=new ResearchView(s,new Host());
+        Field<TabItem>(view,"_invention").IsSelected=true;
+        var target=Field<ComboBox>(view,"_invTarget");
+        var grid=Field<DataGrid>(view,"_inventionGrid");
+        var status=Field<TextBlock>(view,"_inventionStatus");
+        target.SelectedIndex=0;
+        await view.ApplyScreenshotAsync(()=>Task.FromResult(new InventionQuote(7.15m,8000,null,912)));
+        Assert.Equal(9,grid.Items.Count);
+        Assert.Contains("甲蓝图",target.Text);
+        Assert.Contains("安装费与截图一致",status.Text);
+        Field<TextBox>(view,"_invFacilityTax").Text="0";
+        await view.ApplyScreenshotAsync(()=>Task.FromResult(new InventionQuote(7.15m,8000,null,912)));
+        Assert.Contains("试算差额 -20 ISK",status.Text);
+        Assert.Empty(Field<TextBox>(view,"_invPreviewFee").Text);
+        Assert.Equal("912",Field<TextBox>(view,"_invAttemptCostBox").Text);
+        await view.ApplyScreenshotAsync(()=>Task.FromResult(new InventionQuote(7.16m,10000,null,1141)));
+        Assert.Null(target.SelectedItem);
+        Assert.Empty(grid.Items);
+        Assert.Empty(Field<TextBox>(view,"_invAttemptCostBox").Text);
+        Assert.Equal("7.16",Field<TextBox>(view,"_invIndexBox").Text);
+        Assert.Contains("目标",status.Text);
+    }));
+
+    [Fact]
+    public Task InventionScreenshotReplacesQuoteUntilEditOrRefresh()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        s.Db.ReplaceSdeData("test",[new(1,9,"蓝图","Blueprint")],[new(10,1,"源图","Source",1,1,true,1),
+            new(20,1,"A","A",1,1,true,1)],[],[]);
+        s.IndustryStore.ReplaceSdeIndustryData([new(10,"invention",60,1)],
+            [new(10,"invention",35,2),new(20,"manufacturing",34,4)],
+            [new(10,"invention",20,1,.26)],[],[]);
+        s.IndustryStore.ReplaceCostIndices([new(30000142,"invention",.04)]);
+        s.Db.ReplaceGlobalPrices([new(34,100000,1),new(35,1,10)]);
+        var view=new ResearchView(s,new Host());
+        view.RefreshData();
+        Field<TabItem>(view,"_invention").IsSelected=true;
+        Field<ComboBox>(view,"_invTarget").SelectedIndex=0;
+        var idx=Field<TextBox>(view,"_invIndexBox");
+        var quote=Field<TextBox>(view,"_invPreviewFee");
+        var amount=Field<TextBox>(view,"_invAttemptCostBox");
+        var summary=Field<TextBlock>(view,"_invSummary");
+        var grid=Field<DataGrid>(view,"_inventionGrid");
+        for(int i=0;i<2;i++)
+        {
+            quote.Text="279,614";
+            await view.ApplyScreenshotAsync(()=>Task.FromResult(new InventionQuote(7.1506653882m,8000,null,912)));
+            Assert.Equal("7.1506653882",idx.Text);
+            Assert.Empty(quote.Text);
+            Assert.False(amount.IsReadOnly);
+            Assert.Equal(9,grid.Items.Count);
+            Assert.Contains("截图反推",summary.Text);
+            Assert.DoesNotContain("最低期望",summary.Text);
+        }
+        s.IndustryStore.ReplaceCostIndices([new(30000142,"invention",.05)]);
+        view.RefreshData();
+        Assert.Empty(grid.Items);
+        Assert.Empty(amount.Text);
+        idx.Text="7.15";
+        Assert.Contains("手工发明指数",summary.Text);
+        Assert.NotEmpty(amount.Text);
+    }));
+
+    [Fact]
+    public Task InventionQuoteIsScopedAndCannotReplaceMissingMaterials()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        s.Db.ReplaceSdeData("test",[new(1,9,"蓝图","Blueprint")],[new(10,1,"源图","Source",1,1,true,1),
+            new(20,1,"A","A",1,1,true,1),new(21,1,"B","B",1,1,true,1)],[],[]);
+        s.IndustryStore.ReplaceSdeIndustryData([new(10,"invention",60,1)],
+            [new(10,"invention",35,2),new(20,"manufacturing",34,4),new(21,"manufacturing",34,6)],
+            [new(10,"invention",20,1,.26),new(10,"invention",21,1,.26)],[],[]);
+        s.IndustryStore.ReplaceCostIndices([new(30000142,"invention",.04)]);
+        s.Db.ReplaceGlobalPrices([new(34,100000,1),new(35,1,10)]);
+        var view=new ResearchView(s,new Host());
+        Field<TabItem>(view,"_invention").IsSelected=true;
+        var target=Field<ComboBox>(view,"_invTarget");
+        target.SelectedIndex=0;
+        TextBox Box(string name)=>Field<TextBox>(view,name);
+        var amount=Box("_invAttemptCostBox");
+        var quote=Box("_invPreviewFee");
+        var summary=Field<TextBlock>(view,"_invSummary");
+        var grid=Field<DataGrid>(view,"_inventionGrid");
+        void Run()=>typeof(ResearchView).GetMethod("RunInventionSimulation",BindingFlags.NonPublic|BindingFlags.Instance)!.Invoke(view,null);
+        quote.Text="279,614";
+        Assert.Equal("279634",amount.Text);
+        Assert.True(amount.IsReadOnly);
+        Box("_invTimeReduction").Text="12";
+        Run();
+        Assert.Equal(9,grid.Items.Count);
+        Assert.Contains("游戏预览",summary.Text);
+        Assert.DoesNotContain("最低期望",summary.Text);
+        target.SelectedIndex=1;
+        Assert.Empty(quote.Text);
+        Assert.False(amount.IsReadOnly);
+        Assert.Equal("1010",amount.Text);
+        foreach(var invalid in new[]{"-1","NaN","1,00","1e9","1.2.3","1.239"})
+        {
+            quote.Text=invalid;
+            Run();
+            Assert.Empty(amount.Text);
+            Assert.Empty(grid.Items);
+        }
+        quote.Text="406,033";
+        Field<ComboBox>(view,"_invStructure").SelectedIndex=3;
+        Assert.Empty(quote.Text);
+        quote.Text="406033";
+        Box("_invFacilityTax").Text="0";
+        Assert.Empty(quote.Text);
+        quote.Text="406033";
+        Box("_invIndexBox").Text="7.15";
+        Assert.Empty(quote.Text);
+        amount.Text="12345";
+        Box("_invTimeReduction").Text="5";
+        Assert.Equal("12345",amount.Text);
+        quote.Text="406033";
+        s.Db.ReplaceGlobalPrices([new(34,100000,1)]);
+        Box("_invBaseRunsBox").Text="2";
+        Run();
+        Assert.Empty(grid.Items);
+        Assert.Empty(amount.Text);
+        Assert.Empty(quote.Text);
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public Task InventionAutomaticCostExpiresOnMarketOrFeeChange()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        s.Db.ReplaceSdeData("test",[new(1,9,"蓝图","Blueprint")],[new(10,1,"源图","Source",1,1,true,1),new(20,1,"目标图","Target",1,1,true,1)],[],[]);
+        s.IndustryStore.ReplaceSdeIndustryData([new(10,"invention",60,1)],[new(10,"invention",35,2),new(20,"manufacturing",34,4)],[new(10,"invention",20,10,.34)],[],[]);
+        s.IndustryStore.ReplaceCostIndices([new(30000142,"invention",.04)]);
+        s.Db.ReplaceGlobalPrices([new(34,100000,1),new(35,1,10)]);
+        var view=new ResearchView(s,new Host());
+        Field<TabItem>(view,"_invention").IsSelected=true;
+        var target=Field<ComboBox>(view,"_invTarget");
+        void Read(){target.SelectedIndex=-1;target.SelectedIndex=0;}
+        var grid=Field<DataGrid>(view,"_inventionGrid");
+        var summary=Field<TextBlock>(view,"_invSummary");
+        void Run()=>typeof(ResearchView).GetMethod("RunInventionSimulation",BindingFlags.NonPublic|BindingFlags.Instance)!.Invoke(view,null);
+        Read();Run();
+        Assert.Equal(9,grid.Items.Count);
+        var amount=Field<TextBox>(view,"_invAttemptCostBox");
+        Assert.Equal("680",amount.Text);
+        Field<ComboBox>(view,"_invStructure").SelectedIndex=3;
+        Field<TextBox>(view,"_invFacilityTax").Text="0";
+        Assert.Empty(grid.Items);
+        Assert.Equal("644",amount.Text);
+        Assert.Contains("624 ISK",summary.Text);
+        Field<TextBox>(view,"_invFacilityTax").Text="NaN";
+        Assert.Empty(amount.Text);
+        Field<TextBox>(view,"_invFacilityTax").Text="0";
+        s.Db.ReplaceGlobalPrices([new(34,100000,1),new(35,1,11)]);
+        Run();
+        Assert.Empty(grid.Items);
+        Assert.Contains("重读",summary.Text);
+        Read();Run();
+        Assert.Equal(9,grid.Items.Count);
+        File.WriteAllText(Path.Combine(s.Config.DataDirectory,"settings-prefs.json"),"""{"IncludeJobTax":false}""");
+        Run();
+        Assert.Empty(grid.Items);
+        Read();Run();
+        Assert.Equal(9,grid.Items.Count);
+        s.IndustryStore.ReplaceCostIndices([new(30000142,"invention",.040001)]);
+        Run();
+        Assert.Empty(grid.Items);
+        Field<TextBox>(view,"_invAttemptCostBox").Text="1000";
+        Run();
+        Assert.Contains("手工",summary.Text);
+        Assert.DoesNotContain("最低期望",summary.Text);
+        s.Db.ReplaceGlobalPrices([new(34,100000,1)]);
+        Read();Run();
+        Assert.Empty(grid.Items);
+        Assert.Empty(amount.Text);
+        Assert.Contains("安装费约",summary.Text);
+        Assert.Contains("耗材均价待核",summary.Text);
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public Task PlannerAndBatchRepriceCombinedDemandOnStationChange()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        const int j=10000002,a=10000043;
+        const string m="manufacturing";
+        s.Config.DefaultOriginRegion=j;
+        s.Db.ReplaceSdeData("test",[new(1,6,"物品","Item")],[new(34,1,"三钛合金","Tritanium",1,1,true,1)],[],[]);
+        s.IndustryStore.ReplaceSdeIndustryData([new(10,m,60,10)],[new(10,m,34,2)],[new(10,m,22,1,null)],[],[]);
+        s.IndustryStore.ReplaceCostIndices([new(30000142,m,.05)]);
+        s.Db.ReplaceGlobalPrices([new(34,5,5),new(22,100,100)]);
+        s.Db.ReplaceHubOrders(j,1,[new(j,1,34,false,6,1,1),new(j,2,34,false,8,1,1),new(j,3,34,false,10,2,1),new(j,4,22,false,100,5,1)]);
+        s.Db.ReplaceHubOrders(a,1,[new(a,5,34,false,5,1,1)]);
+        for(int i=0;i<2;i++)s.IndustryStore.AddProductionPlan(new(0,10,"测试",1,0,0,0,0,m,""));
+        var batch=new BatchView(s,new Host());
+        batch.RefreshData();
+        var planner=new PlannerView(s,new Host());
+        planner.RefreshData();
+        typeof(PlannerView).GetMethod("SummarizeAllBatches",BindingFlags.NonPublic|BindingFlags.Instance)!.Invoke(planner,null);
+        foreach(var view in new object[]{batch,planner})
+        {
+            var summary=Field<TextBlock>(view,"_summaryText");
+            var hub=Field<ComboBox>(view,"_hub");
+            Assert.Contains("逐档采购 34.00　整单预算 40.00",summary.Text);
+            hub.SelectedItem=AppConfig.Hubs[a];
+            Assert.Contains("缺 3",summary.Text);
+            Assert.Contains("暂停",summary.Text);
+            Assert.Equal("三钛合金 4",Assert.Single(Field<List<string>>(view,"_multibuyLines")));
+            hub.SelectedItem=AppConfig.Hubs[j];
+            Assert.Contains("整单预算 40.00",summary.Text);
+        }
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public Task BatchConsolidatesSharedComponentsAndSwitchingToBuyInvalidatesCopiedQuantities()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        const string m="manufacturing";
+        s.IndustryStore.ReplaceSdeIndustryData([new(10,m,60,10),new(11,m,60,10),new(12,m,60,10),new(13,m,60,10)],
+            [new(10,m,101,1),new(10,m,102,1),new(11,m,103,2),new(12,m,103,1),new(13,m,34,10)],
+            [new(10,m,100,1,null),new(11,m,101,1,null),new(12,m,102,1,null),new(13,m,103,4,null)],[],[]);
+        s.IndustryStore.AddProductionPlan(new(0,10,"测试",1,0,0,10,0,m,""));
+        var view=new BatchView(s,new Host());
+        view.RefreshData();
+        var grid=Field<DataGrid>(view,"_table");
+        var lines=Field<List<string>>(view,"_multibuyLines");
+        var raw=Assert.Single(grid.Items.Cast<BatchView.BatchMaterialRowVm>());
+        Assert.Equal(34,raw.IconTypeId);
+        Assert.Equal(10,raw.ToBuy); // 成品设施加成不继承到子件
+        Assert.EndsWith(" 10",Assert.Single(lines));
+        s.IndustryStore.UpsertMyBlueprint(new(13,"子件蓝图",10,0,true,1,"",1));
+        view.RefreshData();
+        Assert.Equal(9,Assert.Single(grid.Items.Cast<BatchView.BatchMaterialRowVm>()).ToBuy);
+        var option=Field<CheckBox>(view,"_buyComponents");
+        option.IsChecked=true;
+        option.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+        Assert.Empty(lines);
+        Assert.Null(grid.ItemsSource);
+        view.RefreshData();
+        Assert.Equal(new[]{101,102},grid.Items.Cast<BatchView.BatchMaterialRowVm>().Select(x=>x.IconTypeId).Order());
+        Assert.Equal(2,lines.Count);
+        Assert.All(lines,line=>Assert.EndsWith(" 1",line));
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public Task IndustryProgressUsesCachedTimesWithoutCountingCancelledJobsAsDelivered()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        var now=DateTimeOffset.UtcNow;
+        IndustryJobRow Job(long id,string state)=>new(101,"character",id,101,1,1,1,id,100,500,2,50,state,600,
+            now.AddMinutes(-5).ToString("O"),now.AddMinutes(5).ToString("O"));
+        s.Characters.UpsertCharacter(new(101,"Pilot",99,"Corp",0,0,"[]",0,0,1));
+        s.Characters.ReplaceIndustryJobs(101,"character",[Job(1,"active"),Job(2,"ready"),Job(3,"paused"),
+            Job(4,"cancelled"),Job(5,"reverted"),Job(6,"delivered")]);
+        var view=new IndustryJobsView(s,new Host());
+        view.RefreshData();
+        var grid=Field<DataGrid>(view,"_grid");
+        IndustryJobsView.IndustryJobRowVm Row(long id)=>grid.Items.Cast<IndustryJobsView.IndustryJobRowVm>().Single(x=>x.JobId==id);
+        var summary=Field<TextBlock>(view,"_summaryCountText");
+        Assert.Contains("已交付 1 · 已取消 1 · 已回退 1",summary.Text);
+        var paused=Row(3);
+        grid.SelectedItem=Row(1);
+        view.UpdateProgress(now.AddMinutes(6));
+        Assert.Same(paused,Row(3));
+        Assert.Same(Row(1),grid.SelectedItem);
+        Assert.Equal("ready",Row(1).StatusCode);
+        Assert.Contains("待同步",Row(1).RemainingAndProgress);
+        Assert.Contains("待交付 2",summary.Text);
+        var status=Field<ComboBox>(view,"_statusCombo");
+        status.SelectedIndex=2;
+        Assert.Equal(2,grid.Items.Count);
+        status.SelectedIndex=4;
+        Assert.Same(Row(6),Assert.Single(grid.Items.Cast<object>()));
+        status.SelectedIndex=5;
+        Assert.Same(Row(4),Assert.Single(grid.Items.Cast<object>()));
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public Task IndustryIndexAndBlueprintHandoffUseLocalInputs()=>RunOnSta(async ()=>
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var s=new DesktopServices(dir.FullName);
+            s.Config.OfflineImages=true;
+            s.IndustryStore.ReplaceCostIndices([new(30000142,"manufacturing",.05),new(30000142,"researching_material_efficiency",.02),
+                new(30000142,"researching_time_efficiency",.03),new(30000142,"copying",.04),new(30000142,"invention",.06),new(30000142,"reaction",.07)]);
+            s.IndustryStore.ReplaceSdeIndustryData([new(691,"manufacturing",6000,30),new(691,"research_material",2100,30),
+                new(691,"research_time",2100,30),new(691,"copying",4800,30)],[new(691,"manufacturing",34,32000)],
+                [new(691,"manufacturing",587,1,null)],[new(691,"manufacturing",3380,1)],[]);
+            var shell=new MainWindow(s){SuppressStartupAutomation=true};
+            try
+            {
+                typeof(MainWindow).GetMethod("ShowIntel",BindingFlags.Instance|BindingFlags.NonPublic)!.Invoke(shell,[true]);
+                shell.NavigateToImmediate("工业系数");
+                var view=Assert.IsType<UniverseView>(shell.PageHost.Content);
+                using(var connection=new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={s.Db.DbPath};Pooling=False"))
+                {
+                    connection.Open();
+                    using var cmd=connection.CreateCommand();
+                    cmd.CommandText="UPDATE cost_daily SET observed=day*86400 WHERE system=30000142";
+                    Assert.Equal(1,cmd.ExecuteNonQuery());
+                }
+                Assert.Equal(0,Assert.Single(s.IndustryStore.CostSamples(30000142)).Stamp%86400);
+                await view.Load(false);
+                var cost=Assert.Single(Field<DataGrid>(view,"table").Items.Cast<object>());
+                Assert.Equal(new double?[]{.05,.02,.03,.04,.06,.07},(double?[])cost.GetType().GetProperty("Values")!.GetValue(cost)!);
+                Assert.Empty(s.IndustryStore.CostSamples(30002187));
+
+                s.Characters.ReplaceBlueprints(42,"character",[
+                    new(42,"character",1,691,1,"Hangar",-2,20,10,0),
+                    new(42,"character",2,691,1,"Hangar",-2,18,9,3)]);
+                var library=new BlueprintLibraryView(s,shell);
+                typeof(BlueprintLibraryView).GetMethod("ImportFromEsi",BindingFlags.Instance|BindingFlags.NonPublic)!.Invoke(library,[false]);
+                var imported=Assert.Single(s.IndustryStore.ListMyBlueprints());
+                Assert.Equal(3,imported.Runs);
+                Assert.Equal(9,imported.Me);
+                Assert.Equal(18,imported.Te);
+                Assert.True(imported.IsCopy);
+
+                shell.CalculateBlueprint(691,"实物 #1",10,20,3);
+                var calc=Assert.IsType<BlueprintCalcView>(shell.PageHost.Content);
+                var result=Field<BlueprintCalcResult>(calc,"_lastResult");
+                Assert.Equal(3,result.Runs);
+                Assert.Equal(10,result.Me);
+                Assert.Equal(20,result.Te);
+                Assert.Contains("实物 #1",Field<TextBlock>(calc,"_footerText").Text);
+                Assert.Contains("未选角色",Field<DataGrid>(calc,"_skillsGrid").Items[0].ToString());
+                Field<TextBox>(calc,"_runsBox").Text="4";
+                typeof(BlueprintCalcView).GetMethod("Calculate",BindingFlags.Instance|BindingFlags.NonPublic)!.Invoke(calc,null);
+                Assert.Null(Field<BlueprintCalcResult?>(calc,"_lastResult"));
+                Assert.Contains("仅剩 3",Field<TextBlock>(calc,"_actionHint").Text);
+                calc.UseBlueprint(999,"手工",0,0,null);
+                Assert.Null(Field<BlueprintCalcResult?>(calc,"_lastResult"));
+                Assert.False(Field<Button>(calc,"_btnAddPlan").IsEnabled);
+
+                var research=new ResearchView(s,new Host());
+                research.RefreshData();
+                typeof(ResearchView).GetMethod("RunResearchSimulation",BindingFlags.Instance|BindingFlags.NonPublic)!.Invoke(research,null);
+                var steps=Field<DataGrid>(research,"_stepGrid");
+                Assert.Equal(Visibility.Visible,steps.Visibility);
+                Assert.NotEmpty(steps.Items);
+                var summary=Field<TextBlock>(research,"_resSummary").Text;
+                Assert.Contains("复制基础工时 4800",summary);
+                Assert.Contains("安装费待核",summary);
+                Field<TextBox>(research,"_teIndexBox").Text="";
+                Assert.Empty(Field<DataGrid>(research,"_facilityGrid").Items.Cast<object>());
+                Assert.Equal(Visibility.Collapsed,steps.Visibility);
+                var invention=Field<TabItem>(research,"_invention");
+                Assert.Null(invention.Content);
+                var tabs=Assert.Single(((Grid)research.Content).Children.OfType<TabControl>());
+                tabs.SelectedItem=invention;
+                var results=Field<DataGrid>(research,"_inventionGrid");
+                Assert.Contains("缺价",results.Items[1].ToString());
+                var first=results.ItemsSource;
+                research.RefreshData();
+                Assert.NotSame(first,results.ItemsSource);
+                tabs.SelectedIndex=0;
+                first=results.ItemsSource;
+                research.RefreshData();
+                Assert.Same(first,results.ItemsSource);
+                tabs.SelectedItem=invention;
+                Assert.NotSame(first,results.ItemsSource);
+                tabs.SelectedIndex=0;
+            }
+            finally{shell.Close();}
+        }
+        finally{dir.Delete(true);}
+    });
+
+    [Fact]
+    public Task TableMenuBuildsOnceAndRestoresTheOriginalWidth()=>RunOnSta(()=>
+    {
+        var grid = new DataGrid { IsReadOnly=true };
+        var column = new DataGridTextColumn { Header="名称", Width=140 };
+        grid.Columns.Add(column);
+        var menu=App.TableMenu(grid);
+        Assert.Empty(menu.Items);
+        menu.RaiseEvent(new RoutedEventArgs(ContextMenu.OpenedEvent));
+        Assert.Equal(4,menu.Items.Count);
+        Assert.Same(grid,Assert.IsType<MenuItem>(menu.Items[0]).CommandTarget);
+        Assert.IsType<MenuItem>(menu.Items[2]).RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+        Assert.True(column.Width.IsAuto);
+        menu.RaiseEvent(new RoutedEventArgs(ContextMenu.OpenedEvent));
+        Assert.Equal(4,menu.Items.Count);
+        Assert.IsType<MenuItem>(menu.Items[3]).RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+        Assert.Equal(new DataGridLength(140),column.Width);
+        return Task.CompletedTask;
+    });
+
+    [Fact]
+    public Task LibraryRestoresRowsAfterEmptyFiltersAndClearsStaleLocations()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        var library = new BlueprintLibraryView(s,new Host());
+        var grid = Field<DataGrid>(library,"_libraryGrid");
+        var filter = Field<TextBox>(library,"_libraryFilterBox");
+        library.RefreshData();
+        Assert.Equal(Visibility.Collapsed,grid.Visibility);
+        s.Characters.ReplaceBlueprints(42,"character",[new(42,"character",1,691,60003760,"Hangar",-2,20,10,3)]);
+        s.IndustryStore.UpsertMyBlueprint(new(691,"测试蓝图",10,20,true,3,"",1));
+        library.RefreshData();
+        Assert.Equal(Visibility.Visible,grid.Visibility);
+        Assert.Contains("60003760",Assert.IsType<BlueprintLibraryView.LibraryRowVm>(grid.Items[0]).Place);
+        filter.Text = "no-match";
+        Assert.Equal(Visibility.Collapsed,grid.Visibility);
+        filter.Clear();
+        Assert.Equal(Visibility.Visible,grid.Visibility);
+        s.Characters.ReplaceBlueprints(42,"character",[]);
+        library.RefreshData();
+        Assert.Equal("无对应实物缓存",Assert.IsType<BlueprintLibraryView.LibraryRowVm>(grid.Items[0]).Place);
+        s.IndustryStore.DeleteMyBlueprint(691);
+        library.RefreshData();
+        Assert.Equal(Visibility.Collapsed,grid.Visibility);
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public Task ReadOnlyRowsRecycleAcrossScrollingAndInventionKeepsAllResults()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        var page=new ItemsView(s,new Host());
+        var grid=Field<DataGrid>(page,"_grid");
+        grid.ItemsSource=Enumerable.Range(1,300).Select(i=>new ItemsView.ItemVm(i,"物品"+i,"Item"+i,"组","类",1,1,1,null,null)).ToList();
+        var window=new Window{Content=page,Width=1100,Height=720,ShowInTaskbar=false,ShowActivated=false,Opacity=0};
+        try
+        {
+            window.Show();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            grid.Items.SortDescriptions.Add(new(nameof(ItemsView.ItemVm.TypeId),System.ComponentModel.ListSortDirection.Descending));
+            foreach(int index in Enumerable.Range(0,24).Concat([299,298,150,15,0]))
+            {
+                grid.SelectedIndex=index;
+                grid.ScrollIntoView(grid.SelectedItem,grid.Columns[1]);
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                var row=Assert.IsType<DataGridRow>(grid.ItemContainerGenerator.ContainerFromIndex(index));
+                Assert.True(row.IsSelected);
+                Assert.Equal(32d,row.ActualHeight,0);
+                Assert.Equal("物品"+(300-index),Assert.IsType<TextBlock>(grid.Columns[1].GetCellContent(row)).Text);
+                Assert.Equal((300-index).ToString(),Field<TextBlock>(page,"_valTypeId").Text);
+            }
+            var research=new ResearchView(s,new Host());
+            window.Content=research;
+            window.UpdateLayout();
+            var tabs=Assert.Single(((Grid)research.Content).Children.OfType<TabControl>());
+            tabs.SelectedIndex=1;
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var results=Field<DataGrid>(research,"_inventionGrid");
+            Assert.Equal(9,results.Items.Count);
+            Assert.Equal(13,results.Columns.Count);
+            results.ScrollIntoView(results.Items[8],results.Columns[12]);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Assert.NotNull(results.Columns[12].GetCellContent(results.Items[8]));
+        }
+        finally{window.Close();}
+    }));
+
+    [Fact]
+    public Task SixConditionalRoutesBuildAndLayoutOfflineWithFixtureVisibility()=>RunOnSta(()=>
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var s=new DesktopServices(dir.FullName);
+            s.Config.OfflineImages=true;
+            var shell=new MainWindow(s){SuppressStartupAutomation=true};
+            try
+            {
+                void Show(bool enabled)=>typeof(MainWindow).GetMethod("ShowIntel",BindingFlags.Instance|BindingFlags.NonPublic)!.Invoke(shell,[enabled]);
+                string[] routes=["工业系数","主权","萨沙入侵","势力战争","叛乱","战场复盘"];
+                var entries=shell.NavTree.Items.OfType<TreeViewItem>().SelectMany(top=>top.Items.OfType<TreeViewItem>())
+                    .Where(x=>x.Tag is string tag && routes.Contains(tag)).ToList();
+                Assert.Equal(routes.Length,entries.Count);
+                Show(false);
+                var previous=shell.PageHost.Content;
+                foreach(var entry in entries)
+                {
+                    Assert.Equal(Visibility.Collapsed,entry.Visibility);
+                    shell.NavigateToImmediate((string)entry.Tag);
+                    Assert.Same(previous,shell.PageHost.Content);
+                }
+                Show(true);
+                Assert.All(entries,e=>Assert.Equal(Visibility.Visible,e.Visibility));
+                var seen=new HashSet<object>();
+                foreach(var route in routes)
+                {
+                    Assert.True(MainWindow.Restricted(route));
+                    shell.NavigateToImmediate(route);
+                    var view=Assert.IsAssignableFrom<UserControl>(shell.PageHost.Content);
+                    Assert.True(seen.Add(view));
+                    Assert.Equal(route switch{"工业系数" or "主权"=>typeof(UniverseView),"战场复盘"=>typeof(BattleView),_=>typeof(CombatView)},view.GetType());
+                    view.Measure(new Size(1280,800));
+                    view.Arrange(new Rect(0,0,1280,800));
+                    Assert.True(view.IsArrangeValid);
+                }
+                var battle=Assert.IsType<BattleView>(shell.PageHost.Content);
+                var sides=new BattleSides(1,Guid.NewGuid(),new(),[],[],["a","b","c","d","e","f"]);
+                var report=new BattleReportWindow(shell,new BattleReports([],sides),sides,new(),new(),new(),"样本",new(),new(),new())
+                    {Opacity=0,ShowActivated=false,ShowInTaskbar=false};
+                typeof(BattleView).GetField("reportWindow",BindingFlags.Instance|BindingFlags.NonPublic)!.SetValue(battle,report);
+                try
+                {
+                    report.Show();
+                    Show(false);
+                    Assert.False(report.IsVisible);
+                }
+                finally{if(report.IsVisible)report.Close();}
+                Assert.All(entries,e=>Assert.Equal(Visibility.Collapsed,e.Visibility));
+                Assert.False(shell.IntelVisible);
+            }
+            finally{shell.Close();}
+        }
+        finally{dir.Delete(true);}
+        return Task.CompletedTask;
     });
 
     [Fact]
@@ -155,7 +1432,7 @@ public sealed class DashboardRefreshTests
                  new(103,2,"市场拒绝","Rejected",1,1,true,1),new(104,2,"参数错误","Other",1,1,true,1)],[],[]);
             s.IndustryStore.ReplaceSdeIndustryData([new(91175,"manufacturing",10,1)],[],[new(91175,"manufacturing",91174,1,null)],[],[]);
             s.ExtendedStore.ReplaceSdeExtendedData([],[],[new(100,"Nexus FreeNet","Nexus FreeNet",null,"A","[]",true,false)]);
-            s.ExtendedStore.ReplaceLpOffers(100,new[]{101,102,103,104,91175,103,105}.Select((id,i)=>new LpOfferRow(100,i+1,id,1,0,0,0,"[]")).ToList());
+            s.ExtendedStore.ReplaceLpOffers(100,new[]{101,102,103,104,91175,103,105,106,107}.Select((id,i)=>new LpOfferRow(100,i+1,id,1,0,0,0,"[]")).ToList());
             const int region=10000002;
             var day=DateTime.UtcNow.AddDays(-1).ToString("yyyy-MM-dd");
             s.Db.UpsertMarketHistory(region,104,[new(region,104,day,1,1,1,1,12)]);
@@ -164,6 +1441,8 @@ public sealed class DashboardRefreshTests
                 calls.Enqueue(id);
                 if(id==103)throw new EveDealer.Core.Networking.EsiHttpException(System.Net.HttpStatusCode.BadRequest,"HTTP 400",
                     """{"error":"Type not tradable on market!"}""");
+                if(id==106)throw new EsiHttpException(System.Net.HttpStatusCode.ServiceUnavailable,"HTTP 503");
+                if(id==107)throw new TimeoutException();
                 if(id==105)throw new TaskCanceledException("HTTP timeout");
                 if(id==104)throw new EveDealer.Core.Networking.EsiHttpException(System.Net.HttpStatusCode.BadRequest,"HTTP 400",
                     """{"error":"Invalid parameter"}""");
@@ -181,7 +1460,7 @@ public sealed class DashboardRefreshTests
             {
                 window.Show();
                 await WaitUntil(()=>state.Text.Contains("未更新"),"成交完成且保留失败项");
-                Assert.Equal(new[]{103,104,105,91174},calls.Order().ToArray());
+                Assert.Equal(new[]{103,104,105,106,107,91174},calls.Order().ToArray());
                 Assert.Equal(new[]{"77"},Daily(91175));
                 Assert.Equal(new[]{"不可交易"},Daily(101));
                 Assert.Equal(new[]{"不可交易"},Daily(102));
@@ -189,10 +1468,10 @@ public sealed class DashboardRefreshTests
                 Assert.Equal(new[]{"12"},Daily(104));
                 Field<TextBox>(view,"_offerSearchBox").Text="市场拒绝";
                 await WaitUntil(()=>state.Text.Contains("跳过"),"仅有不可交易商品");
-                Assert.Equal(4,calls.Count);
+                Assert.Equal(6,calls.Count);
                 Field<TextBox>(view,"_offerSearchBox").Clear();
-                await WaitUntil(()=>calls.Count>=6 && state.Text.Contains("未更新"),"普通错误允许重试");
-                Assert.Equal(new[]{103,104,104,105,105,91174},calls.Order().ToArray());
+                await WaitUntil(()=>calls.Count>=10 && state.Text.Contains("未更新"),"普通错误允许重试");
+                Assert.Equal(new[]{103,104,104,105,105,106,106,107,107,91174},calls.Order().ToArray());
             }
             finally{window.Close();}
         }
@@ -208,6 +1487,8 @@ public sealed class DashboardRefreshTests
             using var s=new DesktopServices(dir.FullName);
             s.Config.OfflineImages=true;
             s.ExtendedStore.ReplaceSdeExtendedData([],[],[new(101,"商店","Alpha",null,"A","[]",true,false)]);
+            s.Db.ReplaceSdeData("test",[new(1,6,"物品","Item")],
+                new[]{34,35,36}.Select(id=>new SdeTypeRecord(id,1,$"物品 {id}","",1,1,true,1)).ToList(),[],[]);
             s.ExtendedStore.ReplaceLpOffers(101,[new(101,1,34,1,10,0,0,"[]"),new(101,2,35,1,10,0,0,"[]")]);
             const int region=10000002;
             s.Db.ReplaceHubOrders(region,1,[new(region,1,34,true,2000,100,1),new(region,2,35,true,1000,100,1)]);
@@ -308,7 +1589,11 @@ public sealed class DashboardRefreshTests
         try
         {
             using var s=new DesktopServices(dir.FullName);
+            // 旧版自定义税率仍应优先于新角色默认值。
+            File.WriteAllText(Path.Combine(s.Config.DataDirectory,"settings-prefs.json"),"""{"SalesTaxPercent":1.5,"BrokerFeePercent":1}""");
             s.ExtendedStore.ReplaceSdeExtendedData([],[],[new(123,"商店","Store",null,"A","[]",true,false)]);
+            s.Db.ReplaceSdeData("test",[new(1,6,"物品","Item")],
+                new[]{34,35,36}.Select(id=>new SdeTypeRecord(id,1,$"物品 {id}","",1,1,true,1)).ToList(),[],[]);
             var offers=Enumerable.Range(1,51).Select(id=>new LpOfferRow(123,id,34,1,10,id,0,"[]")).ToList();
             offers.Add(new(123,52,35,5,1,0,0,"[]"));
             offers.Add(new(123,53,36,1,1,0,0,"[]"));
@@ -324,7 +1609,7 @@ public sealed class DashboardRefreshTests
             Field<ComboBox>(view,"_corpGrid").SelectedIndex=0;
             var best=Field<TextBlock>(view,"BestValue");
             for(int i=0;i<100 && list.Items.Count==0;i++)await Task.Delay(20);
-            Assert.Equal("100",best.Text);
+            Assert.Equal("98",best.Text);
             Assert.Equal(50,list.Items.Count);
             string Read(int index,string property)=>list.Items[index].GetType().GetProperty(property)!.GetValue(list.Items[index])!.ToString()!;
             Assert.Contains("少",Read(0,"Warning"));
@@ -339,7 +1624,7 @@ public sealed class DashboardRefreshTests
             Assert.Equal("35",Read(0,"TypeId"));
             var sell=Field<RadioButton>(view,"SellToSell");
             sell.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            for(int i=0;i<100 && best.Text=="100";i++)await Task.Delay(20);
+            await WaitUntil(()=>list.Items.Count==1 && best.Text!="98","切换卖单后重算完成");
             Assert.Equal("195",best.Text);
             s.Config.OfflineImages=true;
             var window=new Window{Width=1060,Height=720,Content=view,Opacity=0,ShowActivated=false,ShowInTaskbar=false};
@@ -812,6 +2097,40 @@ public sealed class DashboardRefreshTests
     }
 
     [Fact]
+    public Task PublicContractSwitchClearsOldSelectionAndExcludesExpiredRows()=>RunOnSta(async ()=>
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var s=new DesktopServices(dir.FullName);
+            var future=DateTimeOffset.UtcNow.AddDays(1).ToString("O");
+            var row=new PublicContractRow(1,10000002,"item_exchange","BPC-A",1,1,100,0,0,0,"",future,"[]");
+            s.ExtendedStore.ReplacePublicContracts(10000002,[row,row with {ContractId=2,DateExpired=DateTimeOffset.UtcNow.ToString("O")}]);
+            s.ExtendedStore.ReplacePublicContracts(10000043,[row with {ContractId=3,RegionId=10000043,Title="BPC-B"}]);
+            var view=new ContractsView(s,new Host());
+            var grid=Field<DataGrid>(view,"_grid");
+            var text=Field<TextBox>(view,"_detailText");
+            var region=Field<ComboBox>(view,"_regionCombo");
+            view.RefreshData();
+            await WaitUntil(()=>grid.ItemsSource!=null,"读取公开合同");
+            Assert.Single(grid.Items.OfType<ContractsView.ContractAnalysisRow>());
+            grid.SelectedIndex=0;
+            Assert.Contains("BPC-A",text.Text);
+            region.SelectedIndex=1;
+            Assert.Empty(text.Text);
+            Assert.Empty(grid.Items);
+            await WaitUntil(()=>grid.Items.Count==1,"切换星域");
+            grid.SelectedIndex=0;
+            Assert.Contains("BPC-B",text.Text);
+            Field<TextBox>(view,"_searchBox").Text="BPC-A";
+            Field<Button>(view,"_filterBtn").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Empty(text.Text);
+            Assert.Empty(grid.Items);
+        }
+        finally{dir.Delete(true);}
+    });
+
+    [Fact]
     public void ContractRolesAndDeadlinesRemainSeparateFromTheEsiStatus()
     {
         var now=DateTimeOffset.UtcNow;
@@ -830,6 +2149,9 @@ public sealed class DashboardRefreshTests
         Assert.Equal("发布方待结算",(c with {status="finished_contractor"}).Reminder(now,true,false));
         var auction=c with {type="auction",status="outstanding"};
         var row=Assert.Single(PilotDataView.ContractRows([(101,"A",auction),(102,"B",auction)],new(),null));
+        var closed=Assert.Single(PilotDataView.ContractRows([(101,"A",auction),(102,"B",auction with {status="finished"})],new(),null));
+        Assert.True(closed.Matches("已结束",new HashSet<long>()));
+        Assert.False(closed.Matches("已逾期",new HashSet<long>()));
         Assert.Equal("A、B",row.关联角色);
         Assert.Equal(new[]{101L,102L},row.Readers);
         Assert.True(row.Matches("出价者",new HashSet<long>{12}));
@@ -893,6 +2215,195 @@ public sealed class DashboardRefreshTests
         finally{dir.Delete(true);}
     });
 
+    sealed class HeldItems:IEsiClient
+    {
+        public string PathExpected {get;init;}="/corporations/9001/contracts/7/items/";
+        public readonly TaskCompletionSource Started=new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource<EsiResponse> Response=new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public System.Net.Http.HttpClient RawHttpClient=>throw new NotSupportedException();
+        public Task<EsiResponse> GetAsync(string path,Dictionary<string,string>? query=null,string? bearerToken=null,
+            int maxRetries=2,CancellationToken ct=default)
+        {
+            Assert.Equal(PathExpected,path);
+            Started.TrySetResult();
+            return Response.Task;
+        }
+        public Task<EsiResponse> PostAsync(string path,object payload,Dictionary<string,string>? query=null,
+            string? bearerToken=null,int maxRetries=2,CancellationToken ct=default)=>throw new NotSupportedException();
+        public void Dispose(){}
+    }
+
+    [Fact]
+    public Task StructureMarketClearsPreviousDepthOnForbidden()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        var sample=EveDealer.Core.Auth.TokenProtector.Protect("test");
+        s.Db.SaveToken(new(101,"A",PilotReads.Required(PilotReads.Resource.Market),sample,sample,
+            DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds(),false));
+        var view=new PilotDataView(s,PilotReads.Resource.Market,()=>101);
+        view.EnsurePilot();
+        Field<TextBox>(view,"structure").Text="42";
+        view.BindRows(new[]{new {数量=10}});
+        var grid=Field<DataGrid>(view,"grid");
+        Assert.Single(grid.Items.Cast<object>());
+        using var api=new HeldItems{PathExpected="/markets/structures/42/"};
+        typeof(PilotDataView).GetField("api",BindingFlags.Instance|BindingFlags.NonPublic)!.SetValue(view,new PilotReads(api));
+        api.Response.SetException(new EsiHttpException(System.Net.HttpStatusCode.Forbidden,"denied"));
+        await (Task)typeof(PilotDataView).GetMethod("Read",BindingFlags.NonPublic|BindingFlags.Instance)!.Invoke(view,["列表"])!;
+        Assert.Empty(grid.Items);
+        Assert.Contains("无权",Field<TextBlock>(view,"note").Text);
+    }));
+
+    [Fact]
+    public Task RouteSortingCoversAllPagesAndChangingHubClearsRows()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        const int a=10000002,b=10000043;
+        var ids=Enumerable.Range(1,105).ToArray();
+        s.Db.ReplaceSdeData("test",[new(1,1,"G","G")],
+            ids.Select(i=>new SdeTypeRecord(i,1,$"T{i}","",2,2,true,1)).ToArray(),[],[]);
+        s.Db.ReplaceHubOrders(a,1,ids.Select(i=>new HubOrderRow(a,i,i,false,i,10,1)).ToArray());
+        s.Db.ReplaceHubOrders(b,1,ids.Select(i=>new HubOrderRow(b,i,i,true,1000+i*2,10,1)).ToArray());
+        var view=new TradeView(s,new Host());
+        var grid=Field<DataGrid>(view,"_grid");
+        var dest=Field<ComboBox>(view,"_destCombo");
+        dest.SelectedItem=AppConfig.Hubs[b];
+        Field<ComboBox>(view,"_originCombo").SelectedItem=AppConfig.Hubs[a];
+        await (Task)typeof(TradeView).GetMethod("RunScanAsync",BindingFlags.NonPublic|BindingFlags.Instance)!.Invoke(view,null)!;
+        Assert.Equal(100,grid.Items.Count);
+        Assert.Equal(105,((TradeOpportunity)grid.Items[0]).TypeId);
+        view.SortRows(grid.Columns[1]);
+        Assert.Equal(Enumerable.Range(1,100),grid.Items.Cast<TradeOpportunity>().Select(x=>x.TypeId));
+        typeof(TradeView).GetMethod("TurnPage",BindingFlags.NonPublic|BindingFlags.Instance)!.Invoke(view,[1]);
+        Assert.Equal(Enumerable.Range(101,5),grid.Items.Cast<TradeOpportunity>().Select(x=>x.TypeId));
+        view.SortRows(grid.Columns[1]);
+        Assert.Equal(105,((TradeOpportunity)grid.Items[0]).TypeId);
+        dest.SelectedItem=AppConfig.Hubs[a];
+        Assert.Empty(grid.Items);
+        Assert.Empty(Field<IReadOnlyList<TradeOpportunity>>(view,"_allRows"));
+    }));
+
+    [Fact]
+    public Task RankingUsesAllProductsBeforeLimit()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        var view=new ProfitRankView(s,new Host());
+        ProfitRankRow[] data=[new(1,1,"Costly","",1,1000,1000,1500,1500,500,50,200),
+                              new(2,2,"Lean","",1,10,10,20,20,10,100,100)];
+        typeof(ProfitRankView).GetField("_rawRows",BindingFlags.NonPublic|BindingFlags.Instance)!.SetValue(view,data);
+        typeof(ProfitRankView).GetField("_resultLimit",BindingFlags.NonPublic|BindingFlags.Instance)!.SetValue(view,1);
+        var combo=Field<ComboBox>(view,"_sortCombo");
+        string First()
+        {
+            var row=Assert.Single(Field<DataGrid>(view,"_grid").Items.Cast<object>());
+            return (string)row.GetType().GetProperty("ProductName")!.GetValue(row)!;
+        }
+        combo.SelectedIndex=1;
+        Assert.Equal("Costly",First());
+        combo.SelectedIndex=0;
+        Assert.Equal("Lean",First());
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public Task SwitchingCorpReadersIgnoresLateContractDetailsAndErrors()=>RunOnSta(async ()=>
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var services=new DesktopServices(dir.FullName);
+            var sample=EveDealer.Core.Auth.TokenProtector.Protect("fixture");
+            services.Db.SaveToken(new(101,"A",CorporationRead.Contracts.Scope,sample,sample,
+                DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds(),false));
+            foreach(bool fail in new[]{false,true})
+            {
+                long viewer=101,corp=9001;
+                var view=new PilotDataView(services,PilotReads.Resource.CorpContracts,()=>viewer,()=>corp);
+                using var api=new HeldItems();
+                typeof(PilotDataView).GetField("api",BindingFlags.Instance|BindingFlags.NonPublic)!.SetValue(view,new PilotReads(api));
+                var row=new PilotReads.Contract(7,"item_exchange","outstanding","样本",viewer,corp,true,0,0,100,null,null,null,
+                    DateTimeOffset.UtcNow,DateTimeOffset.UtcNow.AddDays(1),0,0);
+                view.BindRows(PilotDataView.ContractRows([(viewer,"A",row)],new(),corp));
+                var grid=Field<DataGrid>(view,"grid");
+                grid.SelectedIndex=0;
+                var pending=(Task)typeof(PilotDataView).GetMethod("Read",BindingFlags.NonPublic|BindingFlags.Instance)!
+                    .Invoke(view,["合同物品"])!;
+                await api.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                viewer=102;
+                if(fail)corp=9002;
+                view.EnsurePilot();
+                Assert.True(grid.IsEnabled);
+                Assert.Empty(grid.Items);
+                var note=Field<TextBlock>(view,"note");
+                var before=note.Text;
+                if(fail)api.Response.SetException(new IOException("old response"));
+                else api.Response.SetResult(new(System.Net.HttpStatusCode.OK,"[]",1,null,null,null,null));
+                await pending.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Empty(Field<TabControl>(view,"details").Items);
+                Assert.Equal(before,note.Text);
+            }
+        }
+        finally{dir.Delete(true);}
+    });
+
+    [Fact]
+    public Task CorpWalletSeparatesPartialBalancesStaleFailuresAndRevokedReaders()=>RunOnSta(async ()=>
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var s=new DesktopServices(dir.FullName);
+            foreach(int id in new[]{1,2,3})
+            {
+                s.Characters.UpsertCharacter(new(id,"P"+id,id==3?888:777,id==3?"Y":"X",0,0,"[]",0,0,1));
+                s.Db.SaveToken(new(id,"P"+id,id==2?"publicData":CorporationRead.Wallet.Scope,"","",0,false));
+            }
+            var snapshot=(CorporationSession.Snapshot)typeof(CorporationSession).GetMethod("Get",BindingFlags.Instance|BindingFlags.NonPublic)!
+                .Invoke(s.Corporations,[777L,1L,CorporationRead.Wallet])!;
+            snapshot.Balances=[new(777,1,0),new(777,2,123)];
+            snapshot.Wallet[1]=new(1,[],[]);
+            snapshot.WalletErrors[2]="读取失败";
+            s.ExtendedStore.ReplaceCorpWalletBalances(777,[new(777,1,9999)]);
+            var shell=new MainWindow(s){SuppressStartupAutomation=true};
+            var view=new CorpDirectorView(s,shell);
+            var window=new Window{Content=view,ShowActivated=false,ShowInTaskbar=false,Opacity=0};
+            try
+            {
+                window.Show();
+                var text=Field<TextBlock>(view,"_walletSummaryText");
+                var divisions=Field<ComboBox>(view,"_walletDivisionCombo");
+                var viewers=Field<ComboBox>(view,"_viewerCombo");
+                var corps=Field<ComboBox>(view,"_corpCombo");
+                var balances=Field<DataGrid>(view,"_walletBalanceGrid");
+                Assert.Equal(7,balances.Items.Count);
+                Assert.Contains("已知余额 123.00",text.Text);
+                Assert.Contains("总额未知",text.Text);
+                Assert.Contains("流水 0",text.Text);
+                Assert.Contains("0.00",balances.Items[0].ToString());
+                Assert.Contains("未知",balances.Items[2].ToString());
+                divisions.SelectedIndex=1;
+                Assert.Contains("读取失败",text.Text);
+                Assert.DoesNotContain("流水 0",text.Text);
+                snapshot.Wallet[2]=new(1,[],[]);
+                snapshot.Balances=Enumerable.Range(1,7).Select(i=>new CorpWalletBalanceRow(777,i,i==7?-1:i)).ToArray();
+                view.RefreshData();
+                Assert.Contains("显示上次记录",text.Text);
+                Assert.Contains("总余额 20.00",text.Text);
+                viewers.SelectedIndex=1;
+                Assert.Contains("未授权",text.Text);
+                Assert.Contains("余额未知",text.Text);
+                corps.SelectedIndex=1;
+                Assert.Contains("未读取",text.Text);
+                Assert.Contains("余额未知",text.Text);
+                corps.SelectedIndex=0;
+                Assert.Contains("总余额 20.00",text.Text);
+                s.Db.MarkNeedsRelogin(1);
+                await WaitUntil(()=>text.Text.Contains("未授权"),"军团钱包撤销");
+                Assert.Contains("余额未知",text.Text);
+                Assert.Null(s.Corporations.Find(777,1));
+            }
+            finally {window.Close();shell.Close();}
+        }
+        finally{dir.Delete(true);}
+    });
+
     [Fact]
     public Task CorporationContractStatusCombinesWithSearchAndResetsOnSwitch() => RunOnSta(() =>
     {
@@ -941,6 +2452,56 @@ public sealed class DashboardRefreshTests
         finally{dir.Delete(true);}
         return Task.CompletedTask;
     });
+
+    [Fact]
+    public Task SovereigntyRowsDisplayRecordedFactionAndRespectOfflineImages()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        s.Config.OfflineImages=true;
+        const string mapKey="sovereignty/systems",eventsKey="sovereignty/campaigns";
+        var memory=(Dictionary<string,object>)typeof(PublicIntel).GetField("Memory",BindingFlags.Static|BindingFlags.NonPublic)!.GetValue(null)!;
+        var saved=memory.Where(x=>x.Key is mapKey or eventsKey).ToArray();
+        var window=new Window{Width=1500,Height=640,Opacity=0,ShowInTaskbar=false,ShowActivated=false};
+        try
+        {
+            var at=DateTimeOffset.Parse("2026-12-25T12:00:00Z");
+            var until=DateTimeOffset.UtcNow.AddHours(1);
+            var systems=Enumerable.Range(1,1000).Select(i=>new PublicIntel.SystemClaim(i,new(null,null,true))).ToArray();
+            systems[41]=new(42,new(null,new(500001),false));
+            UniverseView.RecordClaims(s.Db,new(new(systems),at,null,until));
+            systems[41]=new(42,new(new(99000001,at.AddSeconds(1)),null,false));
+            memory[mapKey]=new PublicIntel.Snapshot<PublicIntel.Map>(new(systems),at.AddSeconds(2),null,until);
+            memory[eventsKey]=new PublicIntel.Snapshot<UniverseView.Campaign[]>([new(43,0,at,"ihub_defense")],at,null,until);
+            s.Characters.UpsertUniverseNames([(500001,"NPC","faction"),(99000001,"模拟联盟","alliance")]);
+            var view=new UniverseView(s,true);
+            window.Content=view;
+            window.Show();
+            var grid=Field<DataGrid>(view,"table");
+            await WaitUntil(()=>grid.Items.Count==2,"主权行");
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Assert.Contains("To = 未知",grid.Items[0].ToString());
+            Assert.Contains("To = 模拟联盟",grid.Items[1].ToString());
+            Image Icon(string header)
+            {
+                int index=grid.Columns.IndexOf(grid.Columns.Single(c=>Equals(c.Header,header)))-1;
+                var cell=grid.Columns[index].GetCellContent(grid.Items[1]);
+                var border=Assert.IsType<Border>(System.Windows.Media.VisualTreeHelper.GetChild(cell,0));
+                return Assert.IsType<Image>(border.Child);
+            }
+            var from=Icon("失去者");
+            Assert.Same(CombatEmblems.Faction(500001),from.Source);
+            Assert.Null(Icon("主权所有者").Source);
+            window.Content=null;
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Assert.Null(from.Source);
+        }
+        finally
+        {
+            window.Close();
+            memory.Remove(mapKey);
+            memory.Remove(eventsKey);
+            foreach(var kv in saved)memory[kv.Key]=kv.Value;
+        }
+    }));
 
     [Fact]
     public Task SovereigntyStartupObservesOnceWithoutOpeningThePage() => RunOnSta(async () =>
@@ -1032,6 +2593,9 @@ public sealed class DashboardRefreshTests
                 {
                     hub.Go(tab);
                     await WaitUntil(()=>Field<Button>(hub,"fetch").IsEnabled,tab);
+                    var refresh=Field<Button>(hub,"fetch");
+                    Assert.Equal("刷新所有角色数据",refresh.Content);
+                    Assert.Equal(Visibility.Visible,refresh.Visibility);
                     Assert.DoesNotContain("失败",Field<TextBlock>(hub,"notice").Text);
                     Assert.NotNull(body.Content);
                     window.UpdateLayout();
@@ -1081,10 +2645,127 @@ public sealed class DashboardRefreshTests
                 Assert.Equal("2,000",Cell("总量"));
                 Assert.Equal("—",Cell("中心同向最优价（快照）"));
                 Assert.NotNull(services.GetIconImage(52907));
+                var refreshAll=Field<Button>(hub,"fetch");
+                refreshAll.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                await WaitUntil(()=>refreshAll.IsEnabled,"无授权刷新");
+                Assert.Contains("没有已登录的角色",Field<TextBlock>(hub,"notice").Text);
+                Assert.Equal("刷新所有角色数据",refreshAll.Content);
             }
             finally{window.Close();shell.Close();}
         }
         finally{dir.Delete(true);}
+    });
+
+    [Fact]
+    public Task PilotHubExcludesRevokedCashAndKeepsConfirmedZero()=>RunOnSta(async ()=>
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var s=new DesktopServices(dir.FullName);
+            foreach(var id in new[]{1,2})
+            {
+                s.Db.SaveToken(new(id,"Test"+id,PilotLedger.WalletScope,"","",0,false));
+                s.Characters.UpsertCharacter(new(id,"Test"+id,1,"Demo",0,id==1?987:0,"[]",0,0,1),walletSynced:true);
+            }
+            var shell=new MainWindow(s){SuppressStartupAutomation=true};
+            try
+            {
+                var hub=new PilotHubView(s,shell);
+                async Task<string[]> Overview()
+                {
+                    hub.Go("总览");
+                    await WaitUntil(()=>Field<Button>(hub,"fetch").IsEnabled,"总览");
+                    var root=(ScrollViewer)Field<ContentControl>(hub,"body").Content;
+                    static IEnumerable<string> Labels(DependencyObject node)
+                    {
+                        if(node is TextBlock t)yield return t.Text;
+                        foreach(var child in LogicalTreeHelper.GetChildren(node).OfType<DependencyObject>())
+                            foreach(var label in Labels(child))yield return label;
+                    }
+                    return Labels(root).ToArray();
+                }
+                Assert.Contains(987d.ToString("N2")+" ISK",await Overview());
+                s.Db.SaveToken(new(1,"Test1","publicData","","",0,false));
+                var after=await Overview();
+                Assert.DoesNotContain(987d.ToString("N2")+" ISK",after);
+                Assert.Contains("钱包 ISK · 已知 1 人",after);
+                Assert.Contains(0d.ToString("N2")+" ISK",after);
+                Assert.Contains(after,x=>x.Contains("未授权"));
+                var rows=OverviewView.BuildOverviewSnapshot(s).Rows.Where(r=>!r.IsCorporation).ToArray();
+                Assert.Equal(2,Assert.Single(rows,r=>r.KnownCash).OwnerId);
+                Assert.All(rows,r=>Assert.Equal(0,r.TotalValue));
+                s.Db.MarkNeedsRelogin(2);
+                Assert.Contains("钱包 ISK · 已知 0 人",await Overview());
+                Assert.Equal(987,s.Characters.ListCharacters(1).Single().WalletBalance);
+            }
+            finally{shell.Close();}
+        }
+        finally{dir.Delete(true);}
+    });
+
+    sealed class HeldResponse:SynchronizationContext
+    {
+        public readonly TaskCompletionSource<Action> Ready=new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public override void Post(SendOrPostCallback d,object? state)=>Ready.SetResult(()=>d(state));
+    }
+
+    [Fact]
+    public Task AllPilotTabsDiscardAnOlderReaderAfterSwitch()=>RunOnSta(async ()=>
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var s=new DesktopServices(dir.FullName);
+            foreach(var id in new[]{1,2})
+            {
+                s.Db.SaveToken(new(id,"Demo"+id,PilotLedger.WalletScope,"","",0,false));
+                s.Characters.UpsertCharacter(new(id,"Demo"+id,1,"Corp",0,10*id,"[]",0,0,1),walletSynced:true);
+            }
+            var shell=new MainWindow(s){SuppressStartupAutomation=true};
+            var hub=new PilotHubView(s,shell);
+            var window=new Window{Content=hub,ShowActivated=false,ShowInTaskbar=false,Opacity=0};
+            try
+            {
+                window.Show();
+                var picker=Field<ComboBox>(hub,"picker");
+                var body=Field<ContentControl>(hub,"body");
+                var fetch=Field<Button>(hub,"fetch");
+                var notice=Field<TextBlock>(hub,"notice");
+                await WaitUntil(()=>fetch.IsEnabled && picker.Items.Count==3,"角色列表");
+                Assert.Equal(15,PilotHubView.Pages.Length);
+                foreach(var tab in PilotHubView.Pages)
+                {
+                    hub.Go(tab);
+                    await WaitUntil(()=>fetch.IsEnabled,tab);
+                    // Hold A's actual worker completion until after B is fully bound.
+                    var held=new HeldResponse();
+                    var ui=SynchronizationContext.Current;
+                    SynchronizationContext.SetSynchronizationContext(held);
+                    try {picker.SelectedIndex=1;}
+                    finally {SynchronizationContext.SetSynchronizationContext(ui);}
+                    var late=await held.Ready.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.False(fetch.IsEnabled);
+                    picker.SelectedIndex=2;
+                    await WaitUntil(()=>fetch.IsEnabled,tab+" B");
+                    var current=body.Content;
+                    Assert.NotNull(current);
+                    var message=notice.Text;
+                    late();
+                    await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                    Assert.Equal("Demo2",picker.SelectedItem.ToString());
+                    Assert.Equal(2L,Field<long?>(hub,"savedPilot"));
+                    Assert.Same(current,body.Content);
+                    Assert.Equal(message,notice.Text);
+                    if(current is PilotLedgerView ledger)Assert.Equal(2L,Field<long?>(ledger,"pilot"));
+                }
+                s.Db.DeleteToken(2);
+                await WaitUntil(()=>fetch.IsEnabled && !ReferenceEquals(body.Content,null) &&
+                    Field<(long Id,string Name,string Scopes)[]>(hub,"readers").Single().Scopes=="","撤销后清除缓存");
+            }
+            finally {window.Close();shell.Close();}
+        }
+        finally {dir.Delete(true);}
     });
 
     static Task RunOnSta(Func<Task> body)
@@ -1138,7 +2819,7 @@ public sealed class DashboardRefreshTests
                 await window.RunReadAsync("刷新",(_,_)=>Task.CompletedTask,true);
                 Assert.True(Field<bool>(window,"checkAgain"));
                 Assert.False(Field<bool>(window,"checking"));
-                Assert.True(Field<bool>(window,"_snapshotRefreshPending"));
+                Assert.True(Field<bool>(Assert.IsType<DashboardView>(window.PageHost.Content),"_refreshInterrupted"));
                 Assert.Equal("等待检查",services.LastDbCheck);
                 var bar=window.GlobalProgress;
                 bar.Value=50;
@@ -1193,6 +2874,332 @@ public sealed class DashboardRefreshTests
         }
         finally {dir.Delete(true);}
     });
+
+    [Fact]
+    public Task DashboardReusesUnchangedRowsAndCreatesSecondaryTabsOnce()=>RunOnSta(()=>WithDashboard(async (view,s)=>
+    {
+        var tables=Field<Dictionary<string,DataGrid>>(view,"_tables");
+        Assert.DoesNotContain("rank",tables.Keys);
+        Assert.DoesNotContain("market",tables.Keys);
+        var notes=Field<StackPanel>(view,"_notes");
+        await view.RefreshStatsAsync();
+        var first=Assert.IsType<Button>(notes.Children[0]);
+        await view.RefreshStatsAsync();
+        Assert.Same(first,notes.Children[0]);
+        var tabs=Assert.Single(((Grid)view.Content).Children.OfType<TabControl>());
+        tabs.SelectedIndex=1;
+        var rank=tables["rank"];
+        tabs.SelectedIndex=0;
+        tabs.SelectedIndex=1;
+        Assert.Same(rank,tables["rank"]);
+        int scans=view.MarketScanCount;
+        tabs.SelectedIndex=2;
+        var market=tables["market"];
+        Assert.Contains("行情待刷新",Field<Dictionary<string,TextBlock>>(view,"_hints")["market"].Text);
+        tabs.SelectedIndex=0;
+        tabs.SelectedIndex=2;
+        Assert.Same(market,tables["market"]);
+        Assert.Equal(scans,view.MarketScanCount);
+    }));
+
+    [Fact]
+    public Task MacroManufactureRequiresDepthAndAnEligibleRecipe()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        const int j=10000002;
+        const string m="manufacturing";
+        s.Db.ReplaceSdeData("macro",[new(1,9,"蓝图","BP"),new(2,6,"物品","Item")],
+            [new(10,1,"图","BP",1,1,true,null),new(22,2,"成品","Product",1,1,true,1),new(34,2,"材料","Material",1,1,true,1)],[],[]);
+        void Recipe(int time=60,double? probability=null)=>s.IndustryStore.ReplaceSdeIndustryData([new(10,m,time,1)],[new(10,m,34,4)],[new(10,m,22,1,probability)],[],[]);
+        Recipe();
+        s.IndustryStore.ReplaceCostIndices([new(30000142,m,.05)]);
+        s.Db.ReplaceGlobalPrices([new(34,1,1),new(22,100,100)]);
+        var now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        s.Db.UpsertMarketHistory(j,22,[new(j,22,DateTime.UtcNow.AddDays(-1).ToString("yyyy-MM-dd"),1,1,1,1,5)],now,now+3600);
+        void Stock(int qty,double price=100)=>s.Db.ReplaceHubOrders(j,1,
+            [new(j,1,34,false,6,1,1),new(j,2,34,false,price,qty,1),new(j,3,22,false,100,100,1)]);
+        var macro=new MacroView(s,new Host());
+        object FieldOf(object value,string name)=>value.GetType().GetProperty(name)!.GetValue(value)!;
+        (int Count,int Profitable) Calculate()
+        {
+            var report=typeof(MacroView).GetMethod("ComputeMacroReport",BindingFlags.NonPublic|BindingFlags.Instance)!.Invoke(macro,[j])!;
+            var groups=(IEnumerable<object>)FieldOf(FieldOf(report,"Indices"),"Groups");
+            Assert.NotEmpty(groups);
+            Assert.All(groups,g=>Assert.Null(FieldOf(g,"Index")));
+            var env=FieldOf(report,"Environment");
+            typeof(MacroView).GetMethod("RenderEnvironment",BindingFlags.NonPublic|BindingFlags.Instance)!.Invoke(macro,[env]);
+            var data=FieldOf(env,"Metrics");
+            return ((int)FieldOf(data,"Products"),(int)FieldOf(data,"Profitable"));
+        }
+        Stock(2);
+        Assert.Equal((0,0),Calculate());
+        Assert.Equal("—",Field<TextBlock>(macro,"_prosperityVal").Text);
+        Stock(3);
+        Assert.Equal((1,0),Calculate());
+        Stock(3,10);
+        Assert.Equal((1,1),Calculate());
+        Assert.Equal("未知",FieldOf(Assert.Single(Field<DataGrid>(macro,"_techGrid").Items.Cast<object>()),"Name"));
+        s.Db.ReplaceHubOrders(j,1,[],22);
+        Assert.Equal((0,0),Calculate());
+        Stock(3,10);
+        Recipe(0);
+        Assert.Equal((0,0),Calculate());
+        Recipe(60,.5);
+        Assert.Equal((0,0),Calculate());
+        s.IndustryStore.ReplaceSdeIndustryData([new(10,m,60,1)],[new(10,m,34,4)],
+            [new(10,m,22,1,null),new(10,m,34,1,null)],[],[]);
+        Assert.Equal((0,0),Calculate());
+        Recipe();
+        Assert.Equal((1,1),Calculate());
+        s.Db.UpsertMarketHistory(j,22,[new(j,22,DateTime.UtcNow.AddDays(-1).ToString("yyyy-MM-dd"),1,1,1,1,5)],now-3600,now-1);
+        Assert.Equal((0,0),Calculate());
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public Task MacroAndCompareUseRegionalSnapshotsAndPublicIndexIgnoresCustomPrices()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        const int a=10000002,b=10000043;
+        var now=DateTimeOffset.UtcNow;
+        using var conn=new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={s.Db.DbPath};Pooling=False");
+        conn.Open();
+        using var cmd=conn.CreateCommand();
+        cmd.CommandText="""
+            INSERT INTO sde_types(type_id,group_id,name_zh,name_en,volume,packaged_volume,published,market_group_id,base_price)
+            VALUES (35,18,'乙','B',1,1,1,1,5),(34,18,'甲','A',1,1,1,1,5),(36,18,'丙','C',1,1,1,NULL,5);
+            """;
+        cmd.ExecuteNonQuery();
+        Assert.Equal(34,Assert.Single(ItemsView.Search(s,"",1)).TypeId);
+        Assert.Equal(2,ItemsView.Search(s,"",5).Count);
+        foreach(var region in new[]{a,b})
+        {
+            s.Db.ReplaceHubOrders(region,1,[new(region,1,34,false,region==a?10:20,1000,1)]);
+            s.Db.UpsertMarketHistory(region,34,[new(region,34,now.UtcDateTime.AddDays(-1).ToString("yyyy-MM-dd"),7,7,7,1,5)],
+                now.ToUnixTimeSeconds(),now.ToUnixTimeSeconds()+1000);
+        }
+        s.ExtendedStore.UpsertCustomPrice(34,"甲",55);
+        var version=s.ExtendedStore.CustomPriceVersion;
+        s.ExtendedStore.UpsertCustomPrice(34,"甲",55);
+        Assert.Equal(version,s.ExtendedStore.CustomPriceVersion);
+        Assert.Equal(55d,s.ExtendedStore.GetCustomPrice(34));
+        var macro=new MacroView(s,new Host());
+        string Snapshot(int region)
+        {
+            typeof(MacroView).GetMethod("ComputeMacroReport",BindingFlags.NonPublic|BindingFlags.Instance)!.Invoke(macro,[region]);
+            cmd.CommandText=$"SELECT value FROM macro_kv WHERE key='macro_price_index_history_{region}'";
+            return Assert.IsType<string>(cmd.ExecuteScalar());
+        }
+        var first=Snapshot(a);
+        Assert.NotEqual(first,Snapshot(b));
+        s.ExtendedStore.DeleteCustomPrice(34);
+        Assert.Null(s.ExtendedStore.GetCustomPrice(34));
+        Assert.Equal(first,Snapshot(a));
+        cmd.CommandText="UPDATE hub_sync SET stamp=1 WHERE region_id=10000002";
+        cmd.ExecuteNonQuery();
+        var compare=new PriceCompareView(s,new Host());
+        typeof(PriceCompareView).GetMethod("BindCompareRows",BindingFlags.NonPublic|BindingFlags.Instance)!
+            .Invoke(compare,[s.Db.SearchItems("34",1),s.Db.LoadHubQuotes([34],[a,b])]);
+        var row=Assert.Single(Field<DataGrid>(compare,"_compareGrid").Items.Cast<object>());
+        Assert.Equal(20d,row.GetType().GetProperty("BestSellPrice")!.GetValue(row));
+        Assert.Equal(0d,row.GetType().GetProperty("BestBuyPrice")!.GetValue(row));
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public Task PendingProgressKeepsOnlyTheLastReportAndDoesNotLoseTheNextBurst()=>RunOnSta(async ()=>
+    {
+        var values=new List<double>();
+        var progress=new MainWindow.TaskProgress(Dispatcher.CurrentDispatcher,p=>values.Add(p.Percent));
+        for(int i=0;i<5000;i++)progress.Report(("phase",i/100d));
+        progress.Report(("done",100));
+        Assert.Empty(values);
+        await Dispatcher.Yield(DispatcherPriority.DataBind);
+        Assert.Equal(100,Assert.Single(values));
+        progress.Report(("next",12));
+        await Dispatcher.Yield(DispatcherPriority.DataBind);
+        Assert.Equal(new double[]{100,12},values);
+    });
+
+    [Fact]
+    public Task BackgroundFloatCoalescesSnapshotsAndReloadsOnceOnReattach()=>RunOnSta(async ()=>
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var s=new DesktopServices(dir.FullName);
+            s.Config.OfflineImages=true;
+            var shell=new MainWindow(s){SuppressStartupAutomation=true,Opacity=0,ShowInTaskbar=false,ShowActivated=false};
+            try
+            {
+                shell.Show();
+                shell.NavigateToImmediate("库存");
+                var view=Assert.IsType<InventoryView>(shell.PageHost.Content);
+                shell.Detach(null,new RoutedEventArgs());
+                var floating=Window.GetWindow(view)!;
+                floating.WindowState=WindowState.Minimized;
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                var before=Field<int>(view,"_loadVersion");
+                var pilots=shell.CharacterCombo.ItemsSource;
+                for(int i=0;i<20;i++)await shell.RunReadAsync("sync",(_,_)=>Task.CompletedTask,true);
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                Assert.Same(pilots,shell.CharacterCombo.ItemsSource);
+                Assert.Equal(before,Field<int>(view,"_loadVersion"));
+                var pending=Field<Dictionary<string,Action>>(shell,"_pendingViews");
+                Assert.Contains("库存",pending.Keys);
+                floating.Close();
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                Assert.Same(view,shell.PageHost.Content);
+                Assert.DoesNotContain("库存",pending.Keys);
+                Assert.Equal(before+1,Field<int>(view,"_loadVersion"));
+            }
+            finally{shell.Close();}
+        }
+        finally{dir.Delete(true);}
+    });
+
+    [Fact]
+    public Task InventoryKeepsBlueprintKindsStableAcrossPageBoundary()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        var view=new InventoryView(s,new Host());
+        var grid=Field<DataGrid>(view,"_grid");
+        var next=Field<Button>(view,"_nextButton");
+        var prev=Field<Button>(view,"_prevButton");
+        var rows=Enumerable.Range(1,99).Select(i=>new AssetRow(1,"character",i,i,55,"station","Hangar",1,false,false)).ToList();
+        void Update(long copy,long original)
+        {
+            s.Characters.ReplaceAssets(1,"character",[..rows,
+                new(1,"character",copy,100,55,"station","Hangar",1,true,true),
+                new(1,"character",original,100,55,"station","Hangar",1,true,false)]);
+            s.Characters.ReplaceBlueprints(1,"character",[new(1,"character",original,100,55,"Hangar",-1,0,0,-1)]);
+            view.RefreshData();
+        }
+        Update(100,101);
+        Assert.Equal(100,grid.Items.Count);
+        Assert.True(next.IsEnabled);
+        Assert.Contains("原图",Assert.IsType<InventoryView.InventoryRowVm>(grid.Items[99]).Name);
+        next.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        grid.SelectedIndex=0;
+        var item=Assert.Single(grid.Items.Cast<InventoryView.InventoryRowVm>());
+        Assert.Contains("拷贝图",item.Name);
+        Field<List<(string,bool)>>(view,"_sortKeys").Add(("stacks",false));
+        Update(101,100);
+        Assert.Same(item,grid.SelectedItem);
+        Assert.True(prev.IsEnabled);
+        Assert.False(next.IsEnabled);
+        rows.Clear();
+        Update(101,100);
+        Assert.False(prev.IsEnabled);
+        Assert.Equal(2,grid.Items.Count);
+        Assert.Equal(1,grid.SelectedIndex);
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public Task LocationPagesKeepFilteredTotalsAndNestedPaths()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        var rows=Enumerable.Range(1,100).Select(i=>new AssetRow(7,"character",i,34,55_000,"station","Hangar",1,false,false)).ToList();
+        rows.Add(new(7,"character",101,35,100,"item","Cargo",5,true,false));
+        rows.Add(new(7,"character",102,36,101,"item","Cargo",7,false,false));
+        s.Characters.ReplaceAssets(7,"character",rows);
+        s.Characters.UpsertUniverseNames([(55_000,"Station","station"),(100,"Outer","item"),(101,"Inner","item")]);
+        var view=new AssetsLocationView(s,new Host());
+        var grid=Field<DataGrid>(view,"_grid");
+        var label=Field<TextBlock>(view,"_summaryText");
+        view.RefreshData();
+        await WaitUntil(()=>!Field<bool>(view,"_isLoading"),"定位资产");
+        Assert.Equal(100,grid.Items.Count);
+        Field<Button>(view,"_btnNext").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Assert.Equal(2,grid.Items.Count);
+        Assert.Contains("总数量 112",label.Text);
+        Field<TextBox>(view,"_queryBox").Text="Inner";
+        Field<Button>(view,"_btnFilter").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        var item=Assert.Single(grid.Items.Cast<AssetsLocationView.AssetLocationRow>());
+        Assert.Equal(102,item.ItemId);
+        Assert.Contains("Outer #100",item.PlaceDetails);
+        Assert.Contains("Inner #101",item.PlaceDetails);
+        Assert.Contains("总数量 7",label.Text);
+    }));
+
+    [Fact]
+    public Task DiscountAndVaultStayOutsideDailyPersonalWealth()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        var store=s.Characters;
+        s.Db.SaveToken(new(7,"Pilot",PilotLedger.WalletScope,"","",0,false));
+        store.UpsertCharacter(new(7,"Pilot",9001,"Corp",0,100,"[]",0,0,1),walletSynced:true);
+        s.Db.ReplaceGlobalPrices([new(34,AdjustedPrice:2,AveragePrice:4),new(35,5,null),new(29668,10,10)]);
+        using(var conn=new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={s.Db.DbPath};Pooling=False"))
+        using(var cmd=conn.CreateCommand())
+        {
+            conn.Open();
+            cmd.CommandText="INSERT INTO plex_quote VALUES(44992,10,unixepoch())";
+            cmd.ExecuteNonQuery();
+        }
+        store.ReplaceAssets(7,"character",[
+            new(7,"character",1,35,55,"station","Hangar",1,true,false),
+            new(7,"character",2,34,1,"item","Cargo",3,false,false),
+            new(7,"character",3,34,1,"item","Cargo",1,true,false),
+            new(7,"character",4,44992,1,"item","Cargo",2,false,false),
+            new(7,"character",5,29668,55,"station","Hangar",250,false,false)]);
+        store.ReplaceAssets(9001,"corporation",[new(9001,"corporation",2,34,55,"station","Hangar",20,false,false)]);
+        store.ReplaceBlueprints(7,"character",[new(7,"character",3,34,1,"Cargo",-2,0,0,4)]);
+        store.AssignPlexAccount(7,"Group");
+        store.SaveVault("Group",99);
+        CharacterOrderRow Order(long id,int type,bool buy,bool corp,double price)=>new(7,id,type,1,55,buy,corp,price,5,2,1,"",1,"active");
+        store.ReplaceCharacterOrders(7,true,[Order(1,34,true,false,25),Order(2,34,false,false,4),
+            Order(3,34,false,true,500),Order(4,29668,false,false,100)]);
+        var rows=OverviewView.BuildOverviewSnapshot(s).Rows;
+        var pilot=Assert.Single(rows,r=>!r.IsCorporation);
+        Assert.True(pilot.CanRecord);
+        Assert.False((pilot with {KnownBlueprints=false}).CanRecord);
+        Assert.False((pilot with {OrdersFailed=true}).CanRecord);
+        Assert.False((pilot with {PrintsFailed=true}).CanRecord);
+        Assert.False((pilot with {KnownOrders=false}).CanRecord);
+        Assert.Equal(80,Assert.Single(rows,r=>r.IsCorporation).TotalValue);
+        Assert.Equal(37,pilot.AssetsValue);
+        Assert.Equal(50,pilot.OrdersEscrow);
+        Assert.Equal(145,pilot.TotalValue);
+        var today=DateTime.UtcNow.Date;
+        string Day(int offset)=>today.AddDays(offset).ToString("yyyy-MM-dd",System.Globalization.CultureInfo.InvariantCulture);
+        store.UpsertWealthSnapshot(new(7,Day(0),100,37,50,8,145));
+        store.UpsertWealthSnapshot(new(7,Day(-1),0,37,50,8,45,0,false));
+        var view=new WealthView(s,new Host());
+        var cards=Field<Dictionary<string,TextBlock>>(view,"_assetSummaryTexts");
+        Assert.Equal("145.00",cards["total"].Text);
+        Field<TextBox>(view,"_discountBox").Text="0.5";
+        view.RefreshData();
+        Assert.Equal("126.50",cards["total"].Text);
+        var history=Field<DataGrid>(view,"_historyGrid").Items.Cast<WealthView.SnapshotViewRow>().ToList();
+        Assert.Null(history[0].Cash);
+        Assert.Equal(145,history[1].TotalValue);
+        Assert.Single(Field<List<WealthView.SnapshotViewRow>>(view,"_historySnapshots"));
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public Task InventoryKeepsRowsForAmountsButRebindsWhenOrderChanges()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        var view=new InventoryView(s,new Host());
+        void Update(int qty)
+        {
+            s.Characters.ReplaceAssets(1,"character",[new(1,"character",1,34,55,"station","Hangar",qty,false,false),
+                new(1,"character",2,35,55,"station","Hangar",3,false,false)]);
+            view.RefreshData();
+        }
+        Update(5);
+        var grid=Field<DataGrid>(view,"_grid");
+        grid.SelectedIndex=0;
+        var row=Assert.IsType<InventoryView.InventoryRowVm>(grid.SelectedItem);
+        var changed=new List<string?>();
+        row.PropertyChanged+=(_,e)=>changed.Add(e.PropertyName);
+        Update(8);
+        Assert.Same(row,grid.SelectedItem);
+        Assert.Equal(8,row.Quantity);
+        Assert.Contains(nameof(row.Quantity),changed);
+        Update(1);
+        Assert.NotSame(row,grid.SelectedItem);
+        Assert.Equal(1,grid.SelectedIndex);
+        Assert.Equal(34,Assert.IsType<InventoryView.InventoryRowVm>(grid.SelectedItem).TypeId);
+        return Task.CompletedTask;
+    }));
 
     static async Task WithDashboard(Func<DashboardView, DesktopServices, Task> body)
     {

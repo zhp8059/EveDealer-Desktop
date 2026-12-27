@@ -739,7 +739,7 @@ internal static class Checks
                         }
                         var study=Research.Read(target,681);
                         Require(study.Me>0 && study.Te>0 && Research.Times(105,0,10,1).Sum()==256000 &&
-                            Research.Times(105,1,2,0.5m).Single()==72 && Research.Times(105,10,10,1).Length==0,"research increments");
+                            Research.Times(105,1,2,0.5m).Single()==72.5m && Research.Times(105,10,10,1).Length==0,"research increments");
                         var researchPreview=w.ResearchWindow(w,681,study,8,16);
                         researchPreview.ShowInTaskbar=false;
                         researchPreview.Opacity=0;
@@ -748,7 +748,7 @@ internal static class Checks
                         var researchText=(System.Windows.Controls.TextBox)researchPanel.Children[1];
                         Require(researchText.Text.Contains("ME  8") && researchText.Text.Contains("TE  16"),"research preview");
                         var exampleFees=new ResearchFees(1000000,0.8m,4,0.25m,0.25m);
-                        Require(exampleFees.Cost(105,5)==1700 && exampleFees.Cost(210,5)==3400,"research index discount and taxes");
+                        Require(exampleFees.Cost(105,5,105)==1700 && exampleFees.Cost(210,5,210)==1700,"research index discount and taxes");
                         var fields=((System.Windows.Controls.WrapPanel)researchPanel.Children[0]).Children.OfType<System.Windows.Controls.TextBox>().ToArray();
                         fields[1].Text="1000000";
                         fields[2].Text="5";
@@ -1368,7 +1368,7 @@ internal static class Checks
                             Require(Sync.CachedHistory(file,10000043,34)!.Days.Count==cached.Days.Count,"history rollback");
                         }
                         svc.Save(file,3,now,1,new(){[3]=new(34,false,5,1,1)});
-                        svc.Save(file,4,now-1200,1,new(){
+                        svc.Save(file,4,now-EveDealer.Core.Services.MarketFreshness.CurrentSeconds(4)-1,1,new(){
                             [4]=new(34,false,2,3,2),[5]=new(34,false,2,4,1),[6]=new(34,false,3,10,1),
                             [7]=new(34,true,1,8,1),[8]=new(35,false,1,100,1)});
                         var estimateList=Appraisal.Calculate([item],"Tritanium 2\n三钛合金*\t3\t其他\n34×4",file,4,2,default);
@@ -1398,7 +1398,7 @@ internal static class Checks
                         }
                         var forecast=new ListingPlan(10,7,10);
                         Require(Data.Scan(file,[item],1,3,p,false,default,0,forecast).Deals.Count==0,"listing requires history");
-                        var stamp=DateTime.UtcNow.ToString("yyyy-MM-dd",System.Globalization.CultureInfo.InvariantCulture);
+                        var stamp=DateTime.UtcNow.AddDays(-1).ToString("yyyy-MM-dd",System.Globalization.CultureInfo.InvariantCulture);
                         using var sampleHistory=System.Text.Json.JsonDocument.Parse($"[{{\"date\":\"{stamp}\",\"average\":5,\"volume\":150}}]");
                         svc.SaveHistory(file,3,34,sampleHistory.RootElement,null);
                         svc.SaveHistory(file,10000002,34,sampleHistory.RootElement,null);
@@ -1610,7 +1610,9 @@ internal static class Checks
                 Require(w.Table.Items.Cast<Item>().Select(i=>i.Id).SequenceEqual(w.Table.Items.Cast<Item>().Select(i=>i.Id).OrderDescending()),"numeric sort");
                 w.Query.Clear();
                 Stage("trade baseline");
-                if (args.Length>1)
+                if (args.Length<=1 || args[1]=="-")
+                    Stage("SKIP legacy snapshot (no database supplied)");
+                else
                 {
                     await w.LoadData(args[1]);
                     w.UsePublicCache();

@@ -97,19 +97,18 @@ internal sealed partial class PortalView : UserControl
     private void Analyze(string text)
     {
         var info = DscanAnalyzer.AnalyzeInput(text);
-        var values = text.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        var values = info.Entries;
         if (info.IsShipScan)
-        {
-            var ships = values.Select(x => x.Split('\t')).Where(p => p.Length == 4 && long.TryParse(p[0], out var id) && id > 0 && p[2].Trim().Length != 0).ToList();
-            Rows(ships.GroupBy(p => p[2].Trim()).OrderByDescending(g => g.Count()).Select(g => new { 类型 = g.Key, 数量 = g.Count() }),
-                $"本地扫描 · {ships.Count} 个目标 · 可见距离 {info.OnGridCount} · 跳过 {info.LineCount - ships.Count} 行");
-        }
-        else Rows(values.Distinct(StringComparer.OrdinalIgnoreCase).Select(x => new { 名称 = x }), $"本地名单 · 输入 {info.LineCount} 行，已去重");
+            Rows(values.GroupBy(x => x, StringComparer.OrdinalIgnoreCase).OrderByDescending(g => g.Count())
+                .Select(g => new { 类型 = g.Key, 数量 = g.Count() }),
+                $"本地扫描 · {values.Count} 个目标 · 可见距离 {info.OnGridCount} · 跳过 {info.LineCount - values.Count} 行");
+        else Rows(values.Select(x => new { 名称 = x }), $"本地名单 · 输入 {info.LineCount} 行，已去重");
     }
 
     private IReadOnlyList<long> currentPath = [];
     private IReadOnlyList<long> gatePath = [];
     private string gateCaption = "";
+    private IReadOnlyList<long> jumpPath = [];
     private StarSystem? selected;
     private FwSystemsResponse? warData;
     private IncursionSystemsResponse? raidData;
@@ -146,7 +145,7 @@ internal sealed partial class PortalView : UserControl
         Ships.SelectionChanged += (_,_) => { UpdateRange(); RefreshJump(); };
         Jdc.SelectionChanged += (_,_) => { UpdateRange(); RefreshJump(); };
         Jfc.SelectionChanged += (_,_) => RefreshJump();
-        JumpOptions.IsVisibleChanged+=(_,_)=>RefreshJump();
+        JumpOptions.IsVisibleChanged+=(_,_)=>RefreshJump(reuse:true);
         Hops.SelectionChanged+=(_,_)=>{
             if(Hops.SelectedValue is long id && map!.SystemsById.TryGetValue(id,out var star))Inspect(star,true);
         };
@@ -158,11 +157,14 @@ internal sealed partial class PortalView : UserControl
             Planner.Visibility = Modes.SelectedIndex == 0 ? Visibility.Collapsed : Visibility.Visible;
             JumpOptions.Visibility = ShowRange.Visibility = Modes.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
             Prefer.Visibility = Plan.Visibility = Modes.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
-            if(Modes.SelectedIndex==2){Results.Visibility=Visibility.Collapsed;status.Text="";}
-            else if(e.RemovedItems.Contains(Modes.Items[2]))
+            if (Modes.SelectedIndex == 1 && gatePath.Count > 0)
+                ShowPath(gatePath, gateCaption);
+            else
             {
-                Draw(gatePath);
-                if(gatePath.Count>0){Results.Visibility=Visibility.Visible;status.Text=gateCaption;}
+                Results.Visibility = Visibility.Collapsed;
+                grid.ItemsSource = null;
+                status.Text = "";
+                if (Modes.SelectedIndex != 2 || jumpPath.Count == 0) Draw([]);
             }
         };
         Swap.Click += (_,_) => (Start.Text,End.Text) = (End.Text,Start.Text);
@@ -339,9 +341,11 @@ internal sealed partial class PortalView : UserControl
     {
         if(gatePath.Count==0)return;
         gatePath=[];
+        if(Modes.SelectedIndex!=1)return;
+        grid.ItemsSource=null;
         Results.Visibility=Visibility.Collapsed;
         status.Text="";
-        if(Modes.SelectedIndex!=2)Draw([]);
+        Draw([]);
     }
 
     private async Task Calculate(CancellationToken ct)
@@ -356,20 +360,32 @@ internal sealed partial class PortalView : UserControl
         var prefer=(string)((ComboBoxItem)Prefer.SelectedItem).Tag;
         var gates=await Task.Run(()=>LocalNavigation.Gates(index,from,to,via,avoid,prefer,ct),ct);
         if (index != map || Modes.SelectedIndex!=1 || inputs!=(Start.Text,End.Text,Waypoints.Text,Avoid.Text,Prefer.SelectedIndex)) return;
-        ShowPath(gates,$"本地星门路线 · {gates.Count-1} 跳");
+        ShowPath(gates,$"本地星门路线 · {gates.Count-1} 跳 · 通行条件未验证");
     }
 
     private long[] ListIds(TextBox box)=>box.Text.Split(Dealer.SystemSuggestions.Separators.ToCharArray(),
         StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(Resolve).ToArray();
 
     private CancellationTokenSource? pendingJump;
-    private async void RefreshJump()
+    private async void RefreshJump(bool reuse=false)
     {
         pendingJump?.Cancel();
         JumpReport.Visibility=Visibility.Collapsed;
-        Hops.ItemsSource=null;
-        if(!JumpOptions.IsVisible || Modes.SelectedIndex!=2 || map is not {} index || Ships.SelectedValue is not JumpShip ship)return;
-        if(currentPath.Count>0)Draw([]);
+        if (!reuse)
+        {
+            jumpPath=[];
+            Hops.ItemsSource=null;
+        }
+        if (Modes.SelectedIndex!=2) return;
+        if (jumpPath.Count==0 && currentPath.Count>0) Draw([]);
+        if (!JumpOptions.IsVisible) return;
+        if (jumpPath.Count>0)
+        {
+            Draw(jumpPath);
+            JumpReport.Visibility=Visibility.Visible;
+            return;
+        }
+        if(map is not {} index || Ships.SelectedValue is not JumpShip ship)return;
         using var work=new CancellationTokenSource();
         pendingJump=work;
         try
@@ -381,10 +397,11 @@ internal sealed partial class PortalView : UserControl
             var path=await Task.Run(()=>LocalNavigation.Jump(index,ship,query,work.Token),work.Token);
             if(work.IsCancellationRequested || index!=map)return;
             Camera.RenderTransform=Transform.Identity;
-            Draw(StarmapAnalyzer.GetJumpRouteSystemIds(path));
+            jumpPath=StarmapAnalyzer.GetJumpRouteSystemIds(path);
+            Draw(jumpPath);
             HopCount.Text=$"{path.Hops.Count} 跳";
             HopCost.Text=$"{path.TotalLy:F2} ly · {path.TotalFuel:N0} {ship.FuelName.Resolve()}";
-            HopTime.Text=$"抵达 {path.WaitMinutes:F1} 分 · 可再跳 {path.WaitMinutes+path.Hops[^1].CooldownMinutes:F1} 分";
+            HopTime.Text=$"估算 · 初始无疲劳及冷却，跳货 V，燃料逐跳向上取整，诱导及通行条件未验证\n抵达 {path.WaitMinutes:F1} 分 · 可再跳 {path.WaitMinutes+path.Hops[^1].CooldownMinutes:F1} 分";
             JumpInfo.ToolTip=$"初始无冷却和疲劳，疲劳距离系数 {ship.FatigueMultiplier:P0}。每跳冷却结束后立即出发。抵达和可再跳均从首跳计时，后者包含末跳冷却。\n悬停逐跳明细可查看起跳前剩余疲劳。\n燃料按每跳实际距离向上取整，跳货技能按 V 级。未验证诱导与通行条件。";
             Hops.ItemsSource=path.Hops.Select(h=>
             {
@@ -727,11 +744,14 @@ internal sealed partial class PortalView : UserControl
 
     private void ShowStars(IEnumerable<StarSystem> stars, string caption, IReadOnlyList<long>? path = null)
     {
-        gatePath=path ?? [];
-        Draw(gatePath);
+        Draw(path ?? []);
         Rows(stars.Select((s,i) => new { 星系=s.Name.Resolve(), 安等=Math.Round(s.Security,2), 英文=s.Name.En, ID=s.Id, 序号 = i+1,
             星域=map!.RegionName(s.RegionId), 相邻星系=map.GetNeighbourIds(s.Id).Count }),caption);
-        gateCaption=status.Text;
+        if (path != null)
+        {
+            gatePath=path;
+            gateCaption=caption;
+        }
     }
 
     private void ShowPath(IReadOnlyList<long> ids,string caption)
@@ -1007,6 +1027,8 @@ internal sealed partial class PortalView : UserControl
                 Modes.SelectedIndex=1;
                 if(currentPath.Count!=0 || Results.IsVisible)throw new InvalidDataException("改动避开列表后仍显示旧星门路线");
                 Avoid.Clear();
+                Modes.SelectedIndex=0;
+                Search();
                 break;
         }
         if(grid.Items.Count==0)throw new InvalidDataException(route+" 样本为空");

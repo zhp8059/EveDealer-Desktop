@@ -42,7 +42,7 @@ internal sealed class UniverseView : UserControl
     internal static string RemainingTime(TimeSpan t) => t<=TimeSpan.Zero?"已到时":
         (t.Days>0?$"{t.Days}天":"")+$"{t.Hours:D2}小时{t.Minutes:D2}分{t.Seconds:D2}秒";
 
-    record ClaimRow(SystemRow Place,string Kind,string From,string To,string? OldLogo,string? NewLogo,DateTimeOffset When)
+    record ClaimRow(SystemRow Place,string Kind,string From,string To,CombatLogo? OldLogo,CombatLogo? NewLogo,DateTimeOffset When)
     {
         public string Beijing=>When.ToOffset(TimeSpan.FromHours(8)).ToString("yyyy-MM-dd HH:mm:ss");
         public string Remaining=>Kind=="变更"?"—":RemainingTime(When-DateTimeOffset.UtcNow);
@@ -105,7 +105,17 @@ internal sealed class UniverseView : UserControl
                 image.SetValue(HorizontalAlignmentProperty,HorizontalAlignment.Center);
                 image.SetValue(HeightProperty,22d);
                 image.SetValue(WidthProperty,22d);
-                image.SetBinding(Image.SourceProperty,new Binding(path));
+                image.SetBinding(DataContextProperty,new Binding(path));
+                image.AddHandler(LoadedEvent,new RoutedEventHandler((sender,_)=>{
+                    var icon=(Image)sender;
+                    icon.DataContextChanged+=ChangeLogo;
+                    ShowLogo(icon);
+                }));
+                image.AddHandler(UnloadedEvent,new RoutedEventHandler((sender,_)=>{
+                    var icon=(Image)sender;
+                    icon.DataContextChanged-=ChangeLogo;
+                    icon.Source=null;
+                }));
                 plate.AppendChild(image);
                 var template=new DataTemplate{VisualTree=plate};
                 var empty=new DataTrigger{Binding=new Binding(path),Value=null};
@@ -184,6 +194,20 @@ internal sealed class UniverseView : UserControl
             owner=null;
             timer.Stop();
         };
+    }
+
+    void ChangeLogo(object sender,DependencyPropertyChangedEventArgs e)=>ShowLogo((Image)sender);
+
+    async void ShowLogo(Image icon)
+    {
+        icon.Source=null;
+        if(icon.DataContext is not CombatLogo logo)return;
+        try
+        {
+            var image=await CombatEmblems.Shared.Load(logo,!services.Config.OfflineImages && !PublicIntel.Testing);
+            if(icon.IsLoaded && Equals(icon.DataContext,logo))icon.Source=image;
+        }
+        catch(Exception ex){System.Diagnostics.Trace.WriteLine(ex.Message);}
     }
 
     SystemRow Place(long id)
@@ -315,9 +339,9 @@ internal sealed class UniverseView : UserControl
         var states=new Dictionary<long,long>(systems.Length);
         foreach(var s in systems)
         {
-            if(s.claim?.alliance is {} a) states.Add(s.solar_system_id,a.alliance_id);
+            if(s.claim?.alliance is {alliance_id:>0} a) states.Add(s.solar_system_id,a.alliance_id);
             else if(s.claim?.unclaimed==true) states.Add(s.solar_system_id,0);
-            else if(s.claim?.faction is {} npc) states.Add(s.solar_system_id,-npc.faction_id);
+            else if(s.claim?.faction is {faction_id:>0} npc) states.Add(s.solar_system_id,-npc.faction_id);
         }
         return new IntelHistory(db).SovereigntyChanges(states,snapshot.Time.ToUnixTimeSeconds());
     }
@@ -325,34 +349,37 @@ internal sealed class UniverseView : UserControl
     async Task Claims(bool refresh)
     {
         var (campaigns,changes,stamp)=await ReadClaims(services,refresh);
-        var ids=campaigns.Select(x=>x.defender_id).Concat(changes.SelectMany(x=>new[]{x.Previous,x.Current}))
-            .Where(x=>x!=0).Select(Math.Abs).Distinct().ToArray();
+        var owners=campaigns.Select(x=>x.defender_id).Where(id=>id>0)
+            .Concat(changes.SelectMany(x=>new[]{x.Previous,x.Current})).Where(id=>id!=0).Distinct().ToArray();
+        var ids=owners.Select(Math.Abs).Distinct().ToArray();
         var names=await Task.Run(()=>services.Characters.GetUniverseNames(ids));
         foreach(var batch in ids.Where(id=>!names.ContainsKey(id) && refresh).Chunk(500))
         {
             try
             {
                 var res=await services.Esi.PostAsync("/universe/names/",batch);
-                var resolved=EsiClient.Deserialize<Owner[]>(res.Body);
+                var resolved=EsiClient.Deserialize<Owner[]>(res.Body)
+                    .Where(x=>batch.Contains(x.id) && !string.IsNullOrWhiteSpace(x.name)).ToArray();
                 services.Characters.UpsertUniverseNames(resolved.Select(x=>(x.id,x.name,"owner")).ToList());
                 foreach(var entry in resolved)names[entry.id]=entry.name;
             }
             catch(Exception ex){System.Diagnostics.Trace.WriteLine(ex.Message);}
         }
-        foreach(var id in ids.Where(id=>!names.ContainsKey(id) && refresh).Take(8))
+        foreach(var id in owners.Where(id=>id>0 && !names.ContainsKey(id) && refresh).Take(8))
         {
             try
             {
                 var identity=await PublicIntel.Read<PublicIntel.Identity>($"alliances/{id}");
+                if(string.IsNullOrWhiteSpace(identity.name))continue;
                 names[id]=identity.name;
                 services.Characters.UpsertUniverseNames([(id,identity.name,"alliance")]);
             }
             catch(Exception ex){System.Diagnostics.Trace.WriteLine(ex.Message);}
         }
         string Name(long id)=>id==0?"无主权":names.GetValueOrDefault(Math.Abs(id),$"#{Math.Abs(id)}");
-        string? Logo(long id)=>id==0?null:$"https://images.evetech.net/{(id>0?"alliances":"corporations")}/{Math.Abs(id)}/logo?size=64";
+        static CombatLogo? Logo(long id)=>id==0?null:new(Math.Abs(id),id>0);
         var rows=campaigns.Where(x=>x.event_type is "ihub_defense" or "tcu_defense")
-            .OrderBy(x=>x.start_time).Select(x=>new ClaimRow(Place(x.solar_system_id),"增强","—",Name(x.defender_id),null,Logo(x.defender_id),x.start_time)).ToList();
+            .OrderBy(x=>x.start_time).Select(x=>new ClaimRow(Place(x.solar_system_id),"增强","—",x.defender_id>0?Name(x.defender_id):"未知",null,x.defender_id>0?Logo(x.defender_id):null,x.start_time)).ToList();
         int count=rows.Count;
         rows.AddRange(changes.Select(x=>new ClaimRow(Place(x.SystemId),"变更",Name(x.Previous),Name(x.Current),Logo(x.Previous),Logo(x.Current),DateTimeOffset.FromUnixTimeSeconds(x.Time))));
         table.ItemsSource=rows;

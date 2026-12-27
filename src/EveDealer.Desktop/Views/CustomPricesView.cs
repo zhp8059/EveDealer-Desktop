@@ -57,7 +57,7 @@ public sealed class CustomPricesView : UserControl
         // 顶部说明（对齐 custom_prices.py L25-L30）
         var desc = new TextBlock
         {
-            Text = "自定义价格按物品 type_id 覆盖单价，优先于所有价源。修改会立即写入本地数据库（custom_prices）；工业、规划、宏观等模块下次计算时使用新价格。",
+            Text = "手动价按物品 ID 保存在本机，参与工业、规划和宏观制造估价。五站盘口、采购指数和作业调整价保持公共来源。移除后下次计算恢复公共报价。",
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(2, 4, 2, 6)
         };
