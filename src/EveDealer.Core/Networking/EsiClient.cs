@@ -93,6 +93,7 @@ public sealed class EsiClient : IEsiClient
 
     readonly Dictionary<string,long> paused=new();
     long errorReset;
+    long nextMarketHistory;
 
     public EsiClient(string userAgent) : this(userAgent,new SocketsHttpHandler
     {
@@ -133,7 +134,16 @@ public sealed class EsiClient : IEsiClient
                 throw Maintenance();
             }
             long delay;
-            lock(paused)delay=Math.Max(errorReset,paused.GetValueOrDefault(path))-now;
+            lock(paused)
+            {
+                delay=Math.Max(errorReset,paused.GetValueOrDefault(path))-now;
+                // Share the history allowance across regions, views and retries, leaving headroom for other clients.
+                if(path.StartsWith("markets/",StringComparison.Ordinal) && path.EndsWith("/history",StringComparison.Ordinal))
+                {
+                    delay=Math.Max(delay,nextMarketHistory-now);
+                    if(delay<=0)nextMarketHistory=now+750;
+                }
+            }
             if(delay<=0)return;
             ReleaseSlot();
             if(delay>300000)throw new EsiHttpException(HttpStatusCode.TooManyRequests,"ESI 请求过于频繁，请稍后重试。");

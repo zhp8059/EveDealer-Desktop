@@ -211,6 +211,9 @@
                 <DataGridTextColumn Header="数量/流程" Binding="{Binding QuantityLabel}" SortMemberPath="Quantity" Width="122" ElementStyle="{StaticResource Value}"/>
                 <DataGridTextColumn Header="需求成本" Binding="{Binding RequiredCostText}" SortMemberPath="RequiredCost" Width="92" ElementStyle="{StaticResource Value}"/>
                 <DataGridTextColumn Header="制造成本" Binding="{Binding ManufacturingCostText}" SortMemberPath="ManufacturingCost" Width="92" ElementStyle="{StaticResource Value}"/>
+                <DataGridTextColumn Header="单件成本" Binding="{Binding UnitCost, StringFormat={}{0:N2}, TargetNullValue=—}" SortMemberPath="UnitCost" Width="112" ElementStyle="{StaticResource Value}"/>
+                <DataGridTextColumn Header="单件售价" Binding="{Binding UnitSale, StringFormat={}{0:N2}, TargetNullValue=—}" SortMemberPath="UnitSale" Width="112" ElementStyle="{StaticResource Value}"/>
+                <DataGridTextColumn Header="单件利润" Binding="{Binding UnitProfit, StringFormat={}{0:N2}, TargetNullValue=—}" SortMemberPath="UnitProfit" Width="112" ElementStyle="{StaticResource Value}"/>
                 <DataGridTextColumn Header="AK" Binding="{Binding AkCostText}" SortMemberPath="AkCost" Width="60" ElementStyle="{StaticResource Value}"/>
             </DataGrid.Columns>
         </DataGrid>
@@ -238,6 +241,13 @@
                                 <StackPanel><TextBlock Text="ISK/LP" Foreground="{DynamicResource TextMutedBrush}"/><TextBlock Text="{Binding RatioText}" FontWeight="SemiBold" FontSize="16" Style="{StaticResource Metric}"/></StackPanel>
                             </UniformGrid>
                         </Border>
+                        <TextBlock Text="{Binding UnitSummary}" TextWrapping="Wrap" Margin="4,0,4,9" FontWeight="SemiBold" LineHeight="21" Foreground="{DynamicResource TextPrimaryBrush}">
+                            <TextBlock.Style>
+                                <Style TargetType="TextBlock">
+                                    <Style.Triggers><DataTrigger Binding="{Binding UnitSummary}" Value=""><Setter Property="Visibility" Value="Collapsed"/></DataTrigger></Style.Triggers>
+                                </Style>
+                            </TextBlock.Style>
+                        </TextBlock>
                         <DockPanel Margin="4,0,4,5">
                             <TextBlock Text="合计" DockPanel.Dock="Right" Width="86" TextAlignment="Right"/>
                             <TextBlock Text="单价" DockPanel.Dock="Right" Width="75" TextAlignment="Right"/>
@@ -267,16 +277,6 @@
                         </ItemsControl>
                         <DockPanel Margin="4,7"><TextBlock Text="利润"/><TextBlock Text="{Binding ProfitText}" TextAlignment="Right" Style="{StaticResource Metric}"/></DockPanel>
                         <DockPanel Margin="4"><TextBlock Text="日均成交"/><TextBlock Text="{Binding DailyText}" TextAlignment="Right"/></DockPanel>
-                        <StackPanel x:Name="CopyTerms" Visibility="Collapsed" Margin="4,9">
-                            <TextBlock x:Name="CopyPrompt" TextWrapping="Wrap"/>
-                            <WrapPanel Margin="0,5">
-                                <TextBlock Text="每张流程 " VerticalAlignment="Center"/>
-                                <TextBox x:Name="Licensed" Width="70" AutomationProperties.Name="每张授权流程"/>
-                                <TextBlock Text="  ME 0% / TE 0%" VerticalAlignment="Center"/>
-                                <Button Content="已核实" Click="ConfirmTerms" Margin="6,0"/>
-                                <Button Content="清除" Click="ClearTerms"/>
-                            </WrapPanel>
-                        </StackPanel>
                         <TextBlock x:Name="DetailNotes" Margin="4,12" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap"/>
                     </StackPanel>
                 </ScrollViewer>

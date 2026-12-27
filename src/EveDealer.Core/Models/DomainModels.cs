@@ -53,6 +53,12 @@ public sealed record OrderLevel(double Price, long Remaining, long MinVolume);
 
 public sealed record LegacyMarketSnapshotImport(int RegionId, long StampUnix, int Pages, IReadOnlyList<HubOrderRow> Orders);
 
+// ESI regional orders retain individual stations, ranges and expiry times.
+public sealed record RegionalOrder(long order_id,int type_id,long location_id,int system_id,bool is_buy_order,
+    decimal price,long volume_remain,long min_volume,string range,DateTimeOffset issued,int duration);
+
+public sealed record RegionalBook(DateTimeOffset Fetched,List<RegionalOrder> Orders);
+
 public sealed record MarketHistoryRow(
     int RegionId,
     int TypeId,
@@ -127,14 +133,19 @@ public sealed record TradeOpportunity(
 {
     public long ValidUntilUnix { get; init; } = SnapshotStampUnix+900;
     public bool Synchronized { get; init; } = true;
-    public bool CanLoad(long now) => Synchronized && SnapshotStampUnix>0 && SnapshotStampUnix<=now &&
+    public bool IsListingPreview { get; init; }
+    public bool CanLoad(long now) => !IsListingPreview && Synchronized && SnapshotStampUnix>0 && SnapshotStampUnix<=now &&
         now<=ValidUntilUnix && !Note.Contains("异常价",StringComparison.Ordinal);
 }
 
 public sealed record TradeScanResult(
     IReadOnlyList<TradeOpportunity> Opportunities,
     string SummaryText,
-    bool IsStale);
+    bool IsStale)
+{
+    public IReadOnlyList<TradeOpportunity> ListingPreviews { get; init; } = [];
+    public IReadOnlyList<int> PendingListingHistory { get; init; } = [];
+}
 
 public enum ManifestStrategy
 {

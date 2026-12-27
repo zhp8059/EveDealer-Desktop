@@ -29,6 +29,32 @@ public sealed class ExtendedServices
     public Task<int> SyncJobsAsync(long corporationId,string accessToken,CancellationToken ct)=>
         _chars.RefreshAsync(corporationId,"corp.jobs",()=>LoadJobsAsync(corporationId,accessToken,ct),ct);
 
+    public Dictionary<long,string> CachedStructureNames(long corp) => _ext.ListCorpStructures(corp)
+        .Where(s => !string.IsNullOrWhiteSpace(s.Name) && s.Name != $"Structure #{s.StructureId}")
+        .ToDictionary(s => s.StructureId,s => s.Name);
+
+    internal Task<int> SyncStructuresAsync(long corporationId,string accessToken,CancellationToken ct)=>
+        _chars.RefreshAsync(corporationId,"corp.structures",async ()=>
+        {
+            var dtos=await CharacterSyncService.ReadPagesAsync<EsiCorpStructureDto>(_esi,
+                $"/corporations/{corporationId}/structures/",accessToken,ct,requirePages:true);
+            if(dtos.Any(s=>s.StructureId<=0 || s.TypeId<=0 || s.SystemId<=0) ||
+               dtos.DistinctBy(s=>s.StructureId).Count()!=dtos.Count)
+                throw new InvalidDataException("军团建筑缺少必要字段或分页重复");
+            var rows = dtos.Select(s => new CorpStructureRow(
+                s.StructureId,
+                corporationId,
+                s.TypeId,
+                s.SystemId,
+                s.Name ?? $"Structure #{s.StructureId}",
+                s.State ?? "unknown",
+                s.FuelExpires ?? "",
+                s.Services is null ? "null" : JsonSerializer.Serialize(s.Services))).ToList();
+            ct.ThrowIfCancellationRequested();
+            _ext.ReplaceCorpStructures(corporationId, rows);
+            return rows.Count;
+        },ct);
+
     public async Task<int> SyncWalletAsync(long corp,string token,CancellationToken ct)
     {
         var balances=await ReadBalancesAsync(corp,token,ct);
@@ -217,23 +243,7 @@ public sealed class ExtendedServices
         await Task.WhenAll(
             Read(CorporationRead.Structures, async () =>
             {
-                var dtos=await CharacterSyncService.ReadPagesAsync<EsiCorpStructureDto>(_esi,
-                    $"/corporations/{corporationId}/structures/",accessToken,ct,requirePages:true);
-                if(dtos.Any(s=>s.StructureId<=0 || s.TypeId<=0 || s.SystemId<=0) ||
-                   dtos.DistinctBy(s=>s.StructureId).Count()!=dtos.Count)
-                    throw new InvalidDataException("军团建筑缺少必要字段或分页重复");
-                var rows = dtos.Select(s => new CorpStructureRow(
-                    s.StructureId,
-                    corporationId,
-                    s.TypeId,
-                    s.SystemId,
-                    s.Name ?? $"Structure #{s.StructureId}",
-                    s.State ?? "unknown",
-                    s.FuelExpires ?? "",
-                    s.Services is null ? "null" : JsonSerializer.Serialize(s.Services))).ToList();
-                ct.ThrowIfCancellationRequested();
-                _ext.ReplaceCorpStructures(corporationId, rows);
-                structuresCount = rows.Count;
+                structuresCount = await SyncStructuresAsync(corporationId,accessToken,ct);
             }),
             Read(CorporationRead.Assets,async ()=>
             {

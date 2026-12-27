@@ -45,6 +45,10 @@ public sealed class DealerDb : IDisposable
             PRAGMA synchronous=NORMAL;
             PRAGMA busy_timeout=10000;
 
+            CREATE TABLE IF NOT EXISTS regional_books (
+                region_id INTEGER NOT NULL, type_id INTEGER NOT NULL, payload TEXT NOT NULL,
+                PRIMARY KEY(region_id,type_id));
+
             CREATE TABLE IF NOT EXISTS sde_meta (
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -945,7 +949,7 @@ public sealed class DealerDb : IDisposable
     }
 
     public void UpsertMarketHistory(int regionId, int typeId, IReadOnlyList<MarketHistoryRow> rows,
-        long? fetchedUnix = null, long? expiresUnix = null)
+        long? fetchedUnix = null, long? expiresUnix = null, bool confirmedEmpty = false)
     {
         if(rows.Any(r=>r.RegionId!=regionId || r.TypeId!=typeId || r.Volume<0 || !DateOnly.TryParseExact(r.Date,"yyyy-MM-dd",out _)))
             throw new InvalidDataException("历史记录的星域、物品、成交量或日期无效。");
@@ -953,11 +957,21 @@ public sealed class DealerDb : IDisposable
             throw new ArgumentException("历史抓取时间与过期时间必须同时提供。");
         if (fetchedUnix is <= 0 || fetchedUnix.HasValue && expiresUnix!.Value <= fetchedUnix.Value)
             throw new ArgumentException("历史抓取时间必须为正，过期时间必须晚于抓取时间。");
-        if (fetchedUnix.HasValue && rows.Count == 0)
+        if (fetchedUnix.HasValue && rows.Count == 0 && !confirmedEmpty)
             throw new InvalidDataException("历史抓取结果为空，不能标记为已同步。");
         using var conn = OpenConnection();
         using var tx = conn.BeginTransaction();
-        if (fetchedUnix.HasValue)
+        if (fetchedUnix.HasValue && rows.Count==0)
+        {
+            // An empty ESI array can confirm no history, but must not erase or re-date existing trades.
+            using var prior=conn.CreateCommand();
+            prior.Transaction=tx;
+            prior.CommandText="SELECT 1 FROM market_history WHERE region_id=$region AND type_id=$tid LIMIT 1";
+            prior.Parameters.AddWithValue("$region",regionId);
+            prior.Parameters.AddWithValue("$tid",typeId);
+            if(prior.ExecuteScalar()!=null)throw new InvalidDataException("接口返回空列表，保留原有成交历史和采集时间。");
+        }
+        else if (fetchedUnix.HasValue)
         {
             using var replace = conn.CreateCommand();
             replace.Transaction = tx;
@@ -1173,6 +1187,27 @@ public sealed class DealerDb : IDisposable
         return (r.IsDBNull(0) ? null : r.GetDouble(0), r.IsDBNull(1) ? null : r.GetDouble(1));
     }
 
+    public RegionalBook? GetRegionalBook(int region,int type)
+    {
+        using var conn=OpenConnection();
+        using var cmd=conn.CreateCommand();
+        cmd.CommandText="SELECT payload FROM regional_books WHERE region_id=$r AND type_id=$t";
+        cmd.Parameters.AddWithValue("$r",region);
+        cmd.Parameters.AddWithValue("$t",type);
+        return cmd.ExecuteScalar() is string json ? System.Text.Json.JsonSerializer.Deserialize<RegionalBook>(json) : null;
+    }
+
+    internal void ReplaceRegionalBook(int region,int type,RegionalBook book)
+    {
+        using var conn=OpenConnection();
+        using var cmd=conn.CreateCommand();
+        cmd.CommandText="INSERT OR REPLACE INTO regional_books(region_id,type_id,payload) VALUES($r,$t,$data)";
+        cmd.Parameters.AddWithValue("$r",region);
+        cmd.Parameters.AddWithValue("$t",type);
+        cmd.Parameters.AddWithValue("$data",System.Text.Json.JsonSerializer.Serialize(book));
+        cmd.ExecuteNonQuery();
+    }
+
     public IReadOnlyList<OrderLevel> GetTypeOrders(int regionId, int typeId, bool isBuy)
     {
         using var conn = OpenConnection();
@@ -1243,6 +1278,12 @@ public sealed class DealerDb : IDisposable
                 r.GetInt32(0), r.GetInt32(1), r.GetString(2),
                 r.GetDouble(3), r.GetDouble(4), r.GetDouble(5),
                 r.GetInt64(6), r.GetInt64(7)));
+        }
+        if(list.Count==0)
+        {
+            r.Close();
+            cmd.CommandText="SELECT fetched FROM market_history_sync WHERE region_id=$reg AND type_id=$tid AND fetched<=unixepoch() AND expires>unixepoch()";
+            fetched=Convert.ToInt64(cmd.ExecuteScalar());
         }
         return list;
     }

@@ -573,7 +573,7 @@ public sealed class DashboardView : UserControl
         if (!hasTypes)
             rawTodos.Add(new TodoRow("设置与维护", "请先导入 SDE", "设置", "", "设置"));
         if (personalCount == 0)
-            rawTodos.Add(new TodoRow("角色", "登录后自动同步角色和今日净值", "可先使用离线工具", "", "overview"));
+            rawTodos.Add(new TodoRow("角色", "登录后请在角色中心手动刷新数据", "可先使用离线工具", "", "overview"));
         if (marketStaleOrMissing)
             rawTodos.Add(new TodoRow("设置与维护", "路线行情待刷新", "跨星域交易", "—", "routes"));
         _rawTodos=rawTodos;

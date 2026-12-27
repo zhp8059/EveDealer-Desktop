@@ -92,6 +92,7 @@ public sealed record CharacterOrderRow(
     int Duration,
     string State)
 {
+    public string Range { get; init; } = "";
     public bool IsPersonalWealthOrder => !IsCorporation && TypeId != 29668;
 }
 

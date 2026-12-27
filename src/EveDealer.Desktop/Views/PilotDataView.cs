@@ -18,7 +18,6 @@ internal sealed partial class PilotDataView:UserControl
     readonly Resource source;
     readonly PilotReads api;
     readonly Button refresh=new(){Content="从 ESI 读取"};
-    readonly TextBox structure=new(){Width=158,ToolTip="可访问市场的建筑 ID"};
     readonly TextBox search=new(){Width=140};
     readonly ComboBox? contractStatus;
     readonly TextBlock? contractCount;
@@ -51,14 +50,8 @@ internal sealed partial class PilotDataView:UserControl
         services=s;source=resource;pilot=viewer;corp=corporation;api=new(s.Esi);
         var root=new DockPanel{Margin=new(6)};
         var bar=new WrapPanel();
-        if(source==Resource.Market)
-        {
-            bar.Children.Add(new TextBlock{Text="建筑 ID ",VerticalAlignment=VerticalAlignment.Center});
-            bar.Children.Add(structure);
-            structure.TextChanged+=(_,_)=>Reset();
-        }
         if(source!=Resource.PersonalContracts)bar.Children.Add(refresh);
-        refresh.Click+=async(_,_)=>await Read("列表");
+        refresh.Click+=async(_,_)=>await ReadListAsync();
         foreach(var key in source switch{Resource.PersonalContracts or Resource.CorpContracts=>new[]{"合同物品","拍卖出价"},
                  Resource.Colony=>new[]{"设施与路线"},_=>Array.Empty<string>()})
         {
@@ -147,7 +140,7 @@ internal sealed partial class PilotDataView:UserControl
         else if(data is CorporationSession.ContractsData contracts)
             BindRows(CorpRows(contracts.Items,contracts.Names,org,id));
         applied=data;
-        note.Text=source==Resource.Divisions?"军团部门 · 本次会话快照":"军团合同 · 双击合同或按 Enter 查看物品";
+        note.Text=source==Resource.Divisions?"军团部门 · 本地快照":"军团合同 · 双击合同或按 Enter 查看物品";
     }
     static IEnumerable DepartmentRows(Divisions div)=>
         Enumerable.Range(1,7).Select(i=>new{部门=i,机库=div.HangarName(i),钱包=div.WalletName(i)}).ToArray();
@@ -175,12 +168,10 @@ internal sealed partial class PilotDataView:UserControl
                 contractType.SelectedIndex=0;
             }
             search.Clear();
-            structure.Clear();
         }
         grid.ItemsSource=null;details.Items.Clear();details.Visibility=Visibility.Collapsed;
         if(contractCount!=null)contractCount.Text="";
-        note.Text=source==Resource.Market?"输入玩家建筑 ID，按物品、买卖方向和价格汇总剩余量与深度。需有建筑市场访问权限。":
-            contractStatus!=null?"按读取角色的权限显示合同。合同时间使用 UTC，提醒由期限及结算状态判断。":
+        note.Text=contractStatus!=null?"按读取角色的权限显示合同。合同时间使用 UTC，提醒由期限及结算状态判断。":
             "读取当前角色获准查阅的数据，所有时间为本机时间。";
     }
     internal void BindRows(IEnumerable rows)
@@ -225,7 +216,7 @@ internal sealed partial class PilotDataView:UserControl
             throw new InvalidOperationException("缺少 "+Required(source)+"。请重新登录对应角色授权。");
         return await s.Sso.GetValidAccessTokenAsync(id,ct);
     }
-    internal Task ReadDivisions()=>Read("列表");
+    internal Task ReadListAsync()=>Read("列表");
     static string Entity(Dictionary<long,string> names,long key)=>key<=0?"—":names.GetValueOrDefault(key,key>int.MaxValue?$"建筑 #{key}":$"#{key}");
     internal static string Status(string value)=>value switch{
         "outstanding"=>"未决","in_progress"=>"正在进行","finished"=>"已完成","finished_issuer"=>"发布方已完成",
@@ -249,8 +240,6 @@ internal sealed partial class PilotDataView:UserControl
             long chosen=detail?Selected(source==Resource.Colony?"行星ID":"合同ID"):0;
             if(action=="拍卖出价" && grid.SelectedItem?.GetType().GetProperty("类型")?.GetValue(grid.SelectedItem)?.ToString()!="拍卖")
                 throw new InvalidOperationException("请选择拍卖合同。");
-            long.TryParse(structure.Text.Trim(),out long location);
-            if(source==Resource.Market && location<=0)throw new InvalidOperationException("请输入正确的建筑 ID。");
             note.Text="读取中…";
             var token=await Token(services,id,source,ct);
             void Check(){ct.ThrowIfCancellationRequested();if(identity!=(pilot(),corp?.Invoke()))throw new OperationCanceledException();}
@@ -286,12 +275,6 @@ internal sealed partial class PilotDataView:UserControl
                             rows=CorpRows(data.Items,data.Names,corporation,id);
                             info="双击合同或按 Enter 查看物品";
                         }
-                        break;
-                    case Resource.Market:
-                        var depth=await api.Depth(location,token,ct);
-                        var types=Names(depth.Select(x=>x.Type));
-                        rows=depth.OrderBy(x=>x.Type).ThenBy(x=>x.Buy).Select(x=>new{商品=types.GetValueOrDefault(x.Type,$"#{x.Type}"),方向=x.Buy?"买单":"卖单",价格ISK=x.Price,数量=x.Quantity,累计数量=x.Cumulative,挂单数=x.Orders,类型ID=x.Type}).ToArray();
-                        info="仅本建筑挂单，按最优价格起累计。剩余量未按起订量撮合。";
                         break;
                     case Resource.Divisions:
                         var div=await services.Corporations.DivisionsAsync(org!.Value,id,token,ct);
@@ -341,14 +324,6 @@ internal sealed partial class PilotDataView:UserControl
             note.Text=$"ESI · {DateTime.Now:MM-dd HH:mm:ss}{count}  {info}";
         }
         catch(OperationCanceledException){if(request==cts && identity==bound)note.Text="读取已取消";}
-        catch(Exception e) when(source==Resource.Market)
-        {
-            if(request!=cts || identity!=bound)return;
-            grid.ItemsSource=null;
-            note.Text=e is Core.Networking.EsiHttpException {StatusCode: System.Net.HttpStatusCode.Forbidden or System.Net.HttpStatusCode.Unauthorized}
-                ? "无权读取该建筑市场，请检查角色授权及建筑访问权限。"
-                : "建筑市场读取失败，已清空旧盘口。"+e.Message;
-        }
         catch(Core.Networking.EsiHttpException e) when(source==Resource.Divisions && e.StatusCode is System.Net.HttpStatusCode.Forbidden or System.Net.HttpStatusCode.Unauthorized)
         {
             if(request!=cts || identity!=bound)return;

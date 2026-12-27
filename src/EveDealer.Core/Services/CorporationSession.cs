@@ -6,7 +6,7 @@ using EveDealer.Core.Storage;
 
 namespace EveDealer.Core.Services;
 
-// Session-only detail is scoped to the same authorized corporation and reader.
+// Detail snapshots are scoped to the same authorized corporation and reader.
 public sealed class CorporationSession
 {
     readonly DealerDb db;
@@ -48,10 +48,36 @@ public sealed class CorporationSession
         public CorporationProjects.Item[]? Projects,Freelance;
     }
     readonly ConcurrentDictionary<(long Corp,long Pilot),Snapshot> cache=new();
+    public void Restore(long corp,long pilot)
+    {
+        if(cache.ContainsKey((corp,pilot)))return;
+        var scopes=chars.GrantedScopes(pilot);
+        if(scopes.Count==0 || !chars.ListCharacters(pilot).Any(x=>x.CorporationId==corp))return;
+        cache.GetOrAdd((corp,pilot),_=>ReadSaved(corp,pilot,scopes));
+    }
+
+    Snapshot ReadSaved(long corp,long pilot,HashSet<string> scopes)
+    {
+        T? Read<T>(CorporationRead item,string suffix="") where T:class =>
+            scopes.Contains(item.Scope)?chars.ReadModule<T>(pilot,corp,item.Scope+suffix):null;
+        var snapshot=new Snapshot
+        {
+            Divisions=Read<PilotReads.Divisions>(CorporationRead.Divisions),
+            Contracts=Read<ContractsData>(CorporationRead.Contracts),
+            Projects=Read<CorporationProjects.Item[]>(CorporationRead.Projects),
+            Freelance=Read<CorporationProjects.Item[]>(CorporationRead.Freelance),
+            Mining=Read<MiningSessionCache>(CorporationRead.Mining),
+            Balances=Read<List<CorpWalletBalanceRow>>(CorporationRead.Wallet)
+        };
+        for(int d=1;d<=7;d++)
+            if(Read<WalletDivisionCache>(CorporationRead.Wallet,"/"+d) is {} data)snapshot.Wallet[d]=data;
+        return snapshot;
+    }
+
     Snapshot Get(long corp,long pilot,CorporationRead? module=null)
     {
         // Capture the lifetime before validation so a concurrent sign-out invalidates this read too.
-        var snapshot=cache.GetOrAdd((corp,pilot),_=>new());
+        var snapshot=cache.GetOrAdd((corp,pilot),_=>ReadSaved(corp,pilot,chars.GrantedScopes(pilot)));
         if(corp<=0 || !chars.ListCharacters(pilot).Any(x=>x.CorporationId==corp))
         {
             if(cache.TryRemove(new KeyValuePair<(long,long),Snapshot>((corp,pilot),snapshot)))snapshot.Lifetime.Cancel();
@@ -72,6 +98,7 @@ public sealed class CorporationSession
     }
     public void Forget(long corp,long pilot,CorporationRead module)
     {
+        chars.ForgetModule(pilot,corp,module.Scope);
         if(Find(corp,pilot) is not {} s)return;
         if(module==CorporationRead.Mining)s.Mining=null;
         if(module==CorporationRead.Wallet){s.Balances=null;s.BalanceError="余额无权读取";s.Wallet.Clear();s.WalletErrors.Clear();}
@@ -79,6 +106,49 @@ public sealed class CorporationSession
         if(module==CorporationRead.Divisions)s.Divisions=null;
         if(module==CorporationRead.Projects)s.Projects=null;
         if(module==CorporationRead.Freelance)s.Freelance=null;
+    }
+
+    public async Task RefreshSectionAsync(long corp,long pilot,CorporationRead module,string token,int division,
+        IProgress<(string Message,double Percent)> progress,CancellationToken ct)
+    {
+        var snapshot=Get(corp,pilot,module);
+        using var read=CancellationTokenSource.CreateLinkedTokenSource(ct,snapshot.Lifetime.Token);
+        ct=read.Token;
+        try
+        {
+            if(module==CorporationRead.Jobs)
+            {
+                var count=await extended.SyncJobsAsync(corp,token,ct);
+                progress.Report(($"已读取 {count} 条军团工业任务",100));
+            }
+            else if(module==CorporationRead.Structures)
+            {
+                var count=await extended.SyncStructuresAsync(corp,token,ct);
+                progress.Report(($"已读取 {count} 条军团建筑记录",100));
+            }
+            else if(module==CorporationRead.Mining)
+            {
+                progress.Report(("正在读取月矿提取周期…",20));
+                var cycles=await extended.SyncExtractionsAsync(corp,token,ct);
+                progress.Report(("正在读取月矿观察者与开采明细…",45));
+                var mining=await MiningAsync(corp,pilot,token,cycles,ct);
+                if(mining.Errors.Count>0)
+                    throw new InvalidDataException($"提取周期和观察者已读取，但有 {mining.Errors.Count} 个观察者的开采明细读取失败，请查看月矿页的明细提示。");
+                progress.Report(($"月矿已刷新 · {cycles.Count} 个提取周期、{mining.Observers.Count} 个观察者",100));
+            }
+            else if(module==CorporationRead.Wallet)
+            {
+                progress.Report(($"正在读取军团余额和分区 {division} 流水与交易…",25));
+                await WalletAsync(corp,pilot,token,division,ct);
+                progress.Report(($"军团钱包已刷新 · 分区 {division}",100));
+            }
+            else throw new ArgumentOutOfRangeException(nameof(module));
+        }
+        catch(EsiHttpException ex) when((int)ex.StatusCode is 401 or 403)
+        {
+            Forget(corp,pilot,module);
+            throw new InvalidOperationException(module.Failure(ex));
+        }
     }
 
     public async Task<CorpDirectorSyncResult> RefreshAsync(long corp,long viewer,IProgress<(string Message,double Percent)>? progress,
@@ -133,6 +203,7 @@ public sealed class CorporationSession
         using var read=CancellationTokenSource.CreateLinkedTokenSource(ct,snapshot.Lifetime.Token);
         var value=await sync.ReadDivisionsAsync(corp,pilot,token,read.Token);
         read.Token.ThrowIfCancellationRequested();
+        chars.SaveModule(pilot,corp,CorporationRead.Divisions.Scope,value,read.Token);
         return snapshot.Divisions=value;
     }
     public Task<ContractsData> ContractsAsync(long corp,long pilot,string token,CancellationToken ct)
@@ -144,7 +215,9 @@ public sealed class CorporationSession
             var names=await api.ResolveNames(chars,list.SelectMany(x=>new[]{x.issuer_id,x.issuer_corporation_id,x.acceptor_id,x.assignee_id,x.start_location_id,x.end_location_id}),read.Token,
                 chars.GrantedScopes(pilot).Contains("esi-universe.read_structures.v1")?token:null);
             read.Token.ThrowIfCancellationRequested();
-            return snapshot.Contracts=new ContractsData(list,names);
+            var data=new ContractsData(list,names);
+            chars.SaveModule(pilot,corp,CorporationRead.Contracts.Scope,data,read.Token);
+            return snapshot.Contracts=data;
         },ct);
     }
     public Task<CorporationProjects.Item[]> ProjectsAsync(long corp,long pilot,bool freelance,string token,CancellationToken ct)
@@ -154,10 +227,26 @@ public sealed class CorporationSession
             using var read=CancellationTokenSource.CreateLinkedTokenSource(ct,snapshot.Lifetime.Token);
             var rows=await projects.ListAsync(corp,freelance,token,read.Token);
             read.Token.ThrowIfCancellationRequested();
+            return SaveProjects(corp,pilot,freelance,rows,null,read.Token);
+        },ct);
+    }
+
+    public CorporationProjects.Item[] SaveProjects(long corp,long pilot,bool freelance,CorporationProjects.Item[] rows,
+        CorporationProjects.Item[]? expected,CancellationToken ct)
+    {
+        var module=freelance?CorporationRead.Freelance:CorporationRead.Projects;
+        var snapshot=Get(corp,pilot,module);
+        lock(snapshot.Lists)
+        {
+            var current=freelance?snapshot.Freelance:snapshot.Projects;
+            // A late detail response must not replace a newer list.
+            if(expected!=null && current!=expected)return current??[];
+            snapshot.Lifetime.Token.ThrowIfCancellationRequested();
+            chars.SaveModule(pilot,corp,module.Scope,rows,ct);
             if(freelance)snapshot.Freelance=rows;
             else snapshot.Projects=rows;
             return rows;
-        },ct);
+        }
     }
 
     public Task<int> WalletAsync(long corp,long pilot,string token,int? division,CancellationToken ct)
@@ -166,7 +255,7 @@ public sealed class CorporationSession
         var snapshot=Get(corp,pilot,CorporationRead.Wallet);
         return snapshot.WalletReads.RunAsync(division??0,async ()=>{
             using var read=CancellationTokenSource.CreateLinkedTokenSource(ct,snapshot.Lifetime.Token);
-            try {return await ReadWalletAsync(snapshot,corp,token,division,read.Token);}
+            try {return await ReadWalletAsync(snapshot,corp,pilot,token,division,read.Token);}
             catch(EsiHttpException e)when((int)e.StatusCode is 401 or 403)
             {
                 if(!read.IsCancellationRequested)Forget(corp,pilot,CorporationRead.Wallet);
@@ -175,11 +264,12 @@ public sealed class CorporationSession
         },ct);
     }
 
-    async Task<int> ReadWalletAsync(Snapshot snapshot,long corp,string token,int? division,CancellationToken ct)
+    async Task<int> ReadWalletAsync(Snapshot snapshot,long corp,long pilot,string token,int? division,CancellationToken ct)
     {
         try
         {
             snapshot.Balances=await extended.ReadBalancesAsync(corp,token,ct);
+            if(snapshot.Balances.Count==7)chars.SaveModule(pilot,corp,CorporationRead.Wallet.Scope,snapshot.Balances,ct);
             snapshot.BalanceError=snapshot.Balances.Count==0?"余额未返回":null;
         }
         catch(EsiHttpException e)when((int)e.StatusCode is 401 or 403 or 420 or 429){throw;}
@@ -195,12 +285,15 @@ public sealed class CorporationSession
                         t=>DateTimeOffset.TryParse(t.Date,out _) && t.TypeId>0 && t.Quantity>0 && t.UnitPrice>0 ? t.TransactionId : 0);
                     await Task.WhenAll(journal,trades);
                     c.ThrowIfCancellationRequested();
-                    snapshot.Wallet[d]=new(DateTimeOffset.UtcNow.ToUnixTimeSeconds(),await journal,await trades);
+                    var data=new WalletDivisionCache(DateTimeOffset.UtcNow.ToUnixTimeSeconds(),await journal,await trades);
+                    chars.SaveModule(pilot,corp,CorporationRead.Wallet.Scope+"/"+d,data,c);
+                    snapshot.Wallet[d]=data;
                     snapshot.WalletErrors.TryRemove(d,out _);
                 }
                 catch(EsiHttpException e)when((int)e.StatusCode is 401 or 420 or 429){throw;}
                 catch(EsiHttpException e)when((int)e.StatusCode==403)
                 {
+                    chars.ForgetModule(pilot,corp,CorporationRead.Wallet.Scope+"/"+d);
                     snapshot.Wallet.TryRemove(d,out _);
                     snapshot.WalletErrors[d]="无权读取";
                 }
@@ -217,9 +310,9 @@ public sealed class CorporationSession
         chars.RefreshAsync(corp,"corp.observers",async ()=>{
             var snapshot=Get(corp,pilot,CorporationRead.Mining);
             using var read=CancellationTokenSource.CreateLinkedTokenSource(ct,snapshot.Lifetime.Token);
-            var sizes=new Dictionary<(long,string),double>();
+            var sizes=new Dictionary<string,double>();
             foreach(var cycle in cycles)
-                if(cycle.ChunkSize is {} size)sizes[(cycle.StructureId,cycle.ChunkArrivalTime??"")]=size;
+                if(cycle.ChunkSize is {} size)sizes[$"{cycle.StructureId}/{cycle.ChunkArrivalTime}"]=size;
             var path=$"/corporation/{corp}/mining/observers/";
             var observers=await CharacterSyncService.ReadPagesAsync<EsiObserverDto>(esi,path,token,read.Token,requirePages:true);
             if(observers.Any(o=>o.ObserverId<=0) || observers.DistinctBy(o=>o.ObserverId).Count()!=observers.Count)
@@ -245,7 +338,19 @@ public sealed class CorporationSession
                 }
             });
             read.Token.ThrowIfCancellationRequested();
-            return snapshot.Mining=new MiningSessionCache(DateTimeOffset.UtcNow.ToUnixTimeSeconds(),observers,ledger,errors,sizes);
+            var buildings = extended.CachedStructureNames(corp);
+            var missing = cycles.Select(c => c.StructureId).Concat(observers.Select(o => o.ObserverId))
+                .Where(id => id >= 1_000_000_000_000 && !buildings.ContainsKey(id));
+            var miners = ledger.Values.SelectMany(rows => rows).Select(r => r.CharacterId);
+            var names = await api.ResolveNames(chars,miners.Concat(missing),read.Token,
+                chars.GrantedScopes(pilot).Contains("esi-universe.read_structures.v1") ? token : null);
+            if (snapshot.Mining?.Names is {} previous)
+                foreach (var id in miners.Concat(missing))
+                    if (previous.TryGetValue(id,out var name)) names.TryAdd(id,name);
+            read.Token.ThrowIfCancellationRequested();
+            var data=new MiningSessionCache(DateTimeOffset.UtcNow.ToUnixTimeSeconds(),observers,ledger,errors,sizes,names);
+            if(errors.Count==0)chars.SaveModule(pilot,corp,CorporationRead.Mining.Scope,data,read.Token);
+            return snapshot.Mining=data;
         },ct);
 
     public sealed record MiningSessionCache(
@@ -253,7 +358,8 @@ public sealed class CorporationSession
         List<EsiObserverDto> Observers,
         Dictionary<long, List<EsiMiningLedgerDto>> Ledger,
         Dictionary<long, string> Errors,
-        Dictionary<(long StructureId, string ChunkArrivalTime), double> ChunkSizes);
+        Dictionary<string, double> ChunkSizes,
+        Dictionary<long,string>? Names = null);
 
     public sealed record WalletDivisionCache(
         long FetchedAtUnix,

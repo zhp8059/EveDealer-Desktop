@@ -51,6 +51,26 @@ public sealed partial class SdeImportService
     }
 
     static readonly string[] Digits=["","I","II","III","IV","V","VI","VII","VIII","IX"];
+    static string PlanetNumber(int index) => index is >0 and <40 ? new string('X',index/10)+Digits[index%10] : index.ToString();
+
+    public Dictionary<int,string> MoonNames(IReadOnlyCollection<int> ids)
+    {
+        Dictionary<int,string> names = new();
+        if (ids.Count == 0) return names;
+        using var db = _db.OpenConnection();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            SELECT object_id,COALESCE(NULLIF(name_zh,''),name_en),planet,moon
+            FROM sde_landmarks JOIN sde_solar_systems USING(system_id)
+            WHERE kind='moon' AND object_id IN (SELECT value FROM json_each($ids))
+              AND planet>0 AND moon>0
+            """;
+        cmd.Parameters.AddWithValue("$ids",JsonSerializer.Serialize(ids));
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            names[reader.GetInt32(0)] = $"{reader.GetString(1)} {PlanetNumber(reader.GetInt32(2))} · 卫星 {reader.GetInt32(3)}";
+        return names;
+    }
 
     public BattleLandmark[] Landmarks(int systemId)
     {
@@ -75,7 +95,7 @@ public sealed partial class SdeImportService
             var kind=reader.GetString(1);
             var star=reader.GetString(9);
             int index=reader.GetInt32(2);
-            var planet=index is >0 and <40?new string('X',index/10)+Digits[index%10]:index.ToString();
+            var planet=PlanetNumber(index);
             var label=kind switch{
                 "sun"=>$"{star} 恒星",
                 "stargate"=>reader.IsDBNull(8)?$"星门 #{id}":$"星门 → {reader.GetString(8)}",

@@ -242,6 +242,26 @@ public sealed class MarketSyncService
         return new HubSyncResult(regionId, hub.Name, serverPages, fetched, stationRows.Count, rawOrderCount, sw.ElapsedMilliseconds);
     }
 
+    readonly SharedRefresh<(int,int),RegionalBook> regional=new();
+
+    public Task<RegionalBook> SyncRegionalBookAsync(int region,int type,CancellationToken ct)
+    {
+        if(region<=0 || type<0)throw new ArgumentOutOfRangeException();
+        region=HistoryRegion(region,type);
+        return regional.RunAsync((region,type),async ()=>
+        {
+            var rows=await CharacterSyncService.ReadPagesAsync<RegionalOrder>(_esi,$"/markets/{region}/orders/",null,ct,
+                requirePages:true,marketType:type);
+            var ids=new HashSet<long>();
+            if(rows.Any(o=>o.type_id<=0 || (type!=0 && o.type_id!=type) || o.order_id<=0 || !ids.Add(o.order_id) || o.price<=0 || o.volume_remain<=0 ||
+                o.location_id<=0 || o.min_volume<0 || o.issued==default || o.duration<=0 || o.duration>3650))
+                throw new InvalidDataException("星域订单数据不完整或重复，已保留原记录。");
+            var book=new RegionalBook(DateTimeOffset.UtcNow,rows);
+            await SaveAsync(()=>_db.ReplaceRegionalBook(region,type,book),ct);
+            return book;
+        },ct);
+    }
+
     public static int HistoryRegion(int region,int type)=>type==44992 ? 19000001 : region;
     internal static IEnumerable<HubInfo> HistoryHubs(int type)=>type==44992
         ? [new HubInfo(19000001,0,"伊甸币全球市场","全球")] : AppConfig.Hubs.Values;
@@ -264,7 +284,8 @@ public sealed class MarketSyncService
         var now = DateTimeOffset.UtcNow;
         var nextUtcDay = new DateTimeOffset(now.UtcDateTime.Date.AddDays(1), TimeSpan.Zero);
         var expires = resp.Expires.HasValue && resp.Expires.Value > nextUtcDay ? resp.Expires.Value : nextUtcDay;
-        await SaveAsync(()=>_db.UpsertMarketHistory(regionId, typeId, rows, now.ToUnixTimeSeconds(), expires.ToUnixTimeSeconds()),ct);
+        await SaveAsync(()=>_db.UpsertMarketHistory(regionId, typeId, rows, now.ToUnixTimeSeconds(), expires.ToUnixTimeSeconds(),
+            confirmedEmpty:resp.StatusCode==System.Net.HttpStatusCode.OK && dto.Count==0),ct);
         return rows;
     }
 

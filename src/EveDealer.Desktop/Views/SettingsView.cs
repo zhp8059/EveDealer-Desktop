@@ -172,7 +172,7 @@ public sealed class SettingsView : UserControl
     private readonly CheckBox _autoFees = new(){Content="按当前角色有效技能（NPC 中立）",Margin=new Thickness(0,0,12,0),ToolTip="无技能快照按 0 级。玩家建筑或指定声望费率请取消勾选并手填。"};
     private readonly TextBox _salesTaxBox = new() { Width = 70, Margin = new Thickness(0, 0, 12, 0) };
     private readonly TextBox _brokerFeeBox = new() { Width = 70, Margin = new Thickness(0, 0, 12, 0) };
-    private readonly CheckBox _autoSyncCheck = new() { Content = "启动检查 SDE，同步吉他、伊甸币、已登录角色、军团数据及今日净值", VerticalAlignment = VerticalAlignment.Center };
+    private readonly CheckBox _autoSyncCheck = new() { Content = "启动检查 SDE，同步吉他、伊甸币和全服参考价", VerticalAlignment = VerticalAlignment.Center };
     private readonly TextBlock _marketInfo = new() { Margin = new Thickness(0, 6, 0, 12), TextWrapping = TextWrapping.Wrap };
 
     // Tab 3: 工业与发明
@@ -702,7 +702,7 @@ public sealed class SettingsView : UserControl
         var s = _services.Db.GetStats(_services.LastDbCheck);
         var sb = new StringBuilder();
         sb.AppendLine($"数据库状态：{s.QuickCheck}");
-        sb.AppendLine($"启动检查 SDE，同步行情、已登录角色、军团数据及今日净值：{(_prefs.AutoSyncOnStartup ? "已开启" : "已关闭")}");
+        sb.AppendLine($"启动检查 SDE 和同步行情：{(_prefs.AutoSyncOnStartup ? "已开启" : "已关闭")}");
         sb.AppendLine($"全服参考价：{s.GlobalPricesCount:N0} 条   |   历史记录：{s.MarketHistoryCount:N0} 条");
         sb.AppendLine();
         sb.AppendLine("各枢纽订单同步状态：");
@@ -1088,7 +1088,7 @@ public sealed class SettingsView : UserControl
         var ok=new Button{Content="继续检查证书",IsDefault=true};
         var cancel=new Button{Content="取消",IsCancel=true,Margin=new(8,0,0,0)};
         var next=new TextBlock{TextWrapping=TextWrapping.Wrap,Margin=new(0,0,0,14),
-            Text="无需安装 SDK。若缺少 HTTPS 回调证书，将单独询问是否信任。随后在浏览器授权，返回后自动同步该角色和今日净值。"};
+            Text="无需安装 SDK。若缺少 HTTPS 回调证书，将单独询问是否信任。随后在浏览器授权，返回后可在角色中心手动刷新当前模块或所有模块。"};
         var actions=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right,Children={ok,cancel}};
         var dlg=new Window{Owner=owner,Title="登录 EVE · 确认统一授权范围",Width=Math.Min(530,SystemParameters.WorkArea.Width),
             MaxHeight=SystemParameters.WorkArea.Height,SizeToContent=SizeToContent.Height,WindowStartupLocation=WindowStartupLocation.CenterOwner,

@@ -24,6 +24,12 @@ public sealed class CorporationSessionTests
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct)
         {
             var path=request.RequestUri!.AbsolutePath.Replace("/latest/","/");
+            if(path=="/universe/names/")
+            {
+                Assert.Null(request.Headers.Authorization);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) {
+                    Content=new StringContent("""[{"id":2,"name":"P2","category":"character"}]""") });
+            }
             var reader=request.Headers.Authorization!.Parameter!;
             Requests.Add((path,reader));
             if(path.EndsWith("/projects") && DelayedProjects!=null)return DelayedProjects.Task;
@@ -253,6 +259,7 @@ public sealed class CorporationSessionTests
             Assert.Equal("生产",shot.Divisions!.WalletName(1));
             Assert.Single(shot.Contracts!.Items);
             Assert.Equal(100,Assert.Single(shot.Mining!.Ledger[17]).Quantity);
+            Assert.Equal("P2",shot.Mining.Names![2]);
             Assert.Empty(shot.Projects!);
             Assert.Empty(shot.Freelance!);
             Assert.Null(session.Find(999,2));

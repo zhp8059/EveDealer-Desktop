@@ -734,7 +734,7 @@ public sealed class IndustryJobsView : UserControl
     {
         if (_scopeCombo.SelectedItem is ScopeOption { OwnerType: "corporation" })
         {
-            MessageBox.Show("请在「军团总监」中选择有权限的角色并刷新军团数据。", "军团同步");
+            MessageBox.Show("请在「军团总监 → 产线占用」选择有权限的角色，点击「刷新当前模块」。", "军团同步");
             return;
         }
         var targetCharacterId = ResolveRefreshCharacterId();
@@ -768,7 +768,7 @@ public sealed class IndustryJobsView : UserControl
         if(_scopeCombo.SelectedItem is ScopeOption {OwnerType:"character",OwnerId:long id})return id;
         return _host.ActiveCharacterId;
     }
-    private static string NormalizeEffectiveStatus(IndustryJobRow job, DateTimeOffset nowUtc)
+    internal static string NormalizeEffectiveStatus(IndustryJobRow job, DateTimeOffset nowUtc)
     {
         var raw = (job.Status ?? "").Trim().ToLowerInvariant();
         if (raw == "active")
@@ -803,7 +803,7 @@ public sealed class IndustryJobsView : UserControl
         _ => string.IsNullOrWhiteSpace(statusCode) ? "未知" : statusCode
     };
 
-    private static string GetActivityLabel(int activityId) => activityId switch
+    internal static string GetActivityLabel(int activityId) => activityId switch
     {
         1 => "制造",
         3 => "时间效率研究 (TE)",
@@ -811,7 +811,7 @@ public sealed class IndustryJobsView : UserControl
         5 => "拷贝",
         7 => "逆向工程",
         8 => "发明",
-        9 => "反应",
+        9 or 11 => "反应",
         _ => $"活动 #{activityId}"
     };
 

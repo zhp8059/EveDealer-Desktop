@@ -74,6 +74,14 @@ public sealed class MarketHistoryProvenanceTests
             await sync.SyncHistoryAsync(Region, Type);
             var unstamped = Assert.Single(db.LoadMarketHistoryFreshness(Region)).Value;
             Assert.Equal(NextMidnight(unstamped.Fetched), unstamped.Expires);
+            esi.Body="[]";
+            await Assert.ThrowsAsync<InvalidDataException>(()=>sync.SyncHistoryAsync(Region,Type));
+            Assert.Equal(unstamped,db.LoadMarketHistoryFreshness(Region)[Type]);
+            Assert.Equal(stored,Assert.Single(db.GetTypeHistory(Region,Type)));
+            Assert.Empty(await sync.SyncHistoryAsync(Region,Type+1));
+            Assert.Empty(db.GetTypeHistory(Region,Type+1,out var checkedAt));
+            Assert.True(checkedAt>0);
+            Assert.Equal(RegionalHistoryState.NoTrades,new TradeEngine(db).CompareRegionalHistory(Type+1,7).Single(r=>r.RegionId==Region).State);
         }
         finally { try { temp.Delete(true); } catch { } }
     }

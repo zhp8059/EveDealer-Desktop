@@ -49,11 +49,11 @@ internal sealed partial class PilotHubView
 
     async Task<Action> Private(List<Person> users,string tab,bool online,CancellationToken ct)
     {
-        if(!online)
+        if(!online && !users.Any(u=>u.Info.Updated!=default))
             return ()=>body.Content=Card(Text(tab switch{
-                "NPC 声望"=>"点击“刷新所有角色数据”查看势力、NPC 军团和代理人的原始声望，以及吉他 4-4 中介费估算。可选择单个角色或全部角色。",
-                "邮件"=>"点击“刷新所有角色数据”查看已授权的邮件。旧授权未含邮件权限时需重新登录，正文只在选中后读取。草稿和标记仅在本地使用。",
-                "合同"=>"点击“刷新所有角色数据”汇总个人合同。双击查看物品，选中拍卖可查看出价。",
+                "NPC 声望"=>"点击“刷新当前模块”查看势力、NPC 军团和代理人的原始声望，以及吉他 4-4 中介费估算。可选择单个角色或全部角色。",
+                "邮件"=>"点击“刷新当前模块”查看已授权的邮件。旧授权未含邮件权限时需重新登录，正文只在选中后读取。草稿和标记仅在本地使用。",
+                "合同"=>"点击“刷新当前模块”汇总个人合同。双击查看物品，选中拍卖可查看出价。",
                 _=>"读取角色忠诚点后，使用本机 LP 商店缓存和市场价格估算兑换收益。"},15));
         var label=tab=="合同"?"个人合同":tab;
         bool Available(Person u)=>tab switch
@@ -75,8 +75,8 @@ internal sealed partial class PilotHubView
         };
         var keys=users.SelectMany(Keys).Where(id=>id>0).Distinct().ToArray();
         var reads=new PilotReads(s.Esi);
-        var names=await reads.ResolveNames(s.Characters,keys,ct);
-        if(tab=="合同")
+        var names=online?await reads.ResolveNames(s.Characters,keys,ct):s.Characters.GetUniverseNames(keys);
+        if(online && tab=="合同")
         {
             foreach(var u in users.Where(u=>u.Info.Contracts!=null && u.Scopes.Split(' ').Contains("esi-universe.read_structures.v1")))
             {

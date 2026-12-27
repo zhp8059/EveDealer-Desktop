@@ -64,7 +64,7 @@ internal sealed partial class PilotHubView
             win.ShowDialog();
         }
 
-        var tools=new WrapPanel{Children={filters,Text("搜索"),search,ButtonOf("最新邮件",()=>LoadPage(true))}};
+        var tools=new WrapPanel{Children={filters,Text("搜索"),search,ButtonOf("最新邮件",()=>Refresh(false))}};
         if(pilot!=null && mail.Count>0)tools.Children.Add(ButtonOf("更早邮件",()=>LoadPage(true,mail.Min(x=>x.Mail.mail_id))));
         var commands=new WrapPanel();
         foreach(var kind in new[]{"写信","回复","回复全部","转发"})commands.Children.Add(ButtonOf(kind,()=>Draft(kind)));

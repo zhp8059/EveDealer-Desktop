@@ -1,4 +1,6 @@
 using EveDealer.Core.Models;
+using EveDealer.Core.Auth;
+using System.Text.Json;
 using Microsoft.Data.Sqlite;
 
 namespace EveDealer.Core.Storage;
@@ -22,6 +24,61 @@ public sealed partial class CharacterStore
         await gate.WaitAsync(ct).ConfigureAwait(false);
         try {return await read().ConfigureAwait(false);}
         finally {gate.Release();}
+    }
+
+    private static readonly JsonSerializerOptions SnapshotJson=new(){IncludeFields=true,IgnoreReadOnlyProperties=true};
+
+    public void SaveModule<T>(long pilot,long corp,string module,T data,CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var payload=TokenProtector.Protect(JsonSerializer.Serialize(data,SnapshotJson));
+        using var conn=_db.OpenConnection();
+        using var cmd=conn.CreateCommand();
+        cmd.CommandText="""
+            INSERT INTO module_snapshots(pilot,corp,module,payload)
+            SELECT $id,$corp,$module,$payload FROM auth_tokens t LEFT JOIN characters c USING(character_id)
+            WHERE t.character_id=$id AND t.needs_relogin=0 AND ($corp=0 OR c.corporation_id=$corp)
+            ON CONFLICT(pilot,corp,module) DO UPDATE SET payload=excluded.payload;
+            """;
+        cmd.Parameters.AddWithValue("$id",pilot);
+        cmd.Parameters.AddWithValue("$corp",corp);
+        cmd.Parameters.AddWithValue("$module",module);
+        cmd.Parameters.AddWithValue("$payload",payload);
+        ct.ThrowIfCancellationRequested();
+        if(cmd.ExecuteNonQuery()!=1)throw new InvalidOperationException("角色授权或军团已变更，请重新选择。");
+    }
+
+    public T? ReadModule<T>(long pilot,long corp,string module) where T:class
+    {
+        using var conn=_db.OpenConnection();
+        using var cmd=conn.CreateCommand();
+        cmd.CommandText="""
+            SELECT m.payload FROM module_snapshots m JOIN auth_tokens t ON t.character_id=m.pilot
+            LEFT JOIN characters c ON c.character_id=m.pilot
+            WHERE m.pilot=$id AND m.corp=$corp AND m.module=$module AND t.needs_relogin=0
+              AND (m.corp=0 OR c.corporation_id=m.corp);
+            """;
+        cmd.Parameters.AddWithValue("$id",pilot);
+        cmd.Parameters.AddWithValue("$corp",corp);
+        cmd.Parameters.AddWithValue("$module",module);
+        if(cmd.ExecuteScalar() is not string payload)return null;
+        try { return JsonSerializer.Deserialize<T>(TokenProtector.Unprotect(payload),SnapshotJson); }
+        catch(Exception ex) when(ex is System.Security.Cryptography.CryptographicException or FormatException or JsonException)
+        {
+            System.Diagnostics.Trace.WriteLine("本地模块快照不可用 "+module);
+            return null;
+        }
+    }
+
+    public void ForgetModule(long pilot,long corp,string module)
+    {
+        using var conn=_db.OpenConnection();
+        using var cmd=conn.CreateCommand();
+        cmd.CommandText="DELETE FROM module_snapshots WHERE pilot=$id AND corp=$corp AND (module=$module OR instr(module,$module||'/')=1)";
+        cmd.Parameters.AddWithValue("$id",pilot);
+        cmd.Parameters.AddWithValue("$corp",corp);
+        cmd.Parameters.AddWithValue("$module",module);
+        cmd.ExecuteNonQuery();
     }
 
     public CharacterStore(DealerDb db)
@@ -58,6 +115,18 @@ public sealed partial class CharacterStore
                 station_id       INTEGER NOT NULL DEFAULT 0,
                 updated_at       INTEGER NOT NULL DEFAULT 0
             );
+
+            CREATE TABLE IF NOT EXISTS module_snapshots (
+                pilot INTEGER NOT NULL, corp INTEGER NOT NULL, module TEXT NOT NULL, payload TEXT NOT NULL,
+                PRIMARY KEY(pilot,corp,module));
+            CREATE TRIGGER IF NOT EXISTS drop_removed_snapshots AFTER DELETE ON auth_tokens
+                BEGIN DELETE FROM module_snapshots WHERE pilot=OLD.character_id; END;
+            CREATE TRIGGER IF NOT EXISTS drop_revoked_snapshots AFTER UPDATE ON auth_tokens
+                WHEN NEW.needs_relogin<>0 OR NEW.scopes<>OLD.scopes
+                BEGIN DELETE FROM module_snapshots WHERE pilot=OLD.character_id; END;
+            CREATE TRIGGER IF NOT EXISTS drop_old_corp_snapshots AFTER UPDATE OF corporation_id ON characters
+                WHEN NEW.corporation_id<>OLD.corporation_id
+                BEGIN DELETE FROM module_snapshots WHERE pilot=OLD.character_id AND corp<>0; END;
 
             CREATE TABLE IF NOT EXISTS corp_hangars (
                 corporation_id INTEGER NOT NULL, division INTEGER NOT NULL, viewer INTEGER NOT NULL, name TEXT NOT NULL,
@@ -163,6 +232,12 @@ public sealed partial class CharacterStore
         using(var migration=conn.BeginTransaction())
         {
             cmd.Transaction=migration;
+            cmd.CommandText="SELECT count(*) FROM pragma_table_info('character_orders') WHERE name='order_range'";
+            if(Convert.ToInt32(cmd.ExecuteScalar())==0)
+            {
+                cmd.CommandText="ALTER TABLE character_orders ADD COLUMN order_range TEXT NOT NULL DEFAULT ''";
+                cmd.ExecuteNonQuery();
+            }
             cmd.CommandText="SELECT count(*) FROM pragma_table_info('industry_jobs') WHERE name='cost_known'";
             if(Convert.ToInt32(cmd.ExecuteScalar())==0)
             {
@@ -767,7 +842,7 @@ public sealed partial class CharacterStore
         return list;
     }
 
-    public void ReplaceCharacterOrders(long characterId, bool activeOnly, IReadOnlyList<CharacterOrderRow> rows)
+    public void ReplaceCharacterOrders(long characterId, bool activeOnly, IReadOnlyList<CharacterOrderRow> rows, DateTimeOffset? expires=null)
     {
         if(characterId<=0 || rows.Any(row=>row.CharacterId!=characterId))
             throw new InvalidDataException("角色归属不符，保留原快照");
@@ -789,16 +864,18 @@ public sealed partial class CharacterStore
                 INSERT INTO character_orders (
                     character_id, order_id, type_id, region_id, location_id,
                     is_buy, is_corporation, price, volume_total, volume_remain,
-                    min_volume, issued, duration, state
+                    min_volume, issued, duration, state, order_range
                 ) VALUES (
                     $cid, $oid, $tid, $reg, $loc,
                     $buy, $corp, $price, $vt, $vr,
-                    $min, $iss, $dur, $state
+                    $min, $iss, $dur, $state, $range
                 )
                 ON CONFLICT(character_id, order_id) DO UPDATE SET
                     price = excluded.price,
                     volume_remain = excluded.volume_remain,
-                    state = excluded.state;
+                    order_range = excluded.order_range,
+                    state = excluded.state
+                WHERE excluded.state='active' OR character_orders.state!='active';
                 """;
             var pCid = ins.Parameters.Add("$cid", SqliteType.Integer);
             var pOid = ins.Parameters.Add("$oid", SqliteType.Integer);
@@ -814,6 +891,7 @@ public sealed partial class CharacterStore
             var pIss = ins.Parameters.Add("$iss", SqliteType.Text);
             var pDur = ins.Parameters.Add("$dur", SqliteType.Integer);
             var pState = ins.Parameters.Add("$state", SqliteType.Text);
+            var pRange = ins.Parameters.Add("$range", SqliteType.Text);
             pCid.Value = characterId;
             foreach (var r in rows)
             {
@@ -830,10 +908,20 @@ public sealed partial class CharacterStore
                 pIss.Value = r.Issued;
                 pDur.Value = r.Duration;
                 pState.Value = r.State;
+                pRange.Value = r.Range;
                 ins.ExecuteNonQuery();
             }
         }
-        if(activeOnly) Stamp(tx,characterId,"orders");
+        if(activeOnly)
+        {
+            Stamp(tx,characterId,"orders");
+            using var cache=conn.CreateCommand();
+            cache.Transaction=tx;
+            cache.CommandText="INSERT OR REPLACE INTO snapshot_times VALUES($id,'orders.expires',$expires)";
+            cache.Parameters.AddWithValue("$id",characterId);
+            cache.Parameters.AddWithValue("$expires",expires?.ToUnixTimeSeconds()??0);
+            cache.ExecuteNonQuery();
+        }
         tx.Commit();
     }
 
@@ -841,7 +929,7 @@ public sealed partial class CharacterStore
     {
         using var conn = _db.OpenConnection();
         using var cmd = conn.CreateCommand();
-        var sql = "SELECT character_id, order_id, type_id, region_id, location_id, is_buy, is_corporation, price, volume_total, volume_remain, min_volume, issued, duration, state FROM character_orders WHERE 1=1";
+        var sql = "SELECT character_id, order_id, type_id, region_id, location_id, is_buy, is_corporation, price, volume_total, volume_remain, min_volume, issued, duration, state, order_range FROM character_orders WHERE 1=1";
         if (characterId.HasValue) { sql += " AND character_id = $cid"; cmd.Parameters.AddWithValue("$cid", characterId.Value); }
         if (activeOnly == true) sql += " AND state = 'active'";
         else if (activeOnly == false) sql += " AND state != 'active'";
@@ -850,7 +938,7 @@ public sealed partial class CharacterStore
         using var r = cmd.ExecuteReader();
         var list = new List<CharacterOrderRow>();
         while (r.Read())
-            list.Add(new CharacterOrderRow(r.GetInt64(0), r.GetInt64(1), r.GetInt32(2), r.GetInt32(3), r.GetInt64(4), r.GetInt32(5) != 0, r.GetInt32(6) != 0, r.GetDouble(7), r.GetInt64(8), r.GetInt64(9), r.GetInt64(10), r.GetString(11), r.GetInt32(12), r.GetString(13)));
+            list.Add(new CharacterOrderRow(r.GetInt64(0), r.GetInt64(1), r.GetInt32(2), r.GetInt32(3), r.GetInt64(4), r.GetInt32(5) != 0, r.GetInt32(6) != 0, r.GetDouble(7), r.GetInt64(8), r.GetInt64(9), r.GetInt64(10), r.GetString(11), r.GetInt32(12), r.GetString(13)) { Range=r.GetString(14) });
         return list;
     }
 

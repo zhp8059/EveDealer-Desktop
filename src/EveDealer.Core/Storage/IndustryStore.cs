@@ -36,7 +36,7 @@ public sealed class IndustryStore
         return ores;
     }
 
-    public Dictionary<int,string> ShipNames(int[] types,Dictionary<int,int>? groups=null)
+    public Dictionary<int,string> ShipNames(int[] types,Dictionary<int,int>? groups=null,bool includeGroup=true)
     {
         var names=new Dictionary<int,string>();
         using var c=_db.OpenConnection();
@@ -50,7 +50,7 @@ public sealed class IndustryStore
         using var r=cmd.ExecuteReader();
         while(r.Read())
         {
-            names[r.GetInt32(0)]=r.GetString(1)+" · "+r.GetString(2);
+            names[r.GetInt32(0)]=includeGroup?r.GetString(1)+" · "+r.GetString(2):r.GetString(1);
             if(groups!=null && !r.IsDBNull(3))groups[r.GetInt32(0)]=r.GetInt32(3);
         }
         return names;

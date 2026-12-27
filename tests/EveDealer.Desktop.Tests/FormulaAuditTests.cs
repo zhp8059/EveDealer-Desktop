@@ -65,6 +65,78 @@ public sealed class FormulaAuditTests
         Assert.Null(CorpDirectorView.FuelBudget(fuel,35835,[]).Day);
     }
 
+    [Theory]
+    [InlineData("Manufacturing (Standard)", "Manufacturing (Capital)")]
+    [InlineData("制造（标准）", "制造（旗舰）")]
+    public void EngineeringFuelUsesTheOnlineManufacturingServices(string standard,string capital)
+    {
+        Dictionary<int,(int,double?,double?,double?)> fuel = new()
+        {
+            [35825]=(1404,null,null,-25), [35826]=(1404,null,null,-25),
+            [35878]=(1415,12,864,null), [35881]=(1415,24,1728,null)
+        };
+        var small = CorpDirectorView.FuelBudget(fuel,35825,[new(standard,"online",0)]);
+        var large = CorpDirectorView.FuelBudget(fuel,35826,[new(standard,"online",0),new(capital,"online",0)]);
+        Assert.Equal(216,small.Day);
+        Assert.Equal(648,large.Day);
+        Assert.Equal(0,large.Gas);
+        Assert.Equal(216,CorpDirectorView.FuelBudget(fuel,35826,[new(capital,"offline",0),new("","online",35878)]).Day);
+    }
+
+    [Fact]
+    public void FuelServiceNamesMatchTheSixteenPublishedModules()
+    {
+        (string service,int id)[] modules = [
+            ("Manufacturing (Standard)",35878),("Manufacturing (Capital)",35881),("Manufacturing (Supercapital)",35877),
+            ("Invention",35886),("Standup Research Lab I",35891),("Standup Hyasyoda Research Lab",45550),
+            ("Jump Gate",35913),("Cynosural Field Generator",35912),("Cynosural System Jammer",35914),
+            ("Cloning",35894),("Market",35892),("Composite Reactions",45537),("Hybrid Reactions",45538),
+            ("Biochemical Reactions",45539),("Reprocessing",35899),("Moon Drilling",45009)];
+        foreach(var (service,id) in modules)
+            Assert.Equal(id,new CorpDirectorView.StructureServiceItem(service,"online",0).ModuleFor(35825));
+    }
+
+    [Fact]
+    public void FuelVariantsRequireOneMatchingVersionAndUseFactionBonuses()
+    {
+        Dictionary<int,(int,double?,double?,double?)> fuel = new()
+        {
+            [35825]=(1404,null,null,-25), [47515]=(1657,null,null,-50), [47516]=(1657,null,null,-25),
+            [35891]=(1415,12,864,null), [45550]=(1415,10,720,null),
+            [35912]=(1324,15,1080,null), [35913]=(1324,30,2160,null), [35914]=(1324,40,2880,null)
+        };
+        CorpDirectorView.StructureServiceItem lab = new("Research","online",0);
+        var unknown = CorpDirectorView.ResolveService(fuel,35825,lab,null);
+        Assert.Contains("版本待确认",unknown.Usage);
+        Assert.Contains("180",unknown.Usage);
+        Assert.Contains("216",unknown.Usage);
+        Assert.Null(CorpDirectorView.FuelBudget(fuel,35825,[unknown]).Day);
+        Assert.Equal(0,lab.ModuleFor(35825,[35891,45550]));
+        Assert.Equal(45550,lab.ModuleFor(35825,[35878,45550]));
+        Assert.Equal(35891,(lab with { ModuleTypeId=35891 }).ModuleFor(35825,[45550]));
+        Assert.Equal(180,CorpDirectorView.FuelBudget(fuel,35825,[new("屹立三岛研究实验室*","online",0)]).Day);
+        Assert.Equal(144,CorpDirectorView.FuelBudget(fuel,47515,[new("屹立研究实验室 I","online",0)]).Day);
+        Assert.Equal(288,CorpDirectorView.FuelBudget(fuel,47516,[new("屹立研究实验室 I","online",0)]).Day);
+        foreach (var (hull,daily) in new[]{(35840,360),(35841,720),(37534,960)})
+            Assert.Equal(daily,CorpDirectorView.FuelBudget(fuel,hull,[new("","online",0)]).Day);
+    }
+
+    [Fact]
+    public void MetenoxUsesDedicatedFuelAndGasOnlyWhenOnline()
+    {
+        var online = CorpDirectorView.FuelBudget([],81826,[new("Moon Drilling","online",0)]);
+        Assert.Equal(120,online.Day);
+        Assert.Equal(3600,online.Gas);
+        Assert.Equal(1000,online.Start);
+        var offline = CorpDirectorView.FuelBudget([],81826,[new("","offline",82941)]);
+        Assert.Equal(0,offline.Day);
+        Assert.Equal(0,offline.Gas);
+        Assert.Null(CorpDirectorView.FuelBudget([],81826,[]).Day);
+        Assert.Null(CorpDirectorView.FuelBudget([],81826,[new("","cleanup",82941)]).Day);
+        Assert.Equal("护盾可受攻击",CorpDirectorView.StructureStateLabel("shield_vulnerable"));
+        Assert.Equal("未知状态",CorpDirectorView.StructureStateLabel("something_new"));
+    }
+
     [Fact]
     public void MixedCargoCannotAssumeAllShipsArePackaged()
     {

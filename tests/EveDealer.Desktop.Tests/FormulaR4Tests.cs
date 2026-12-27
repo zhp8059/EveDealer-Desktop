@@ -66,7 +66,6 @@ public sealed class FormulaR4Tests : IDisposable
         app.ExtendedStore.ReplaceSdeExtendedData([],[],[new(101,"商店","Store",null,"A","[]",true,false)]);
         var offer=new LpOfferRow(101,1,10,1,10,0,0,"[]");
         app.ExtendedStore.ReplaceLpOffers(101,[offer]);
-        app.VerifiedLpCopies[(app.Db.GetSdeMeta("build_number",""),offer)]=1;
         var products=new ProductAnalysisService(app.Db);
         var query=new ProductAnalysisQuery{Mode=AnalysisMode.Manufacture,IndexReliable=true,InstallationPercent=4.25};
         void Check(bool valid)
@@ -399,17 +398,8 @@ public sealed class FormulaR4Tests : IDisposable
     }
 
     [Fact]
-    public void LpCostAndRunsAreOfferSpecific()
+    public void LpNetValueIncludesInstallationAndExchangeCosts()
     {
-        var offer=new LpOfferRow(1000084,1,98846,1,270000,375000000,0,"[]");
-        Assert.Equal(5,LpStoreView.LicensedRuns(offer));
-        Assert.Null(LpStoreView.LicensedRuns(offer with {CorporationId=1000179}));
-        Assert.Equal(5,LpStoreView.LicensedRuns(offer with {CorporationId=1000179,LpCost=150000}));
-        Assert.Null(LpStoreView.LicensedRuns(offer with {Quantity=2}));
-        var bomb=new LpOfferRow(1000035,4323,15932,5,168750,67500000,0,"[]");
-        Assert.Equal(5,LpStoreView.LicensedRuns(bomb));
-        Assert.Null(LpStoreView.LicensedRuns(bomb with {Quantity=1}));
-        Assert.Null(LpStoreView.LicensedRuns(bomb with {OfferId=4324}));
         var loss=LpStoreView.NetValue(200000,50000,20000,30000,120000,1000,0,true);
         Assert.Equal(-20000,loss.Profit);
         Assert.Equal(-20,loss.Ratio);

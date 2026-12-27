@@ -36,7 +36,8 @@ public sealed class CorpDirectorView : UserControl
     // 顶部栏控件
     private readonly ComboBox _corpCombo = new() { Width = 280, VerticalAlignment = VerticalAlignment.Center };
     private readonly ComboBox _viewerCombo = new() { Width = 180, VerticalAlignment = VerticalAlignment.Center };
-    private readonly Button _refreshCorpButton = new() { Content = "刷新军团数据", VerticalAlignment = VerticalAlignment.Center };
+    private readonly Button _refreshCorpButton = new() { Content = "刷新当前模块", VerticalAlignment = VerticalAlignment.Center };
+    private readonly Button _refreshAllButton = new() { Content = "刷新所有模块", Margin = new Thickness(6,0,0,0) };
     private readonly TextBlock _overviewText = new()
     {
         TextWrapping = TextWrapping.Wrap,
@@ -109,18 +110,43 @@ public sealed class CorpDirectorView : UserControl
         root.Children.Add(_overviewText);
 
         var tabs = new TabControl { Margin = new Thickness(0, 2, 0, 0) };
-        tabs.Items.Add(BuildJobsTab());
-        tabs.Items.Add(BuildStructuresTab());
-        tabs.Items.Add(BuildMiningTab());
-        tabs.Items.Add(BuildWalletTab());
+        void AddTab(TabItem tab, Func<Task> refresh)
+        {
+            tab.Tag = refresh;
+            tabs.Items.Add(tab);
+        }
+        AddTab(BuildJobsTab(), () => RefreshSectionAsync(CorporationRead.Jobs, LoadJobs));
+        AddTab(BuildStructuresTab(), () => RefreshSectionAsync(CorporationRead.Structures, LoadStructures));
+        AddTab(BuildMiningTab(), () => RefreshSectionAsync(CorporationRead.Mining, LoadMining));
+        AddTab(BuildWalletTab(), () => RefreshSectionAsync(CorporationRead.Wallet, LoadWallet));
         _departments = new(_services, Core.Services.PilotReads.Resource.Divisions, () => _viewerCharacterId, () => _corpId)
         { DivisionNames = InitWalletDivisions };
         _corpContracts = new(_services, Core.Services.PilotReads.Resource.CorpContracts, () => _viewerCharacterId, () => _corpId);
-        tabs.Items.Add(new TabItem { Header = "机库与钱包部门", Content = _departments });
-        tabs.Items.Add(new TabItem { Header = "军团合同", Content = _corpContracts });
+        AddTab(new TabItem { Header = "机库与钱包部门", Content = _departments }, _departments.ReadListAsync);
+        AddTab(new TabItem { Header = "军团合同", Content = _corpContracts }, _corpContracts.ReadListAsync);
         _projects = new(_services, () => (_viewerCharacterId, _corpId,
             _viewerScopes.Contains(CorporationProjects.ProjectsScope), _viewerScopes.Contains(CorporationProjects.FreelanceScope)));
-        tabs.Items.Add(new TabItem { Header = "军团项目", Content = _projects });
+        AddTab(new TabItem { Header = "军团项目", Content = _projects }, _projects.Reload);
+        async void Refresh(object sender, RoutedEventArgs e)
+        {
+            if (!_refreshCorpButton.IsEnabled || tabs.SelectedItem is not TabItem { Tag: Func<Task> refresh }) return;
+            if (!_corpId.HasValue || !_viewerCharacterId.HasValue)
+            {
+                MessageBox.Show("请先选择军团和用于读取的角色。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            _refreshCorpButton.IsEnabled = _refreshAllButton.IsEnabled = _miningRefreshButton.IsEnabled = _walletRefreshButton.IsEnabled = false;
+            try
+            {
+                if (sender == _refreshAllButton) await RefreshAllAsync(_corpId.Value, _viewerCharacterId.Value);
+                else await refresh();
+            }
+            finally { _refreshCorpButton.IsEnabled = _refreshAllButton.IsEnabled = _miningRefreshButton.IsEnabled = _walletRefreshButton.IsEnabled = true; }
+        }
+        _refreshCorpButton.Click += Refresh;
+        _refreshAllButton.Click += Refresh;
+        _miningRefreshButton.Click += Refresh;
+        _walletRefreshButton.Click += Refresh;
         Grid.SetRow(tabs, 2);
         root.Children.Add(tabs);
 
@@ -175,8 +201,10 @@ public sealed class CorpDirectorView : UserControl
         _refreshCorpButton.Margin = new Thickness(12, 0, 0, 0);
         _refreshCorpButton.SetResourceReference(FrameworkElement.StyleProperty, "PrimaryButtonStyle");
         bar.Children.Add(_refreshCorpButton);
+        _refreshAllButton.ToolTip = "用当前读取角色刷新所选军团的所有已授权模块，含库存、蓝图、七个钱包分区及两类项目。";
+        bar.Children.Add(_refreshAllButton);
 
-        _refreshCorpButton.ToolTip = "刷新当前军团全部已授权模块，包括月矿明细、所有钱包分区、部门、合同、军团项目与自由职业。";
+        _refreshCorpButton.ToolTip = "仅刷新当前标签。钱包只读取余额和所选分区明细，项目只读取当前分类。";
 
         return bar;
     }
@@ -200,7 +228,7 @@ public sealed class CorpDirectorView : UserControl
         var topPanel = new Grid();
         topPanel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         topPanel.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        var facHeader = MakeLabel("设施汇总", new Thickness(0, 2, 0, 2));
+        var facHeader = MakeLabel("当前占用（含暂停和待交付）", new Thickness(0, 2, 0, 2));
         Grid.SetRow(facHeader, 0);
         topPanel.Children.Add(facHeader);
 
@@ -262,6 +290,9 @@ public sealed class CorpDirectorView : UserControl
 
         DockPanel.SetDock(_fuelCombo, Dock.Left);
         bar.Children.Add(_fuelCombo);
+        var catalog = new Button { Content = "服务燃料清单", Margin = new Thickness(8,0,0,0) };
+        catalog.Click += (_,_) => ShowFuelCatalog();
+        bar.Children.Add(catalog);
 
         _fuelSummaryText.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
         bar.Children.Add(_fuelSummaryText);
@@ -272,12 +303,13 @@ public sealed class CorpDirectorView : UserControl
         AddTextColumn(_structureGrid, "建筑", nameof(StructureRowVm.Name), new DataGridLength(185), _leftCellStyle);
         AddTextColumn(_structureGrid, "类型", nameof(StructureRowVm.TypeName), new DataGridLength(130), _leftCellStyle);
         AddTextColumn(_structureGrid, "星系", nameof(StructureRowVm.SystemName), new DataGridLength(95), _leftCellStyle);
-        AddTextColumn(_structureGrid, "状态", nameof(StructureRowVm.State), new DataGridLength(82), _centerCellStyle);
+        AddTextColumn(_structureGrid, "状态", nameof(StructureRowVm.State), new DataGridLength(110), _centerCellStyle);
         AddTextColumn(_structureGrid, "燃料到期", nameof(StructureRowVm.FuelExpiresDisplay), new DataGridLength(125), _leftCellStyle);
         AddTextColumn(_structureGrid, "剩余", nameof(StructureRowVm.RemainingText), new DataGridLength(92), _rightCellStyle);
         AddTextColumn(_structureGrid, "在线服务", nameof(StructureRowVm.ServicesRatio), new DataGridLength(78), _centerCellStyle);
         Meter(_structureGrid, "服务在线率", nameof(StructureRowVm.OnlinePercent));
-        AddTextColumn(_structureGrid, "燃料/天", nameof(StructureRowVm.FuelPerDayDisplay), new DataGridLength(90), _rightCellStyle);
+        AddTextColumn(_structureGrid, "燃料块/天", nameof(StructureRowVm.FuelPerDayDisplay), new DataGridLength(95), _rightCellStyle);
+        AddTextColumn(_structureGrid, "岩浆气/天", nameof(StructureRowVm.GasDisplay), new DataGridLength(90), _rightCellStyle);
         AddTextColumn(_structureGrid, "费用/天", nameof(StructureRowVm.CostPerDayDisplay), new DataGridLength(1, DataGridLengthUnitType.Star), _rightCellStyle);
 
         Grid.SetRow(_structureGrid, 1);
@@ -329,7 +361,7 @@ public sealed class CorpDirectorView : UserControl
         topPanel.Children.Add(extHeader);
 
         AddTextColumn(_miningExtractionGrid, "建筑", nameof(MiningExtractionVm.StructureName), new DataGridLength(180), _leftCellStyle);
-        AddTextColumn(_miningExtractionGrid, "卫星", nameof(MiningExtractionVm.MoonName), new DataGridLength(130), _leftCellStyle);
+        AddTextColumn(_miningExtractionGrid, "卫星", nameof(MiningExtractionVm.MoonName), new DataGridLength(190), _leftCellStyle);
         AddTextColumn(_miningExtractionGrid, "提取开始", nameof(MiningExtractionVm.StartDisplay), new DataGridLength(125), _leftCellStyle);
         AddTextColumn(_miningExtractionGrid, "到达时间", nameof(MiningExtractionVm.ChunkDisplay), new DataGridLength(125), _leftCellStyle);
         AddTextColumn(_miningExtractionGrid, "自然衰减", nameof(MiningExtractionVm.DecayDisplay), new DataGridLength(125), _leftCellStyle);
@@ -355,7 +387,7 @@ public sealed class CorpDirectorView : UserControl
         Grid.SetRow(obsHeader, 0);
         bottomPanel.Children.Add(obsHeader);
 
-        AddTextColumn(_miningObserverGrid, "观察者", nameof(MiningObserverVm.ObserverId), new DataGridLength(115), _leftCellStyle);
+        AddTextColumn(_miningObserverGrid, "观察者 ID", nameof(MiningObserverVm.ObserverId), new DataGridLength(130), _leftCellStyle);
         AddTextColumn(_miningObserverGrid, "建筑", nameof(MiningObserverVm.StructureName), new DataGridLength(180), _leftCellStyle);
         AddTextColumn(_miningObserverGrid, "类型", nameof(MiningObserverVm.TypeLabel), new DataGridLength(85), _leftCellStyle);
         AddTextColumn(_miningObserverGrid, "最近更新", nameof(MiningObserverVm.LastUpdatedDisplay), new DataGridLength(125), _leftCellStyle);
@@ -459,13 +491,6 @@ public sealed class CorpDirectorView : UserControl
         if(names!=null)LoadWallet();
     }
 
-    private async Task ReadDivisionNames(long corpId,long pilot)
-    {
-        if(IsLoaded && _corpId==corpId && _viewerCharacterId==pilot && Session?.Divisions==null &&
-           _viewerScopes.Contains(Core.Services.PilotReads.Required(Core.Services.PilotReads.Resource.Divisions)))
-            await _departments.ReadDivisions();
-    }
-
     private void WireEvents()
     {
         _corpCombo.SelectionChanged += (_, _) =>
@@ -481,8 +506,6 @@ public sealed class CorpDirectorView : UserControl
             OnViewerSelected();
         };
 
-        _refreshCorpButton.Click += OnRefreshCorpDataClick;
-
         _fuelCombo.SelectionChanged += (_, _) =>
         {
             if (_loading) return;
@@ -491,14 +514,12 @@ public sealed class CorpDirectorView : UserControl
 
         _structureGrid.SelectionChanged += (_, _) => ShowStructureDetail();
         _miningObserverGrid.SelectionChanged += (_, _) => ShowMiningDetail();
-        _miningRefreshButton.Click += OnRefreshMiningClick;
 
         _walletDivisionCombo.SelectionChanged += (_, _) =>
         {
             if (_loading) return;
             LoadWalletDivision();
         };
-        _walletRefreshButton.Click += OnRefreshWalletClick;
     }
 
     // ------------------------------------------------------------------
@@ -533,7 +554,7 @@ public sealed class CorpDirectorView : UserControl
                 _viewerScopes.Clear();
                 _viewerCombo.Items.Clear();
                 _overviewText.Visibility = Visibility.Visible;
-                _overviewText.Text = "当前角色无可用军团。请刷新角色资料或手动选择军团。";
+                _overviewText.Text = "当前角色无可用军团。请在角色中心刷新总览或手动选择军团。";
                 ClearAllViews();
                 InitWalletDivisions();
                 _departments.EnsurePilot();
@@ -666,7 +687,6 @@ public sealed class CorpDirectorView : UserControl
         OnViewerSelected();
         LoadOverview();
         LoadJobs();
-        LoadStructures();
     }
 
     private void OnViewerSelected()
@@ -684,6 +704,8 @@ public sealed class CorpDirectorView : UserControl
             _viewerCharacterId = null;
             _viewerScopes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         }
+        if (_corpId is long corp && _viewerCharacterId is long pilot)
+            _services.Corporations.Restore(corp,pilot);
         _departments.ApplySnapshot(_viewerScopes);
         _corpContracts.ApplySnapshot(_viewerScopes);
         _projects.EnsurePilot();
@@ -693,6 +715,7 @@ public sealed class CorpDirectorView : UserControl
             InitWalletDivisions();
         LoadWallet();
         LoadMining();
+        LoadStructures();
     }
 
     private void UpdateScopeHints()
@@ -765,7 +788,7 @@ public sealed class CorpDirectorView : UserControl
             card.ToolTip = $"{corpName} · {label} · " + (stamped ? FormatTimestamp(ts) : value=="—" ? "未同步" : "本地记录，时间未知");
             _metrics.Children.Add(card);
         }
-        Metric("工业任务","jobs");
+        Metric("工业任务记录（含历史）","jobs");
         Metric("蓝图","blueprints");
         Metric("库存条目","assets");
         Metric("建筑记录","structures");
@@ -812,9 +835,15 @@ public sealed class CorpDirectorView : UserControl
         {
             var endUtc = ParseIsoUtc(j.EndDate);
             var remainingSec = endUtc.HasValue ? (endUtc.Value - now).TotalSeconds : (double?)null;
-            var remainingText = remainingSec.HasValue
-                ? (remainingSec.Value > 0 ? FormatDuration(remainingSec.Value) : "已到时间")
-                : "-";
+            var status = IndustryJobsView.NormalizeEffectiveStatus(j, now);
+            var remainingText = status switch
+            {
+                "active" when remainingSec > 0 => FormatDuration(remainingSec.Value),
+                "ready" when j.Status == "active" => "预计完成，待同步",
+                "ready" => "待交付",
+                "paused" => "已暂停",
+                _ => "—"
+            };
 
             var facId = j.FacilityId > 0 ? j.FacilityId : j.StationId;
             string facName;
@@ -827,13 +856,12 @@ public sealed class CorpDirectorView : UserControl
 
             var bpName = typeNames.TryGetValue(j.BlueprintTypeId, out var bn) ? bn : "";
             var prodName = j.ProductTypeId.HasValue && typeNames.TryGetValue(j.ProductTypeId.Value, out var pn) ? pn : "";
-            var statusLabel = GetJobStatusLabel(j.Status);
-            var activityName = GetActivityLabel(j.ActivityId)+j.RunNote;
-
             jobRows.Add(new CorpJobRowVm(
                 facId,
-                statusLabel,
-                activityName,
+                status is "active" or "ready" or "paused",
+                j.ActivityId,
+                IndustryJobsView.GetStatusLabel(status),
+                IndustryJobsView.GetActivityLabel(j.ActivityId)+j.RunNote,
                 prodName,
                 bpName,
                 j.Runs,
@@ -843,11 +871,9 @@ public sealed class CorpDirectorView : UserControl
                 j.EndDate));
         }
 
-        jobRows.Sort((a, b) => string.CompareOrdinal(a.EndDateRaw, b.EndDateRaw));
-
-        // 设施汇总（1:1 复刻 app/dealer/corp.py facility_summary）
-        var facGroups = new Dictionary<string, (string Name, int Jobs, int Runs, Dictionary<string, int> Acts, Dictionary<string, int> Sts)>(StringComparer.Ordinal);
-        foreach (var jr in jobRows)
+        var current = jobRows.Where(j => j.OccupiesSlot).OrderBy(j => j.EndDateRaw).ToList();
+        var facGroups = new Dictionary<string, (string Name, int Jobs, long Runs, Dictionary<string, int> Acts, Dictionary<string, int> Sts)>(StringComparer.Ordinal);
+        foreach (var jr in current)
         {
             var key = jr.FacilityId > 0 ? jr.FacilityId.ToString(CultureInfo.InvariantCulture) : jr.FacilityName;
             if (!facGroups.TryGetValue(key, out var g))
@@ -858,7 +884,7 @@ public sealed class CorpDirectorView : UserControl
             }
 
             g.Jobs += 1;
-            if(jr.ActivityName==GetActivityLabel(1))g.Runs += jr.Runs;
+            if(jr.ActivityId == 1)g.Runs += jr.Runs;
             var actKey = string.IsNullOrWhiteSpace(jr.ActivityName) ? "未知" : jr.ActivityName;
             var stKey = string.IsNullOrWhiteSpace(jr.StatusLabel) ? "未知" : jr.StatusLabel;
             g.Acts[actKey] = g.Acts.TryGetValue(actKey, out var ac) ? ac + 1 : 1;
@@ -870,7 +896,7 @@ public sealed class CorpDirectorView : UserControl
             .Select(g => new FacilitySummaryVm(
                 g.Name,
                 g.Jobs,
-                g.Jobs * 100d / Math.Max(jobRows.Count,1),
+                g.Jobs * 100d / current.Count,
                 g.Runs,
                 string.Join("、", g.Acts.OrderByDescending(kv => kv.Value).Select(kv => $"{kv.Key}×{kv.Value}")),
                 string.Join("、", g.Sts.OrderByDescending(kv => kv.Value).Select(kv => $"{kv.Key}×{kv.Value}"))))
@@ -880,11 +906,11 @@ public sealed class CorpDirectorView : UserControl
             .ToList();
 
         _facilityGrid.ItemsSource = summaryRows;
-        _jobGrid.ItemsSource = jobRows;
+        _jobGrid.ItemsSource = current.Concat(jobRows.Where(j => !j.OccupiesSlot).OrderByDescending(j => j.EndDateRaw)).ToList();
 
-        var totalRuns = jobRows.Where(j=>j.ActivityName==GetActivityLabel(1)).Sum(j => (long)j.Runs);
+        var totalRuns = summaryRows.Sum(r => r.Runs);
         var statusCounts = new Dictionary<string, int>(StringComparer.Ordinal);
-        foreach (var j in jobRows)
+        foreach (var j in current)
         {
             var st = string.IsNullOrWhiteSpace(j.StatusLabel) ? "未知" : j.StatusLabel;
             statusCounts[st] = statusCounts.TryGetValue(st, out var c) ? c + 1 : 1;
@@ -893,7 +919,7 @@ public sealed class CorpDirectorView : UserControl
             ? "无项目"
             : string.Join("、", statusCounts.Select(kv => $"{kv.Key}×{kv.Value}"));
 
-        _jobsSummaryText.Text = $"本地快照 · 项目 {jobRows.Count} 个 ｜ 设施 {summaryRows.Count} 个 ｜ 制造流程 {totalRuns} ｜ {statusText}";
+        _jobsSummaryText.Text = $"本地快照 · 当前占用 {current.Count} 个 ｜ 设施 {summaryRows.Count} 个 ｜ 制造流程 {totalRuns} ｜ {statusText} ｜ 其他记录 {jobRows.Count-current.Count} 条";
     }
 
     private void LoadStructures()
@@ -913,20 +939,15 @@ public sealed class CorpDirectorView : UserControl
 
         var fuel=_services.IndustryStore.FuelAttributes();
         var raw = _services.ExtendedStore.ListCorpStructures(_corpId.Value);
+        var gasPrice = raw.Any(s => s.TypeId == Metenox) ? LoadReferencePrices([81143]).GetValueOrDefault(81143) : 0;
         var typeIds = new HashSet<int>();
         var sysIds = new HashSet<int>();
-        var parsedServicesMap = new Dictionary<long, List<StructureServiceItem>>();
+        var fitted = FittedModules(_corpId.Value);
 
         foreach (var s in raw)
         {
             if (s.TypeId > 0) typeIds.Add(s.TypeId);
             if (s.SystemId > 0) sysIds.Add(s.SystemId);
-            var svcs = ParseStructureServices(s.ServicesJson);
-            parsedServicesMap[s.StructureId] = svcs;
-            foreach (var svc in svcs)
-            {
-                if (svc.ModuleTypeId > 0) typeIds.Add(svc.ModuleTypeId);
-            }
         }
 
         var typeNames = LoadTypeNames(typeIds);
@@ -936,14 +957,8 @@ public sealed class CorpDirectorView : UserControl
         var rows = new List<StructureRowVm>(raw.Count);
         foreach (var s in raw)
         {
-            var svcs = parsedServicesMap[s.StructureId]
-                .Select(svc => svc with
-                {
-                    Name = !string.IsNullOrWhiteSpace(svc.Name)
-                        ? svc.Name
-                        : (svc.ModuleTypeId > 0 && typeNames.TryGetValue(svc.ModuleTypeId, out var sn) ? sn : "未知服务")
-                })
-                .ToList();
+            var svcs = ParseStructureServices(s.ServicesJson)
+                .Select(svc => ResolveService(fuel,s.TypeId,svc,fitted.GetValueOrDefault(s.StructureId))).ToList();
 
             var onlineCount = svcs.Count(svc => string.Equals(svc.State, "online", StringComparison.OrdinalIgnoreCase));
             var expiresUtc = ParseIsoUtc(s.FuelExpires);
@@ -952,8 +967,9 @@ public sealed class CorpDirectorView : UserControl
                 ? (remainingSec.Value > 0 ? FormatDuration(remainingSec.Value) : "已到期")
                 : "-";
 
-            var (fuelPerDay,once)=FuelBudget(fuel,s.TypeId,svcs);
-            double? costPerDay=fuelPrice>0?fuelPerDay*fuelPrice:null;
+            var (fuelPerDay,once,gas)=FuelBudget(fuel,s.TypeId,svcs);
+            double? costPerDay = fuelPerDay == 0 ? 0 : fuelPrice > 0 && (gas == 0 || gasPrice > 0)
+                ? fuelPerDay * fuelPrice + gas * gasPrice : null;
 
             var name = string.IsNullOrWhiteSpace(s.Name) ? $"建筑 {s.StructureId}" : s.Name;
             var typeName = typeNames.TryGetValue(s.TypeId, out var tn) ? tn : "";
@@ -964,7 +980,7 @@ public sealed class CorpDirectorView : UserControl
                 name,
                 typeName,
                 sysName,
-                s.State,
+                StructureStateLabel(s.State),
                 FormatWhen(expiresUtc),
                 remainingSec,
                 remainingText,
@@ -973,6 +989,8 @@ public sealed class CorpDirectorView : UserControl
                 $"{onlineCount}/{svcs.Count}",
                 fuelPerDay,
                 fuelPerDay is {} f?FormatCompact(f):"未知",
+                gas,
+                gasPrice,
                 costPerDay,
                 costPerDay is {} c?FormatCompact(c):"未知",
                 once,
@@ -992,8 +1010,10 @@ public sealed class CorpDirectorView : UserControl
 
         var totalFuel = rows.Sum(r => r.FuelPerDay)??0;
         var totalCost = rows.Sum(r => r.CostPerDay)??0;
+        var gasTotal = rows.Sum(r => r.GasPerDay);
+        var gasSummary = gasTotal > 0 ? $" ｜ 岩浆气 {gasTotal:N0}/天" : "";
         _fuelSummaryText.Text =
-            $"本地快照 · {fuelName} ｜ 建筑 {rows.Count} ｜ 有数据 {rows.Count(r=>r.FuelPerDay.HasValue)} 栋 ｜ 燃料 {(rows.Any(r=>r.FuelPerDay.HasValue)?FormatCompact(totalFuel):"未知")}/天 ｜ 费用 {(rows.Any(r=>r.CostPerDay.HasValue)?FormatCompact(totalCost):"未知")}/天";
+            $"本地快照 · {fuelName} ｜ 燃料已知 {rows.Count(r=>r.FuelPerDay.HasValue)}/{rows.Count} 栋 ｜ 燃料块 {(rows.Any(r=>r.FuelPerDay.HasValue)?FormatCompact(totalFuel):"未知")}/天{gasSummary} ｜ 费用小计（{rows.Count(r=>r.CostPerDay.HasValue)} 栋）{(rows.Any(r=>r.CostPerDay.HasValue)?FormatCompact(totalCost):"未知")} ISK/天";
 
         if (rows.Count > 0)
         {
@@ -1002,7 +1022,7 @@ public sealed class CorpDirectorView : UserControl
         }
         else
         {
-            _structureDetailBox.Text = "当前军团没有缓存的建筑数据。点击“刷新军团数据”读取军团建筑。";
+            _structureDetailBox.Text = "当前军团没有缓存的建筑数据。点击“刷新当前模块”读取军团建筑。";
         }
     }
 
@@ -1015,21 +1035,26 @@ public sealed class CorpDirectorView : UserControl
         {
             $"{row.Name} ｜ {(string.IsNullOrWhiteSpace(row.TypeName) ? "-" : row.TypeName)} ｜ {(string.IsNullOrWhiteSpace(row.SystemName) ? "-" : row.SystemName)} ｜ 状态：{(string.IsNullOrWhiteSpace(row.State) ? "-" : row.State)}",
             $"燃料到期：{row.FuelExpiresDisplay} ｜ 剩余：{row.RemainingText}",
-            $"在线服务：{row.OnlineServiceCount}/{row.ServiceCount} ｜ 燃料：{row.FuelPerDayDisplay}/天 ｜ 费用：{row.CostPerDayDisplay}/天（{row.FuelTypeName}）"
+            $"在线服务 {row.OnlineServiceCount}/{row.ServiceCount} ｜ {row.FuelTypeName} {row.FuelPerDayDisplay}/天 ｜ 费用 {row.CostPerDayDisplay} ISK/天"
         };
 
         if (row.FuelUnitPrice > 0)
             lines.Add($"当前所选燃料参考单价：{FormatIsk(row.FuelUnitPrice)} ISK/块");
 
-        lines.Add($"已在线模块一次性启动基数 {row.OnlineBase?.ToString("N0")??"未知"} 块，未并入日耗。按模块编号或英文服务名估算，研究默认标准实验室。未匹配服务、状态或加成显示未知，以 ESI 到期为准。");
+        else if (row.FuelPerDay > 0) lines.Add("缺少燃料块参考价，暂无法计算费用。");
+        if (row.GasPerDay > 0)
+            lines.Add($"岩浆气 {row.GasPerDay:N0}/天 ｜ " + (row.GasUnitPrice > 0 ? $"参考单价 {FormatIsk(row.GasUnitPrice)} ISK，已计入日费用" : "缺少岩浆气参考价，暂无法计算总费用"));
+        lines.Add($"在线模块一次性启动基数 {row.OnlineBase?.ToString("N0")??"未知"} 块，未并入日耗。到期时间以 ESI 为准。");
 
         if (row.Services.Count > 0)
         {
             lines.Add("服务装备：");
             foreach (var svc in row.Services)
             {
-                lines.Add($"  • {(string.IsNullOrWhiteSpace(svc.Name) ? "未知服务" : svc.Name)} ｜ {(string.IsNullOrWhiteSpace(svc.State) ? "未知" : svc.State)}");
+                var state = svc.State.ToLowerInvariant() switch { "online" => "在线", "offline" => "离线", "cleanup" => "清理中", _ => "状态未知" };
+                lines.Add($"  • {svc.Name} ｜ {state} ｜ {svc.Usage}");
             }
+            if (row.FuelPerDay == null) lines.Add("服务版本、状态、模块耗量或建筑加成资料不完整，未计入小计。");
         }
         else
         {
@@ -1070,7 +1095,10 @@ public sealed class CorpDirectorView : UserControl
         }
 
         var locNames = ResolveLocationNames(structIds);
-        var moonNames = LoadTypeNames(moonIds);
+        if (session?.Names is {} names)
+            foreach (var id in structIds)
+                if (names.TryGetValue(id,out var name)) locNames.TryAdd(id,name);
+        var moonNames = _services.Sde.MoonNames(moonIds);
         var now = DateTimeOffset.UtcNow;
 
         var extractionRows = dbExtractions
@@ -1089,7 +1117,7 @@ public sealed class CorpDirectorView : UserControl
                     ? mn
                     : (e.MoonId > 0 ? $"卫星 {e.MoonId}" : "-");
                 double? chunkSize = null;
-                if (session is not null && session.ChunkSizes.TryGetValue((e.StructureId, e.ChunkArrivalTime), out var cs))
+                if (session is not null && session.ChunkSizes.TryGetValue($"{e.StructureId}/{e.ChunkArrivalTime}", out var cs))
                     chunkSize = cs;
 
                 return new MiningExtractionVm(
@@ -1099,7 +1127,7 @@ public sealed class CorpDirectorView : UserControl
                     FormatWhen(chunkUtc),
                     FormatWhen(ParseIsoUtc(e.NaturalDecayTime)),
                     remText,
-                    chunkSize.HasValue ? FormatIsk(chunkSize.Value, 0) : "-");
+                    chunkSize.HasValue ? FormatIsk(chunkSize.Value, 0) : "未提供");
             })
             .ToList();
 
@@ -1143,7 +1171,7 @@ public sealed class CorpDirectorView : UserControl
         }
         else
         {
-            _miningDetailBox.Text = "当前没有月矿观察者记录，可用具备权限的角色刷新军团数据。";
+            _miningDetailBox.Text = "当前没有月矿观察者记录，可用具备权限的角色刷新当前模块。";
         }
     }
 
@@ -1162,8 +1190,11 @@ public sealed class CorpDirectorView : UserControl
             return;
         }
 
-        var charNames = _services.Characters.ListCharacters()
-            .ToDictionary(c => c.CharacterId, c => c.Name);
+        var charNames = _services.Characters.GetUniverseNames(ledger.Select(r => r.CharacterId));
+        if (session.Names is {} names)
+            foreach (var id in ledger.Select(r => r.CharacterId))
+                if (names.TryGetValue(id,out var name)) charNames[id] = name;
+        foreach (var pilot in _services.Characters.ListCharacters()) charNames[pilot.CharacterId] = pilot.Name;
         var typeIds = ledger.Where(r => r.TypeId > 0).Select(r => r.TypeId).Distinct().ToList();
         var typeNames = LoadTypeNames(typeIds);
 
@@ -1176,7 +1207,7 @@ public sealed class CorpDirectorView : UserControl
 
         var lines = new List<string>
         {
-            $"观察者 {obs.ObserverId} ｜ 明细 {ledger.Count} 行 ｜ 合计 {FormatIsk(sums.Values.Sum(), 0)}"
+            $"{obs.StructureName} ｜ 明细 {ledger.Count} 行 ｜ 合计 {FormatIsk(sums.Values.Sum(), 0)}"
         };
         if (!string.IsNullOrWhiteSpace(err))
             lines.Add($"明细读取失败：{err}");
@@ -1275,149 +1306,46 @@ public sealed class CorpDirectorView : UserControl
     // 刷新与交互动作
     // ------------------------------------------------------------------
 
-    private async void OnRefreshCorpDataClick(object sender, RoutedEventArgs e)
+    private async Task RefreshAllAsync(long corpId, long charId)
     {
-        if (!_corpId.HasValue || !_viewerCharacterId.HasValue)
-        {
-            MessageBox.Show("请先选择军团和用于读取的角色。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
-            return;
-        }
-
         var reader = (_viewerCombo.SelectedItem as ViewerOption)?.Name;
-        var corpId = _corpId.Value;
-        var charId = _viewerCharacterId.Value;
         CorpDirectorSyncResult? syncResult = null;
-
-        _refreshCorpButton.IsEnabled = false;
-        try
+        await _host.RunReadAsync("正在刷新军团数据…", async (progress, ct) =>
         {
-            await _host.RunReadAsync("正在刷新军团数据…", async (progress, ct) =>
-            {
-                syncResult = await Task.Run(() => _services.Corporations.RefreshAsync(corpId,charId,progress,ct), ct);
-            }, refreshSnapshots: true, resourceKey: $"corp:{corpId}");
+            syncResult = await Task.Run(() => _services.Corporations.RefreshAsync(corpId,charId,progress,ct), ct);
+        }, refreshSnapshots: true, resourceKey: $"corp:{corpId}");
 
-            if (syncResult is { Updated: > 0 }) _services.NotifyHangarsChanged();
-            if (_corpId!=corpId || _viewerCharacterId!=charId)return;
-            if (syncResult is { Warnings.Count: > 0 })
-            {
-                var summary = $"{reader} 已更新 {syncResult.Updated}/{CorporationRead.Full.Count} 项。未授权项已跳过。\n\n"
-                    + string.Join("\n", syncResult.Warnings);
-                MessageBox.Show(summary, "军团数据刷新结果", MessageBoxButton.OK, MessageBoxImage.Information);
-            }
-        }
-        finally
+        if (syncResult is { Updated: > 0 }) _services.NotifyHangarsChanged();
+        if (_corpId!=corpId || _viewerCharacterId!=charId)return;
+        if (syncResult is { Warnings.Count: > 0 })
         {
-            _refreshCorpButton.IsEnabled = true;
+            var summary = $"{reader} 已更新 {syncResult.Updated}/{CorporationRead.Full.Count} 项。未授权项已跳过。\n\n"
+                + string.Join("\n", syncResult.Warnings);
+            MessageBox.Show(summary, "军团数据刷新结果", MessageBoxButton.OK, MessageBoxImage.Information);
         }
     }
 
-    private async Task ReadSection(long corp,long pilot,CorporationRead item, Func<Task> read)
+    private async Task RefreshSectionAsync(CorporationRead module, Action load)
     {
-        try { await read(); }
-        catch (EsiHttpException ex) when ((int)ex.StatusCode is 401 or 403)
+        if (_corpId is not long corp || _viewerCharacterId is not long pilot) return;
+        if (!_viewerScopes.Contains(module.Scope))
         {
-            _services.Corporations.Forget(corp,pilot,item);
-            throw new InvalidOperationException(item.Failure(ex));
-        }
-    }
-
-    private async void OnRefreshMiningClick(object sender, RoutedEventArgs e)
-    {
-        if (!_corpId.HasValue || !_viewerCharacterId.HasValue)
-        {
-            MessageBox.Show("请先选择军团和用于读取的角色。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
-            return;
-        }
-        if (!_viewerScopes.Contains(MiningScope))
-        {
-            MessageBox.Show(
-                $"当前角色没有 {MiningScope}。\n请重新登录对应角色授权。",
-                "缺少月矿授权",
-                MessageBoxButton.OK,
-                MessageBoxImage.Warning);
+            MessageBox.Show($"当前角色没有 {module.Scope}。\n请重新登录对应角色授权。",
+                $"缺少{module.Label}授权", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
-        var corpId = _corpId.Value;
-        var charId = _viewerCharacterId.Value;
-        var errorCount = 0;
-
-        _miningRefreshButton.IsEnabled = false;
-        try
+        var division = (_walletDivisionCombo.SelectedItem as DivisionOption)?.Division ?? 1;
+        await _host.RunReadAsync($"正在刷新{module.Label}…", async (progress, ct) =>
         {
-            await _host.RunReadAsync("正在刷新军团月矿…", (progress, ct) => ReadSection(corpId,charId,CorporationRead.Mining, async () =>
-            {
-                var token = await _services.Sso.GetValidAccessTokenAsync(charId, ct);
+            var token = await _services.Sso.GetValidAccessTokenAsync(pilot, ct);
+            await _services.Corporations.RefreshSectionAsync(corp, pilot, module, token, division, progress, ct);
+        }, resourceKey: $"corp:{corp}:{module.Scope}");
 
-                progress.Report(("正在读取月矿提取周期...", 20));
-                var extDtos = await _services.Extended.SyncExtractionsAsync(corpId, token, ct);
-
-                progress.Report(("正在读取月矿观察者与开采明细…",45));
-                var session=await _services.Corporations.MiningAsync(corpId,charId,token,extDtos,ct);
-                errorCount=session.Errors.Count;
-                progress.Report(($"月矿已刷新：{extDtos.Count} 个提取周期、{session.Observers.Count} 个观察者。",100));
-            }), resourceKey: $"corp-mining:{corpId}");
-
-            if(_corpId!=corpId || _viewerCharacterId!=charId)return;
-            LoadMining();
-            if (errorCount > 0)
-            {
-                MessageBox.Show(
-                    $"提取周期和观察者已读取，但有 {errorCount} 个观察者的开采明细读取失败；请查看月矿页的明细提示。",
-                    "部分月矿明细读取失败",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Warning);
-            }
-        }
-        finally
-        {
-            _miningRefreshButton.IsEnabled = true;
-        }
-    }
-
-    private async void OnRefreshWalletClick(object sender, RoutedEventArgs e)
-    {
-        if (!_corpId.HasValue || !_viewerCharacterId.HasValue)
-        {
-            MessageBox.Show("请先选择军团和用于读取的角色。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
-            return;
-        }
-        if (!_viewerScopes.Contains(WalletScope))
-        {
-            MessageBox.Show(
-                $"当前角色没有 {WalletScope}。\n请重新登录对应角色授权。",
-                "缺少军团钱包授权",
-                MessageBoxButton.OK,
-                MessageBoxImage.Warning);
-            return;
-        }
-
-        var corpId = _corpId.Value;
-        var charId = _viewerCharacterId.Value;
-        var division = Math.Clamp((_walletDivisionCombo.SelectedItem as DivisionOption)?.Division ?? 1, 1, 7);
-        bool completed = false;
-
-        _walletRefreshButton.IsEnabled = false;
-        try
-        {
-            await _host.RunReadAsync("正在刷新军团钱包…", (progress, ct) => ReadSection(corpId,charId,CorporationRead.Wallet, async () =>
-            {
-                var token = await _services.Sso.GetValidAccessTokenAsync(charId, ct);
-
-                progress.Report(($"正在读取军团余额和分区 {division} 流水与交易...", 25));
-                await _services.Corporations.WalletAsync(corpId,charId,token,division,ct);
-                completed=true;
-                progress.Report(($"军团钱包已刷新 · 分区 {division}",100));
-            }), resourceKey: $"corp-wallet:{corpId}:{division}");
-
-            if(_corpId!=corpId || _viewerCharacterId!=charId)return;
-            LoadWallet();
-            if (completed) await ReadDivisionNames(corpId,charId);
-        }
-        finally
-        {
-            _walletRefreshButton.IsEnabled = true;
-        }
+        if (_corpId != corp || _viewerCharacterId != pilot) return;
+        if (module == CorporationRead.Jobs || module == CorporationRead.Structures) LoadOverview();
+        if (module == CorporationRead.Structures) { LoadJobs(); LoadMining(); }
+        load();
     }
 
     // ------------------------------------------------------------------
@@ -1559,11 +1487,8 @@ public sealed class CorpDirectorView : UserControl
 
         if (_corpId.HasValue)
         {
-            foreach (var s in _services.ExtendedStore.ListCorpStructures(_corpId.Value))
-            {
-                if (!map.ContainsKey(s.StructureId) && !string.IsNullOrWhiteSpace(s.Name))
-                    map[s.StructureId] = s.Name;
-            }
+            foreach (var (id,name) in _services.Extended.CachedStructureNames(_corpId.Value))
+                map[id] = name;
         }
 
         var missingSystems = ids
@@ -1708,7 +1633,7 @@ public sealed class CorpDirectorView : UserControl
                 var name = el.TryGetProperty("name", out var nEl) && nEl.ValueKind == JsonValueKind.String ? nEl.GetString() ?? "" : "";
                 var state = el.TryGetProperty("state", out var sEl) && sEl.ValueKind == JsonValueKind.String ? sEl.GetString() ?? "" : "";
                 var modId = el.TryGetProperty("module_type_id", out var mEl) && mEl.ValueKind == JsonValueKind.Number && mEl.TryGetInt32(out var mid) ? mid : 0;
-                list.Add(new StructureServiceItem(name, state, modId));
+                list.Add(new StructureServiceItem(name.Trim(), state.Trim(), modId));
             }
         }
         catch
@@ -1718,27 +1643,6 @@ public sealed class CorpDirectorView : UserControl
 
         return list;
     }
-
-    private static string GetJobStatusLabel(string? status) => (status ?? "").Trim().ToLowerInvariant() switch
-    {
-        "active" => "进行中",
-        "ready" => "可收取",
-        "paused" => "已暂停",
-        "delivered" => "已交付",
-        var other => other
-    };
-
-    private static string GetActivityLabel(int activityId) => activityId switch
-    {
-        1 => "制造",
-        3 => "时间效率研究",
-        4 => "材料效率研究",
-        5 => "拷贝",
-        7 => "逆向工程",
-        8 => "发明",
-        9 => "反应",
-        _ => activityId > 0 ? $"活动 {activityId}" : "未知"
-    };
 
     private static DateTimeOffset? ParseIsoUtc(string? text)
     {
@@ -1817,12 +1721,14 @@ public sealed class CorpDirectorView : UserControl
         string FacilityName,
         int Jobs,
         double Share,
-        int Runs,
+        long Runs,
         string Activities,
         string Statuses);
 
     private sealed record CorpJobRowVm(
         long FacilityId,
+        bool OccupiesSlot,
+        int ActivityId,
         string StatusLabel,
         string ActivityName,
         string ProductName,
@@ -1833,36 +1739,186 @@ public sealed class CorpDirectorView : UserControl
         string EndDateDisplay,
         string EndDateRaw);
 
-    internal static (double? Day,double? Start) FuelBudget(
+    private void ShowFuelCatalog()
+    {
+        var data = _services.IndustryStore.FuelAttributes();
+        var grid = CreateReadOnlyGrid();
+        AddTextColumn(grid,"服务装备","Name",new DataGridLength(1,DataGridLengthUnitType.Star),_leftCellStyle);
+        AddTextColumn(grid,"基础块/小时","Hour",new DataGridLength(110),_rightCellStyle,"N0");
+        AddTextColumn(grid,"基础块/天","Day",new DataGridLength(110),_rightCellStyle,"N0");
+        AddTextColumn(grid,"启动基数（块）","Start",new DataGridLength(130),_rightCellStyle,"N0");
+        AddTextColumn(grid,"岩浆气/天","Gas",new DataGridLength(100),_rightCellStyle,"N0");
+        grid.ItemsSource = ModuleNames.Select(pair => {
+            var module = data.GetValueOrDefault(pair.Key);
+            var hour = pair.Key == MetenoxDrill ? module.Hour ?? DrillHour : module.Hour;
+            var start = pair.Key == MetenoxDrill ? module.Online ?? DrillStart : module.Online;
+            return new { Name=pair.Value, Hour=hour, Day=hour*24, Start=start, Gas=pair.Key==MetenoxDrill ? GasPerDay : 0 };
+        }).ToList();
+        new Window { Owner=Window.GetWindow(this), Title="服务燃料清单 · 未应用建筑加成，启动消耗不计入日耗",
+            WindowStartupLocation=WindowStartupLocation.CenterOwner, Width=760,Height=580,Content=grid }.ShowDialog();
+    }
+
+    private Dictionary<long,HashSet<int>> FittedModules(long corp)
+    {
+        Dictionary<long,HashSet<int>> slots = new();
+        if (!_viewerScopes.Contains(CorporationRead.Assets.Scope) || _viewerCharacterId is not {} pilot) return slots;
+        using var conn = OpenReadOnly();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT location_id,type_id FROM assets a
+            JOIN stock_receipts r ON r.owner=a.owner_id AND r.kind=a.owner_type
+            WHERE owner_id=$corp AND owner_type='corporation' AND r.viewer=$pilot
+                AND r.incomplete=0 AND r.expires>unixepoch() AND location_flag GLOB 'ServiceSlot[0-7]'
+                AND NOT EXISTS(SELECT 1 FROM snapshot_times WHERE pilot=$corp AND module='corp.assets.failed')
+            """;
+        cmd.Parameters.AddWithValue("$corp",corp);
+        cmd.Parameters.AddWithValue("$pilot",pilot);
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            var id = reader.GetInt64(0);
+            if (!slots.TryGetValue(id,out var types)) slots[id] = types = [];
+            types.Add(reader.GetInt32(1));
+        }
+        return slots;
+    }
+
+    internal static string StructureStateLabel(string? state) => state?.Trim().ToLowerInvariant() switch
+    {
+        "anchor_vulnerable" => "锚定可受攻击",
+        "anchoring" => "锚定中",
+        "armor_reinforce" => "装甲增强中",
+        "armor_vulnerable" => "装甲可受攻击",
+        "deploy_vulnerable" => "部署可受攻击",
+        "fitting_invulnerable" => "装配无敌期",
+        "hull_reinforce" => "结构增强中",
+        "hull_vulnerable" => "结构可受攻击",
+        "online_deprecated" or "online" => "在线",
+        "offline" => "离线",
+        "onlining_vulnerable" => "上线可受攻击",
+        "shield_vulnerable" => "护盾可受攻击",
+        "unanchored" => "未锚定",
+        "unanchoring" => "解除锚定中",
+        _ => "未知状态"
+    };
+
+    const int Metenox = 81826, MetenoxDrill = 82941, DrillHour = 5, DrillStart = 1000, GasPerDay = 24 * 150;
+    static readonly Dictionary<int,string> ModuleNames = new()
+    {
+        [35878]="屹立制造厂 I", [35881]="屹立旗舰级船坞 I", [35877]="屹立超级旗舰级船坞 I",
+        [35886]="屹立发明实验室 I", [35891]="屹立研究实验室 I", [45550]="屹立三岛研究实验室",
+        [35913]="屹立通道发生器 I", [35912]="屹立诱导力场发生器 I", [35914]="屹立诱导系统干扰器 I",
+        [35894]="屹立克隆中心 I", [35892]="屹立市场中心 I",
+        [45537]="屹立复合反应堆 I", [45538]="屹立混合反应堆 I", [45539]="屹立生化反应堆 I",
+        [35899]="屹立提炼设施 I", [45009]="屹立卫星钻探 I", [MetenoxDrill]="屹立梅特诺克斯卫星钻探"
+    };
+
+    static int BuiltIn(int structure) => structure switch
+    {
+        Metenox => MetenoxDrill, 35840 => 35912, 35841 => 35913, 37534 => 35914, _ => 0
+    };
+
+    internal static StructureServiceItem ResolveService(
+        Dictionary<int,(int Group,double? Hour,double? Online,double? Bonus)> data,
+        int structure, StructureServiceItem service, HashSet<int>? fitted)
+    {
+        var id = service.ModuleFor(structure,fitted);
+        var label = ModuleNames.GetValueOrDefault(id) ?? (string.IsNullOrWhiteSpace(service.Name) ? $"未知服务 #{id}" : service.Name);
+        string Rate(int module)
+        {
+            var usage = FuelBudget(data,structure,[service with { ModuleTypeId=module }]);
+            return usage.Day is double blocks ? $"{blocks/24:N2} 块/小时 · {blocks:N2} 块/天" : "用量未知";
+        }
+        var candidates = service.Candidates(structure);
+        string detail = id > 0 ? Rate(id) + (candidates.Length > 1 ? "（按已装配服务槽）" : "")
+            : candidates.Length > 1 ? "版本待确认 · " + string.Join(" 或 ",candidates.Select(m => $"{ModuleNames[m]} {Rate(m)}"))
+            : "未匹配服务模块";
+        return service with { Name=label, ModuleTypeId=id, Usage=detail };
+    }
+
+    internal static (double? Day,double? Start,int? Gas) FuelBudget(
         Dictionary<int,(int Group,double? Hour,double? Online,double? Bonus)> data,
         int structure,List<StructureServiceItem> services)
     {
-        if(services.Count==0 || !data.TryGetValue(structure,out var hull) || hull.Bonus==null ||
-           hull.Group is not (1404 or 1406 or 1657))return (null,null);
+        if (services.Count == 0) return default;
+        if (BuiltIn(structure) is > 0 and var builtIn)
+        {
+            if (services.Count != 1 || services[0].ModuleFor(structure) != builtIn) return default;
+            if (services[0].State.Equals("offline",StringComparison.OrdinalIgnoreCase)) return (0,0,0);
+            if (!services[0].State.Equals("online",StringComparison.OrdinalIgnoreCase)) return default;
+            var module = data.GetValueOrDefault(builtIn);
+            // The dedicated drill is unpublished and may not be in the local SDE type catalog.
+            if (builtIn == MetenoxDrill) return (24 * (module.Hour ?? DrillHour),module.Online ?? DrillStart,GasPerDay);
+            return module.Hour > 0 ? (24 * module.Hour,module.Online,0) : default;
+        }
+        if(!data.TryGetValue(structure,out var hull) || hull.Bonus==null ||
+           hull.Group is not (1404 or 1406 or 1657))return default;
         double daily=0;
         double? start=0;
         foreach(var service in services)
         {
             if(service.State.Equals("offline",StringComparison.OrdinalIgnoreCase))continue;
-            if(!service.State.Equals("online",StringComparison.OrdinalIgnoreCase))return (null,null);
-            int id=service.ModuleTypeId>0?service.ModuleTypeId:service.Name.Trim().ToLowerInvariant() switch
+            if(!service.State.Equals("online",StringComparison.OrdinalIgnoreCase))return default;
+            if(!data.TryGetValue(service.ModuleFor(structure),out var module) || module.Hour is not >0)return default;
+            // Faction Fortizars have additional service group bonuses in SDE effects 6759 and 6988.
+            bool applies=module.Group switch
             {
-                "market" or "market hub"=>35892, "cloning" or "clone bay"=>35894,
-                "manufacturing" or "industry"=>35878, "research"=>35891, "invention"=>35886,
-                "capital ship manufacturing" or "capital shipyard"=>35881,
-                "supercapital ship manufacturing" or "supercapital shipyard"=>35877,
-                "reprocessing"=>35899, "moon drilling"=>45009, "composite reactions"=>45537,
-                "hybrid reactions"=>45538, "biochemical reactions"=>45539, _=>0
+                1415 => hull.Group == 1404 || structure is 47512 or 47513 or 47514 or 47515,
+                1322 => hull.Group == 1406 || structure is 47512 or 47515 or 47516,
+                1321 => hull.Group == 1657,
+                _ => false
             };
-            if(!data.TryGetValue(id,out var module) || module.Hour is not >0)return (null,null);
-            bool applies=(hull.Group,module.Group) is (1404,1415) or (1406,1322) or (1657,1321);
             daily+=24*module.Hour.Value*(applies?1+hull.Bonus.Value/100:1);
             start+=module.Online;
         }
-        return (daily,start);
+        return (daily,start,0);
     }
 
-    internal sealed record StructureServiceItem(string Name, string State, int ModuleTypeId);
+    internal sealed record StructureServiceItem(string Name, string State, int ModuleTypeId)
+    {
+        public string Usage { get; init; } = "";
+
+        public int[] Candidates(int structure)
+        {
+            if (ModuleTypeId > 0) return [ModuleTypeId];
+            if (BuiltIn(structure) is > 0 and var fixedId) return [fixedId];
+            var name = Name.Trim().TrimEnd('*').TrimEnd();
+            foreach (var (id,label) in ModuleNames)
+                if (name == label) return [id];
+            return name.Replace('（','(').Replace('）',')').Replace(" (","(").ToLowerInvariant() switch
+            {
+                "market" or "market hub" or "standup market hub i" or "市场" => [35892],
+                "cloning" or "clone bay" or "cloning center" or "standup cloning center i" or "克隆" => [35894],
+                "manufacturing" or "industry" or "制造" => [35878,35881,35877],
+                "manufacturing(standard)" or "制造(标准)" or "standard manufacturing" or
+                    "basic manufacturing" or "manufacturing(basic)" or "standup manufacturing plant i" => [35878],
+                "research" or "research lab" or "研究" or "研究实验室" => [35891,45550],
+                "standup research lab i" or "research(standard)" or "研究(标准)" => [35891],
+                "hyasyoda research lab" or "standup hyasyoda research lab" or "research(hyasyoda)" or "研究(三岛)" => [45550],
+                "invention" or "invention lab" or "standup invention lab i" or "发明" => [35886],
+                "capital ship manufacturing" or "capital shipyard" or "manufacturing(capital)" or "制造(旗舰)" or
+                    "capital manufacturing" or "standup capital shipyard i" => [35881],
+                "supercapital ship manufacturing" or "supercapital shipyard" or "manufacturing(supercapital)" or "制造(超级旗舰)" or
+                    "supercapital manufacturing" or "standup supercapital shipyard i" => [35877],
+                "reprocessing" or "reprocessing plant" or "standup reprocessing facility i" or "提炼" => [35899],
+                "moon drilling" or "moon mining" or "standup moon drill i" or "卫星钻探" => [45009],
+                "composite reactions" or "standup composite reactor i" or "复合反应" => [45537],
+                "hybrid reactions" or "standup hybrid reactor i" or "混合反应" => [45538],
+                "biochemical reactions" or "standup biochemical reactor i" or "生化反应" => [45539],
+                "conduit generator" or "standup conduit generator i" or "jump gate" or "jump bridge" or "通道发生器" => [35913],
+                "cynosural field generator" or "standup cynosural field generator i" or "cyno beacon" or "诱导力场发生器" => [35912],
+                "cynosural system jammer" or "standup cynosural system jammer i" or "cyno jammer" or "诱导系统干扰器" => [35914],
+                _ => []
+            };
+        }
+
+        public int ModuleFor(int structure, HashSet<int>? fitted = null)
+        {
+            var ids = Candidates(structure);
+            if (ids.Length > 1 && fitted != null) ids = ids.Where(fitted.Contains).ToArray();
+            return ids.Length == 1 ? ids[0] : 0;
+        }
+    }
 
     private sealed record StructureRowVm(
         long StructureId,
@@ -1878,6 +1934,8 @@ public sealed class CorpDirectorView : UserControl
         string ServicesRatio,
         double? FuelPerDay,
         string FuelPerDayDisplay,
+        int? GasPerDay,
+        double GasUnitPrice,
         double? CostPerDay,
         string CostPerDayDisplay,
         double? OnlineBase,
@@ -1886,6 +1944,7 @@ public sealed class CorpDirectorView : UserControl
         List<StructureServiceItem> Services)
     {
         public double OnlinePercent => ServiceCount>0 ? OnlineServiceCount * 100d / ServiceCount : 0;
+        public string GasDisplay => GasPerDay > 0 ? GasPerDay.Value.ToString("N0") : GasPerDay == null && Services.Any(s => s.ModuleTypeId == MetenoxDrill) ? "未知" : "—";
     }
 
     private sealed record MiningExtractionVm(

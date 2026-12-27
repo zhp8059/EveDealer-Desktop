@@ -4,12 +4,13 @@ using System.Text.RegularExpressions;
 
 namespace EveDealer.Core.Services;
 
-// A single on-demand read. No message bodies, access tokens or responses are written to disk.
+// Per-page snapshots never contain message bodies or access tokens.
 public sealed class PilotBriefing
 {
     public record Online(bool online);
     public record Ship(int ship_type_id, string? ship_name);
-    public record Points(long total_sp, long? unallocated_sp);
+    public record Skill(int skill_id,int active_skill_level,int trained_skill_level,long skillpoints_in_skill);
+    public record Points(long total_sp, long? unallocated_sp,Skill[]? skills=null);
     public record Attributes(int intelligence, int memory, int perception, int willpower, int charisma, int? bonus_remaps);
     public record Training(int skill_id, int queue_position, int finished_level, DateTimeOffset? start_date, DateTimeOffset? finish_date);
     public record Fatigue(DateTimeOffset? last_jump_date, DateTimeOffset? jump_fatigue_expire_date, DateTimeOffset? jump_activation_expire_date);
@@ -23,6 +24,7 @@ public sealed class PilotBriefing
     public record Labels(Label[]? labels);
     public record Message(string? body);
     public const string MailScope = "esi-mail.read_mail.v1";
+    public DateTime Updated;
     public Online? Status;
     public Ship? CurrentShip;
     public Points? Sp;

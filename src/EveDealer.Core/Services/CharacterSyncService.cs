@@ -107,6 +107,13 @@ public sealed class CharacterSyncService
         CancellationToken ct = default, Task? pricesReady = null)
         => SyncPilotAsync(characterId,progress,ct,pricesReady,ReadCorpNameAsync);
 
+    public Task<CharacterSyncSummary> SyncModuleAsync(long characterId,string module,CancellationToken ct)
+    {
+        if(module is not ("profile" or "assets" or "blueprints" or "jobs" or "orders"))
+            throw new ArgumentOutOfRangeException(nameof(module));
+        return SyncPilotAsync(characterId,null,ct,null,ReadCorpNameAsync,module);
+    }
+
     private async Task<string> ReadCorpNameAsync(long id,CancellationToken ct)
     {
         var response=await _esi.GetAsync($"/corporations/{id}/",ct:ct);
@@ -115,17 +122,17 @@ public sealed class CharacterSyncService
 
     private async Task<CharacterSyncSummary> SyncPilotAsync(long characterId,
         IProgress<(string Message,double Percent)>? progress, CancellationToken ct, Task? pricesReady,
-        Func<long,CancellationToken,Task<string>> readName)
+        Func<long,CancellationToken,Task<string>> readName,string? module=null)
     {
         var gate = _pilotLocks.GetOrAdd(characterId, _ => new SemaphoreSlim(1,1));
         await gate.WaitAsync(ct);
-        try { return await SyncOneAsync(characterId, progress, ct, pricesReady, readName); }
+        try { return await SyncOneAsync(characterId, progress, ct, pricesReady, readName,module); }
         finally { gate.Release(); }
     }
 
     private async Task<CharacterSyncSummary> SyncOneAsync(long characterId,
         IProgress<(string Message,double Percent)>? progress, CancellationToken ct, Task? pricesReady,
-        Func<long,CancellationToken,Task<string>> readName)
+        Func<long,CancellationToken,Task<string>> readName,string? module=null)
     {
         AuthTokenRecord tokenRec;
         string accessToken;
@@ -135,7 +142,7 @@ public sealed class CharacterSyncService
         }
         catch
         {
-            _chars.MarkAssetFailure(characterId, ct.IsCancellationRequested);
+            if(module is null or "assets")_chars.MarkAssetFailure(characterId, ct.IsCancellationRequested);
             throw;
         }
         // Cancellation before or during pagination must not promote an old balance.
@@ -152,9 +159,9 @@ public sealed class CharacterSyncService
         {
             if(tokenRec.NeedsRelogin || _db.GetToken(characterId)!=tokenRec)
                 throw new InvalidDataException("角色授权已变更，请重新同步。");
-            return await SyncWithTokenAsync(characterId, tokenRec, accessToken, progress, read.Token, ()=>assetsFinished=true, pricesReady, readName);
+            return await SyncWithTokenAsync(characterId, tokenRec, accessToken, progress, read.Token, ()=>assetsFinished=true, pricesReady, readName,module);
         }
-        catch (Exception) when(ct.IsCancellationRequested && !assetsFinished)
+        catch (Exception) when(ct.IsCancellationRequested && !assetsFinished && module is null or "assets")
         {
             _chars.MarkAssetFailure(characterId,true);
             throw;
@@ -249,7 +256,7 @@ public sealed class CharacterSyncService
 
     private async Task<CharacterSyncSummary> SyncWithTokenAsync(long characterId, AuthTokenRecord tokenRec,
         string accessToken, IProgress<(string Message,double Percent)>? progress, CancellationToken ct, Action assetsDone, Task? pricesReady,
-        Func<long,CancellationToken,Task<string>> readName)
+        Func<long,CancellationToken,Task<string>> readName,string? module=null)
     {
         var scopes = tokenRec.Scopes.Split(' ').ToHashSet(StringComparer.Ordinal);
         var warnings = new List<string>();
@@ -262,7 +269,7 @@ public sealed class CharacterSyncService
         long sysId = prior?.SolarSystemId??0, staId = prior?.StationId??0;
         string? newRoles = null, profileWarning = null;
         void Warn(string message){lock(warnings)warnings.Add(message);}
-        await Task.WhenAll(ProfileAsync(),LocationAsync(),RolesAsync());
+        if(module is null or "profile")await Task.WhenAll(ProfileAsync(),LocationAsync(),RolesAsync());
         if (profileWarning != null) warnings.Add(profileWarning);
         var rolesJson = newRoles ?? (prior?.CorporationId==corpId ? prior.RolesJson : "[]");
 
@@ -316,11 +323,26 @@ public sealed class CharacterSyncService
         bool assetsSynced=false,blueprintsSynced=false,ordersSynced=false,walletSynced=false;
         bool walletGranted=scopes.Contains("esi-wallet.read_character_wallet.v1");
 
-        progress?.Report(("正在同步角色技能、工业任务与订单...",25));
-        await Task.WhenAll(SkillsAsync(),JobsAsync(),OrdersAsync());
-        ct.ThrowIfCancellationRequested();
-        progress?.Report(("正在同步个人资产、蓝图与钱包...",60));
-        await Task.WhenAll(AssetsAsync(),BlueprintsAsync(),WalletAsync());
+        if(module==null)
+        {
+            progress?.Report(("正在同步角色技能、工业任务与订单...",25));
+            await Task.WhenAll(SkillsAsync(),JobsAsync(),OrdersAsync());
+            ct.ThrowIfCancellationRequested();
+            progress?.Report(("正在同步个人资产、蓝图与钱包...",60));
+            await Task.WhenAll(AssetsAsync(),BlueprintsAsync(),WalletAsync());
+        }
+        else
+        {
+            await (module switch
+            {
+                "profile"=>WalletAsync(),
+                "jobs"=>JobsAsync(),
+                "orders"=>OrdersAsync(),
+                "assets"=>AssetsAsync(),
+                "blueprints"=>BlueprintsAsync(),
+                _=>throw new ArgumentOutOfRangeException(nameof(module))
+            });
+        }
         ct.ThrowIfCancellationRequested();
 
         async Task SkillsAsync()
@@ -376,17 +398,18 @@ public sealed class CharacterSyncService
             if (scopes.Contains("esi-markets.read_character_orders.v1"))
             try
             {
-                var oResp = await _esi.GetAsync($"/characters/{characterId}/orders/", bearerToken: accessToken, ct: ct);
-                foreach (var o in EsiClient.Deserialize<List<EsiOrderDto>>(oResp.Body))
+                var path = $"/characters/{characterId}/orders/";
+                var oResp = await _esi.GetAsync(path, bearerToken: accessToken, ct: ct);
+                foreach (var o in await ReadPagesAsync<EsiOrderDto>(_esi,path,accessToken,ct,firstPage:oResp))
                     activeOrders.Add(NormalizeOrder(characterId, o, true));
                 if(activeOrders.Any(o=>o.OrderId<=0 || o.TypeId<=0 || o.VolumeRemain<0 || o.Price<=0 || !double.IsFinite(o.Price)) ||
                    activeOrders.DistinctBy(o=>o.OrderId).Count()!=activeOrders.Count)
                     throw new InvalidDataException("当前订单存在无效或重复记录");
                 ct.ThrowIfCancellationRequested();
-                _chars.ReplaceCharacterOrders(characterId, true, activeOrders);
+                _chars.ReplaceCharacterOrders(characterId, true, activeOrders, oResp.Expires);
                 ordersSynced = true;
 
-                var history = await ReadPagesAsync<EsiOrderDto>(_esi,$"/characters/{characterId}/orders/history/",accessToken,ct);
+                var history = await ReadPagesAsync<EsiOrderDto>(_esi,path+"history/",accessToken,ct,requirePages:true);
                 if(history.Any(o=>o.OrderId<=0 || o.TypeId<=0 || o.State=="active") ||
                    history.DistinctBy(o=>o.OrderId).Count()!=history.Count)
                     throw new InvalidDataException("订单历史存在无效或重复记录，保留上次历史");
@@ -415,9 +438,18 @@ public sealed class CharacterSyncService
         }
 
         // 9. 保存角色资料与当日财富快照
-        _chars.UpsertCharacter(new CharacterProfileRecord(
-            characterId, tokenRec.CharacterName, corpId, corpName, allyId,
-            wallet, rolesJson, sysId, staId, DateTimeOffset.UtcNow.ToUnixTimeSeconds()), walletSynced, walletGranted && !walletSynced);
+        if(module is null or "profile")
+            _chars.UpsertCharacter(new CharacterProfileRecord(
+                characterId, tokenRec.CharacterName, corpId, corpName, allyId,
+                wallet, rolesJson, sysId, staId, DateTimeOffset.UtcNow.ToUnixTimeSeconds()), walletSynced, walletGranted && !walletSynced);
+
+        if(module!=null)
+        {
+            if((assetsSynced || blueprintsSynced) && !await ResolvePlacesAsync(_esi,_chars,characterId,false,accessToken,ct,
+                assets,blueprints,scopes.Contains("esi-universe.read_structures.v1"),includeJobs:false))
+                warnings.Add("ESI 限流，部分位置名称未更新。");
+            return Summary(null);
+        }
 
         string? snapshotNotice = null;
         var missing = new List<string>();
@@ -452,9 +484,11 @@ public sealed class CharacterSyncService
             warnings.Add("ESI 限流，部分位置名称未更新。");
 
         progress?.Report(($"角色 {tokenRec.CharacterName} 同步完成", 100));
-        return new CharacterSyncSummary(
+        return Summary(snapshotNotice);
+
+        CharacterSyncSummary Summary(string? notice)=>new(
             characterId, tokenRec.CharacterName,
-            assets.Count(a=>a.TypeId!=29668), blueprints.Count, jobs, activeOrders.Count(o=>!o.IsCorporation), skills.Count, wallet, warnings, snapshotNotice);
+            assets.Count(a=>a.TypeId!=29668), blueprints.Count, jobs, activeOrders.Count(o=>!o.IsCorporation), skills.Count, wallet, warnings, notice);
     }
 
     internal sealed class AssetPages
@@ -463,15 +497,20 @@ public sealed class CharacterSyncService
         public bool Incomplete;
     }
 
-    internal static async Task<List<T>> ReadPagesAsync<T>(IEsiClient esi,string path,string? token,CancellationToken ct,bool completed=false,bool requirePages=false,AssetPages? assets=null)
+    internal static async Task<List<T>> ReadPagesAsync<T>(IEsiClient esi,string path,string? token,CancellationToken ct,bool completed=false,bool requirePages=false,AssetPages? assets=null,int? marketType=null,EsiResponse? firstPage=null)
     {
         async Task<(List<T> Rows,int Pages)> Page(int page,int? expected)
         {
             ct.ThrowIfCancellationRequested();
             var query=new Dictionary<string,string>{{"page",page.ToString()}};
             if(completed)query["include_completed"]="true";
-            var response=await esi.GetAsync(path,query,token,ct:ct);
-            if (response.XPages is null && (requirePages || typeof(T)==typeof(EsiAssetDto) || typeof(T)==typeof(EsiOrderDto) || typeof(T)==typeof(EsiBlueprintDto)))
+            if(marketType is int type)
+            {
+                query["order_type"]="all";
+                if(type>0)query["type_id"]=type.ToString();
+            }
+            var response=page==1 && firstPage!=null ? firstPage : await esi.GetAsync(path,query,token,ct:ct);
+            if (response.XPages is null && (requirePages || typeof(T)==typeof(EsiAssetDto) || typeof(T)==typeof(EsiBlueprintDto)))
                 throw new InvalidDataException("分页数缺失，保留上次快照");
             var total=response.XPages??1;
             if(total<1 || total>10000 || (expected.HasValue && total!=expected))
@@ -491,6 +530,15 @@ public sealed class CharacterSyncService
         }
 
         var (result,pages)=await Page(1,null);
+        if(typeof(T)==typeof(RegionalOrder) && pages>3)
+        {
+            var parts=new List<T>[pages-1];
+            await Parallel.ForEachAsync(Enumerable.Range(2,pages-1),new ParallelOptions{MaxDegreeOfParallelism=6,CancellationToken=ct},
+                async (page,_)=>parts[page-2]=(await Page(page,pages)).Rows);
+            foreach(var part in parts)result.AddRange(part);
+            ct.ThrowIfCancellationRequested();
+            return result;
+        }
         for(int page=2;page<=pages;page+=2)
         {
             if(page==pages)result.AddRange((await Page(page,pages)).Rows);
@@ -625,7 +673,7 @@ public sealed class CharacterSyncService
     private static CharacterOrderRow NormalizeOrder(long characterId, EsiOrderDto o, bool active) =>
         new(characterId, o.OrderId, o.TypeId, o.RegionId, o.LocationId, o.IsBuyOrder, o.IsCorporation,
             o.Price, o.VolumeTotal, o.VolumeRemain, Math.Max(1, o.MinVolume), o.Issued ?? "", o.Duration,
-            active ? "active" : (o.State ?? "unknown"));
+            active ? "active" : (o.State ?? "unknown")) { Range=o.Range??"" };
 
     private sealed class CharPublicDto
     {
@@ -713,17 +761,18 @@ public sealed class CharacterSyncService
         [JsonPropertyName("volume_total")] public long VolumeTotal { get; set; }
         [JsonPropertyName("volume_remain")] public long VolumeRemain { get; set; }
         [JsonPropertyName("min_volume")] public long MinVolume { get; set; }
+        [JsonPropertyName("range")] public string? Range { get; set; }
         [JsonPropertyName("issued")] public string? Issued { get; set; }
         [JsonPropertyName("duration")] public int Duration { get; set; }
         [JsonPropertyName("state")] public string? State { get; set; }
     }
     internal static async Task<bool> ResolvePlacesAsync(IEsiClient esi, CharacterStore store,long owner,bool corp,string token,CancellationToken ct,
-        IReadOnlyList<AssetRow>? assets=null, IReadOnlyList<BlueprintInstanceRow>? blueprints=null, bool readStructures=true)
+        IReadOnlyList<AssetRow>? assets=null, IReadOnlyList<BlueprintInstanceRow>? blueprints=null, bool readStructures=true,bool includeJobs=true)
     {
         var kind = corp ? "corporation" : "character";
         assets ??= store.GetAssets(owner,kind);
         blueprints ??= store.GetBlueprints(owner,kind);
-        var jobs = store.GetIndustryJobs(owner,kind);
+        var jobs = includeJobs ? store.GetIndustryJobs(owner,kind) : [];
         var ids = assets.Select(a=>a.LocationId).Concat(blueprints.Select(b=>b.LocationId))
             .Concat(jobs.Select(j=>j.FacilityId)).Concat(jobs.Select(j=>j.StationId)).Where(id=>id>0).ToHashSet();
         var parents = assets.Where(a=>ids.Contains(a.ItemId)).Select(a=>a.ItemId).ToHashSet();

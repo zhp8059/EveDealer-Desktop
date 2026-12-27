@@ -145,6 +145,15 @@ public sealed class PilotReads(IEsiClient esi)
     }
     public Task<Layout> Planet(long pilot,long planet,string token,CancellationToken ct)=>Read<Layout>($"/characters/{pilot}/planets/{planet}/",token,ct);
 
+    public async Task<List<Models.RegionalOrder>> StructureOrders(long structure,string token,CancellationToken ct)
+    {
+        var rows=await Pages<Models.RegionalOrder>($"/markets/structures/{structure}/",token,x=>x.order_id,ct);
+        if(rows.Any(r=>r.location_id!=structure || r.type_id<=0 || r.price<=0 || r.volume_remain<=0 || r.min_volume<0 ||
+            r.issued==default || r.duration<=0 || r.duration>3650))
+            throw new InvalidDataException("建筑市场订单字段无效，保留上次快照。");
+        return rows;
+    }
+
     public async Task<List<Level>> Depth(long structure,string token,CancellationToken ct)
     {
         if(structure<=0)throw new ArgumentOutOfRangeException(nameof(structure));

@@ -109,13 +109,50 @@ internal sealed class PilotLedgerView : UserControl
         Dictionary<DateTime,decimal> Balances,RefiningRates Rates,Dictionary<long,Statement?> Checks,Func<Ore,decimal?>? Combined=null);
 
     internal Report Kind=>report;
+    sealed record Saved(Reading Data,DateTime Stamp);
+    internal static async Task<Reading[]> RefreshLedger(DesktopServices services,Source[] pilots,Report kind,CancellationToken ct,bool all=false)
+    {
+        var data=await new PilotLedger(services.Esi).Read(pilots,kind,services.Sso.GetValidAccessTokenAsync,ct);
+        var stamp=DateTime.UtcNow;
+        foreach(var row in data)
+        {
+            if(row.Missing.Length!=0)
+            {
+                if(row.Missing.Any(x=>x.EndsWith("未授权")))
+                {
+                    if(kind==Report.Mining)services.Characters.ForgetModule(row.Pilot.Id,0,nameof(Report.Mining));
+                    else foreach(var key in new[]{Report.Wallet,Report.Bills,Report.Bounties})
+                        services.Characters.ForgetModule(row.Pilot.Id,0,key.ToString());
+                }
+                continue;
+            }
+            services.Characters.SaveModule(row.Pilot.Id,0,kind.ToString(),new Saved(row,stamp),ct);
+            if(all && kind==Report.Wallet)
+            {
+                var journal=new Saved(row with {Current=null,Trades=[]},stamp);
+                services.Characters.SaveModule(row.Pilot.Id,0,nameof(Report.Bills),journal,ct);
+                services.Characters.SaveModule(row.Pilot.Id,0,nameof(Report.Bounties),journal,ct);
+            }
+        }
+        return data;
+    }
+
+    internal async Task<Book?> LocalBook(CancellationToken ct,bool resolveNames=false)
+    {
+        var rows=services.Db.ListPilots(true).Where(p=>pilot==null || p.CharacterId==pilot)
+            .Select(p=>services.Characters.ReadModule<Saved>(p.CharacterId,0,report.ToString()))
+            .OfType<Saved>().ToArray();
+        if(rows.Length==0)return null;
+        return await LoadBook(services,pilot,report,ct,rows.Select(x=>x.Data).ToArray(),rows.Min(x=>x.Stamp),resolveNames);
+    }
+
     internal static async Task<Book> LoadBook(DesktopServices services,long? pilot,Report report,CancellationToken ct,
-        Reading[]? snapshot=null,DateTime? stamp=null)
+        Reading[]? snapshot=null,DateTime? stamp=null,bool resolveNames=false)
     {
         var pilots=services.Db.ListPilots(signedInOnly:true).Where(p=>pilot==null||p.CharacterId==pilot)
             .Select(p=>new Source(p.CharacterId,p.CharacterName,p.Scopes)).ToArray();
         var data=snapshot==null
-            ? await new PilotLedger(services.Esi).Read(pilots,report,services.Sso.GetValidAccessTokenAsync,ct)
+            ? await RefreshLedger(services,pilots,report,ct)
             : snapshot.Where(r=>pilots.Contains(r.Pilot)).ToArray();
         var now=stamp??DateTime.UtcNow;
         if(report is Report.Bills or Report.Bounties)
@@ -158,7 +195,8 @@ internal sealed class PilotLedgerView : UserControl
             .Concat(p.Trades.SelectMany(t=>new[]{t.client_id,t.location_id}))
             .Concat(p.Entries.SelectMany(j=>new[]{j.first_party_id??0,j.second_party_id??0,
                 j.context_id_type=="system_id"?j.context_id??0:0})));
-        var names=await new PilotReads(services.Esi).ResolveNames(services.Characters,idsToResolve,ct);
+        var names=snapshot==null || resolveNames ? await new PilotReads(services.Esi).ResolveNames(services.Characters,idsToResolve,ct)
+            : services.Characters.GetUniverseNames(idsToResolve);
         foreach(var p in pilots)names[p.Id]=p.Name;
         string Who(long? id)=>id is >0?names.GetValueOrDefault(id.Value,"#"+id):"—";
         string What(int id)=>items.GetValueOrDefault(id)?.Name??"#"+id;

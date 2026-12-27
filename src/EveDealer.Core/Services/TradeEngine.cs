@@ -11,6 +11,9 @@ namespace EveDealer.Core.Services;
 public sealed class TradeEngine
 {
     private readonly DealerDb _db;
+    public const int Vale=10000003;
+    public const long CentralStation=1053970513596;
+    public static readonly HubInfo ValeHub=new(Vale,CentralStation,"静寂谷 (4-HWWF)","静寂谷");
 
     public TradeEngine(DealerDb db) => _db = db;
 
@@ -92,17 +95,41 @@ public sealed class TradeEngine
         }
     }
 
-    public TradeScanResult Scan(int originRegion, int destinationRegion, TradeParams p, string query = "", CancellationToken cancel = default)
+    // Private orders stay in the character's encrypted snapshot, never in the shared hub tables.
+    Dictionary<int,HubSyncInfo> RouteStamps(RegionalBook? central)
+    {
+        var stamps=_db.GetHubSyncInfos();
+        stamps.Remove(Vale);
+        if(central!=null)
+        {
+            if(central.Orders.Any(x=>x.location_id!=CentralStation))
+                throw new InvalidDataException("4-HWWF 快照包含其他建筑，请重新同步。");
+            stamps[Vale]=new(Vale,central.Fetched.ToUnixTimeSeconds(),1,central.Orders.Count);
+        }
+        return stamps;
+    }
+
+    static Dictionary<int,List<OrderLevel>> CentralLevels(RegionalBook central,bool buy,IEnumerable<int>? types)
+    {
+        var ids=types?.ToHashSet();
+        return central.Orders.Where(x=>x.is_buy_order==buy && (ids==null || ids.Contains(x.type_id)))
+            .GroupBy(x=>x.type_id).ToDictionary(g=>g.Key,g=>g.OrderBy(x=>buy?-x.price:x.price)
+                .ThenBy(x=>x.min_volume).ThenBy(x=>x.order_id)
+                .Select(x=>new OrderLevel((double)x.price,x.volume_remain,Math.Max(1,x.min_volume))).ToList());
+    }
+
+    public TradeScanResult Scan(int originRegion, int destinationRegion, TradeParams p, string query = "", CancellationToken cancel = default,RegionalBook? central=null, bool replayExpiredOrders=false)
     {
         cancel.ThrowIfCancellationRequested();
         Validate(p);
-        if (originRegion == destinationRegion || !AppConfig.Hubs.ContainsKey(originRegion) || !AppConfig.Hubs.ContainsKey(destinationRegion))
+        static bool IsHub(int region)=>region==Vale || AppConfig.Hubs.ContainsKey(region);
+        if (originRegion == destinationRegion || !IsHub(originRegion) || !IsHub(destinationRegion))
             throw new ArgumentException("请选择两个不同的贸易中心。");
 
-        var stamps = _db.GetHubSyncInfos();
+        var stamps = RouteStamps(central);
         if (!stamps.TryGetValue(originRegion, out var a) || !stamps.TryGetValue(destinationRegion, out var b) ||
             a.OrderCount<=0 || b.OrderCount<=0 || a.OrderCount!=a.StoredOrderCount || b.OrderCount!=b.StoredOrderCount)
-            return new TradeScanResult([], "缺少完整空间站订单，请先点击「同步当前路线」。", false);
+            return new TradeScanResult([], "缺少完整空间站订单，请先点击「同步整条路线」。", false);
 
         var stamp = Math.Min(a.StampUnix,b.StampUnix);
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -113,7 +140,7 @@ public sealed class TradeEngine
             b.StampUnix+MarketFreshness.CurrentSeconds(destinationRegion));
         bool synchronized=Math.Abs(a.StampUnix-b.StampUnix)<=300;
         var stale = now>validUntil;
-        if (stale && !p.AllowStale)
+        if (stale && !p.AllowStale && !replayExpiredOrders)
             return new TradeScanResult([], "报价已过期（吉他 10 分钟，其他星域 30 分钟），请重新同步路线或勾选「允许过期回放」。", true);
         var legacyListing = p.ListingMode && p.LegacyListingCompatibility;
 
@@ -127,17 +154,20 @@ public sealed class TradeEngine
         }
         cancel.ThrowIfCancellationRequested();
         var ids=q.Length>0 ? items.Keys : null;
-        var askBook = _db.LoadOrderBookByType(originRegion,false,ids,cancel);
-        var bidBook = _db.LoadOrderBookByType(destinationRegion,!p.ListingMode,ids,cancel);
+        var askBook = originRegion==Vale?CentralLevels(central!,false,ids):_db.LoadOrderBookByType(originRegion,false,ids,cancel);
+        var bidBook = destinationRegion==Vale?CentralLevels(central!,!p.ListingMode,ids):_db.LoadOrderBookByType(destinationRegion,!p.ListingMode,ids,cancel);
         var hist = _db.LoadRecent30DayHistory(destinationRegion);
         var historyFreshness = p.ListingMode ? _db.LoadMarketHistoryFreshness(destinationRegion) : null;
         var latest=_db.GetHubStamps();
-        if(latest.GetValueOrDefault(originRegion)!=a.StampUnix || latest.GetValueOrDefault(destinationRegion)!=b.StampUnix)
+        if((originRegion!=Vale && latest.GetValueOrDefault(originRegion)!=a.StampUnix) ||
+           (destinationRegion!=Vale && latest.GetValueOrDefault(destinationRegion)!=b.StampUnix))
             return new([], "扫描期间盘口已更新，请重新扫描。",true);
         var stats = new Dictionary<string, int>();
         void Inc(string k) => stats[k] = stats.TryGetValue(k, out var c) ? c + 1 : 1;
 
         var results = new List<TradeOpportunity>();
+        var previews = new List<TradeOpportunity>();
+        var pending = new List<(int TypeId, int Orders)>();
 
         foreach (var (tid, item) in items)
         {
@@ -164,32 +194,23 @@ public sealed class TradeEngine
 
             IReadOnlyList<OrderLevel> effectiveBids = rawBids;
             long legacyMonthly = 0;
+            bool preview = false;
             if (p.ListingMode)
             {
                 int capQty;
-                if (!legacyListing)
+                bool known=historyFreshness!.TryGetValue(tid,out var source) && source.Fetched>0 &&
+                    source.Fetched<=now && source.Expires>source.Fetched;
+                // Backfill every quoted item on the selected route, independent of profit and loading filters.
+                if (!known || source.Expires<=now) pending.Add((tid,rawBids.Count));
+                if (!known || source.Expires<=now && !p.AllowStale)
                 {
-                    bool known=historyFreshness!.TryGetValue(tid,out var source) && source.Fetched>0 &&
-                        source.Fetched<=now && source.Expires>source.Fetched;
-                    if(!known || source.Expires<=now && !p.AllowStale)
-                    {
-                        Inc("挂单成交历史缺失或过期");
-                        continue;
-                    }
+                    // A sell order provides a price, never proof of demand.
+                    preview = true;
+                    daily = avg30 = null;
+                    capQty = 1;
                 }
-                if (legacyListing)
+                else if (legacyListing)
                 {
-                    if (!historyFreshness!.TryGetValue(tid, out var provenance))
-                    {
-                        Inc("成交历史未核验");
-                        continue;
-                    }
-                    var validProvenance = provenance.Fetched > 0 && provenance.Fetched <= now && provenance.Expires > provenance.Fetched;
-                    if (!validProvenance || provenance.Expires <= now && !p.AllowStale)
-                    {
-                        Inc(provenance.Expires <= now && validProvenance ? "成交历史过期" : "成交历史时间异常");
-                        continue;
-                    }
                     // The old workbench integrated only integer SUM(volume) over its 30-day window.
                     legacyMonthly = daily.HasValue ? (long)Math.Round(daily.Value * 30.0, MidpointRounding.AwayFromZero) : 0;
                     if (legacyMonthly < 30 || !avg30.HasValue || avg30.Value <= 0)
@@ -230,16 +251,27 @@ public sealed class TradeEngine
                 continue;
             }
 
+            if (matched.RoiPercent < p.MinRoiPercent || matched.ProfitPerM3 < p.MinDensity ||
+                !legacyListing && rawBids.Count < p.MinOrders)
+            {
+                Inc("筛选排除");
+                continue;
+            }
+            if (preview)
+            {
+                if (legacyListing || p.MinDailyVolume > 0 || p.MaxSellDays > 0 || matched.NetProfit < p.MinProfit)
+                {
+                    Inc("待核验成交历史");
+                    continue;
+                }
+            }
             double? estDays = legacyListing
                 ? matched.Quantity * 3000.0 / legacyMonthly / p.ListingVolumeSharePercent
                 : daily.HasValue && daily.Value > 0 ? matched.Quantity / daily.Value : null;
             var abnormal = avg30.HasValue && avg30.Value > 0 && (matched.AvgBid / avg30.Value < 0.5 || matched.AvgBid / avg30.Value > 2.0);
 
             if (matched.NetProfit < p.MinProfit ||
-                matched.RoiPercent < p.MinRoiPercent ||
-                matched.ProfitPerM3 < p.MinDensity ||
                 (!legacyListing && (daily ?? 0) < p.MinDailyVolume) ||
-                (!legacyListing && rawBids.Count < p.MinOrders) ||
                 (!legacyListing && p.MaxSellDays > 0 && (!estDays.HasValue || estDays.Value > p.MaxSellDays)) ||
                 (abnormal && (!p.AllowAbnormalPrice || legacyListing)))
             {
@@ -249,18 +281,19 @@ public sealed class TradeEngine
 
             var notes = new List<string>();
             long itemValidUntil=validUntil;
-            if(p.ListingMode)
+            if(preview) notes.Add("单件试算·待核验");
+            else if(p.ListingMode)
             {
                 itemValidUntil=Math.Min(validUntil,historyFreshness![tid].Expires);
                 if(!legacyListing && itemValidUntil<=now)notes.Add("历史过期·仅回放");
+                notes.Add("挂单估算");
             }
-            if (p.ListingMode) notes.Add("挂单估算");
             if (!synchronized) notes.Add("两站不同步");
             if (stale && !legacyListing) notes.Add("过期");
             if (abnormal && !legacyListing) notes.Add("异常价");
-            if (!daily.HasValue && !legacyListing) notes.Add("缺历史");
+            if (!daily.HasValue && !p.ListingMode) notes.Add("缺历史");
 
-            results.Add(new TradeOpportunity(
+            (preview ? previews : results).Add(new TradeOpportunity(
                 tid,
                 item.DisplayName,
                 item.GroupName,
@@ -280,17 +313,23 @@ public sealed class TradeEngine
                 string.Join(" · ", notes),
                 p.ListingMode,
                 asks,
-                effectiveBids) {ValidUntilUnix=itemValidUntil,Synchronized=synchronized});
+                effectiveBids) {ValidUntilUnix=itemValidUntil,Synchronized=synchronized,IsListingPreview=preview});
         }
 
         results.Sort((x,y)=>x.NetProfit==y.NetProfit ? x.TypeId.CompareTo(y.TypeId) : y.NetProfit.CompareTo(x.NetProfit));
+        previews.Sort((x,y)=>x.OrderCount==y.OrderCount ? x.TypeId.CompareTo(y.TypeId) : y.OrderCount.CompareTo(x.OrderCount));
         var summary = $"命中 {results.Count:N0} 项" +
+                      (previews.Count>0 ? $" · 单件试算 {previews.Count:N0} 项（缺有效历史，不装货）" : "") +
                       (stats.Count > 0 ? " | " + string.Join(" · ", stats.Select(kv => $"{kv.Key} {kv.Value:N0}")) : "");
         if (stale) summary+=" · 已过期，仅供回放";
         if (!synchronized) summary+=" · 采集相差超过 5 分钟，暂停装货";
         if (legacyListing)
             summary += $" | 旧工作台挂单口径：计划 {p.ListingPlanDays} 天，预计占星域成交量 {p.ListingVolumeSharePercent:0.##}%";
-        return new TradeScanResult(results, summary, stale);
+        return new TradeScanResult(results, summary, stale)
+        {
+            ListingPreviews=previews,
+            PendingListingHistory=pending.OrderByDescending(x=>x.Orders).ThenBy(x=>x.TypeId).Select(x=>x.TypeId).ToArray()
+        };
     }
 
     public static IReadOnlyList<ManifestItem> BuildManifest(
@@ -408,21 +447,24 @@ public sealed class TradeEngine
         return rows;
     }
 
-    public MarketDepthSnapshot ReadMarketDepth(int typeId,int originRegion,int destinationRegion,DateTimeOffset? at=null)
+    public MarketDepthSnapshot ReadMarketDepth(int typeId,int originRegion,int destinationRegion,DateTimeOffset? at=null,RegionalBook? central=null)
     {
         var now=at?.ToUnixTimeSeconds()??DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        var sync=_db.GetHubSyncInfos();
+        var sync=RouteStamps(central);
         var stamps=new List<long>();
         MarketDepthStation Station(int region)
         {
-            var name=AppConfig.Hubs.TryGetValue(region,out var hub)?hub.Name:region.ToString();
+            var name=region==Vale?ValeHub.Name:AppConfig.Hubs.TryGetValue(region,out var hub)?hub.Name:region.ToString();
             if(!sync.TryGetValue(region,out var info) || info.OrderCount<=0 || info.StoredOrderCount!=info.OrderCount)
                 return new(region,name,MarketDepthStatus.Missing,0,[],[]);
             if(info.StampUnix<=0 || info.StampUnix>now)
                 return new(region,name,MarketDepthStatus.InvalidTime,info.StampUnix,[],[]);
             stamps.Add(info.StampUnix);
-            var asks=BuildOrderDepth(_db.GetTypeOrders(region,typeId,false));
-            var bids=BuildOrderDepth(_db.GetTypeOrders(region,typeId,true));
+            IReadOnlyList<OrderLevel> Levels(bool buy)=>region==Vale
+                ? CentralLevels(central!,buy,[typeId]).GetValueOrDefault(typeId)??[]
+                : _db.GetTypeOrders(region,typeId,buy);
+            var asks=BuildOrderDepth(Levels(false));
+            var bids=BuildOrderDepth(Levels(true));
             return new(region,name,now-info.StampUnix>MarketFreshness.CurrentSeconds(region)?MarketDepthStatus.Expired:MarketDepthStatus.Available,info.StampUnix,asks,bids);
         }
         var from=Station(originRegion);var to=Station(destinationRegion);

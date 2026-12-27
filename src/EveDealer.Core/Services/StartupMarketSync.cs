@@ -38,7 +38,7 @@ public static class StartupMarketSync
     {
         var watch = System.Diagnostics.Stopwatch.StartNew();
         string[] names = ["伊甸币", "全服参考价", "吉他", "角色与净值", "SDE"];
-        double[] weights = [5,10,55,15,15];
+        double[] weights = syncPilots == null ? [5,10,65,0,20] : [5,10,55,15,15];
         var done = new double[names.Length];
         var failed = new bool[names.Length];
         var maintenance = new bool[names.Length];
@@ -86,8 +86,9 @@ public static class StartupMarketSync
             if (!Fresh(db.GetHubStamps().GetValueOrDefault(10000002)))
                 await market.SyncHubOrdersAsync(10000002, 5, null, stage, ct);
         });
-        var writers = Task.WhenAll(quotes, hub,
-            Run(3, async stage => { if (syncPilots != null) pilots = await syncPilots(quotes,stage,ct); }));
+        var writers = Task.WhenAll(quotes, hub);
+        if (syncPilots != null)
+            writers = Task.WhenAll(writers, Run(3, async stage => pilots = await syncPilots(quotes,stage,ct)));
         var data = Run(4, stage => sde.CheckOnStartupAsync(Path.Combine(directory,"sde"), stage, writers, ct));
         await Task.WhenAll(writers, data);
         ct.ThrowIfCancellationRequested();

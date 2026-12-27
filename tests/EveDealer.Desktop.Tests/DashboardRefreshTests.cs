@@ -619,10 +619,10 @@ public sealed partial class DashboardRefreshTests
             view.RefreshData();
             await WaitUntil(()=>grid.Items.Count==5 && Read(1,"ValuationNote")!.ToString()!.Contains("97.00"),"补齐制造材料");
             // 10 × 1000 × 98.5% − 6 × 10 − 2 × 20 − 50 = 9700 ISK.
-            Assert.Null(Read(1,"ProfitPerLp"));
+            Assert.Equal(96.9445,(double)Read(1,"ProfitPerLp")!,6);
             Assert.Equal("10",Read(1,"DailyText"));
-            Assert.Equal(false,Read(1,"Recommended"));
-            Assert.Equal("无成交",Field<TextBlock>(view,"BestItem").Text);
+            Assert.Equal(true,Read(1,"Recommended"));
+            Assert.Equal("成品蓝图",Field<TextBlock>(view,"BestItem").Text);
             Assert.Equal(5.55,(double)Read(1,"JobCost")!,6);
             Assert.Contains("96.94",Read(1,"ValuationNote")!.ToString());
             foreach(int id in new[]{2,3,4})Assert.Null(Read(id,"ProfitPerLp"));
@@ -634,16 +634,19 @@ public sealed partial class DashboardRefreshTests
             cap.Text="99";
             Assert.Equal("LP 上限不足",Field<TextBlock>(view,"BestItem").Text);
             cap.Text="100";
-            Assert.Null(Read(1,"ProfitPerLp"));
+            Assert.Equal(96.9445,(double)Read(1,"ProfitPerLp")!,6);
             Assert.Equal("LP 余额不足",LpStoreView.BestRate(s,101,99,"buy","sell").Item);
             store.ReplaceLpOffers(101,[offer with {AkCost=1}]);
             Assert.Equal("另需 AK",LpStoreView.BestRate(s,101,100,"buy","sell").Item);
             store.ReplaceLpOffers(101,[offer]);
-            Assert.Null(Pilot());
-            grid.SelectedItem=grid.Items.Cast<object>().Single(x=>Equals(1,x.GetType().GetProperty("OfferId")!.GetValue(x)));
-            Field<TextBox>(view,"Licensed").Text="2";
-            typeof(LpStoreView).GetMethod("ConfirmTerms",BindingFlags.Instance|BindingFlags.NonPublic)!.Invoke(view,[view,new RoutedEventArgs()]);
-            await WaitUntil(()=>grid.Items.Count==5 && Read(1,"ProfitPerLp")!=null,"核实拷贝流程");
+            Assert.Equal(15.555m,Read(1,"UnitCost"));
+            Assert.Equal(1000m,Read(1,"UnitSale"));
+            Assert.Equal(985m,Read(1,"UnitNet"));
+            Assert.Equal(969.445m,Read(1,"UnitProfit"));
+            Assert.Contains("每流程 5 件",(string)Read(1,"UnitSummary")!);
+            Assert.Null(Read(2,"UnitCost"));
+            Assert.Null(Read(3,"UnitProfit"));
+            Assert.Null(Read(5,"UnitSale"));
             Assert.Equal(96.9445,(double)Read(1,"ProfitPerLp")!,6);
             Assert.Equal(96.9445,Pilot()!.Value,6);
             Assert.Equal("1 张 × 2 流程",Read(1,"QuantityLabel"));
@@ -657,9 +660,19 @@ public sealed partial class DashboardRefreshTests
             await WaitUntil(()=>grid.Items.Count==1 && Equals(true,Read(1,"Recommended")),"成交量恢复");
             Assert.Equal("成品蓝图",Field<TextBlock>(view,"BestItem").Text);
             store.ReplaceLpOffers(102,[offer with {CorporationId=102}]);
-            Assert.Null(LpStoreView.BestRate(s,102,100,"buy","sell").Rate);
+            Assert.Equal(96.9445,LpStoreView.BestRate(s,102,100,"buy","sell").Rate!.Value,6);
             store.ReplaceLpOffers(101,[offer with {IskCost=55}]);
-            Assert.Null(Pilot());
+            Assert.Equal(96.8945,Pilot()!.Value,6);
+            foreach(var runs in new[]{1,5,10})
+            {
+                store.ReplaceLpOffers(101,[offer with {Quantity=runs,OfferId=19653}]);
+                Assert.Equal((5*985*runs-30*runs-2.775*runs-40-50)/100,Pilot()!.Value,6);
+            }
+            foreach(var invalid in new[]{0,-1})
+            {
+                store.ReplaceLpOffers(101,[offer with {Quantity=invalid}]);
+                Assert.Null(Pilot());
+            }
         }
         finally{dir.Delete(true);}
     });
@@ -676,7 +689,6 @@ public sealed partial class DashboardRefreshTests
         s.ExtendedStore.ReplaceSdeExtendedData([],[],[new(101,"模拟","Sim",null,"A","[]",true,false)]);
         var offer=new LpOfferRow(101,1,10,1,10,0,0,"""[{"type_id":34,"quantity":2}]""");
         s.ExtendedStore.ReplaceLpOffers(101,[offer]);
-        s.VerifiedLpCopies[(s.Db.GetSdeMeta("build_number",""),offer)]=1;
         void Book(long last,long second,long min=1)
         {
             var levels=new List<HubOrderRow>{new(j,1,34,false,6,1,1),new(j,2,34,false,8,2,1),new(j,3,22,true,120,1,1)};
@@ -698,11 +710,16 @@ public sealed partial class DashboardRefreshTests
         Assert.Equal(20d,Read("RequiredCost"));
         Assert.Equal(20d,Read("ManufacturingCost"));
         Assert.Equal(175d,Read("Income"));
+        Assert.Equal(20m,Read("UnitCost"));
+        Assert.Equal(87.5m,Read("UnitSale")); // 120 和 55 两档买单各一件
+        Assert.Equal(67.5m,Read("UnitProfit"));
         Book(0,1);
         Assert.Null(Rate());
         store.RefreshData();
         await WaitUntil(()=>Equals(false,Read("Recommended")),"共用材料不能重复吃首档");
         Assert.Null(Read("ProfitPerLp"));
+        Assert.Null(Read("UnitCost"));
+        Assert.Null(Read("UnitProfit"));
         Assert.Equal("深度不足",Read("Warning"));
         Assert.Contains("卖盘不足，覆盖 3/4",(string)Read("Summary")!);
         Assert.Equal("—",Field<TextBlock>(store,"BestValue").Text);
@@ -2466,26 +2483,6 @@ public sealed partial class DashboardRefreshTests
     }
 
     [Fact]
-    public Task StructureMarketClearsPreviousDepthOnForbidden()=>RunOnSta(()=>WithDashboard(async (_,s)=>
-    {
-        var sample=EveDealer.Core.Auth.TokenProtector.Protect("test");
-        s.Db.SaveToken(new(101,"A",PilotReads.Required(PilotReads.Resource.Market),sample,sample,
-            DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds(),false));
-        var view=new PilotDataView(s,PilotReads.Resource.Market,()=>101);
-        view.EnsurePilot();
-        Field<TextBox>(view,"structure").Text="42";
-        view.BindRows(new[]{new {数量=10}});
-        var grid=Field<DataGrid>(view,"grid");
-        Assert.Single(grid.Items.Cast<object>());
-        using var api=new HeldItems{PathExpected="/markets/structures/42/"};
-        typeof(PilotDataView).GetField("api",BindingFlags.Instance|BindingFlags.NonPublic)!.SetValue(view,new PilotReads(api));
-        api.Response.SetException(new EsiHttpException(System.Net.HttpStatusCode.Forbidden,"denied"));
-        await (Task)typeof(PilotDataView).GetMethod("Read",BindingFlags.NonPublic|BindingFlags.Instance)!.Invoke(view,["列表"])!;
-        Assert.Empty(grid.Items);
-        Assert.Contains("无权",Field<TextBlock>(view,"note").Text);
-    }));
-
-    [Fact]
     public Task RouteSortingCoversAllPagesAndChangingHubClearsRows()=>RunOnSta(()=>WithDashboard(async (_,s)=>
     {
         const int a=10000002,b=10000043;
@@ -2826,7 +2823,7 @@ public sealed partial class DashboardRefreshTests
                     hub.Go(tab);
                     await WaitUntil(()=>Field<Button>(hub,"fetch").IsEnabled,tab);
                     var refresh=Field<Button>(hub,"fetch");
-                    Assert.Equal("刷新所有角色数据",refresh.Content);
+                    Assert.Equal("刷新当前模块",refresh.Content);
                     Assert.Equal(Visibility.Visible,refresh.Visibility);
                     Assert.DoesNotContain("失败",Field<TextBlock>(hub,"notice").Text);
                     Assert.NotNull(body.Content);
@@ -2877,11 +2874,11 @@ public sealed partial class DashboardRefreshTests
                 Assert.Equal("2,000",Cell("总量"));
                 Assert.Equal("—",Cell("中心同向最优价（快照）"));
                 Assert.NotNull(services.GetIconImage(52907));
-                var refreshAll=Field<Button>(hub,"fetch");
+                var refreshAll=Field<Button>(hub,"fetchAll");
                 refreshAll.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 await WaitUntil(()=>refreshAll.IsEnabled,"无授权刷新");
                 Assert.Contains("没有已登录的角色",Field<TextBlock>(hub,"notice").Text);
-                Assert.Equal("刷新所有角色数据",refreshAll.Content);
+                Assert.Equal("刷新所有模块",refreshAll.Content);
             }
             finally{window.Close();shell.Close();}
         }

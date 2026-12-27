@@ -22,7 +22,6 @@ internal sealed class CorpProjectsView:UserControl
         HeadersVisibility=DataGridHeadersVisibility.Column,RowHeight=52};
     readonly Item[]?[] lists=new Item[2][];
     readonly string[] messages=["",""];
-    readonly Dictionary<(int,Guid),Item> details=[];
     CancellationTokenSource? pending;
     int tab,index;
     bool onlyActive=true;
@@ -81,7 +80,7 @@ internal sealed class CorpProjectsView:UserControl
         Col("状态","State",88);
         grid.LoadingRow+=(_,e)=>e.Row.ToolTip=(e.Row.Item as Row)?.Hint;
         Content=root;
-        Loaded+=(_,_)=>{EnsurePilot(false);if(lists[tab]==null)_=Reload(false);else _=ShowPage();};
+        Loaded+=(_,_)=>{EnsurePilot(false);if(pending==null)_=ShowPage(false);};
         Unloaded+=(_,_)=>pending?.Cancel();
         UpdateBar();
     }
@@ -97,13 +96,12 @@ internal sealed class CorpProjectsView:UserControl
         bound=current;
         lists[0]=currentProjects;
         lists[1]=currentFreelance;
-        for(int i=0;i<2;i++)messages[i]=lists[i]==null?"":"本次会话快照";
-        details.Clear();
+        for(int i=0;i<2;i++)messages[i]=lists[i]==null?"":"本地快照";
         grid.ItemsSource=null;
         page.Text=status.Text="";
         index=0;
         UpdateBar();
-        if(refresh&&IsLoaded){if(lists[tab]==null)_=Reload(false);else _=ShowPage();}
+        if(refresh&&IsLoaded)_=ShowPage(false);
     }
     void Filter(int selected,bool current)
     {
@@ -111,7 +109,7 @@ internal sealed class CorpProjectsView:UserControl
         onlyActive=current;
         index=0;
         UpdateBar();
-        if(lists[tab]==null && messages[tab]=="")_=Reload(false);else _=ShowPage();
+        _=ShowPage(false);
     }
     static void Select(Button b,bool selected)
     {
@@ -134,55 +132,44 @@ internal sealed class CorpProjectsView:UserControl
         EsiHttpException e=>$"ESI 请求失败（HTTP {(int)e.StatusCode}）",
         OperationCanceledException=>"ESI 请求超时。",_=>"读取失败，请检查网络或重新登录。"
     };
-    internal async Task Reload(bool force=true)
+    internal async Task Reload()
     {
         EnsurePilot(false);
         pending?.Cancel();
         if(bound is not (long viewer,long corp,_,_)){status.Text="请选择已授权的军团角色。";return;}
         var check=bound;
+        var category=tab;
         using var read=new CancellationTokenSource();
         pending=read;
-        status.Text="正在并行读取军团项目和自由职业…";
+        status.Text=category==0?"正在读取军团项目…":"正在读取自由职业…";
         try
         {
-            var token=check.Projects||check.Freelance
-                ?await services.Sso.GetValidAccessTokenAsync(viewer,read.Token):"";
-            async Task Load(int n,string scope)
+            if(!(category==0?check.Projects:check.Freelance))
             {
-                if(!force && lists[n]!=null)return;
-                if(!(n==0?check.Projects:check.Freelance))
-                {
-                    lists[n]=null;
-                    messages[n]="缺少 "+scope+"，请重新登录对应角色授权。";
-                    return;
-                }
-                try
-                {
-                    var items=await services.Corporations.ProjectsAsync(corp,viewer,n==1,token,read.Token);
-                    if(check!=identity() || read.IsCancellationRequested)return;
-                    lists[n]=items;
-                    messages[n]=$"更新于 {DateTime.Now:MM-dd HH:mm:ss}";
-                    foreach(var key in details.Keys.Where(k=>k.Item1==n).ToArray())details.Remove(key);
-                }
-                catch(Exception ex)when(!read.IsCancellationRequested)
-                {
-                    if(check!=identity())return;
-                    if(ex is EsiHttpException http && (int)http.StatusCode is 401 or 403)
-                    {
-                        lists[n]=null;
-                        services.Corporations.Forget(corp,viewer,n==0?CorporationRead.Projects:CorporationRead.Freelance);
-                    }
-                    messages[n]=Error(ex)+(lists[n]==null?"":" 已保留本次会话的列表。");
-                }
+                lists[category]=null;
+                messages[category]="缺少 "+(category==0?ProjectsScope:FreelanceScope)+"，请重新登录对应角色授权。";
             }
-            read.Token.ThrowIfCancellationRequested();
-            await Task.WhenAll(Load(0,ProjectsScope),Load(1,FreelanceScope));
-            if(check!=identity() || read.IsCancellationRequested)return;
-            pending=null;
-            await ShowPage();
+            else
+            {
+                var token=await services.Sso.GetValidAccessTokenAsync(viewer,read.Token);
+                var items=await services.Corporations.ProjectsAsync(corp,viewer,category==1,token,read.Token);
+                if(check!=identity() || read.IsCancellationRequested)return;
+                lists[category]=items;
+                messages[category]=$"更新于 {DateTime.Now:MM-dd HH:mm:ss}";
+            }
         }
-        catch(Exception ex){if(!read.IsCancellationRequested)status.Text=Error(ex);}
+        catch(Exception ex)
+        {
+            if(check!=identity() || read.IsCancellationRequested)return;
+            if(ex is EsiHttpException http && (int)http.StatusCode is 401 or 403)
+            {
+                lists[category]=null;
+                services.Corporations.Forget(corp,viewer,category==0?CorporationRead.Projects:CorporationRead.Freelance);
+            }
+            messages[category]=Error(ex)+(lists[category]==null?"":" 已保留上次列表。");
+        }
         finally{if(pending==read)pending=null;}
+        await ShowPage();
     }
 
     internal record Row(string Name,string Career,string Kind,double Percent,string Quantity,string Remaining,string Initial,string Expiry,string State,string Hint);
@@ -196,7 +183,7 @@ internal sealed class CorpProjectsView:UserControl
             x.reward?.remaining.ToString("#,##0.##")??"—",x.reward?.initial.ToString("#,##0.##")??"—",expiry,state,
             $"{x.name} · {state}\n{x.details?.description}\n{x.details?.expires?.LocalDateTime:yyyy-MM-dd HH:mm}".Trim());
     }
-    async Task ShowPage()
+    async Task ShowPage(bool online=true)
     {
         pending?.Cancel();
         UpdateBar();
@@ -207,10 +194,12 @@ internal sealed class CorpProjectsView:UserControl
         previous.IsEnabled=index>0;next.IsEnabled=index+1<pages;
         page.Text=$"{index+1} / {pages}";
         var slice=rows.Skip(index*Size).Take(Size).ToArray();
-        void Render()=>grid.ItemsSource=slice.Select(x=>Format(details.GetValueOrDefault((category,x.id),x),DateTimeOffset.UtcNow)).ToArray();
+        void Render()=>grid.ItemsSource=slice.Select(x=>Format(x,DateTimeOffset.UtcNow)).ToArray();
         Render();
         status.Text=messages[category]+(rows.Length==0 && lists[category]!=null?" · 没有符合条件的项目":"");
-        var missing=slice.Where(x=>x.details==null&&!details.ContainsKey((category,x.id))).ToArray();
+        if(lists[category]==null && status.Text=="")status.Text="暂无本地记录，点击“刷新当前模块”读取。";
+        if(!online)return;
+        var missing=slice.Where(x=>x.details==null).ToArray();
         if(missing.Length==0 || bound is not (long viewer,long corp,_,_))return;
         using var read=new CancellationTokenSource();
         pending=read;
@@ -225,8 +214,16 @@ internal sealed class CorpProjectsView:UserControl
                 catch(Exception)when(!ct.IsCancellationRequested){Interlocked.Increment(ref failed);}
             });
             if(read.IsCancellationRequested || check!=identity())return;
-            foreach(var x in loaded)details[(category,x.id)]=x;
-            Render();
+            if(!loaded.IsEmpty && lists[category] is {} original)
+            {
+                var found=loaded.ToDictionary(x=>x.id);
+                var updated=original.Select(x=>found.GetValueOrDefault(x.id,x)).ToArray();
+                var saved=await Task.Run(()=>services.Corporations.SaveProjects(corp,viewer,category==1,updated,original,read.Token),read.Token);
+                if(read.IsCancellationRequested || check!=identity())return;
+                lists[category]=saved;
+                pending=null;
+                await ShowPage(false);
+            }
             if(failed>0)status.Text+=$" · {failed} 条详情未取得，仍显示列表数据";
         }
         catch(Exception ex){if(!read.IsCancellationRequested)status.Text=Error(ex);}

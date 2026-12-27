@@ -21,13 +21,19 @@ public sealed class TradeView : UserControl
 {
     private readonly DesktopServices _services;
     private readonly IHostNavigator _host;
+    private RegionalBook? _central;
+    private long? _reader;
 
     private readonly RadioButton _instantRadio = new() { Content = "即时成交", IsChecked = true, GroupName = "TradeMode", Margin = new Thickness(0, 0, 10, 0),
         ToolTip = "本页读取主程序自己的行情快照，即时成交按逐档买卖盘撮合。独立工作台另行计价，两个页面的数值不可直接互认。" };
     private readonly RadioButton _listingRadio = new() { Content = "挂单估算", GroupName = "TradeMode", Margin = new Thickness(0, 0, 10, 0),
-        ToolTip = "本页读取主程序自己的行情快照。默认按最多可售天数估算；需要复现旧工作台的7天/10%容量口径时，勾选下方“旧工作台挂单口径”。" };
+        ToolTip = "以目的站最低卖价试算。扫描时自动分批补齐全部候选商品的目的星域成交历史。取消后保留已保存的历史，单件试算不计入装货清单。" };
     private readonly ComboBox _originCombo = new() { Width = 175 };
     private readonly ComboBox _destCombo = new() { Width = 175 };
+    private readonly Button _syncRoute = new() { Content="同步整条路线", Margin=new Thickness(8,0,0,0) };
+    private readonly TextBlock _syncText = new() { TextWrapping=TextWrapping.Wrap, Visibility=Visibility.Collapsed };
+    private readonly TextBlock _historyText = new() { TextWrapping=TextWrapping.Wrap, Visibility=Visibility.Collapsed };
+    private readonly Button _scanButton = new() { Content="扫描", Margin=new Thickness(10,0,0,0) };
     private readonly TextBox _queryBox = new() { Width = 140 };
     private readonly TextBox _cashBox = new() { Width = 105, Text = "100,000,000" };
     private readonly TextBox _cargoBox = new() { Width = 72, Text = "10,000" };
@@ -45,9 +51,10 @@ public sealed class TradeView : UserControl
     private readonly TextBox _listingDaysBox = new() { Width = 42, Text = "7", ToolTip = "旧工作台兼容口径的计划销售天数，1至30天。" };
     private readonly TextBox _listingShareBox = new() { Width = 42, Text = "10", ToolTip = "旧工作台兼容口径预计可占目的星域成交量的百分比，大于0且不超过100%。" };
     private readonly CheckBox _abnormalCheck = new() { Content = "异常价", Margin = new Thickness(6, 0, 0, 0) };
-    private readonly CheckBox _staleCheck = new() { Content = "旧报价", Margin = new Thickness(6, 0, 0, 0) };
+    private readonly CheckBox _staleCheck = new() { Content = "允许过期回放", Margin = new Thickness(8, 0, 0, 0),
+        VerticalAlignment = VerticalAlignment.Center, ToolTip = "勾选后点击扫描，可查看过期的本地行情。过期结果不能用于装货或复制多买。" };
 
-    private readonly TextBlock _infoText = new() { Foreground = System.Windows.Media.Brushes.LightSeaGreen, Margin = new Thickness(0, 4, 0, 4) };
+    private readonly TextBlock _infoText = new() { TextWrapping=TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 4) };
     private readonly DataGrid _grid = new() { IsReadOnly=true, AutoGenerateColumns=false };
     private DataGridColumn? _sortColumn;
     private ListSortDirection _sortDirection;
@@ -64,6 +71,7 @@ public sealed class TradeView : UserControl
     private static readonly Dictionary<int, int> HubSystemIds = new()
     {
         [10000002] = 30000142, // Jita
+        [RegionalMarket.Vale] = RegionalMarket.CentralSystem,
         [10000043] = 30002187, // Amarr
         [10000032] = 30002659, // Dodixie
         [10000030] = 30002510, // Rens
@@ -78,25 +86,35 @@ public sealed class TradeView : UserControl
     private int _pageIndex;
     private const int PageSize = 100;
 
-    internal void RefreshFees()=>SettingsView.SetFees(_services,_host,_taxBox,_brokerBox,false);
+    internal void RefreshFees()
+    {
+        if(_reader!=_host.ActiveCharacterId && _reader!=null)ClearReader();
+        SettingsView.SetFees(_services,_host,_taxBox,_brokerBox,false);
+    }
 
     public TradeView(DesktopServices services, IHostNavigator host)
     {
         _services = services;
         _host = host;
         SettingsView.SetFees(services,host,_taxBox,_brokerBox);
-        Loaded+=(_,_)=>RefreshFees();
+        Loaded+=(_,_)=>{
+            RefreshFees();
+            var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            if (_allRows.Any(row => row.ValidUntilUnix < now) && !_infoText.Text.Contains("已过期"))
+                _infoText.Text += " · 存在已过期数据，仅供回放";
+        };
         _watchPath = System.IO.Path.Combine(_services.Config.DataDirectory, "route-watch.json");
         _watchMap = LoadWatchMap();
 
-        var hubs = AppConfig.Hubs.Values.ToList();
+        var hubs = AppConfig.Hubs.Values.Append(TradeEngine.ValeHub);
         foreach (var h in hubs)
         {
             _originCombo.Items.Add(h);
             _destCombo.Items.Add(h);
         }
-        _originCombo.SelectedItem = hubs.FirstOrDefault(h => h.RegionId == _services.Config.DefaultOriginRegion) ?? hubs[0];
-        _destCombo.SelectedItem = hubs.FirstOrDefault(h => h.RegionId == _services.Config.DefaultDestinationRegion) ?? hubs[1];
+        _originCombo.SelectedItem = AppConfig.Hubs[RegionalMarket.Forge];
+        _destCombo.SelectedItem = TradeEngine.ValeHub;
+        _destCombo.ToolTip=_originCombo.ToolTip="静寂谷仅统计当前角色可访问的 "+RegionalMarket.CentralName;
 
         _strategyCombo.Items.Add("利润优先");
         _strategyCombo.Items.Add("货舱优先");
@@ -129,9 +147,8 @@ public sealed class TradeView : UserControl
         };
         r0.Children.Add(btnSwap);
         r0.Children.Add(_destCombo);
-        var btnSync = new Button { Content = "同步整条路线", Margin = new Thickness(8, 0, 0, 0) };
-        btnSync.Click += async (_, _) => await SyncRouteAsync();
-        r0.Children.Add(btnSync);
+        _syncRoute.Click += async (_, _) => await SyncRouteAsync();
+        r0.Children.Add(_syncRoute);
         Grid.SetRow(r0, 0);
         layout.Children.Add(r0);
 
@@ -168,16 +185,16 @@ public sealed class TradeView : UserControl
         r3.Children.Add(Lbl(" 计划天 ")); r3.Children.Add(_listingDaysBox);
         r3.Children.Add(Lbl(" 占星域量% ")); r3.Children.Add(_listingShareBox);
         r3.Children.Add(_abnormalCheck);
-        r3.Children.Add(_staleCheck);
-        var btnScan = new Button { Content = "扫描", Margin = new Thickness(10, 0, 0, 0) };
-        btnScan.SetResourceReference(FrameworkElement.StyleProperty, "PrimaryButtonStyle");
-        btnScan.Click += async (_, _) => await RunScanAsync();
-        r0.Children.Add(btnScan);
+        _scanButton.SetResourceReference(FrameworkElement.StyleProperty, "PrimaryButtonStyle");
+        _scanButton.Click += async (_, _) => await RunScanAsync();
+        r0.Children.Add(_scanButton);
+        r0.Children.Add(_staleCheck);
         Grid.SetRow(r3, 3);
         layout.Children.Add(r3);
 
-        Grid.SetRow(_infoText, 4);
-        layout.Children.Add(_infoText);
+        var status=new StackPanel{Children={_syncText,_historyText,_infoText}};
+        Grid.SetRow(status, 4);
+        layout.Children.Add(status);
 
         // 12 列（与 routes.py cols 完全一致）
         _grid.Columns.Add(new DataGridTextColumn { Header = "物品", Binding = new Binding(nameof(TradeOpportunity.Name)), Width = 170 });
@@ -189,8 +206,8 @@ public sealed class TradeView : UserControl
         _grid.Columns.Add(new DataGridTextColumn { Header = "利润/m³", Binding = new Binding(nameof(TradeOpportunity.ProfitPerM3)) { StringFormat = "N1" }, Width = 88 });
         _grid.Columns.Add(new DataGridTextColumn { Header = "占用 m³", Binding = new Binding(nameof(TradeOpportunity.TotalVolume)) { StringFormat = "N1" }, Width = 80 });
         _grid.Columns.Add(new DataGridTextColumn { Header = "订单数", Binding = new Binding(nameof(TradeOpportunity.OrderCount)), Width = 62 });
-        _grid.Columns.Add(new DataGridTextColumn { Header = "日均量", Binding = new Binding(nameof(TradeOpportunity.DailyVolume)) { StringFormat = "N1" }, Width = 70 });
-        _grid.Columns.Add(new DataGridTextColumn { Header = "占用天数", Binding = new Binding(nameof(TradeOpportunity.EstimatedDays)) { StringFormat = "N1" }, Width = 76 });
+        _grid.Columns.Add(new DataGridTextColumn { Header = "日均量", Binding = new Binding(nameof(TradeOpportunity.DailyVolume)) { StringFormat = "N1", TargetNullValue="—" }, Width = 70 });
+        _grid.Columns.Add(new DataGridTextColumn { Header = "占用天数", Binding = new Binding(nameof(TradeOpportunity.EstimatedDays)) { StringFormat = "N1", TargetNullValue="—" }, Width = 76 });
         _grid.Columns.Add(new DataGridTextColumn { Header = "提示", Binding = new Binding(nameof(TradeOpportunity.Note)), Width = 140 });
         BusinessWorkspace.FitColumns(_grid);
         _grid.SelectionChanged += (_, _) => UpdateInlineDetail();
@@ -320,11 +337,28 @@ public sealed class TradeView : UserControl
         _strategyCombo.SelectionChanged+=(_,_)=>_lastManifest=[];
     }
 
-    private void InputsChanged(object? sender,RoutedEventArgs e)=>ClearScan();
+    private void InputsChanged(object? sender,RoutedEventArgs e)
+    {
+        if(_syncRoute.IsEnabled && (sender==_originCombo || sender==_destCombo))_syncText.Visibility=Visibility.Collapsed;
+        ClearScan();
+    }
+    private void AuthorizationChanged(long id)=>Dispatcher.InvokeAsync(()=>{if(_reader==id)ClearReader();});
+
+    private void ClearReader()
+    {
+        ClearScan();
+        _syncText.Visibility=Visibility.Collapsed;
+        _infoText.Text="角色或授权已变更，请重新扫描。";
+    }
 
     private void ClearScan()
     {
+        _services.Db.AuthorizationChanged-=AuthorizationChanged;
         _scan?.Cancel();
+        _scanButton.IsEnabled=true;
+        _historyText.Visibility=Visibility.Collapsed;
+        _central=null;
+        _reader=null;
         _allRows=[];
         _lastManifest=[];
         _grid.ItemsSource=null;
@@ -335,27 +369,82 @@ public sealed class TradeView : UserControl
 
     private async Task SyncRouteAsync()
     {
+        if (!_syncRoute.IsEnabled) return;
         if (_originCombo.SelectedItem is not HubInfo origin || _destCombo.SelectedItem is not HubInfo dest) return;
         if (origin.RegionId == dest.RegionId) { MessageBox.Show("请选择两个不同的贸易中心。", "提示"); return; }
 
-        _services.Config.DefaultOriginRegion = origin.RegionId;
-        _services.Config.DefaultDestinationRegion = dest.RegionId;
+        var pilot=_host.ActiveCharacterId;
+        bool vale=origin.RegionId==RegionalMarket.Vale || dest.RegionId==RegionalMarket.Vale;
+        ClearScan();
+        _syncText.Visibility=Visibility.Collapsed;
+        if(vale && pilot==null){_infoText.Text="请先登录有建筑市场权限的角色。";return;}
+        if(!vale)
+        {
+            _services.Config.DefaultOriginRegion = origin.RegionId;
+            _services.Config.DefaultDestinationRegion = dest.RegionId;
+        }
         _host.UpdateRouteBadge(origin.RegionId, dest.RegionId);
 
-        var completed = false;
-        await _host.RunReadAsync($"同步路线 {origin.ShortName} → {dest.ShortName}", async (p, ct) =>
+        var title=$"同步路线 {origin.ShortName} → {dest.ShortName}";
+        _syncRoute.IsEnabled=false;
+        _syncRoute.Content="同步中…";
+        _infoText.Text="";
+        _syncText.Visibility=Visibility.Visible;
+        _syncText.Text="等待开始 · "+title;
+        bool completed=false,failed=false;
+        try
         {
-            double first=0, second=0;
-            var p1 = new Progress<(string Message, double Percent)>(x => { first=x.Percent; p.Report((x.Message,(first+second)/2)); });
-            var p2 = new Progress<(string Message, double Percent)>(x => { second=x.Percent; p.Report((x.Message,(first+second)/2)); });
-            var results = await Task.Run(() => Task.WhenAll(
-                _services.MarketSync.SyncHubOrdersAsync(origin.RegionId, 3, null, p1, ct),
-                _services.MarketSync.SyncHubOrdersAsync(dest.RegionId, 3, null, p2, ct)), ct);
-            ct.ThrowIfCancellationRequested();
-            completed = true;
-            p.Report(($"路线同步完成：{origin.ShortName} {results[0].StationOrderCount:N0} 单，{dest.ShortName} {results[1].StationOrderCount:N0} 单", 100));
-        }, resourceKey: $"route:{origin.RegionId}:{dest.RegionId}");
-        if (completed && ReferenceEquals(_originCombo.SelectedItem, origin) && ReferenceEquals(_destCombo.SelectedItem, dest)) await RunScanAsync();
+            await _host.RunReadAsync(title,async (p,ct)=>
+            {
+                var messages=new[] { origin.ShortName+" 等待中",dest.ShortName+" 等待中" };
+                var percent=new double[2];
+                bool finished=false;
+                MainWindow.TaskProgress ProgressFor(int i)=>new(Dispatcher,x=>{
+                    if(finished || ct.IsCancellationRequested)return;
+                    messages[i]=x.Message;
+                    percent[i]=x.Percent;
+                    _syncText.Text=string.Join("  |  ",messages);
+                    p.Report((_syncText.Text,(percent[0]+percent[1])/2));
+                });
+                async Task<int> Sync(HubInfo hub,IProgress<(string Message,double Percent)> progress)
+                {
+                    string label=hub.RegionId==RegionalMarket.Vale?"静寂谷 4-HWWF":hub.ShortName;
+                    progress.Report(($"正在读取{label}订单…",0));
+                    try
+                    {
+                        int count=hub.RegionId==RegionalMarket.Vale
+                            ? (await new RegionalMarket(_services).CentralBook(pilot,true,ct))!.Book.Orders.Count
+                            : (await _services.MarketSync.SyncHubOrdersAsync(hub.RegionId,vale?6:3,null,progress,ct)).StationOrderCount;
+                        progress.Report(($"{label} 已保存 {count:N0} 单",100));
+                        return count;
+                    }
+                    catch(Exception ex) when(!ct.IsCancellationRequested)
+                    {
+                        progress.Report(($"{label} 同步失败",0));
+                        var reason=ex is EveDealer.Core.Networking.EsiHttpException http
+                            ? $"HTTP {(int)http.StatusCode}" : PublicIntel.DisplayError(ex);
+                        throw new InvalidOperationException($"{label} 同步失败，{reason}",ex);
+                    }
+                }
+                var p1=ProgressFor(0);
+                var p2=ProgressFor(1);
+                int[] results;
+                try{results=await Task.WhenAll(Task.Run(()=>Sync(origin,p1),ct),Task.Run(()=>Sync(dest,p2),ct));}
+                catch(Exception ex) when(!ct.IsCancellationRequested){failed=true;_syncText.Text=ex.Message;throw;}
+                finally{finished=true;}
+                ct.ThrowIfCancellationRequested();
+                _syncText.Text=$"路线同步完成 · {origin.ShortName} {results[0]:N0} 单  →  {dest.ShortName} {results[1]:N0} 单";
+                p.Report((_syncText.Text,100));
+                completed=true;
+            },resourceKey:$"route:{origin.RegionId}:{dest.RegionId}:{(vale?pilot:null)}");
+        }
+        finally
+        {
+            _syncRoute.IsEnabled=true;
+            _syncRoute.Content="同步整条路线";
+            if(!completed && !failed)_syncText.Text=title+" 未完成，可重新同步。";
+        }
+        if (completed && (!vale || pilot==_host.ActiveCharacterId) && ReferenceEquals(_originCombo.SelectedItem, origin) && ReferenceEquals(_destCombo.SelectedItem, dest)) await RunScanAsync();
     }
 
     private TradeParams ReadParams() => new()
@@ -381,31 +470,115 @@ public sealed class TradeView : UserControl
     };
 
     private CancellationTokenSource? _scan;
-    private async Task RunScanAsync()
+    private Task RunScanAsync() => _scanButton.IsEnabled ? ScanAsync(updateHistory:true) : Task.CompletedTask;
+
+    private async Task ScanAsync(bool updateHistory)
     {
         if (_originCombo.SelectedItem is not HubInfo origin || _destCombo.SelectedItem is not HubInfo dest) return;
         ClearScan();
         using var scan = _scan = new CancellationTokenSource();
+        _scanButton.IsEnabled=false;
         try
         {
             _host.UpdateRouteBadge(origin.RegionId, dest.RegionId);
             var parameters = ReadParams();
             var query = _queryBox.Text;
             _infoText.Text = "正在扫描本地盘口…";
-            var res = await Task.Run(() => _services.Trade.Scan(origin.RegionId, dest.RegionId, parameters, query, scan.Token), scan.Token);
-            if (scan.IsCancellationRequested || !ReferenceEquals(_originCombo.SelectedItem, origin) || !ReferenceEquals(_destCombo.SelectedItem, dest)) return;
-            _allRows = ApplyWatchNotes(dest.RegionId, res.Opportunities);
-            _lastManifest = [];
-            _pageIndex = 0;
-            _infoText.Text = (parameters.ListingMode ? "挂单估算 · " : "即时撮合 · ")+res.SummaryText;
-            if(_sortColumn!=null)SortRows(_sortColumn,false);
-            else RenderPage();
+            bool vale=origin.RegionId==RegionalMarket.Vale || dest.RegionId==RegionalMarket.Vale;
+            var pilot=_reader=vale?_host.ActiveCharacterId:null;
+            // The cached view moves between windows. Keep the reader guard until the results are discarded.
+            if(pilot!=null)_services.Db.AuthorizationChanged+=AuthorizationChanged;
+            RegionalBook? snapshot=null;
+            var res = await Task.Run(async () => {
+                if(vale)snapshot=(await new RegionalMarket(_services).CentralBook(pilot,false,scan.Token))?.Book;
+                return _services.Trade.Scan(origin.RegionId,dest.RegionId,parameters,query,scan.Token,snapshot);
+            }, scan.Token);
+            bool Current() => !scan.IsCancellationRequested && (!vale || pilot==_host.ActiveCharacterId)
+                && ReferenceEquals(_originCombo.SelectedItem,origin) && ReferenceEquals(_destCombo.SelectedItem,dest);
+            void Display()
+            {
+                var page=_pageIndex;
+                _central=snapshot;
+                _allRows = res.ListingPreviews.Count==0 ? ApplyWatchNotes(dest.RegionId,res.Opportunities)
+                    : [..res.Opportunities,..res.ListingPreviews];
+                _lastManifest = [];
+                _infoText.Text = (parameters.ListingMode ? "挂单估算 · " : "即时撮合 · ")+res.SummaryText;
+                if(_sortColumn!=null)SortRows(_sortColumn,false);
+                else RenderPage();
+                if(_pageIndex!=page){_pageIndex=page;RenderPage();}
+            }
+            if(!Current())return;
+            _pageIndex=0;
+            Display();
+            var pending=res.PendingListingHistory;
+            if(!updateHistory || pending.Count==0)return;
+
+            const int batchSize=24;
+            int done=0,updated=0,shown=0,empty=0;
+            bool finished=false;
+            string Status(string state) => $"{dest.ShortName}成交历史 · {state} {done:N0}/{pending.Count:N0}（{100d*done/pending.Count:0.0}%） · 剩余 {pending.Count-done:N0} · 已保存 {updated:N0}（其中暂无成交记录 {empty:N0}） · 未取得 {done-updated:N0}";
+            _historyText.Visibility=Visibility.Visible;
+            _historyText.Text=Status("等待补齐");
+            async Task Recalculate()
+            {
+                if(!Current() || updated==shown)return;
+                // A long backfill can outlive the quote TTL. Keep historical results visible but never load expired quotes.
+                res=await Task.Run(()=>_services.Trade.Scan(origin.RegionId,dest.RegionId,parameters,query,scan.Token,snapshot,replayExpiredOrders:true),scan.Token);
+                if(!Current())return;
+                shown=updated;
+                Display();
+            }
+            await _host.RunReadAsync($"挂单估算 · {dest.ShortName}成交历史",async (progress,ct)=>{
+                using var linked=CancellationTokenSource.CreateLinkedTokenSource(scan.Token,ct);
+                var options=new ParallelOptions{MaxDegreeOfParallelism=2,CancellationToken=linked.Token};
+                var paint=new MainWindow.TaskProgress(Dispatcher,x=>{
+                    if(Current() && !finished)_historyText.Text=x.Message;
+                });
+                int batch=0;
+                foreach(var ids in pending.Chunk(batchSize))
+                {
+                    linked.Token.ThrowIfCancellationRequested();
+                    batch++;
+                    await Parallel.ForEachAsync(ids,options,async (id,token)=>
+                    {
+                        int? count=null;
+                        try
+                        {
+                            count=(await _services.MarketSync.SyncHistoryAsync(dest.RegionId,id,token)).Count;
+                        }
+                        catch(Exception ex) when(!token.IsCancellationRequested &&
+                            (ex is System.Net.Http.HttpRequestException or IOException or InvalidDataException or JsonException or TimeoutException or OperationCanceledException ||
+                             ex is EveDealer.Core.Networking.EsiHttpException http && (int)http.StatusCode is not (420 or 429 or 503))) { }
+                        lock(ids)
+                        {
+                            if(count.HasValue)updated++;
+                            if(count==0)empty++;
+                            done++;
+                            var value=(Status($"第 {batch} 批"),100d*done/pending.Count);
+                            paint.Report(value);
+                            progress.Report(value);
+                        }
+                    });
+                    if(batch==1 || batch%4==0)await Recalculate();
+                }
+            },resourceKey:$"listing-history:{dest.RegionId}");
+            finished=true;
+            if(!Current())return;
+            _historyText.Text=Status(done<pending.Count ? "已停止" : updated==done ? "已补齐" : "已处理");
+            await Recalculate();
         }
         catch (Exception ex)
         {
             if (!scan.IsCancellationRequested) _infoText.Text = ex.Message;
         }
-        finally { if (_scan == scan) _scan = null; }
+        finally
+        {
+            if (_scan == scan)
+            {
+                _scan = null;
+                _scanButton.IsEnabled=true;
+            }
+        }
     }
 
     internal void SortRows(DataGridColumn column, bool toggle=true)
@@ -417,6 +590,7 @@ public sealed class TradeView : UserControl
         var view=new ListCollectionView(_allRows.ToList());
         using(view.DeferRefresh())
         {
+            view.SortDescriptions.Add(new(nameof(TradeOpportunity.IsListingPreview),ListSortDirection.Ascending));
             view.SortDescriptions.Add(new(column.SortMemberPath,_sortDirection));
             view.SortDescriptions.Add(new(nameof(TradeOpportunity.TypeId),ListSortDirection.Ascending));
         }
@@ -631,7 +805,7 @@ public sealed class TradeView : UserControl
         if (target == 0) _watchMap.Remove(key);
         else _watchMap[key] = target;
         SaveWatchMap();
-        _ = RunScanAsync();
+        if(_scan==null)_ = ScanAsync(updateHistory:false);
     }
 
     private void ShowDepthAndBacktestDialog()
@@ -657,7 +831,7 @@ public sealed class TradeView : UserControl
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
         var hist = _services.Db.GetTypeHistory(dest.RegionId, opp.TypeId);
-        var depthSnapshot = _services.Trade.ReadMarketDepth(opp.TypeId, origin.RegionId, dest.RegionId);
+        var depthSnapshot = _services.Trade.ReadMarketDepth(opp.TypeId, origin.RegionId, dest.RegionId,central:_central);
         var histText = hist.Count > 0
             ? string.Join(" | ", TradeEngine.SummarizeHistory(hist).Select(s => $"{s.Days}天（记录 {s.RecordedDays} 天）日均 {s.DailyAverageVolume:N0} / 均价 {s.WeightedAveragePrice:N2}"))
             : "暂无目的星域历史";
@@ -679,7 +853,7 @@ public sealed class TradeView : UserControl
             Text = $"采购均价 {opp.AvgAsk:N2} | 售出均价 {opp.AvgBid:N2} | 数量 {opp.Quantity:N0} | 净利 {opp.NetProfit:N0} ISK | ROI {opp.RoiPercent:N2}% | {histText}\n" +
                    $"{StationText(depthSnapshot.Origin)}\n{StationText(depthSnapshot.Destination)}\n" +
                    $"去程单件毛价差 {Spread(depthSnapshot.OutboundSpread)} ISK · 返程 {Spread(depthSnapshot.ReturnSpread)} ISK {(string.IsNullOrEmpty(depthSnapshot.Risk) ? "" : "· " + depthSnapshot.Risk)}\n" +
-                   "四侧盘口为所选两站全部公开买卖档；累计金额/加权均价按最优价向外逐档计算，未扣费用，不表示起订约束下的可成交利润。",
+                   "四侧盘口为所选两站可见买卖档。累计金额与加权均价按最优价向外逐档计算，未扣费用，不表示起订约束下的可成交利润。",
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 0, 0, 8)
         };
@@ -1087,18 +1261,23 @@ public sealed class TradeView : UserControl
             MessageBox.Show("请先在表格中选中一项商品。", "提示");
             return;
         }
+        bool updated=false;
         await _host.RunReadAsync($"更新 {opp.Name} 历史", async (p, ct) =>
         {
             p.Report(($"正在拉取 {dest.ShortName} 历史成交...", 40));
             var rows = await Task.Run(() => _services.MarketSync.SyncHistoryAsync(dest.RegionId, opp.TypeId, ct), ct);
+            updated=true;
             p.Report(($"已更新 {rows.Count} 天历史", 100));
         }, resourceKey: $"history:{dest.RegionId}:{opp.TypeId}");
-        UpdateInlineDetail();
+        if(updated && _scan == null && opp.ListingMode && ReferenceEquals(_grid.SelectedItem,opp) && ReferenceEquals(_destCombo.SelectedItem,dest))
+            await ScanAsync(updateHistory:false);
+        else UpdateInlineDetail();
     }
 
     private void BuildManifestDialog()
     {
         if (_allRows.Count == 0) { MessageBox.Show("请先点击「扫描」。", "提示"); return; }
+        if (_allRows.All(x=>x.IsListingPreview)) { MessageBox.Show("单件试算没有可核验的成交量。请先补齐成交历史。", "挂单估算"); return; }
         var strategy = _strategyCombo.SelectedIndex switch
         {
             1 => ManifestStrategy.CargoDensityFirst,

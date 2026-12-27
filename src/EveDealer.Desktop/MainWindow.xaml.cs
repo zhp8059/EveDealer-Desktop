@@ -36,7 +36,6 @@ public partial class MainWindow : Window, IHostNavigator
     private string? _currentRoute;
     private bool _isInitializing = true;
     private int _navVersion;
-    private volatile Task? _startupPrices;
     private readonly System.Collections.ObjectModel.ObservableCollection<Operation> _operations = new();
     private sealed class Operation(string title, CancellationTokenSource cancel, bool startup, bool login, string? key)
     {
@@ -96,34 +95,13 @@ public partial class MainWindow : Window, IHostNavigator
         if (SuppressStartupAutomation || _closing || !StartupMarketSync.ReadAutoSyncPreference(_services.Config.DataDirectory))
             return false;
         if (_awaitingUpdate || _operations.Any(op => op.Startup || op.Exclusive)) return false;
-        await RunWorkAsync("启动自动同步行情、角色、军团与今日净值", async (p, ct) =>
+        await RunWorkAsync("启动检查 SDE 与同步行情", async (p, ct) =>
         {
             var app=Application.Current as App;
             await Task.Run(() => StartupMarketSync.RunStartupAsync(_services.MarketSync, _services.Sde,
-                _services.Db, _services.Config.DataDirectory, p, ct,
-                (quotes,stage,token) => {
-                    _startupPrices=quotes;
-                    return _services.CharacterSync.SyncSignedInAsync(_services.Extended,null,quotes,stage,token,_services.Corporations);
-                },stage=>app?.RecordStage(stage)), ct);
+                _services.Db, _services.Config.DataDirectory, p, ct, recordStage:stage=>app?.RecordStage(stage)), ct);
         }, refreshSnapshots: true, startup:true);
         return true;
-    }
-
-    private async Task LoginPricesAsync(CancellationToken ct)
-    {
-        if (_startupPrices is { IsCanceled:false, IsFaulted:false } startup)
-        {
-            try { await startup.WaitAsync(ct); return; }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
-        }
-        try
-        {
-            var quotes = _services.MarketSync.SyncPlexAsync(ct);
-            var global = StartupMarketSync.FreshAt(_services.Db.GetGlobalPricesUpdatedAt(),DateTimeOffset.UtcNow.ToUnixTimeSeconds())
-                ? Task.CompletedTask : _services.MarketSync.SyncGlobalPricesAsync(ct);
-            await Task.WhenAll(quotes,global);
-        }
-        catch (Exception) when (!ct.IsCancellationRequested) { /* The snapshot reports gaps in cached prices. */ }
     }
 
     private T GetOrCreateView<T>(string key, Func<T> factory) where T : UserControl
@@ -260,6 +238,7 @@ public partial class MainWindow : Window, IHostNavigator
         {
             Action? select = view switch
             {
+                MarketOrdersView market => market.SelectActive,
                 PilotDataView privateView => privateView.EnsurePilot,
                 PlanetsView pi => pi.SelectActive,
                 DashboardView dash => dash.RefreshStats,
@@ -535,29 +514,9 @@ public partial class MainWindow : Window, IHostNavigator
                 app?.RecordStage($"login {stage}");
                 Dispatcher.InvokeAsync(() => SetLoginStage(ct, stage));
             }), ct);
-            LoginButton.Content = "同步中";
-            app?.RecordStage("login sync begin");
             RefreshCharactersDropdown(rec.CharacterId);
             ClearPilotPages();
-            p.Report(($"已登录 {rec.CharacterName} · 正在同步角色与今日净值", 35));
-            string result;
-            try
-            {
-                result = await Task.Run(async () =>
-                {
-                    var prices=LoginPricesAsync(ct);
-                    var sync=_services.CharacterSync.SyncSignedInAsync(_services.Extended,rec.CharacterId,prices,p,ct);
-                    await Task.WhenAll(prices,sync);
-                    return await sync;
-                },ct);
-            }
-            catch(Exception) when(!ct.IsCancellationRequested)
-            {
-                throw new InvalidDataException("登录成功，授权已保存。首次同步未完成，请点击「刷新数据」重试。");
-            }
-            app?.RecordStage("login sync end");
-            SetTaskDetail(ct,result);
-            p.Report(($"已登录 {rec.CharacterName} · {result}",100));
+            p.Report(($"已登录 {rec.CharacterName} · 请在角色中心手动刷新数据",100));
         }, refreshSnapshots:true, login:true);
     }
 
@@ -817,11 +776,8 @@ public partial class MainWindow : Window, IHostNavigator
                 Schedule(priceCmp.RefreshData);
                 break;
             case "structure-market":
-                var personal = GetOrCreateView(routeKey, () => new PilotDataView(_services,
-                    PilotReads.Resource.Market, () => ActiveCharacterId));
-                personal.EnsurePilot();
-                PageHost.Content = personal;
-                StatusText.Text = "市场交易 · 建筑市场";
+                PageHost.Content = GetOrCreateView(routeKey, () => new MarketOrdersView(_services, this));
+                StatusText.Text = "市场交易 · 市场挂单";
                 break;
             case "contracts":
                 var contracts = GetOrCreateView("contracts", () => new ContractsView(_services, this));
@@ -916,8 +872,10 @@ public partial class MainWindow : Window, IHostNavigator
 
     public void UpdateRouteBadge(int originRegion, int destRegion)
     {
-        var a = AppConfig.Hubs.TryGetValue(originRegion, out var ha) ? ha.Name : originRegion.ToString();
-        var b = AppConfig.Hubs.TryGetValue(destRegion, out var hb) ? hb.Name : destRegion.ToString();
+        static string Label(int region)=>region==TradeEngine.Vale
+            ? TradeEngine.ValeHub.Name : AppConfig.Hubs.TryGetValue(region,out var hub)?hub.Name:region.ToString();
+        var a=Label(originRegion);
+        var b=Label(destRegion);
         StatusText.Text = $"{a}  →  {b}";
     }
 
@@ -1054,7 +1012,6 @@ public partial class MainWindow : Window, IHostNavigator
         {
             if (login && Application.Current is App app) app.RecordStage("login exit");
             if (login) { LoginButton.Content = "登录 EVE"; LoginButton.IsEnabled = true; }
-            if (startup) _startupPrices = null;
             _operations.Remove(operation);
             StartReads();
             TaskSelector.Visibility = _operations.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
@@ -1145,6 +1102,7 @@ public partial class MainWindow : Window, IHostNavigator
         BlueprintLibraryView library => library.RefreshData,
         PlannerView planner => planner.RefreshData,
         WealthView wealth => wealth.RefreshData,
+        MarketOrdersView market => market.RefreshData,
         CorpDirectorView corp => corp.RefreshData,
         DashboardView dash => dash.RefreshAfterSync,
         SettingsView settings => settings.RefreshStats,

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using EveDealer.Core.Networking;
 
 namespace EveDealer.Core.Services;
@@ -11,7 +12,7 @@ public sealed class CorporationProjects(EsiClient esi)
     public sealed record Reward(decimal initial,decimal remaining);
     public sealed record Details(string? career,DateTimeOffset? expires,string? description);
     public sealed record Item(Guid id,string name,string state,Progress progress,Reward? reward=null,Details? details=null,
-        JsonElement configuration=default,DateTimeOffset last_modified=default)
+        [property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingDefault)] JsonElement configuration=default,DateTimeOffset last_modified=default)
     {
         public double Percent=>progress.desired>0?Math.Clamp(100d*progress.current/progress.desired,0,100):0;
         public string Career=>details?.career switch

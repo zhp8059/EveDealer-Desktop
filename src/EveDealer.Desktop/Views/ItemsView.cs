@@ -988,8 +988,8 @@ public sealed class ItemsView : UserControl
         ? $"{side}：{price:N2} ISK    ·    月卡（500 枚）：{price.Value*500:N2} ISK"
         : $"{side}：暂无数据    ·    月卡（500 枚）：—";
 
-    internal static void AttachSuggestions(TextBox input,DesktopServices services,Action accepted)
-        =>_=new Dealer.SystemSuggestions(input,null,false,accepted,null,mixed:true,
+    internal static void AttachSuggestions(TextBox input,DesktopServices services,Action accepted,Func<bool>? enabled=null)
+        =>_=new Dealer.SystemSuggestions(input,null,false,accepted,enabled,mixed:true,
             items:q=>Search(services,q,8).Select(x=>new Dealer.SystemSuggestions.Candidate(
                 x.NameZh==x.NameEn?x.NameZh:$"{x.NameZh}   {x.NameEn}",$"ID {x.TypeId}",x.TypeId.ToString())).ToArray());
 
