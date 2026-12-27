@@ -732,6 +732,8 @@ public sealed class PlannerView : UserControl
             store.ReplaceAssets(102,"character",[]);
             services.Db.ReplaceHubOrders(10000002,1,[new(10000002,1,34,false,4,3,1),new(10000002,2,34,false,5,5,1)]);
             services.Db.ReplaceHubOrders(10000043,1,[new(10000043,3,34,false,3,4,1)]);
+            foreach(var pilot in new[]{101,102})
+                services.Db.SaveToken(new(pilot,"P"+pilot,"esi-assets.read_assets.v1 esi-assets.read_corporation_assets.v1","","",0,false));
             var view=new PlannerView(services,host);
             view.RefreshData();
             if(view._scope.Items.Count!=5)throw new System.IO.InvalidDataException("军团重复");
@@ -917,7 +919,14 @@ public sealed class PlannerView : UserControl
             if(!long.TryParse(_location.Text,out var id)||id<=0){_summaryText.Text="位置 ID 必须为正整数";return;}
             location=id;
         }
-        var stockByType=ScopeOption.LoadStockMap(_services.Characters,_scope.SelectedItem as ScopeOption,location);
+        Dictionary<int,long> stockByType;
+        try { stockByType=ScopeOption.LoadStockMap(_services.Characters,_scope.SelectedItem as ScopeOption,location); }
+        catch(System.IO.InvalidDataException ex)
+        {
+            _shoppingGrid.ItemsSource=null;
+            _summaryText.Text=ex.Message+" · 暂停抵扣，可选择「不抵扣」查看完整需求";
+            return;
+        }
         var order=new Procurement(_services,_host.ActiveCharacterId,Region,mergedMaterials,stockByType,products,
             plans.All(x=>x.InstallationKnown)?totalJobCost:null,0,totalTimeSeconds,compare:true);
         _multibuyLines.AddRange(order.Multibuy());
@@ -940,6 +949,7 @@ public sealed class PlannerView : UserControl
 
     private void CopyMultibuy()
     {
+        if(_scope.SelectedItem is ScopeOption {Key:not "none"}) { _multibuyLines.Clear(); RecomputeActiveView(); }
         if(_multibuyLines.Count==0){_copyStatus.Text="无待购材料";return;}
         try
         {

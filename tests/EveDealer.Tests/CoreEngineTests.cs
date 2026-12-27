@@ -8,6 +8,7 @@ using EveDealer.Core.Models;
 using EveDealer.Core.Networking;
 using EveDealer.Core.Services;
 using EveDealer.Core.Storage;
+using MaoshaPort.Auth;
 using Xunit;
 
 namespace EveDealer.Tests;
@@ -310,6 +311,35 @@ public sealed class CoreEngineTests
         {
             try { Directory.Delete(dir, true); } catch { }
         }
+    }
+
+    [Fact]
+    public void LoginErrorsSeparateTimeoutFromRejectedCodeWithoutExposingResponses()
+    {
+        var timeout = SsoAuthService.LoginError(MaoshaPort.Auth.EveLoginStage.Waiting, new MaoshaPort.Auth.EveSsoException("callback_timeout"));
+        Assert.Contains("未收到有效回调", timeout);
+        foreach(var code in new[]{"invalid_grant","invalid_token","invalid_token_response","secret"})
+        {
+            var message = SsoAuthService.LoginError(MaoshaPort.Auth.EveLoginStage.Exchange,
+                new MaoshaPort.Auth.EveSsoException(code,"secret",System.Net.HttpStatusCode.BadRequest,"secret"));
+            Assert.Contains("已收到回调",message);
+            Assert.DoesNotContain("secret",message);
+        }
+        Assert.Contains("换取令牌超时",SsoAuthService.LoginError(MaoshaPort.Auth.EveLoginStage.Exchange,new TimeoutException()));
+    }
+
+    [Theory]
+    [InlineData(EveTokenTimeError.IssuedInFuture, "签发时间比本机快 181 秒")]
+    [InlineData(EveTokenTimeError.NotYetValid, "尚未生效")]
+    [InlineData(EveTokenTimeError.Expired, "已过期")]
+    [InlineData(EveTokenTimeError.InvalidClaim, "时间字段")]
+    public void LoginReportsOnlyTheFailedTimeCheck(EveTokenTimeError kind, string expected)
+    {
+        var error = new EveSsoException("invalid_token", "secret") { TimeError = kind, ClockLeadSeconds = 181 };
+        var text = SsoAuthService.LoginError(EveLoginStage.Validation, error);
+        Assert.Contains("已收到回调", text);
+        Assert.Contains(expected, text);
+        Assert.DoesNotContain("secret", text);
     }
 
     [Fact]

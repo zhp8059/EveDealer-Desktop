@@ -1124,6 +1124,11 @@ public sealed class CorporationTests
             Assert.Equal(3,(await svc.SyncCorpDirectorDataAsync(102,9001)).Warnings.Count);
             Assert.Equal(before[(9001,"corp.assets")],store.SnapshotTimes()[(9001,"corp.assets")]);
             Assert.Equal(3,store.GetAssets(9001,"corporation").Sum(x=>x.Quantity));
+            Assert.Throws<InvalidDataException>(()=>store.ProcurementStock("corp:9001",null));
+            esi.FailSecond=false;
+            await inventory.SyncCorporationAssetsAsync(9001,default);
+            Assert.False(store.SnapshotTimes().ContainsKey((9001,"corp.assets.failed")));
+            Assert.NotNull(store.ProcurementStock("corp:9001",null));
             Assert.Equal(2,store.GetBlueprints(9001,"corporation").Count);
             Assert.Equal(2,store.GetIndustryJobs(9001,"corporation").Count);
             Assert.Equal(8,Assert.Single(store.GetAssets(102,"character")).Quantity);

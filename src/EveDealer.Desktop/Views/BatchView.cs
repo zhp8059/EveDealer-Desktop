@@ -482,6 +482,7 @@ public sealed class BatchView : UserControl
 
     private void CopyMultibuy()
     {
+        if (_scopeCombo.SelectedItem is ScopeOption {Key:not "none"}) Calculate();
         if (_multibuyLines.Count == 0)
         {
             _statusText.Text = "当前没有可复制的采购项";
@@ -513,6 +514,8 @@ public sealed class BatchView : UserControl
         {
             try
             {
+                if (_scopeCombo.SelectedItem is ScopeOption {Key:not "none"}) Calculate();
+                if (_multibuyLines.Count == 0) return;
                 File.WriteAllText(dlg.FileName, string.Join(Environment.NewLine, _multibuyLines));
                 _statusText.Text = $"已导出采购清单：{dlg.FileName}";
             }

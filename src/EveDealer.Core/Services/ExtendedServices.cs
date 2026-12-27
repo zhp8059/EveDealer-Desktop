@@ -237,7 +237,7 @@ public sealed class ExtendedServices
             }),
             Read(CorporationRead.Assets,async ()=>
             {
-                await CharacterSyncService.SyncCorpAssetsAsync(_esi,_chars,corporationId,accessToken,ct);
+                await CharacterSyncService.SyncCorpAssetsAsync(_esi,_chars,corporationId,accessToken,ct,characterId);
                 placesChanged=true;
             }));
 

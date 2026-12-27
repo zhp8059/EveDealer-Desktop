@@ -60,7 +60,11 @@ public sealed class EveSsoOptions
 
     public TimeSpan JwksCacheDuration { get; init; } = TimeSpan.FromMinutes(5);
 
+    /// <summary>Expiry grace only. Never added to the cached session lifetime.</summary>
     public TimeSpan ClockSkew { get; init; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>Maximum lead of signed iat and nbf timestamps over a slow local clock.</summary>
+    public TimeSpan FutureTokenTimeSkew { get; init; } = TimeSpan.FromMinutes(3);
 
     /// <summary>A cached access token this close to expiry is refreshed proactively.</summary>
     public TimeSpan RefreshBeforeExpiry { get; init; } = TimeSpan.FromMinutes(2);
@@ -86,6 +90,8 @@ public sealed class EveSsoOptions
     }
 }
 
+public enum EveTokenTimeError { None, Expired, IssuedInFuture, NotYetValid, InvalidClaim }
+
 public sealed class EveSsoException : Exception
 {
     public EveSsoException(string error, string? errorDescription = null, HttpStatusCode? statusCode = null,
@@ -98,6 +104,8 @@ public sealed class EveSsoException : Exception
         ResponseBody = responseBody;
     }
 
+    public EveTokenTimeError TimeError { get; init; }
+    public long ClockLeadSeconds { get; init; }
     public string Error { get; }
     public string? ErrorDescription { get; }
     public HttpStatusCode? StatusCode { get; }
@@ -170,6 +178,7 @@ public sealed class EveAuthSession
     public string AccessToken { get; init; } = string.Empty;
     public string RefreshToken { get; init; } = string.Empty;
     public string TokenType { get; init; } = "Bearer";
+    /// <summary>Local refresh deadline before applying RefreshBeforeExpiry, capped by signed exp.</summary>
     public DateTimeOffset ExpiresAt { get; init; }
     public DateTimeOffset IssuedAt { get; init; }
     public long CharacterId { get; init; }

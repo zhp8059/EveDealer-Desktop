@@ -51,6 +51,18 @@ public sealed class AppConfig
         "esi-corporations.read_divisions.v1"
     ];
 
+    public const string LoginNotice = "统一申请 32 项业务权限及公共项 publicData，含邮件正文、个人和军团钱包、行星管理。应用仅读取数据，军团数据还需对应职位。";
+    public static readonly IReadOnlyList<string> LoginScopes =
+    [
+        .. CharacterScopes, "esi-wallet.read_character_wallet.v1", "esi-planets.manage_planets.v1",
+        "esi-markets.structure_markets.v1", "esi-characters.read_standings.v1", "esi-contracts.read_character_contracts.v1",
+        .. CorporationScopes, "esi-industry.read_corporation_mining.v1", "esi-wallet.read_corporation_wallets.v1",
+        "esi-contracts.read_corporation_contracts.v1", Services.CorporationProjects.ProjectsScope, Services.CorporationProjects.FreelanceScope,
+        "esi-skills.read_skillqueue.v1", "esi-clones.read_clones.v1", "esi-clones.read_implants.v1",
+        "esi-characters.read_fatigue.v1", "esi-location.read_online.v1", "esi-location.read_ship_type.v1",
+        "esi-characters.read_loyalty.v1", "esi-industry.read_character_mining.v1", "esi-mail.read_mail.v1"
+    ];
+
     private static readonly string[] DangerousScopeMarkers =
     [
         "send_", "write_", "respond_", "organize_", "manage_", "open_window"

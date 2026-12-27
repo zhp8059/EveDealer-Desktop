@@ -494,25 +494,8 @@ internal static class Checks
                 var sampleLogins=new Dictionary<long,LoginIdentity>{{42,partialLogin},{43,otherLogin with {Expiry=DateTime.UtcNow.AddMinutes(-1)}}};
                 var loginView=w.BuildLoginWindow(sampleLogins);
                 var loginPanel=(Controls.StackPanel)((Controls.ScrollViewer)loginView.Content).Content;
-                var choices=loginPanel.Children.OfType<Controls.WrapPanel>().SelectMany(x=>x.Children.Cast<UIElement>()).ToArray();
-                var boxes=choices.OfType<Controls.CheckBox>().ToArray();
-                void Pick(string label)=>choices.OfType<Controls.Button>().Single(x=>Equals(x.Content,label))
-                    .RaiseEvent(new RoutedEventArgs(Controls.Button.ClickEvent));
-                string[] SelectedScopes()=>boxes.Where(x=>x.IsChecked==true).Select(x=>(string)x.Tag).ToArray();
-                Require(SelectedScopes().Length==0,"no default scopes");
-                boxes.Last().IsChecked=true;
-                Pick("个人库存");
-                Require(SelectedScopes().SequenceEqual(new[]{assetsScope}),"asset preset isolation");
-                Pick("蓝图与资产");
-                Require(SelectedScopes().Length==2 && SelectedScopes().Contains(Character.Permissions[1].Scope),"blueprint preset");
-                Pick("个人交易");
-                Require(SelectedScopes().ToHashSet().SetEquals([Character.Permissions[4].Scope,Character.Permissions[5].Scope]),"market preset");
-                Pick("清空");
-                Require(SelectedScopes().Length==0,"scope reset");
-                Pick("工业任务");
-                Require(SelectedScopes().SequenceEqual(new[]{jobsScope}),"job preset");
+                Require(loginPanel.Children.OfType<Controls.TextBlock>().Any(x=>x.Text.Contains("32 项业务权限") && x.Text.Contains("邮件正文")),"unified scopes");
                 loginPanel.Children.OfType<Controls.ComboBox>().Single().SelectedIndex=1;
-                Require(SelectedScopes().Length==0,"switch clears pending scopes");
                 Require(loginPanel.Children.OfType<Controls.TextBlock>().Any(x=>x.Text.Contains("已到期，请重新登录")) &&
                     loginPanel.Children.OfType<Controls.Button>().Any(x=>Equals(x.Content,"前往 EVE 官网管理授权")),"expired identity guidance");
                 loginPanel.Children.OfType<Controls.Button>().Single(x=>Equals(x.Content,"移除此角色的本次验证记录"))

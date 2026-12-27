@@ -108,6 +108,9 @@ public class UpdateTests
         var catalog=JsonSerializer.Serialize(new[]{Release("3.7.2",prerelease:false),Release("3.7.1",prerelease:false)});
         Assert.Equal("3.7.2",ReleaseUpdate.Parse(catalog,"3.7.1")!.Version);
         Assert.Null(ReleaseUpdate.Parse(catalog,"3.7.2"));
+        var latest=JsonSerializer.Serialize(Release("3.7.3",prerelease:false));
+        Assert.Equal("3.7.3",ReleaseUpdate.Parse(latest,"3.7.2")!.Version);
+        Assert.Null(ReleaseUpdate.Parse(latest,"3.7.3"));
         var stable=JsonSerializer.Serialize(new[]{Release("3.6.0",false,false),Release("3.6.0-preview.68")});
         Assert.True(ReleaseUpdate.Parse(stable,"3.5.0")!.IsArchive);
         Assert.Equal("3.6.0",ReleaseUpdate.Parse(stable,"3.6.0-preview.67")!.Version);
@@ -254,12 +257,12 @@ public class UpdateTests
         Assert.True(MainWindow.IntelMember(98598862,99003581));
         Assert.False(MainWindow.IntelMember(98598862,1));
         Assert.False(MainWindow.IntelMember(1,99003581));
-        var full=SettingsView.GetScopesForTier("all");
-        Assert.Equal(23,full.Distinct().Count());
+        var full=AppConfig.LoginScopes;
+        Assert.Equal(32,full.Distinct().Count());
         Assert.Empty(AppConfig.AuditScopes(full));
         Assert.Single(AppConfig.AuditScopes(["esi-mail.send_mail.v1"]));
         Assert.All(Enum.GetValues<PilotReads.Resource>(),r=>Assert.Contains(PilotReads.Required(r),full));
-        Assert.DoesNotContain(PilotReads.Required(PilotReads.Resource.Colony),SettingsView.GetScopesForTier("character"));
+        Assert.DoesNotContain(PilotReads.Required(PilotReads.Resource.Colony),AppConfig.CharacterScopes);
     }
 
     [Fact]

@@ -350,9 +350,7 @@ public sealed class CharacterSyncService
             if (scopes.Contains("esi-assets.read_assets.v1"))
             try
             {
-                assets = await ReadAssetsAsync(_esi,characterId,false,accessToken,ct);
-                ct.ThrowIfCancellationRequested();
-                _chars.ReplaceAssets(characterId, "character", assets);
+                assets = await ReadAssetsAsync(_esi,_chars,characterId,false,accessToken,ct);
                 assetsSynced = true;
             }
             catch (Exception ex) when(!ct.IsCancellationRequested) { _chars.MarkAssetFailure(characterId); Warn($"资产：{ex.Message}"); }
@@ -459,7 +457,13 @@ public sealed class CharacterSyncService
             assets.Count(a=>a.TypeId!=29668), blueprints.Count, jobs, activeOrders.Count(o=>!o.IsCorporation), skills.Count, wallet, warnings, snapshotNotice);
     }
 
-    internal static async Task<List<T>> ReadPagesAsync<T>(IEsiClient esi,string path,string? token,CancellationToken ct,bool completed=false,bool requirePages=false)
+    internal sealed class AssetPages
+    {
+        public long? Expires;
+        public bool Incomplete;
+    }
+
+    internal static async Task<List<T>> ReadPagesAsync<T>(IEsiClient esi,string path,string? token,CancellationToken ct,bool completed=false,bool requirePages=false,AssetPages? assets=null)
     {
         async Task<(List<T> Rows,int Pages)> Page(int page,int? expected)
         {
@@ -474,6 +478,15 @@ public sealed class CharacterSyncService
                 throw new InvalidDataException("分页总数异常或发生变化，保留上次快照");
             var rows=EsiClient.Deserialize<List<T>>(response.Body);
             if(total>1 && rows.Count==0 && typeof(T)!=typeof(EsiAssetDto))throw new InvalidDataException("分页内容为空，保留上次快照");
+            if (assets != null)
+            {
+                lock (assets)
+                {
+                    var expiry=response.Expires?.ToUnixTimeSeconds() ?? 0;
+                    assets.Expires=Math.Min(assets.Expires??long.MaxValue,expiry);
+                    assets.Incomplete |= total>1 && rows.Count==0;
+                }
+            }
             return (rows,total);
         }
 
@@ -508,13 +521,11 @@ public sealed class CharacterSyncService
         }
     }
 
-    internal static Task<List<AssetRow>> SyncCorpAssetsAsync(IEsiClient esi,CharacterStore chars,long corp,string token,CancellationToken ct)=>
+    internal static Task<List<AssetRow>> SyncCorpAssetsAsync(IEsiClient esi,CharacterStore chars,long corp,string token,CancellationToken ct,long viewer)=>
         chars.RefreshAsync(corp,"corp.assets",async ()=>
         {
-            var assets=await ReadAssetsAsync(esi,corp,true,token,ct);
-            ct.ThrowIfCancellationRequested();
-            chars.ReplaceAssets(corp,"corporation",assets);
-            return assets;
+            try { return await ReadAssetsAsync(esi,chars,corp,true,token,ct,viewer); }
+            catch { chars.MarkModuleFailure(corp,"corp.assets"); throw; }
         },ct);
 
     public async Task<string> SyncCorporationAssetsAsync(long? corporationId, CancellationToken ct)
@@ -537,7 +548,7 @@ public sealed class CharacterSyncService
                 try
                 {
                     var token=await _sso.GetValidAccessTokenAsync(pilot.CharacterId,ct);
-                    var assets=await SyncCorpAssetsAsync(_esi,_chars,group.Key,token,ct);
+                    var assets=await SyncCorpAssetsAsync(_esi,_chars,group.Key,token,ct,pilot.CharacterId);
                     Interlocked.Add(ref count,assets.Count);
                     Interlocked.Increment(ref updated);
                     done=true;
@@ -560,7 +571,7 @@ public sealed class CharacterSyncService
                     break;
                 }
             }
-            if (!done) { Interlocked.Increment(ref skipped); return; }
+            if (!done) { _chars.MarkModuleFailure(group.Key,"corp.assets"); Interlocked.Increment(ref skipped); return; }
             if(Volatile.Read(ref paused)!=null)return;
             // Inventory and division access can belong to different members of the same corporation.
             foreach(var reader in group.Where(c=>pilots.TryGetValue(c.CharacterId,out var scopes) && scopes.Contains(divisionScope)))
@@ -585,16 +596,20 @@ public sealed class CharacterSyncService
             (skipped>0 ? $" · {skipped} 个未刷新，{failure ?? "缺少军团资产授权"}" : "");
     }
 
-    internal static async Task<List<AssetRow>> ReadAssetsAsync(IEsiClient esi,long id,bool corp,string token,CancellationToken ct)
+    static async Task<List<AssetRow>> ReadAssetsAsync(IEsiClient esi,CharacterStore chars,long id,bool corp,string token,CancellationToken ct,long? viewer=null)
     {
         var owner=corp?"corporation":"character";
-        var rows=await ReadPagesAsync<EsiAssetDto>(esi,$"/{owner}s/{id}/assets/",token,ct);
+        var pages=new AssetPages();
+        var rows=await ReadPagesAsync<EsiAssetDto>(esi,$"/{owner}s/{id}/assets/",token,ct,assets:pages);
         var seen = new HashSet<long>(rows.Count);
         foreach (var a in rows)
             if(a.ItemId<=0 || a.TypeId<=0 || a.Quantity<=0 || a.LocationId<=0 || !seen.Add(a.ItemId))
                 throw new InvalidDataException("资产记录不完整");
-        return rows.Select(a=>new AssetRow(id,owner,a.ItemId,a.TypeId,a.LocationId,a.LocationType??"",
+        var result=rows.Select(a=>new AssetRow(id,owner,a.ItemId,a.TypeId,a.LocationId,a.LocationType??"",
             a.LocationFlag??"",a.Quantity,a.IsSingleton,a.IsBlueprintCopy??false)).ToList();
+        ct.ThrowIfCancellationRequested();
+        chars.ReplaceAssets(id,owner,result,pages.Expires,pages.Incomplete,viewer);
+        return result;
     }
 
     internal static async Task<List<BlueprintInstanceRow>> ReadBlueprintsAsync(IEsiClient esi,long id,bool corp,string token,CancellationToken ct)

@@ -38,6 +38,11 @@ public sealed partial class CharacterStore
             CREATE TABLE IF NOT EXISTS plex_members (
                 pilot INTEGER PRIMARY KEY, label TEXT NOT NULL COLLATE NOCASE,
                 confirmed_qty INTEGER);
+            CREATE TABLE IF NOT EXISTS blueprint_stock_scope (
+                pilot INTEGER PRIMARY KEY, scope TEXT NOT NULL, site INTEGER);
+            CREATE TABLE IF NOT EXISTS stock_receipts (
+                owner INTEGER, kind TEXT, expires INTEGER, incomplete INTEGER NOT NULL, viewer INTEGER,
+                PRIMARY KEY(owner,kind));
             CREATE TABLE IF NOT EXISTS snapshot_times (
                 pilot INTEGER NOT NULL, module TEXT NOT NULL, stamp INTEGER NOT NULL,
                 PRIMARY KEY(pilot,module));
@@ -257,7 +262,7 @@ public sealed partial class CharacterStore
         using var cmd=tx.Connection!.CreateCommand();
         cmd.Transaction=tx;
         cmd.CommandText="INSERT OR REPLACE INTO snapshot_times VALUES ($id,$module,unixepoch());";
-        if(module is "orders" or "blueprints")
+        if(module is "orders" or "blueprints" or "corp.assets")
             cmd.CommandText+="DELETE FROM snapshot_times WHERE pilot=$id AND module=$module||'.failed';";
         cmd.Parameters.AddWithValue("$id",pilot);
         cmd.Parameters.AddWithValue("$module",module);
@@ -409,7 +414,7 @@ public sealed partial class CharacterStore
         return list;
     }
 
-    public void ReplaceAssets(long ownerId, string ownerType, IReadOnlyList<AssetRow> rows)
+    public void ReplaceAssets(long ownerId, string ownerType, IReadOnlyList<AssetRow> rows, long? expires=null, bool incomplete=false, long? viewer=null)
     {
         if(ownerId<=0 || rows.Any(row=>row.OwnerId!=ownerId || row.OwnerType!=ownerType))
             throw new InvalidDataException("记录归属不符，保留原快照");
@@ -432,6 +437,15 @@ public sealed partial class CharacterStore
             clear.ExecuteNonQuery();
         }
         if(ownerType=="corporation") Stamp(tx,ownerId,"corp.assets");
+        using var receipt=conn.CreateCommand();
+        receipt.Transaction=tx;
+        receipt.CommandText="INSERT OR REPLACE INTO stock_receipts VALUES($owner,$kind,$expires,$incomplete,$viewer)";
+        receipt.Parameters.AddWithValue("$owner",ownerId);
+        receipt.Parameters.AddWithValue("$kind",ownerType);
+        receipt.Parameters.AddWithValue("$expires",(object?)expires??DBNull.Value);
+        receipt.Parameters.AddWithValue("$incomplete",incomplete);
+        receipt.Parameters.AddWithValue("$viewer",(object?)viewer??DBNull.Value);
+        receipt.ExecuteNonQuery();
         tx.Commit();
     }
 

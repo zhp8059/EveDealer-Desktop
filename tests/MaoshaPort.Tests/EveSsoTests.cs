@@ -20,6 +20,8 @@ internal static class EveSsoTests
         runner.Add("eve-sso: code exchange uses Basic auth plus PKCE and validates RS256 JWT", ExchangeRsa);
         runner.Add("eve-sso: ES256 JWT verification and public PKCE client (no secret)", ExchangeEs256AndPublicClient);
         runner.Add("eve-sso: JWT issuer, audience, expiry, azp, subject, tamper and alg checks", JwtRejections);
+        runner.Add("eve-sso: independent future and expiration limits for signed timestamps", TimeBounds);
+        runner.Add("eve-sso: a two-minute slow clock still refreshes before server expiry", SlowClockRefresh);
         runner.Add("eve-sso: unknown signing kid triggers a metadata/JWKS refresh once", KeyRotation);
         runner.Add("eve-sso: refresh grant, refresh-token retention and invalid_grant clearing", RefreshFlow);
         runner.Add("eve-sso: GetValidSession returns fresh session or refreshes an expired one", ValidSession);
@@ -113,7 +115,7 @@ internal static class EveSsoTests
         var jwt = SignRsa(Claims(EveSsoDefaults.ClientId, now));
         var handler = new MockHandler()
             .Json(Metadata())
-            .Json(TokenJson(jwt))
+            .Json(TokenJson(jwt, expiresIn: 1200))
             .Raw(Jwks());
         using var http = new HttpClient(handler);
         using var sso = NewClient(http, "unit-test-secret");
@@ -201,6 +203,84 @@ internal static class EveSsoTests
         }
     }
 
+    private sealed class TestClock(DateTimeOffset now) : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = now;
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    private static async Task TimeBounds()
+    {
+        var now = DateTimeOffset.FromUnixTimeSeconds(1800000000);
+        var clock = new TestClock(now);
+        var options = new EveSsoOptions { UsePkce = true };
+        AssertEx.Equal(TimeSpan.FromSeconds(30), options.ClockSkew);
+        AssertEx.Equal(TimeSpan.FromSeconds(180), options.FutureTokenTimeSkew);
+        AssertEx.Throws<ArgumentOutOfRangeException>(() => new EveSsoClient(new EveSsoOptions
+            { UsePkce = true, FutureTokenTimeSkew = TimeSpan.FromSeconds(-1) }));
+
+        async Task<EveAuthSession> Exchange(Dictionary<string, object?> claims, long lifetime = 1200)
+        {
+            var handler = new MockHandler().Json(Metadata()).Json(TokenJson(SignRsa(claims), expiresIn: lifetime)).Raw(Jwks());
+            using var http = new HttpClient(handler);
+            using var sso = new EveSsoClient(options, httpClient: http, timeProvider: clock);
+            return await sso.ExchangeAuthorizationCodeAsync(await sso.CreateAuthorizationRequestAsync(), "test");
+        }
+
+        foreach (var field in new[] { "iat", "nbf" })
+        {
+            await Exchange(With(now, (field, now.AddSeconds(180).ToUnixTimeSeconds())));
+            var error = await AssertEx.ThrowsAsync<EveSsoException>(() =>
+                Exchange(With(now, (field, now.AddSeconds(181).ToUnixTimeSeconds()))));
+            AssertEx.Equal(field == "iat" ? EveTokenTimeError.IssuedInFuture : EveTokenTimeError.NotYetValid, error.TimeError);
+            AssertEx.Equal(181L, error.ClockLeadSeconds);
+        }
+        foreach (var offset in new[] { -31, -30, 0 })
+        {
+            var error = await AssertEx.ThrowsAsync<EveSsoException>(() =>
+                Exchange(With(now, ("exp", now.AddSeconds(offset).ToUnixTimeSeconds()))));
+            AssertEx.Equal(EveTokenTimeError.Expired, error.TimeError);
+        }
+        foreach (var field in new[] { "iat", "nbf", "exp" })
+        {
+            var malformed = await AssertEx.ThrowsAsync<EveSsoException>(() => Exchange(With(now, (field, long.MinValue))));
+            AssertEx.Equal(EveTokenTimeError.InvalidClaim, malformed.TimeError);
+        }
+        var noIssueTime = With(now);
+        noIssueTime.Remove("iat");
+        AssertEx.Equal(now.AddSeconds(600), (await Exchange(noIssueTime, 600)).ExpiresAt);
+        AssertEx.Equal(now.AddSeconds(1200), (await Exchange(noIssueTime, long.MaxValue)).ExpiresAt);
+        var future = now.AddMinutes(2);
+        AssertEx.Equal(now.AddMinutes(20), (await Exchange(With(future, ("iat", future.ToUnixTimeSeconds())), 0)).ExpiresAt);
+    }
+
+    private static async Task SlowClockRefresh()
+    {
+        var local = DateTimeOffset.FromUnixTimeSeconds(1800000000);
+        var clock = new TestClock(local);
+        static string Mint(DateTimeOffset server) => SignRsa(With(server, ("iat", server.ToUnixTimeSeconds())));
+        var jwt = Mint(local.AddMinutes(2));
+        var handler = new MockHandler().Json(Metadata()).Json(TokenJson(jwt, expiresIn: 1200)).Raw(Jwks());
+        using var http = new HttpClient(handler);
+        using var sso = new EveSsoClient(new EveSsoOptions { UsePkce = true }, httpClient: http, timeProvider: clock);
+        var first = await sso.ExchangeAuthorizationCodeAsync(await sso.CreateAuthorizationRequestAsync(), "test");
+        AssertEx.Equal(local.AddMinutes(20), first.ExpiresAt);
+        AssertEx.Equal(local.AddMinutes(2), first.IssuedAt);
+        clock.Now = local.AddSeconds(1079);
+        AssertEx.Equal(jwt, (await sso.GetValidSessionAsync()).AccessToken);
+        AssertEx.Equal(3, handler.Requests.Count);
+
+        clock.Now = local.AddSeconds(1080);
+        var next = Mint(clock.Now.AddMinutes(2));
+        handler.Json(Metadata()).Json(TokenJson(next, refresh: null, expiresIn: 1199)).Raw(Jwks());
+        var refreshed = await sso.GetValidSessionAsync();
+        AssertEx.Equal(next, refreshed.AccessToken);
+        AssertEx.Equal(first.RefreshToken, refreshed.RefreshToken);
+        AssertEx.Equal(clock.Now.AddSeconds(1199), refreshed.ExpiresAt);
+        clock.Now = clock.Now.AddMinutes(2);
+        AssertEx.Equal(next, (await sso.GetValidSessionAsync()).AccessToken);
+    }
+
     private static async Task KeyRotation()
     {
         var now = DateTimeOffset.UtcNow;
@@ -236,7 +316,7 @@ internal static class EveSsoTests
         var secondJwt = SignRsa(Claims(EveSsoDefaults.ClientId, now.AddSeconds(10), expiresIn: 2400));
         var handler = new MockHandler()
             .Json(Metadata()).Json(TokenJson(firstJwt)).Raw(Jwks())
-            .Json(TokenJson(secondJwt, refresh: null));
+            .Json(TokenJson(secondJwt, refresh: null, expiresIn: 2400));
         using var http = new HttpClient(handler);
         using var sso = NewClient(http);
         var request = await sso.CreateAuthorizationRequestAsync();
@@ -378,7 +458,8 @@ internal static class EveSsoTests
 
         var valid = await SendHttpsAsync(listener.BoundPort, "/sso/callback/?code=abc%2B123%2Fxyz&state=good-state");
         AssertEx.Equal(200, valid.Status);
-        AssertEx.True(valid.Body.Contains("EVE 登录成功", StringComparison.Ordinal));
+        AssertEx.True(valid.Body.Contains("已收到 EVE 授权回调", StringComparison.Ordinal));
+        AssertEx.False(valid.Body.Contains("登录成功"));
         AssertEx.False(valid.Body.Contains("abc+123", StringComparison.Ordinal));
         var result = await waiting;
         AssertEx.False(result.IsError);
@@ -413,6 +494,15 @@ internal static class EveSsoTests
             cancelListener.Start();
             using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(80));
             await AssertEx.ThrowsAsync<OperationCanceledException>(() => cancelListener.WaitForCallbackAsync("s", TimeSpan.FromSeconds(5), cts.Token));
+            await using var retry = new EveSsoCallbackListener(new Uri($"https://localhost:{cancelListener.BoundPort}/sso/callback/"));
+            retry.Start();
+            var waiting = retry.WaitForCallbackAsync("new", TimeSpan.FromSeconds(5));
+            var late = await SendHttpsAsync(retry.BoundPort, "/sso/callback/?code=old&state=s");
+            AssertEx.Equal(400, late.Status);
+            AssertEx.False(waiting.IsCompleted);
+            await SendHttpsAsync(retry.BoundPort, "/sso/callback/?code=second&state=new",
+                address:Socket.OSSupportsIPv6 ? IPAddress.IPv6Loopback : IPAddress.Loopback);
+            AssertEx.Equal("second",(await waiting).Code);
         }
 
         AssertEx.Throws<ArgumentException>(() => new EveSsoCallbackListener(new Uri("http://localhost:8001/sso/callback/")));
@@ -426,7 +516,8 @@ internal static class EveSsoTests
         var jwt = SignRsa(Claims(EveSsoDefaults.ClientId, DateTimeOffset.UtcNow));
         var handler = new MockHandler().Json(Metadata()).Json(TokenJson(jwt)).Raw(Jwks());
         using var http = new HttpClient(handler);
-        using var sso = NewClient(http, redirect: redirect);
+        var stages = new List<EveLoginStage>();
+        using var sso = NewClient(http, secret:"", redirect: redirect);
         EveAuthorizationRequest? launched = null;
         Task? callbackTask = null;
         var session = await sso.AuthenticateInteractiveAsync(uri =>
@@ -441,7 +532,7 @@ internal static class EveSsoTests
                 AssertEx.Equal(200, response.Status);
             });
             return Task.CompletedTask;
-        });
+        },stage:stages.Add);
         await callbackTask!;
         AssertEx.True(launched is not null);
         AssertEx.Equal("Test Capsuleer", session.CharacterName);
@@ -449,6 +540,25 @@ internal static class EveSsoTests
         AssertEx.Equal("desktop-code", ParseForm(handler.Requests[1].Body)["code"]);
         AssertEx.Equal(3, handler.Requests.Count);
         AssertEx.True(sso.SessionStore.Current is not null);
+        AssertEx.True(handler.Requests[1].Authorization is null);
+        var form = ParseForm(handler.Requests[1].Body);
+        AssertEx.Equal(EveSsoDefaults.ClientId, form["client_id"]);
+        AssertEx.True(form["code_verifier"].Length > 40);
+        AssertEx.True(stages.SequenceEqual(new[] { EveLoginStage.Waiting, EveLoginStage.Exchange, EveLoginStage.Validation }));
+
+        var rejected = new MockHandler().Json(Metadata()).Raw("""{"error":"invalid_grant"}""",HttpStatusCode.BadRequest);
+        using var offline = new HttpClient(rejected);
+        using var retry = NewClient(offline, secret:"",redirect:redirect,store:sso.SessionStore);
+        stages.Clear();
+        var failed = await AssertEx.ThrowsAsync<EveSsoException>(() => retry.AuthenticateInteractiveAsync(async uri =>
+        {
+            var state = ParseForm(uri.Query.TrimStart('?'))["state"];
+            var response = await SendHttpsAsync(port, "/sso/callback/?code=test&state="+Uri.EscapeDataString(state));
+            AssertEx.False(response.Body.Contains("登录成功"));
+        },stage:stages.Add));
+        AssertEx.Equal("invalid_grant",failed.Error);
+        AssertEx.Equal(EveLoginStage.Exchange,stages.Last());
+        AssertEx.True(ReferenceEquals(session,sso.SessionStore.Current));
     }
 
     private static EveSsoClient NewClient(HttpClient http, string secret = "unit-test-secret", bool pkce = true,
@@ -613,10 +723,10 @@ internal static class EveSsoTests
 
     private sealed record HttpsResponse(int Status, string Headers, string Body);
 
-    private static async Task<HttpsResponse> SendHttpsAsync(int port, string target, string method = "GET")
+    private static async Task<HttpsResponse> SendHttpsAsync(int port, string target, string method = "GET", IPAddress? address = null)
     {
         using var tcp = new TcpClient();
-        await tcp.ConnectAsync(IPAddress.Loopback, port);
+        await tcp.ConnectAsync(address ?? IPAddress.Loopback, port);
         using var ssl = new SslStream(tcp.GetStream(), false);
         await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
         {

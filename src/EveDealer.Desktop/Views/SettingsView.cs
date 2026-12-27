@@ -35,12 +35,6 @@ public sealed class SettingsView : UserControl
         "  登录使用 EVE 官方 SSO（PKCE，公开客户端）；令牌经 Windows DPAPI 加密保存在本机 data/ 目录，\n" +
         "不会提供给第三方。仅在战场复盘中手动选择 zKillboard 并点击导入，才向该站发送星系 ID、年月与页码。\n从链接导入只向对应战报站点（br.evetools.org、scit.scers.cn 或 warbeacon.net）发送战报编号，WarBeacon 还会按公开击毁编号查询详情。启动时向 GitHub 查询公开更新，点击下载后获取安装程序。以上网站可见 IP。资产、钱包和备份等本地文件可能包含隐私，请勿分享整个数据目录。";
 
-    private static readonly string[] ExtendedCorpScopes =
-    [
-        "esi-industry.read_corporation_mining.v1",
-        "esi-wallet.read_corporation_wallets.v1"
-    ];
-
     private sealed record ChoiceItem(string Code, string Label)
     {
         public override string ToString() => Label;
@@ -84,8 +78,7 @@ public sealed class SettingsView : UserControl
         public bool IncludeJobTax { get; set; } = true;
         public int InventionDecryptorTypeId { get; set; }
 
-        public bool LoginConfigured {get;set;}
-        public string ScopeTier { get; set; } = "character";
+        public bool UnifiedLoginConfirmed { get; set; }
     }
 
     public sealed record CharRow(
@@ -96,7 +89,7 @@ public sealed class SettingsView : UserControl
         string ScopeSummary,
         string Encryption,
         string MissingScopes,
-        string LastUsed);
+        string TokenExpiry);
 
     private static readonly RegionItem[] RegionChoices =
     [
@@ -157,45 +150,10 @@ public sealed class SettingsView : UserControl
         new(34208, "优化的放大装置解码器")
     ];
 
-    private static readonly ChoiceItem[] ScopeTierChoices =
-    [
-        new("character","个人基础（8 项）"),
-        new("all","个人 + 军团（23 项，含军团项目和自由职业）"),
-        new("personal_full","个人 + 角色中心（21 项，含钱包、技能队列、克隆、采矿、LP）"),
-        new("combined","个人 + 军团 + 角色中心（31 项，含军团项目和自由职业）")
-    ];
-
-    // Keep an existing narrow grant intact until its owner explicitly chooses another tier.
-    static ChoiceItem[] Choices(string saved)
-    {
-        var legacy=saved switch
-        {
-            "pilot_read"=>"角色中心只读", "pilot_mail"=>"角色中心与邮件", "personal_plus"=>"个人扩展",
-            "corporation"=>"个人基础与军团", "corp_wallet"=>"个人基础、军团与个人钱包",
-            "wallet"=>"个人基础与钱包", "corporation_extended"=>"个人、军团与月矿",
-            _=>null
-        };
-        return legacy==null ? ScopeTierChoices : [..ScopeTierChoices,new(saved,$"保留原档 · {legacy}（{GetScopesForTier(saved).Count} 项）")];
-    }
-    static bool WithMail(string tier)=>tier is "combined_mail" or "personal_full_mail";
-    static string BaseTier(string tier)=>WithMail(tier)?tier[..^5]:tier;
-    static string SelectedTier(ComboBox box,CheckBox mail)
-    {
-        string value=(box.SelectedItem as ChoiceItem)?.Code??"character";
-        return mail.IsChecked==true && value is "combined" or "personal_full" ? value+"_mail" : value;
-    }
-    static CheckBox MailOption()=>new(){Content="同时读取邮件正文（+1 项）",VerticalAlignment=VerticalAlignment.Center,Margin=new(6)};
-    static void OfferMail(ComboBox box,CheckBox mail)
-    {
-        mail.Visibility=(box.SelectedItem as ChoiceItem)?.Code is "combined" or "personal_full"?Visibility.Visible:Visibility.Collapsed;
-        if(mail.Visibility!=Visibility.Visible)mail.IsChecked=false;
-    }
-
     private readonly DesktopServices _services;
     private readonly IHostNavigator _host;
     private readonly string _prefsPath;
     private ExtendedSettings _prefs;
-    private bool _isLoadingPrefs;
     private CancellationTokenSource? _sdeCts;
 
     // Tab 1: 数据与缓存
@@ -232,8 +190,6 @@ public sealed class SettingsView : UserControl
     private readonly TextBlock _tokenInfo = new() { Margin = new Thickness(0, 2, 0, 6), TextWrapping = TextWrapping.Wrap };
     private readonly TextBox _clientIdBox = new() { Width = 260, Margin = new Thickness(6, 0, 12, 0) };
     private readonly TextBox _callbackUrlBox = new() { Width = 260, Margin = new Thickness(6, 0, 10, 0) };
-    private readonly CheckBox _includeMail=MailOption();
-    private readonly ComboBox _scopeTierBox = new() { Width = 374, Margin = new Thickness(6, 0, 8, 0) };
     private readonly DataGrid _charGrid = new() { Height = 155, Margin = new Thickness(0, 4, 0, 6) };
     private readonly TextBlock _cacheInfo = new() { Margin = new Thickness(0, 2, 0, 8), TextWrapping = TextWrapping.Wrap };
 
@@ -466,20 +422,9 @@ public sealed class SettingsView : UserControl
         panel.Children.Add(new Expander{Header="自定义 Client ID 与回调地址",Content=clientRow});
         panel.Children.Add(MutedHint("EVE SSO · PKCE · 内置配置无需填写，仅支持 HTTPS 本机回调。"));
 
-        foreach(var tier in Choices(_prefs.ScopeTier))_scopeTierBox.Items.Add(tier);
-        _includeMail.Click+=(_,_)=>SaveScopeTier();
-        _scopeTierBox.SelectionChanged += (_, _) =>
-        {
-            OfferMail(_scopeTierBox,_includeMail);
-            if (!_isLoadingPrefs) SaveScopeTier();
-        };
-
         var scopeRow = new WrapPanel { Margin = new Thickness(0, 2, 0, 10), VerticalAlignment = VerticalAlignment.Center };
-        scopeRow.Children.Add(FieldLabel("登录授权档位"));
-        scopeRow.Children.Add(_scopeTierBox);
-        scopeRow.Children.Add(_includeMail);
         scopeRow.Children.Add(Btn("查看授权清单",()=>{ShowScopes();return Task.CompletedTask;}));
-        scopeRow.Children.Add(MutedHint("更换档位后需为对应角色重新登录。行星管理权限仅用于读取，军团访问仍需相应职位。"));
+        scopeRow.Children.Add(MutedHint(AppConfig.LoginNotice));
         panel.Children.Add(scopeRow);
 
         panel.Children.Add(SectionTitle("角色与缓存"));
@@ -490,11 +435,13 @@ public sealed class SettingsView : UserControl
         _charGrid.Columns.Add(new DataGridTextColumn { Header = "授权范围", Binding = new Binding(nameof(CharRow.ScopeSummary)), Width = 85 });
         _charGrid.Columns.Add(new DataGridTextColumn { Header = "令牌加密", Binding = new Binding(nameof(CharRow.Encryption)), Width = 95 });
         _charGrid.Columns.Add(new DataGridTextColumn { Header = "缺失 scope", Binding = new Binding(nameof(CharRow.MissingScopes)), Width = 90 });
-        _charGrid.Columns.Add(new DataGridTextColumn { Header = "上次使用", Binding = new Binding(nameof(CharRow.LastUsed)), Width = 135 });
+        _charGrid.Columns.Add(new DataGridTextColumn { Header = "令牌到期", Binding = new Binding(nameof(CharRow.TokenExpiry)), Width = 135 });
         panel.Children.Add(_charGrid);
 
         var cbar1 = new WrapPanel { Margin = new Thickness(0, 4, 0, 4) };
-        cbar1.Children.Add(Btn("登录 EVE", LoginEveAsync, primary: true));
+        var login = Btn("登录 EVE", LoginEveAsync, primary: true);
+        if (_host is MainWindow host) host.BindLoginButton(login);
+        cbar1.Children.Add(login);
         cbar1.Children.Add(Btn("刷新数据", CharRefreshDataAsync));
         cbar1.Children.Add(Btn("职位检查", CharRolesAsync));
         cbar1.Children.Add(Btn("技能", CharSkillsAsync));
@@ -573,67 +520,59 @@ public sealed class SettingsView : UserControl
             : $"未找到 icons.pack（将 icons.pack 放置于程序旁即可离线显示物品图标）   |   本地散图缓存：{localIconFiles:N0} 张";
 
         var clientSource = string.IsNullOrWhiteSpace(_services.Config.ClientId) ? "内置" : "自定义";
-        var tierScopes = GetScopesForTier(_prefs.ScopeTier);
-        var auditClean = AppConfig.AuditScopes(tierScopes).Count == 0 ? tierScopes.Contains("esi-planets.manage_planets.v1")?"含行星管理权限，应用仅读取":"只读审计通过" : "存在写权限警告";
+        var loginScopes = AppConfig.LoginScopes;
+        var auditClean = AppConfig.AuditScopes(loginScopes).Count == 0 ? loginScopes.Contains("esi-planets.manage_planets.v1")?"含行星管理权限，应用仅读取":"只读审计通过" : "存在写权限警告";
         _tokenInfo.Text =
              $"登录配置：{clientSource}   |   HTTPS 本机回调\n" +
-            $"加密方式：Windows DPAPI   |   当前档位：{tierScopes.Count} 项权限（{auditClean}）";
+            $"加密方式：Windows DPAPI   |   业务权限 {loginScopes.Count} 项 + publicData（{auditClean}）";
 
         DisplayIntegrity(s.QuickCheck);
 
-        var requiredScopes = GetScopesForTier(_prefs.ScopeTier);
+        var selected=(_charGrid.SelectedItem as CharRow)?.CharacterId;
+        var corporations=_services.Characters.ListCharacters().ToDictionary(c=>c.CharacterId,c=>c.CorporationName);
         _charGrid.ItemsSource = s.Tokens.Select(t =>
         {
             var granted = (t.Scopes ?? "")
                 .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var missingCount = requiredScopes.Count(req => !granted.Contains(req));
-            var lastUsed = DateTimeOffset.FromUnixTimeSeconds(t.ExpiresAtUnix).ToLocalTime().ToString("yyyy-MM-dd HH:mm");
+                .ToHashSet(StringComparer.Ordinal);
+            var missingCount = loginScopes.Count(req => !granted.Contains(req));
+            var expiry = t.ExpiresAtUnix is >0 and <=253402300799 ?
+                DateTimeOffset.FromUnixTimeSeconds(t.ExpiresAtUnix).ToLocalTime().ToString("yyyy-MM-dd HH:mm") : "—";
             return new CharRow(
                 t.CharacterId,
                 $"{t.CharacterName} ({t.CharacterId})",
-                "—",
+                corporations.GetValueOrDefault(t.CharacterId) is {Length:>0} corp ? corp : "—",
                 t.NeedsRelogin ? "需重登" : "正常",
                 $"{granted.Count} 项",
                 "Windows DPAPI",
                 missingCount == 0 ? "无" : $"缺 {missingCount} 项",
-                lastUsed);
+                expiry);
         }).ToList();
+        if(selected.HasValue)_charGrid.SelectedItem=_charGrid.Items.Cast<CharRow>().FirstOrDefault(r=>r.CharacterId==selected);
     }
 
     private void ApplyPrefsToControls()
     {
-        _isLoadingPrefs = true;
-        try
-        {
-            SelectRegion(_prefs.RegionId);
-            SelectChoice(_priceSourceBox, _prefs.PriceSource, "jita_sell");
-            SelectChoice(_marketScopeBox, _prefs.MarketScope, "products");
-            SelectChoice(_materialPriceSourceBox, _prefs.MaterialPriceSource, "");
-            SelectChoice(_productPriceSourceBox, _prefs.ProductPriceSource, "");
-            _salesTaxBox.Text = _prefs.SalesTaxPercent.ToString("G", CultureInfo.InvariantCulture);
-            _brokerFeeBox.Text = _prefs.BrokerFeePercent.ToString("G", CultureInfo.InvariantCulture);
-            _autoFees.IsChecked = _prefs.AutomaticFees==true;
+        SelectRegion(_prefs.RegionId);
+        SelectChoice(_priceSourceBox, _prefs.PriceSource, "jita_sell");
+        SelectChoice(_marketScopeBox, _prefs.MarketScope, "products");
+        SelectChoice(_materialPriceSourceBox, _prefs.MaterialPriceSource, "");
+        SelectChoice(_productPriceSourceBox, _prefs.ProductPriceSource, "");
+        _salesTaxBox.Text = _prefs.SalesTaxPercent.ToString("G", CultureInfo.InvariantCulture);
+        _brokerFeeBox.Text = _prefs.BrokerFeePercent.ToString("G", CultureInfo.InvariantCulture);
+        _autoFees.IsChecked = _prefs.AutomaticFees==true;
         _autoSyncCheck.IsChecked = _prefs.AutoSyncOnStartup;
 
-            _sccBox.Text = _prefs.SccSurcharge;
-            _jobTaxBox.Text = _prefs.JobTaxRate;
-            _alphaTaxBox.Text = _prefs.AlphaCloneTax;
-            SelectChoice(_roundingBox, _prefs.Rounding, "ceil");
-            _includeJobCostCheck.IsChecked = _prefs.IncludeJobCost;
-            _includeJobTaxCheck.IsChecked = _prefs.IncludeJobTax;
-            SelectDecryptor(_prefs.InventionDecryptorTypeId);
+        _sccBox.Text = _prefs.SccSurcharge;
+        _jobTaxBox.Text = _prefs.JobTaxRate;
+        _alphaTaxBox.Text = _prefs.AlphaCloneTax;
+        SelectChoice(_roundingBox, _prefs.Rounding, "ceil");
+        _includeJobCostCheck.IsChecked = _prefs.IncludeJobCost;
+        _includeJobTaxCheck.IsChecked = _prefs.IncludeJobTax;
+        SelectDecryptor(_prefs.InventionDecryptorTypeId);
 
-            _clientIdBox.Text = _services.Config.ClientId;
-            _callbackUrlBox.Text = _services.Config.CallbackUrl;
-            SelectChoice(_scopeTierBox,BaseTier(_prefs.ScopeTier),"character");
-            _includeMail.IsChecked=WithMail(_prefs.ScopeTier);
-            OfferMail(_scopeTierBox,_includeMail);
-        }
-        finally
-        {
-            _isLoadingPrefs = false;
-        }
+        _clientIdBox.Text = _services.Config.ClientId;
+        _callbackUrlBox.Text = _services.Config.CallbackUrl;
     }
 
     private async Task RunSdeWorkAsync(bool force)
@@ -893,36 +832,26 @@ public sealed class SettingsView : UserControl
 
     void ShowScopes()
     {
-        var all=GetScopesForTier(_prefs.ScopeTier);
+        var all=AppConfig.LoginScopes;
         var report=new StringBuilder();
         report.AppendLine("本地清单仅反映角色上次登录时授予的权限。军团数据另需游戏内职位。");
         if(_charGrid.SelectedItem is CharRow row)
         {
             var saved=_services.Db.ListPilots().FirstOrDefault(p=>p.CharacterId==row.CharacterId);
-            var missing=all.Except((saved.Scopes??"").Split(' ')).Order().ToList();
-            report.AppendLine($"\n{row.CharacterName} · 当前档位缺 {missing.Count} 项"+(missing.Count>0?"，请重新登录该角色":""));
+            var granted=(saved.Scopes??"").Split(' ',StringSplitOptions.RemoveEmptyEntries).ToHashSet();
+            var missing=all.Except(granted).Order().ToList();
+            report.AppendLine($"实际获批 {granted.Count} 项（{(granted.Contains("publicData")?"含":"不含")}公共项 publicData）");
+            report.AppendLine($"\n{row.CharacterName} · 业务权限缺 {missing.Count} 项"+(missing.Count>0?"，请重新登录该角色":""));
             foreach(var scope in missing)report.AppendLine(scope);
         }
         else report.AppendLine("请先选中一个角色以核对已授予的权限。");
-        report.AppendLine($"\n当前档位共 {all.Count} 项");
+        report.AppendLine($"\n业务权限共 {all.Count} 项");
         foreach(var scope in all.Order())report.AppendLine(scope);
         var text=new TextBox{Text=report.ToString(),IsReadOnly=true,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility=ScrollBarVisibility.Auto,Margin=new(10)};
         new Window{Owner=Window.GetWindow(this),Title="授权清单 · 可选中复制",Content=text,
             Width=Math.Min(520,SystemParameters.WorkArea.Width),Height=Math.Min(580,SystemParameters.WorkArea.Height),
             WindowStartupLocation=WindowStartupLocation.CenterOwner}.ShowDialog();
-    }
-
-    private void SaveScopeTier()
-    {
-        if (_scopeTierBox.SelectedItem is not ChoiceItem) return;
-        var value=SelectedTier(_scopeTierBox,_includeMail);
-        if(value==_prefs.ScopeTier)return;
-        _prefs.LoginConfigured=true;
-        _prefs.ScopeTier=value;
-        SaveExtendedSettings();
-        _cacheInfo.Text=$"已保存 {GetScopesForTier(value).Count} 项权限 · 角色重新登录后生效";
-        RefreshStats();
     }
 
     private async Task LoginEveAsync()
@@ -1056,7 +985,7 @@ public sealed class SettingsView : UserControl
             RefreshStats();
         }
         catch(Exception ex){MessageBox.Show(PublicIntel.DisplayError(ex),"数据库自检失败");return;}
-        var scopes = GetScopesForTier(_prefs.ScopeTier);
+        var scopes = AppConfig.LoginScopes;
         var risky = AppConfig.AuditScopes(scopes);
         var sb = new StringBuilder();
         sb.AppendLine("EVE工具集 · 环境自检报告");
@@ -1067,35 +996,11 @@ public sealed class SettingsView : UserControl
         sb.AppendLine($"离线图标包：{(_services.Icons.IsLoaded ? $"已加载（{_services.Icons.IndexedCount:N0} 项）" : "未找到 icons.pack")}");
         sb.AppendLine($"登录配置：{(string.IsNullOrWhiteSpace(_services.Config.ClientId) ? "内置" : "自定义")}");
 
-        sb.AppendLine($"授权档位：{_prefs.ScopeTier}（{scopes.Count} 项 scope）");
+        sb.AppendLine(AppConfig.LoginNotice);
         sb.AppendLine($"只读 Scope 审计：{(risky.Count == 0 ? "通过（行星管理权限仅用于读取）" : "异常：" + string.Join(", ", risky))}");
         sb.AppendLine($"已保存角色令牌：{s.Tokens.Count} 个（Windows DPAPI）");
         MessageBox.Show(sb.ToString(), "环境自检");
     }
-
-    internal static IReadOnlyList<string> GetScopesForTier(string? tier) =>
-        (tier ?? "character").Trim().ToLowerInvariant() switch
-        {
-            "character" => AppConfig.CharacterScopes,
-            "combined"=>GetScopesForTier("all").Union(GetScopesForTier("pilot_read")).ToArray(),
-            "personal_full"=>GetScopesForTier("personal_plus").Union(GetScopesForTier("pilot_read")).ToArray(),
-            "combined_mail"=>[..GetScopesForTier("combined"), "esi-mail.read_mail.v1"],
-            "personal_full_mail"=>[..GetScopesForTier("personal_full"), "esi-mail.read_mail.v1"],
-            "pilot_read" => [..GetScopesForTier("wallet"), "esi-contracts.read_character_contracts.v1",
-                "esi-skills.read_skillqueue.v1", "esi-clones.read_clones.v1", "esi-clones.read_implants.v1",
-                "esi-characters.read_fatigue.v1", "esi-location.read_online.v1", "esi-location.read_ship_type.v1",
-                "esi-characters.read_loyalty.v1", "esi-industry.read_character_mining.v1"],
-            "pilot_mail" => [..GetScopesForTier("pilot_read"), "esi-mail.read_mail.v1"],
-            "personal_plus"=>[..AppConfig.CharacterScopes,"esi-wallet.read_character_wallet.v1","esi-planets.manage_planets.v1",
-                "esi-markets.structure_markets.v1","esi-characters.read_standings.v1","esi-contracts.read_character_contracts.v1"],
-            "all"=>[..GetScopesForTier("personal_plus"),..AppConfig.CorporationScopes,..ExtendedCorpScopes,"esi-contracts.read_corporation_contracts.v1",
-                EveDealer.Core.Services.CorporationProjects.ProjectsScope,EveDealer.Core.Services.CorporationProjects.FreelanceScope],
-            "corp_wallet" => [.. AppConfig.CharacterScopes, .. AppConfig.CorporationScopes, "esi-wallet.read_character_wallet.v1"],
-            "wallet" => [.. AppConfig.CharacterScopes, "esi-wallet.read_character_wallet.v1"],
-            "corporation_extended" => [.. AppConfig.CharacterScopes, .. AppConfig.CorporationScopes, .. ExtendedCorpScopes],
-            "corporation" => [.. AppConfig.CharacterScopes, .. AppConfig.CorporationScopes],
-            _ => AppConfig.CharacterScopes
-        };
 
     private static bool TryParseRate(string raw, out double value)
     {
@@ -1161,7 +1066,7 @@ public sealed class SettingsView : UserControl
     {
         if (ct.IsCancellationRequested || !PrepareLogin(services,owner)) return false;
         var config=services.Config;
-        var scopes=ToolbarLoginScopes(config);
+        var scopes=AppConfig.LoginScopes;
         EveDealer.Core.Auth.SsoAuthService.Options(config.ResolveClientId(),config.ResolveCallbackUrl(),scopes);
         return await Dealer.LoginCertificatePrompt.EnsureAsync(config,owner,ct:ct);
     }
@@ -1170,11 +1075,7 @@ public sealed class SettingsView : UserControl
     {
         var config=services.Config;
         var prefs=LoadExtendedSettings(config);
-        if(prefs.LoginConfigured || services.Db.ListPilots().Count>0)return true;
-        var choices=Choices(prefs.ScopeTier);
-        var tier=new ComboBox{ItemsSource=choices,SelectedItem=choices.FirstOrDefault(t=>t.Code==BaseTier(prefs.ScopeTier))??choices[0]};
-        var mail=MailOption();
-        mail.IsChecked=WithMail(prefs.ScopeTier);
+        if(prefs.UnifiedLoginConfirmed)return true;
         var custom=new CheckBox{Content="使用自己的 Client ID 和 HTTPS 本机回调",IsChecked=config.ClientId.Length>0,Margin=new(0,12,0,6)};
         var client=new TextBox{Text=config.ClientId};
         var callback=new TextBox{Text=config.CallbackUrl};
@@ -1182,46 +1083,28 @@ public sealed class SettingsView : UserControl
         void Toggle()=>fields.Visibility=custom.IsChecked==true?Visibility.Visible:Visibility.Collapsed;
         Toggle();
         var info=new TextBlock{TextWrapping=TextWrapping.Wrap,Margin=new(0,6,0,6)};
-        void Hint()
-        {
-            OfferMail(tier,mail);
-            var scopes=GetScopesForTier(SelectedTier(tier,mail));
-            info.Text=$"本次请求 {scopes.Count} 项。"+
-                (scopes.Contains("esi-wallet.read_character_wallet.v1")?"含个人钱包。":"净值不含个人钱包。")+
-                (custom.IsChecked==true?"自定义客户端需在开发者后台启用所选权限。":"")+
-                (scopes.Contains("esi-planets.manage_planets.v1")?"行星管理权限仅用于读取。":"")+
-                (scopes.Contains("esi-assets.read_corporation_assets.v1")?"军团数据另需相应职位。":"");
-        }
-        custom.Click+=(_,_)=>{Toggle();Hint();};
-        tier.SelectionChanged+=(_,_)=>Hint();mail.Click+=(_,_)=>Hint();Hint();
+        custom.Click+=(_,_)=>Toggle();
+        var notice=new TextBlock{TextWrapping=TextWrapping.Wrap,Text=AppConfig.LoginNotice};
         var ok=new Button{Content="继续检查证书",IsDefault=true};
         var cancel=new Button{Content="取消",IsCancel=true,Margin=new(8,0,0,0)};
         var next=new TextBlock{TextWrapping=TextWrapping.Wrap,Margin=new(0,0,0,14),
             Text="无需安装 SDK。若缺少 HTTPS 回调证书，将单独询问是否信任。随后在浏览器授权，返回后自动同步该角色和今日净值。"};
         var actions=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right,Children={ok,cancel}};
-        var dlg=new Window{Owner=owner,Title="首次登录 · 选择授权范围",Width=Math.Min(530,SystemParameters.WorkArea.Width),
+        var dlg=new Window{Owner=owner,Title="登录 EVE · 确认统一授权范围",Width=Math.Min(530,SystemParameters.WorkArea.Width),
             MaxHeight=SystemParameters.WorkArea.Height,SizeToContent=SizeToContent.Height,WindowStartupLocation=WindowStartupLocation.CenterOwner,
             Content=new ScrollViewer{VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
-                Content=new StackPanel{Margin=new(16),Children={tier,mail,custom,fields,info,next,actions}}}};
+                Content=new StackPanel{Margin=new(16),Children={notice,custom,fields,info,next,actions}}}};
         dlg.SetResourceReference(Window.BackgroundProperty,"AppBgBrush");
         ok.Click+=(_,_)=>{
-            var choice=SelectedTier(tier,mail);
             bool own=custom.IsChecked==true;
-            if(own)try{EveDealer.Core.Auth.SsoAuthService.Options(client.Text.Trim(),callback.Text.Trim(),GetScopesForTier(choice));}
+            if(own)try{EveDealer.Core.Auth.SsoAuthService.Options(client.Text.Trim(),callback.Text.Trim(),AppConfig.LoginScopes);}
             catch(InvalidDataException ex){info.Text=ex.Message;return;}
-            prefs.ScopeTier=choice;prefs.LoginConfigured=true;
+            prefs.UnifiedLoginConfirmed=true;
             config.ClientId=own?client.Text.Trim():"";config.CallbackUrl=own?callback.Text.Trim():"";
             try{config.Save(services.ConfigPath);File.WriteAllText(PreferencesPath(config),JsonSerializer.Serialize(prefs));dlg.DialogResult=true;}
             catch(Exception ex){info.Text=ex.Message;}
         };
         return dlg.ShowDialog()==true;
-    }
-
-    internal static IReadOnlyList<string> ToolbarLoginScopes(AppConfig config)
-    {
-        if(!File.Exists(PreferencesPath(config)))return AppConfig.CharacterScopes;
-        var tier = LoadExtendedSettings(config).ScopeTier??"character";
-        return Choices(tier).Any(x=>x.Code==BaseTier(tier))?GetScopesForTier(tier):AppConfig.CharacterScopes;
     }
 
     internal static ExtendedSettings Calculation(DesktopServices services,long? pilot=null)
@@ -1255,11 +1138,12 @@ public sealed class SettingsView : UserControl
             var path = PreferencesPath(config);
             if (File.Exists(path))
             {
-                var loaded = JsonSerializer.Deserialize<ExtendedSettings>(File.ReadAllText(path));
+                var json=File.ReadAllText(path);
+                var loaded = JsonSerializer.Deserialize<ExtendedSettings>(json);
                 if (loaded is not null)
                 {
                     // Legacy files store manual percentages without an automatic-mode flag.
-                    using var doc=JsonDocument.Parse(File.ReadAllText(path));
+                    using var doc=JsonDocument.Parse(json);
                     loaded.AutomaticFees??=!(doc.RootElement.TryGetProperty("SalesTaxPercent",out _) || doc.RootElement.TryGetProperty("BrokerFeePercent",out _));
                     return loaded;
                 }
@@ -1275,6 +1159,7 @@ public sealed class SettingsView : UserControl
     private void SaveExtendedSettings()
     {
         Directory.CreateDirectory(_services.Config.DataDirectory);
+        _prefs.UnifiedLoginConfirmed |= LoadExtendedSettings(_services.Config).UnifiedLoginConfirmed;
         File.WriteAllText(_prefsPath, JsonSerializer.Serialize(_prefs, new JsonSerializerOptions { WriteIndented = true }));
     }
 

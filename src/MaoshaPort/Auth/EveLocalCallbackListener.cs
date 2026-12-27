@@ -51,6 +51,7 @@ public sealed class EveSsoCallbackListener : IAsyncDisposable
     private readonly bool _ownsCertificate;
     private readonly int _configuredPort;
     private TcpListener? _listener;
+    private TcpListener? _ipv6;
     private int _waitStarted;
 
     public EveSsoCallbackListener(Uri redirectUri, X509Certificate2? certificate = null)
@@ -96,10 +97,21 @@ public sealed class EveSsoCallbackListener : IAsyncDisposable
             throw new InvalidOperationException("The callback listener is already started.");
         }
 
-        var listener = new TcpListener(IPAddress.Loopback, _configuredPort);
+        var address = RedirectUri.Host is "[::1]" or "::1" ? IPAddress.IPv6Loopback : IPAddress.Loopback;
+        var listener = new TcpListener(address, _configuredPort);
         listener.Start();
         _listener = listener;
         BoundPort = ((IPEndPoint)listener.LocalEndpoint).Port;
+        if (RedirectUri.Host == "localhost" && Socket.OSSupportsIPv6)
+        {
+            _ipv6 = new TcpListener(IPAddress.IPv6Loopback, BoundPort);
+            try { _ipv6.Start(); }
+            catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressNotAvailable)
+            {
+                _ipv6 = null;
+            }
+            catch { listener.Stop(); throw; }
+        }
     }
 
     public async Task<EveSsoCallbackResult> WaitForCallbackAsync(string expectedState, TimeSpan timeout,
@@ -136,51 +148,30 @@ public sealed class EveSsoCallbackListener : IAsyncDisposable
                     $"No valid EVE SSO callback arrived within {timeout}."));
             }
         });
-        var handlers = new List<Task>();
-        _ = completion.Task.ContinueWith(_ =>
+        using var accepting = new CancellationTokenSource();
+        async Task AcceptAsync(TcpListener socket)
         {
             try
             {
-                listener.Stop();
-            }
-            catch (SocketException)
-            {
-            }
-            catch (ObjectDisposedException)
-            {
-            }
-        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-
-        try
-        {
-            while (!completion.Task.IsCompleted)
-            {
-                TcpClient client;
-                try
+                while (!completion.Task.IsCompleted)
                 {
-                    client = await listener.AcceptTcpClientAsync(timeoutCts.Token).ConfigureAwait(false);
+                    var client = await socket.AcceptTcpClientAsync(accepting.Token).ConfigureAwait(false);
+                    _ = HandleClientAsync(client, expectedState, completion, timeoutCts.Token);
                 }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-                catch (ObjectDisposedException)
-                {
-                    break;
-                }
-                catch (SocketException)
-                {
-                    break;
-                }
-
-                handlers.Add(HandleClientAsync(client, expectedState, completion, timeoutCts.Token));
             }
-
-            return await completion.Task.ConfigureAwait(false);
+            catch (OperationCanceledException) when (accepting.IsCancellationRequested) { }
+            catch (Exception ex) { completion.TrySetException(ex); }
         }
+
+        var primary = AcceptAsync(listener);
+        var secondary = _ipv6 == null ? Task.CompletedTask : AcceptAsync(_ipv6);
+        try { return await completion.Task.ConfigureAwait(false); }
         finally
         {
+            accepting.Cancel();
+            await Task.WhenAll(primary, secondary).ConfigureAwait(false);
             listener.Stop();
+            _ipv6?.Stop();
         }
     }
 
@@ -247,20 +238,20 @@ public sealed class EveSsoCallbackListener : IAsyncDisposable
                         Error = error,
                         ErrorDescription = description,
                     };
-                    completion.TrySetResult(result);
-                    await WriteResponseAsync(ssl, 200, "OK", Page("EVE 授权未完成", "授权没有完成：" + WebUtility.HtmlEncode(description ?? error) + "。可以关闭此页面。"), token).ConfigureAwait(false);
+                    if (completion.TrySetResult(result))
+                        await WriteResponseAsync(ssl, 200, "OK", Page("EVE 授权未完成", "请返回应用查看授权结果。"), token).ConfigureAwait(false);
                     return;
                 }
 
-                if (!query.TryGetValue("code", out var code) || string.IsNullOrEmpty(code))
+                if (!query.TryGetValue("code", out var code) || string.IsNullOrWhiteSpace(code))
                 {
                     await WriteResponseAsync(ssl, 400, "Bad Request", Page("请求无效", "回调缺少授权码。"), token).ConfigureAwait(false);
                     return;
                 }
 
                 var success = new EveSsoCallbackResult { State = state, Code = code };
-                completion.TrySetResult(success);
-                await WriteResponseAsync(ssl, 200, "OK", Page("EVE 登录成功", "授权已完成，可以关闭此页面并返回应用。"), token).ConfigureAwait(false);
+                if (completion.TrySetResult(success))
+                    await WriteResponseAsync(ssl, 200, "OK", Page("已收到 EVE 授权回调", "应用还需验证身份，请返回 EVE Dealer 查看登录结果。"), token).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is IOException or AuthenticationException or OperationCanceledException
                                        or ObjectDisposedException or SocketException or NotSupportedException)
@@ -397,6 +388,7 @@ public sealed class EveSsoCallbackListener : IAsyncDisposable
     public ValueTask DisposeAsync()
     {
         _listener?.Stop();
+        _ipv6?.Stop();
         _listener = null;
         if (_ownsCertificate)
         {

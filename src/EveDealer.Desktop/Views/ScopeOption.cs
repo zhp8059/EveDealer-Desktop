@@ -62,7 +62,7 @@ internal sealed record ScopeOption(string Key, string Label, long? OwnerId, stri
         var map = new Dictionary<int, long>();
         if (scope is null || scope.Key == "none") return map;
 
-        return store.ProductionStock(scope.OwnerId,scope.Key=="all"?null:scope.OwnerType,locationFilter);
+        return store.ProcurementStock(scope.Key,locationFilter).Quantities;
     }
 
 

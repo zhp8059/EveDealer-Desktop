@@ -55,8 +55,9 @@ internal sealed partial class PilotHubView : UserControl
         fetch.ToolTip="刷新全部已登录角色的 15 个模块，筛选仅影响显示。邮件仅读取标题和标签。";
         picker.SelectionChanged+=(_,_)=>{ if(!binding && picker.SelectedItem is Choice item) { pilot=item.Id; LoadPage(); } };
         foreach(var tab in Pages) tabs.Children.Add(ButtonOf(tab,()=>Go(tab)));
-        var controls=new WrapPanel{Children={picker,fetch,
-            ButtonOf("＋ 添加角色",async ()=>await host.LoginEveAsync(Window.GetWindow(this)??host))}};
+        var login=ButtonOf("登录 EVE",async ()=>await host.LoginEveAsync(Window.GetWindow(this)??host));
+        host.BindLoginButton(login);
+        var controls=new WrapPanel{Children={picker,fetch,login}};
         var root=new DockPanel{Margin=new(6)};
         foreach(UIElement element in new UIElement[]{controls,tabs,notice})
         {
@@ -244,7 +245,7 @@ internal sealed partial class PilotHubView : UserControl
             notice.Text=!online && snapshot!=null ? snapshot.Note : cached ? "个人快照 · 点击“刷新所有角色数据”同步 ESI，缺价不计入估值。" :
                 !online ? "本地快照 · 点击“刷新所有角色数据”更新扩展信息，未读取的项目标为未知。" :
                 $"读取时间 {DateTime.UtcNow:HH:mm:ss} UTC"+
-                (missing.Length>0?$" · 部分角色缺少权限（{string.Join("、",missing)}），可在设置中选择含角色中心的档位重新授权。":"")+
+                (missing.Length>0?$" · 部分角色缺少权限（{string.Join("、",missing)}），请重新登录对应角色授权。":"")+
                 (failed.Length>0?$" · 部分读取失败（{string.Join("、",failed)}），请重试。":"");
             if(cached || tab=="技能")
             {

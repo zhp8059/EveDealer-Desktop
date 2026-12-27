@@ -52,10 +52,18 @@ public sealed class BlueprintCalcView : UserControl
 
     private readonly Button _btnCopyMultibuy = new()
     {
-        Content = "复制 EVE 多买清单",
+        Content = "复制全部材料", ToolTip = "复制当前配方的 EVE 多买清单，不抵扣库存",
         IsEnabled = false,
         Margin = new Thickness(6, 0, 0, 0)
     };
+    readonly ComboBox stockOwner = new(){Width=178,SelectedValuePath=nameof(ScopeOption.Key),ToolTip="选择角色、军团或全部归属"};
+    readonly ComboBox stockSite = new(){Width=204,DisplayMemberPath="Value",SelectedValuePath="Key",Margin=new(6,0,6,0),ToolTip="库存地点"};
+    readonly Button copyNet = new(){Content="扣除库存后复制",IsEnabled=false,ToolTip="仅扣机库及未锁容器，保留完整生产配方"};
+    readonly TextBlock stockStatus = new(){VerticalAlignment=VerticalAlignment.Center,Margin=new(8,0,0,0)};
+    bool bindingStock;
+    int stockRequest;
+    long? stockPilot;
+
     private readonly Button _btnAddPlan = new()
     {
         Content = "加入生产规划",
@@ -219,7 +227,7 @@ public sealed class BlueprintCalcView : UserControl
     {
         _lastResult=null;
         _materialsGrid.ItemsSource=_skillsGrid.ItemsSource=null;
-        _btnCopyMultibuy.IsEnabled=_btnAddPlan.IsEnabled=false;
+        copyNet.IsEnabled=_btnCopyMultibuy.IsEnabled=_btnAddPlan.IsEnabled=false;
         ResetSummaryDisplay();
         _calcTitle.Text="参数已更改，请重新计算";
         _feeInfoText.Text="";
@@ -248,6 +256,7 @@ public sealed class BlueprintCalcView : UserControl
 
     public void RefreshData()
     {
+        RefreshStock();
         var version = _services.Db.SdeVersion;
         var reload = version != _lastSdeVersion || _blueprintCombo.Items.Count == 0;
         if (reload && _services.IndustryStore.CountBlueprints() == 0)
@@ -256,7 +265,7 @@ public sealed class BlueprintCalcView : UserControl
             _lastResult = null;
             _materialsGrid.ItemsSource = null;
             _skillsGrid.ItemsSource = null;
-            _btnCopyMultibuy.IsEnabled = false;
+            copyNet.IsEnabled = _btnCopyMultibuy.IsEnabled = false;
             _btnAddPlan.IsEnabled = false;
             ResetSummaryDisplay();
             _calcTitle.Text = "本地尚无蓝图 SDE 数据，请先在「设置」页导入 SDE 数据";
@@ -380,6 +389,17 @@ public sealed class BlueprintCalcView : UserControl
 
         row2.Children.Add(_actionHint);
         stack.Children.Add(row2);
+        var checkStock = new Button { Content="核对库存",Margin=new(6,0,0,0),ToolTip="重新读取本机同步结果" };
+        checkStock.Click+=(_,_)=>RefreshStock();
+        copyNet.Click+=async (_,_)=>await ReadStockAsync(copy:true);
+        stockOwner.SelectionChanged+=async (_,_)=>{
+            if(!bindingStock) await ReadStockAsync(resetSite:true);
+        };
+        stockSite.SelectionChanged+=async (_,_)=>{
+            if(!bindingStock) await ReadStockAsync();
+        };
+        stack.Children.Add(new WrapPanel{Margin=new(0,5,0,0),Children={
+            Lbl("库存抵扣 "),stockOwner,stockSite,copyNet,checkStock,stockStatus}});
 
         box.Content = stack;
         return box;
@@ -704,7 +724,7 @@ public sealed class BlueprintCalcView : UserControl
             _lastResult = null;
             _materialsGrid.ItemsSource = null;
             _skillsGrid.ItemsSource = null;
-            _btnCopyMultibuy.IsEnabled = false;
+            copyNet.IsEnabled = _btnCopyMultibuy.IsEnabled = false;
             _btnAddPlan.IsEnabled = false;
             ResetSummaryDisplay();
             var actText = activity.Equals("reaction", StringComparison.OrdinalIgnoreCase) ? "反应" : "制造";
@@ -716,6 +736,7 @@ public sealed class BlueprintCalcView : UserControl
 
         _lastResult = res;
         _btnCopyMultibuy.IsEnabled = res.Materials.Count > 0;
+        copyNet.IsEnabled = _btnCopyMultibuy.IsEnabled && stockSite.SelectedIndex >= 0 && stockSite.IsEnabled;
         _btnAddPlan.IsEnabled = true;
 
         var actLabel = res.Activity.Equals("reaction", StringComparison.OrdinalIgnoreCase) ? "反应" : "制造";
@@ -793,27 +814,96 @@ public sealed class BlueprintCalcView : UserControl
         return true;
     }
 
-    private void CopyMultibuyToClipboard()
+    private void RefreshStock()
+    {
+        ++stockRequest;
+        bindingStock=true;
+        copyNet.IsEnabled=stockSite.IsEnabled=false;
+        stockSite.ItemsSource=null;
+        stockPilot=_host.ActiveCharacterId;
+        try
+        {
+            stockOwner.ItemsSource=ScopeOption.List(_services.Characters).Where(x=>x.Key!="none").ToList();
+            stockOwner.IsEnabled=stockPilot.HasValue;
+            stockOwner.SelectedIndex=-1;
+            if(stockPilot is not long pilot){stockStatus.Text="请选择已登录角色";return;}
+            var saved=_services.Characters.BlueprintScope(pilot);
+            stockOwner.SelectedValue=saved.Scope;
+            if(stockOwner.SelectedIndex<0){stockStatus.Text="库存归属失效，请重选";return;}
+            _=ReadStockAsync(restore:true,savedSite:saved.Site);
+        }
+        catch(Exception){stockStatus.Text="库存范围无法读取，请重新核对";}
+        finally{bindingStock=false;}
+    }
+
+    private async Task ReadStockAsync(bool restore=false,long? savedSite=null,bool resetSite=false,bool copy=false)
+    {
+        if(stockPilot is not long pilot || pilot!=_host.ActiveCharacterId || stockOwner.SelectedItem is not ScopeOption owner) return;
+        int request=++stockRequest;
+        var recipe=_lastResult;
+        long? site=restore?savedSite:resetSite?null:stockSite.SelectedValue as long?;
+        if(site==0)site=null;
+        copyNet.IsEnabled=stockSite.IsEnabled=false;
+        stockStatus.Text="正在核对库存…";
+        _actionHint.Text="";
+        try
+        {
+            var (balance,labels)=await Task.Run(()=>
+            {
+                var data=_services.Characters.ProcurementStock(owner.Key,site,pilot);
+                return (data,MainScheduleSnapshotLoader.LoadLocationLabels(_services.Db,data.Sites));
+            });
+            if(request!=stockRequest || pilot!=_host.ActiveCharacterId)return;
+            bindingStock=true;
+            var locations=new List<KeyValuePair<long,string>>{new(0,"全部地点")};
+            foreach(long id in balance.Sites.Order())
+                locations.Add(new(id,labels.TryGetValue(id,out var name)?$"{name} (#{id})":$"地点 #{id}"));
+            stockSite.ItemsSource=locations;
+            stockSite.SelectedValue=site??0;
+            stockSite.IsEnabled=true;
+            if(stockSite.SelectedIndex<0){stockStatus.Text="原地点已失效，请重选";return;}
+            if(!restore && !copy)_services.Characters.SaveBlueprintScope(pilot,owner.Key,site);
+            stockStatus.Text=balance.Status;
+            copyNet.IsEnabled=_btnCopyMultibuy.IsEnabled;
+            if(copy && recipe!=null && ReferenceEquals(recipe,_lastResult))
+                CopyMultibuyToClipboard(balance.Quantities);
+        }
+        catch(Exception ex)
+        {
+            if(request!=stockRequest || pilot!=_host.ActiveCharacterId)return;
+            stockSite.ItemsSource=null;
+            stockSite.IsEnabled=false;
+            stockStatus.Text=ex is System.IO.InvalidDataException?ex.Message:"库存核对失败，请检查数据后重试";
+        }
+        finally { if(request==stockRequest)bindingStock=false; }
+    }
+
+    internal static string[] ShoppingLines(IEnumerable<BlueprintMaterialLine> materials,IReadOnlyDictionary<int,long>? stock)
+    {
+        var lines=new List<string>();
+        foreach(var group in materials.GroupBy(x=>x.TypeId))
+        {
+            long need=group.Sum(x=>x.RequiredQty)-(stock?.GetValueOrDefault(group.Key)??0);
+            if(need>0)lines.Add($"{group.First().Name}\t{need}");
+        }
+        return lines.ToArray();
+    }
+
+    private void CopyMultibuyToClipboard(IReadOnlyDictionary<int,long>? stock=null)
     {
         if (_lastResult is null || _lastResult.Materials.Count == 0)
         {
             _actionHint.Text = "当前无材料可复制";
             return;
         }
-
-        var sb = new StringBuilder();
-        foreach (var m in _lastResult.Materials)
-            sb.AppendLine($"{m.Name}\t{m.RequiredQty}");
-
         try
         {
-            Clipboard.SetText(sb.ToString());
-            _actionHint.Text = $"已复制 {_lastResult.Materials.Count} 项材料到剪贴板（EVE 多买格式）";
+            var lines=ShoppingLines(_lastResult.Materials,stock);
+            if(lines.Length==0){_actionHint.Text="库存充足，无需采购，剪贴板未修改";return;}
+            Clipboard.SetText(string.Join(Environment.NewLine,lines));
+            _actionHint.Text = $"已复制 {lines.Length} 项{(stock==null?"全部材料":"待购缺口")}（EVE 多买格式）";
         }
-        catch (Exception ex)
-        {
-            _actionHint.Text = $"复制失败：{ex.Message}";
-        }
+        catch (Exception ex){_actionHint.Text = $"复制失败：{ex.Message}";}
     }
 
     private void AddCurrentToProductionPlan()

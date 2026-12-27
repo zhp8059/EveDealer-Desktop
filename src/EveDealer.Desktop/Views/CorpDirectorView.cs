@@ -697,7 +697,7 @@ public sealed class CorpDirectorView : UserControl
 
     private void UpdateScopeHints()
     {
-        const string missing="未授权，请在设置中选择含军团的档位并重新登录";
+        const string missing="未授权，请重新登录对应角色授权";
         _miningScopeText.Text="月矿 · "+(_viewerScopes.Contains(MiningScope)?"已授权":missing);
         _walletScopeText.Text="钱包 · "+(_viewerScopes.Contains(WalletScope)?"已授权":missing);
     }
@@ -1331,7 +1331,7 @@ public sealed class CorpDirectorView : UserControl
         if (!_viewerScopes.Contains(MiningScope))
         {
             MessageBox.Show(
-                $"当前角色没有 {MiningScope}。\n请在设置里选择含军团的档位重新登录。",
+                $"当前角色没有 {MiningScope}。\n请重新登录对应角色授权。",
                 "缺少月矿授权",
                 MessageBoxButton.OK,
                 MessageBoxImage.Warning);
@@ -1385,7 +1385,7 @@ public sealed class CorpDirectorView : UserControl
         if (!_viewerScopes.Contains(WalletScope))
         {
             MessageBox.Show(
-                $"当前角色没有 {WalletScope}。\n请在设置里选择含军团的档位重新登录。",
+                $"当前角色没有 {WalletScope}。\n请重新登录对应角色授权。",
                 "缺少军团钱包授权",
                 MessageBoxButton.OK,
                 MessageBoxImage.Warning);

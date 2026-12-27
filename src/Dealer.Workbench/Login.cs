@@ -14,7 +14,8 @@ internal record LoginIdentity(long Id,string Name,DateTime Expiry,string[] Scope
     {
         var lines=Character.Permissions.Where(p=>Requested.Contains(p.Scope) || Scopes.Contains(p.Scope))
             .Select(p=>$"{(Scopes.Contains(p.Scope)?"已返回":"未返回")} · {p.Label} · {p.Scope}");
-        var extra=Scopes.Except(Character.Permissions.Select(p=>p.Scope)).Select(s=>"已返回 · "+s);
+        var extra=Requested.Union(Scopes).Except(Character.Permissions.Select(p=>p.Scope))
+            .Select(s=>(Scopes.Contains(s)?"已返回 · ":"未返回 · ")+s);
         var hint=Expiry<=DateTime.UtcNow?"已到期，请重新登录核对权限。":"记录仅反映验证当时的权限。";
         return $"{hint}\n到期时间 {Expiry.ToLocalTime():yyyy-MM-dd HH:mm:ss}\n"+string.Join("\n",lines.Concat(extra));
     }
@@ -34,24 +35,24 @@ internal static class Login
     }
 
     static readonly HttpClient Http=new(new HttpClientHandler{AllowAutoRedirect=false,UseCookies=false}){Timeout=TimeSpan.FromSeconds(25)};
-    internal static Task<LoginIdentity> Authorize(string client,string[] scopes,CancellationToken cancel) =>
-        Authorize(client,scopes,cancel,(identity,_)=>Task.FromResult(identity));
+    internal static Task<LoginIdentity> Authorize(string client,CancellationToken cancel) =>
+        Authorize(client,cancel,(identity,_)=>Task.FromResult(identity));
 
     internal static Task<(PersonalSnapshot<T> Data,DateTime Expiry)> FetchInventory<T>(string client,long? expected,
         Action<string> report,CancellationToken cancel) where T:PersonalRow =>
-        Authorize(client,[PersonalSnapshot<T>.Scope],cancel,async (identity,token)=>
+        Authorize(client,cancel,async (identity,token)=>
             (await PersonalSnapshot<T>.Download(identity,token,expected,Http,report,cancel),identity.Expiry));
 
-    static async Task<T> Authorize<T>(string client,string[] scopes,CancellationToken cancel,
+    static async Task<T> Authorize<T>(string client,CancellationToken cancel,
         Func<LoginIdentity,string,Task<T>> use)
     {
         cancel.ThrowIfCancellationRequested();
         if (!await LoginCertificatePrompt.EnsureAsync(Config, Application.Current?.MainWindow,ct:cancel))
             throw new OperationCanceledException(cancel);
         cancel.ThrowIfCancellationRequested();
-        var session=await SsoAuthService.AuthorizeOnceAsync(client,Callback,scopes,cancel);
+        var session=await SsoAuthService.AuthorizeOnceAsync(client,Callback,cancel);
         var identity=new LoginIdentity(session.CharacterId,session.CharacterName,session.ExpiresAt.UtcDateTime,
-            session.Scopes.ToArray()){Requested=scopes};
+            session.Scopes.ToArray()){Requested=AppConfig.LoginScopes.ToArray()};
         CheckActive(identity.Expiry,cancel);
         return await use(identity,session.AccessToken);
     }
@@ -78,29 +79,7 @@ public partial class Shell
         panel.Children.Add(client);
         Label("回调地址沿用主窗口的角色授权设置。请核对应用登记。");
         panel.Children.Add(new TextBox{Text=Login.Callback,IsReadOnly=true,Padding=new Thickness(6)});
-        Label("选择需要核对的权限。当前只验证身份，不下载私人数据。");
-        var options=new WrapPanel();
-        void SelectScopes(params string[] scopes)
-        {
-            foreach(CheckBox box in options.Children)box.IsChecked=scopes.Contains((string)box.Tag);
-        }
-        Label("按模块选择会替换当前勾选。可继续手动调整，切换角色记录时清空。");
-        var presets=new WrapPanel();
-        panel.Children.Add(presets);
-        void Preset(string label,params string[] scopes)
-        {
-            var button=new Button{Content=label,Margin=new Thickness(3)};
-            button.Click+=(_,_)=>SelectScopes(scopes);
-            presets.Children.Add(button);
-        }
-        Preset("个人库存",PersonalAssets.Scope);
-        Preset("蓝图与资产",PersonalAssets.Scope,PersonalBlueprints.Scope);
-        Preset("工业任务",PersonalJobs.Scope);
-        Preset("个人交易","esi-markets.read_character_orders.v1","esi-wallet.read_character_wallet.v1");
-        Preset("清空");
-        panel.Children.Add(options);
-        foreach(var (name,scope) in Character.Permissions)
-            options.Children.Add(new CheckBox{Content=name,Tag=scope,Foreground=Foreground,Margin=new Thickness(5),IsChecked=false});
+        Label(AppConfig.LoginNotice+" 本窗口仅核对身份。");
         var start=new Button{Content="打开 EVE 登录",Padding=new Thickness(12,7,12,7),Margin=new Thickness(0,12,0,0)};
         panel.Children.Add(start);
         var status=Label("本次运行已验证的角色 · 关闭程序后清空");
@@ -132,7 +111,6 @@ public partial class Shell
         }
         expiry.Tick+=(_,_)=>UpdateInfo();
         list.SelectionChanged+=(_,_)=>{
-            SelectScopes();
             UpdateInfo();
             forget.IsEnabled=list.SelectedItem!=null;
         };
@@ -149,19 +127,16 @@ public partial class Shell
         start.Click+=async (_,_)=>{
             if(pending!=null){pending.Cancel();return;}
             using var timeout=pending=new(TimeSpan.FromMinutes(3));
-            client.IsEnabled=presets.IsEnabled=options.IsEnabled=list.IsEnabled=forget.IsEnabled=false;
+            client.IsEnabled=list.IsEnabled=forget.IsEnabled=false;
             start.Content="取消登录";
             status.Text="等待浏览器授权，3 分钟后超时";
             try
             {
-                var scopes=options.Children.Cast<CheckBox>().Where(c=>c.IsChecked==true).Select(c=>(string)c.Tag).ToArray();
-                if(scopes.Length==0){status.Text="请至少选择一项权限";return;}
-                var identity=await Login.Authorize(client.Text.Trim(),scopes,timeout.Token);
+                var identity=await Login.Authorize(client.Text.Trim(),timeout.Token);
                 Login.CheckActive(identity.Expiry,timeout.Token);
                 identities[identity.Id]=identity;
                 list.ItemsSource=identities.Values.ToList();
                 list.SelectedItem=identity;
-                SelectScopes();
                 status.Text=identity.Requested.Except(identity.Scopes).Any()
                     ?"身份已验证 · 部分申请权限未返回，请查看角色记录"
                     :"身份已验证 · 仅保留本次运行的角色资料";
@@ -174,7 +149,7 @@ public partial class Shell
             finally
             {
                 pending=null;
-                client.IsEnabled=presets.IsEnabled=options.IsEnabled=list.IsEnabled=true;
+                client.IsEnabled=list.IsEnabled=true;
                 forget.IsEnabled=list.SelectedItem!=null;
                 start.Content="打开 EVE 登录";
             }

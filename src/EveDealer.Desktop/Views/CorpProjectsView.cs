@@ -153,7 +153,7 @@ internal sealed class CorpProjectsView:UserControl
                 if(!(n==0?check.Projects:check.Freelance))
                 {
                     lists[n]=null;
-                    messages[n]="缺少 "+scope+"，请选择含军团的档位重新登录。";
+                    messages[n]="缺少 "+scope+"，请重新登录对应角色授权。";
                     return;
                 }
                 try

@@ -72,6 +72,11 @@ public sealed partial class DashboardRefreshTests
             next.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             Assert.Equal(301,Assert.Single(grid.Items.Cast<ItemsView.ItemVm>()).TypeId);
             Assert.False(next.IsEnabled);
+            grid.SelectedIndex=0;
+            view.SearchWith("999");
+            Assert.Equal(999,Assert.IsType<ItemsView.ItemVm>(grid.SelectedItem).TypeId);
+            view.SearchWith("");
+            Assert.Equal(301,Assert.IsType<ItemsView.ItemVm>(grid.SelectedItem).TypeId);
             filter.Text="导弹植入体";
             window.UpdateLayout();
             var leaf=Find(Find(Find(Find(tree,"植入体和增效剂"),"植入体"),"技能增强"),"导弹植入体");
@@ -83,6 +88,8 @@ public sealed partial class DashboardRefreshTests
             window.UpdateLayout();
             Assert.True(Find(Find(tree,"制造和研究"),"材料").IsExpanded);
             filter.Clear();
+            window.UpdateLayout();
+            Assert.True(Find(Find(Find(Find(tree,"植入体和增效剂"),"植入体"),"技能增强"),"导弹植入体").IsSelected);
             s.Db.ReplaceSdeData("snapshot",[new(18,4,"同一物品组","Same group")],[ore[0]],[],[]);
             view.RefreshList();
             Assert.Same(Find(tree,"制造和研究"),Assert.Single(tree.Items.Cast<TreeViewItem>()));
@@ -1955,14 +1962,30 @@ public sealed partial class DashboardRefreshTests
                 Assert.False(started["合同"].IsCancellationRequested);
                 Assert.False(started.ContainsKey("物价"));
 
-                var login=window.RunWorkAsync("登录",(_,ct)=>release.Task.WaitAsync(ct),false,login:true);
+                CancellationToken attempt=default;
+                var login=window.RunWorkAsync("登录",(_,ct)=>{attempt=ct;return release.Task.WaitAsync(ct);},false,login:true);
                 bool duplicate=false;
                 await window.RunWorkAsync("重复登录",(_,_)=>{duplicate=true;return Task.CompletedTask;},false,login:true);
                 Assert.False(duplicate);
                 Assert.False(window.LoginButton.IsEnabled);
-                window.CancelTaskButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                var secondary = new Button();
+                window.BindLoginButton(secondary);
+                window.SetLoginStage(attempt, MaoshaPort.Auth.EveLoginStage.Waiting);
+                Assert.Equal("取消登录", secondary.Content);
+                Assert.True(secondary.IsEnabled);
+                window.TaskSelector.SelectedIndex=0;
+                window.LoginButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 await login.WaitAsync(TimeSpan.FromSeconds(5));
                 Assert.True(window.LoginButton.IsEnabled);
+                Assert.Equal("登录 EVE", secondary.Content);
+                Assert.False(started["合同"].IsCancellationRequested);
+                await window.RunWorkAsync("重试",(_,ct)=>{
+                    window.SetLoginStage(ct, MaoshaPort.Auth.EveLoginStage.Waiting);
+                    window.SetLoginStage(ct, MaoshaPort.Auth.EveLoginStage.Exchange);
+                    window.SetLoginStage(attempt, MaoshaPort.Auth.EveLoginStage.Waiting);
+                    Assert.False(secondary.IsEnabled);
+                    return Task.CompletedTask;
+                },false,login:true);
                 Assert.Equal("排队中 · 物价",window.TaskLabel.Text);
                 await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                 var dashboard=Assert.IsType<DashboardView>(window.PageHost.Content);
@@ -2136,27 +2159,13 @@ public sealed partial class DashboardRefreshTests
     });
 
     [Fact]
-    public void ToolbarRequestsWalletOnlyAfterOptIn()
+    public void PublicLoginAddsOnlyPublicData()
     {
-        var dir = Directory.CreateTempSubdirectory();
-        var path = Path.Combine(dir.FullName, "settings-prefs.json");
-        var config = new AppConfig { DataDirectory = dir.FullName };
-        const string wallet = "esi-wallet.read_character_wallet.v1";
-        try
-        {
-            Assert.Equal(AppConfig.CharacterScopes, SettingsView.ToolbarLoginScopes(config));
-            File.WriteAllText(path, """{"ScopeTier":"wallet"}""");
-            var personal = SettingsView.ToolbarLoginScopes(config);
-            Assert.Contains(wallet, personal);
-            Assert.DoesNotContain(AppConfig.CorporationScopes[0], personal);
-            File.WriteAllText(path, """{"ScopeTier":"corp_wallet"}""");
-            var combined = SettingsView.ToolbarLoginScopes(config);
-            Assert.Contains(wallet, combined);
-            Assert.Contains(AppConfig.CorporationScopes[0], combined);
-            File.WriteAllText(path, "{");
-            Assert.Equal(AppConfig.CharacterScopes, SettingsView.ToolbarLoginScopes(config));
-        }
-        finally { File.Delete(path); dir.Delete(); }
+        var config = new AppConfig();
+        using var client = new MaoshaPort.Auth.EveSsoClient(EveDealer.Core.Auth.SsoAuthService.Options(
+            config.ResolveClientId(),config.ResolveCallbackUrl(),AppConfig.LoginScopes));
+        Assert.Equal(33,client.RequestedScopes.Count);
+        Assert.Equal(AppConfig.LoginScopes.Append("publicData").Order(),client.RequestedScopes.Order());
     }
 
     [Fact]
@@ -2172,9 +2181,86 @@ public sealed partial class DashboardRefreshTests
         Assert.False((row with { AssetFailed = true }).Complete);
     }
 
+    [Fact]
+    public Task BlueprintStockKeepsWholeRecipeAndRejectsPartialOrRevokedScope()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        var store=s.Characters;
+        foreach(long pilot in new long[]{101,102})
+        {
+            store.UpsertCharacter(new(pilot,"P"+pilot,9001,"Corp",0,0,"[]",0,0,1));
+            s.Db.SaveToken(new(pilot,"P"+pilot,"esi-assets.read_assets.v1 esi-assets.read_corporation_assets.v1","","",0,false));
+        }
+        store.ReplaceAssets(101,"character",[
+            new(101,"character",1,34,55,"station","Hangar",3,false,false),
+            new(101,"character",2,34,56,"station","Hangar",2,false,false),
+            new(101,"character",3,34,55,"station","Cargo",9,false,false),
+            new(101,"character",4,34,55,"station","Hangar",9,false,true),
+            new(101,"character",5,35,55,"station","Hangar",1,true,false),
+            new(101,"character",6,34,5,"item","Locked",9,false,false),
+            new(101,"character",7,36,5,"item","Unlocked",1,false,false)]);
+        store.ReplaceAssets(102,"character",[]);
+        store.ReplaceAssets(9001,"corporation",[new(9001,"corporation",2,34,55,"station","CorpSAG1",2,false,false)],viewer:101);
+        var line=new EveDealer.Core.Models.BlueprintMaterialLine(34,"三钛合金",8,8,0,0,0,0,false);
+        var a=store.ProcurementStock("char:101",55);
+        Assert.Equal(1,a.Quantities[36]);
+        Assert.Equal("三钛合金\t8",Assert.Single(BlueprintCalcView.ShoppingLines([line],null)));
+        Assert.Equal("三钛合金\t5",Assert.Single(BlueprintCalcView.ShoppingLines([line],a.Quantities)));
+        Assert.Equal("三钛合金\t13",Assert.Single(BlueprintCalcView.ShoppingLines([line,line],a.Quantities)));
+        Assert.Equal("三钛合金\t3",Assert.Single(BlueprintCalcView.ShoppingLines([line],store.ProcurementStock("char:101",null).Quantities)));
+        Assert.Equal(7,store.ProcurementStock("all",null).Quantities[34]);
+        Assert.Empty(store.ProcurementStock("char:102",null).Quantities);
+        Assert.Empty(BlueprintCalcView.ShoppingLines([line],new Dictionary<int,long>{{34,8}}));
+        var host=new Host{ActiveCharacterId=101};
+        var view=new BlueprintCalcView(s,host);
+        var owner=Field<ComboBox>(view,"stockOwner");
+        var site=Field<ComboBox>(view,"stockSite");
+        var status=Field<TextBlock>(view,"stockStatus");
+        view.RefreshData();
+        await WaitUntil(()=>site.IsEnabled,"stock sites");
+        owner.SelectedValue="corp:9001";
+        await WaitUntil(()=>site.IsEnabled,"corp sites");
+        site.SelectedValue=55L;
+        await WaitUntil(()=>site.IsEnabled,"corp saved");
+        Assert.Equal(("corp:9001",(long?)55),store.BlueprintScope(101));
+        host.ActiveCharacterId=102;
+        view.RefreshData();
+        await WaitUntil(()=>site.IsEnabled,"new pilot");
+        Assert.Equal("char:102",owner.SelectedValue);
+        owner.SelectedValue="char:101";
+        await WaitUntil(()=>site.IsEnabled,"personal");
+        site.SelectedValue=56L;
+        await WaitUntil(()=>site.IsEnabled,"site B");
+        Assert.Equal(("char:101",(long?)56),store.BlueprintScope(102));
+        host.ActiveCharacterId=101;
+        view.RefreshData();
+        await WaitUntil(()=>site.IsEnabled,"restore");
+        Assert.Equal("corp:9001",owner.SelectedValue);
+        Assert.Equal(55L,site.SelectedValue);
+        store.ReplaceAssets(9001,"corporation",[]);
+        view.RefreshData();
+        await WaitUntil(()=>status.Text.Contains("地点已失效"),"missing site");
+        Assert.Equal(-1,site.SelectedIndex);
+        Assert.Equal(("corp:9001",(long?)55),store.BlueprintScope(101));
+        store.MarkAssetFailure(102);
+        Assert.Throws<InvalidDataException>(()=>store.ProcurementStock("all",null));
+        Assert.Equal(3,store.ProcurementStock("char:101",55).Quantities[34]);
+        store.ReplaceAssets(102,"character",[],expires:1);
+        Assert.Throws<InvalidDataException>(()=>store.ProcurementStock("all",null));
+        store.ReplaceAssets(102,"character",[],incomplete:true);
+        Assert.Throws<InvalidDataException>(()=>store.ProcurementStock("all",null));
+        store.ReplaceAssets(102,"character",[]);
+        Assert.Equal(5,store.ProcurementStock("all",null).Quantities[34]);
+        store.ReplaceAssets(9001,"corporation",[],viewer:101);
+        store.UpsertCharacter(new(101,"A",9002,"Other",0,0,"[]",0,0,2));
+        Assert.Throws<InvalidDataException>(()=>store.ProcurementStock("corp:9001",null));
+        s.Db.DeleteToken(101);
+        Assert.Throws<InvalidDataException>(()=>store.ProcurementStock("char:101",null));
+        Assert.Throws<InvalidDataException>(()=>store.ProcurementStock("char:102",null,101));
+    }));
+
     sealed class Host : IHostNavigator
     {
-        public long? ActiveCharacterId => null;
+        public long? ActiveCharacterId {get;set;}
         public Task RunTaskAsync(string title, Func<IProgress<(string Message, double Percent)>, CancellationToken, Task> work, bool refreshSnapshots = false) => work(new Progress<(string, double)>(), CancellationToken.None);
         public void NavigateTo(string routeKey) { }
         public void PlanBlueprint(int typeId, string label, int me, int te) { }
@@ -2182,54 +2268,46 @@ public sealed partial class DashboardRefreshTests
     }
 
     [Theory]
-    [InlineData("character",8,false,false)]
-    [InlineData("unknown",8,false,false)]
-    [InlineData("corporation",13,false,false)]
-    [InlineData("pilot_read",18,false,false)]
-    [InlineData("pilot_mail",19,false,true)]
-    [InlineData("all",23,true,false)]
-    [InlineData("personal_full",21,false,false)]
-    [InlineData("personal_full_mail",22,false,true)]
-    [InlineData("combined",31,true,false)]
-    [InlineData("combined_mail",32,true,true)]
-    public void MergedLoginTiersRetainExplicitConsentAndLegacySets(string tier,int count,bool corp,bool mail)
+    [InlineData("character")]
+    [InlineData("unknown")]
+    [InlineData("corporation")]
+    [InlineData("pilot_read")]
+    [InlineData("pilot_mail")]
+    [InlineData("all")]
+    [InlineData("personal_full")]
+    [InlineData("personal_full_mail")]
+    [InlineData("combined")]
+    [InlineData("combined_mail")]
+    public Task LegacySettingsDoNotGrantAdditionalScopes(string tier)=>RunOnSta(()=>WithDashboard((_,s)=>
     {
-        var dir=Directory.CreateTempSubdirectory();
-        try
-        {
-            var config=new AppConfig{DataDirectory=dir.FullName};
-            File.WriteAllText(Path.Combine(dir.FullName,"settings-prefs.json"),System.Text.Json.JsonSerializer.Serialize(new {ScopeTier=tier}));
-            var scopes=SettingsView.ToolbarLoginScopes(config);
-            Assert.Equal(count,scopes.Distinct().Count());
-            Assert.Equal(count,scopes.Count);
-            Assert.Empty(AppConfig.AuditScopes(scopes));
-            Assert.Equal(mail,scopes.Contains("esi-mail.read_mail.v1"));
-            Assert.Equal(corp,scopes.Contains("esi-contracts.read_corporation_contracts.v1"));
-            if(tier=="combined_mail")
-            {
-                // The registered set also includes publicData. A registration does not grant mail by default.
+        var old=new {ScopeTier=tier,LoginConfigured=true,RegionId=10000043,SalesTaxPercent=4.5};
+        File.WriteAllText(Path.Combine(s.Config.DataDirectory,"settings-prefs.json"),System.Text.Json.JsonSerializer.Serialize(old));
+        s.Db.SaveToken(new(101,"A","publicData esi-assets.read_assets.v1","","",0,false));
+        var prefs=SettingsView.Calculation(s);
+        Assert.False(prefs.UnifiedLoginConfirmed);
+        Assert.Equal(10000043,prefs.RegionId);
+        Assert.False(prefs.AutomaticFees);
+        var settings=new SettingsView(s,new Host());
+        settings.RefreshStats();
+        var row=Assert.Single(Field<DataGrid>(settings,"_charGrid").Items.Cast<SettingsView.CharRow>());
+        Assert.Equal("缺 31 项",row.MissingScopes);
+        Assert.Equal("2 项",row.ScopeSummary);
+        Assert.Equal("publicData esi-assets.read_assets.v1",s.Db.GetToken(101)!.Scopes);
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public void UnifiedLoginMatchesRegisteredBusinessScopes()
+    {
+        var scopes=AppConfig.LoginScopes;
+        Assert.Equal(32,scopes.Count);
+        Assert.Empty(AppConfig.AuditScopes(scopes));
                 var registered=MaoshaPort.Auth.EveSsoDefaults.EnabledScopes.Except(["publicData"]).Concat([
                     "esi-characters.read_fatigue.v1", "esi-characters.read_loyalty.v1", "esi-clones.read_clones.v1",
                     "esi-clones.read_implants.v1", "esi-industry.read_character_mining.v1", "esi-location.read_online.v1",
                     "esi-location.read_ship_type.v1", "esi-mail.read_mail.v1", "esi-skills.read_skillqueue.v1",
                     "esi-corporations.read_projects.v1","esi-corporations.read_freelance_jobs.v1"]);
                 Assert.Equal(registered.Order(StringComparer.Ordinal),scopes.Order(StringComparer.Ordinal));
-                Assert.Empty(SettingsView.GetScopesForTier("all").Except(scopes));
-                Assert.Empty(SettingsView.GetScopesForTier("pilot_mail").Except(scopes));
-            }
-        }
-        finally{dir.Delete(true);}
-    }
-
-    [Fact]
-    public void MailReadIsOptInAndHasNoWriteScope()
-    {
-        var plain=SettingsView.GetScopesForTier("pilot_read");
-        var mail=SettingsView.GetScopesForTier("pilot_mail");
-        Assert.Equal(["esi-mail.read_mail.v1"],mail.Except(plain));
-        Assert.DoesNotContain("esi-mail.read_mail.v1",SettingsView.GetScopesForTier("all"));
-        Assert.Contains("esi-industry.read_character_mining.v1",plain);
-        Assert.Empty(AppConfig.AuditScopes(mail));
     }
 
     [Fact]

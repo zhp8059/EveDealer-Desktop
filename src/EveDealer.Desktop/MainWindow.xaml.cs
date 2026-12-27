@@ -1,3 +1,4 @@
+using MaoshaPort.Auth;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
@@ -41,6 +42,7 @@ public partial class MainWindow : Window, IHostNavigator
     {
         public readonly CancellationTokenSource Cancel = cancel;
         public readonly bool Startup = startup, Login = login, Exclusive = !startup && !login && key == null;
+        public bool Waiting;
         public readonly string? Key = key;
         public readonly TaskCompletionSource? Ready = key == null ? null : new(TaskCreationOptions.RunContinuationsAsynchronously);
         public (string Message, double Percent) Progress = (title, 0);
@@ -53,6 +55,7 @@ public partial class MainWindow : Window, IHostNavigator
     {
         _services = services;
         InitializeComponent();
+        LoginButton.ToolTip = AppConfig.LoginNotice;
         ItemsView.AttachSuggestions(GlobalSearchBox,services,ExecuteGlobalSearch);
         TaskSelector.ItemsSource = _operations;
         SizeChanged += (_, args) => FitWindow(args.NewSize);
@@ -261,6 +264,8 @@ public partial class MainWindow : Window, IHostNavigator
                 PlanetsView pi => pi.SelectActive,
                 DashboardView dash => dash.RefreshStats,
                 BlueprintCalcView calc => ()=>{calc.RefreshFees();calc.RefreshData();},
+                PlannerView planner => planner.RefreshData,
+                BatchView batch => batch.RefreshData,
                 TradeView trade => trade.RefreshFees,
                 ProfitRankView rank => rank.RefreshFees,
                 ProductAnalysisView analysis => analysis.RefreshFees,
@@ -483,10 +488,39 @@ public partial class MainWindow : Window, IHostNavigator
         return executed;
     }
 
+    internal void BindLoginButton(Button button)
+    {
+        button.SetBinding(ContentControl.ContentProperty, new System.Windows.Data.Binding("Content") { Source = LoginButton });
+        button.SetBinding(IsEnabledProperty, new System.Windows.Data.Binding("IsEnabled") { Source = LoginButton });
+        button.ToolTip = AppConfig.LoginNotice;
+    }
+
+    internal void SetLoginStage(CancellationToken token, EveLoginStage stage)
+    {
+        if (_closing || token.IsCancellationRequested ||
+            _operations.FirstOrDefault(op => op.Login && op.Cancel.Token == token) is not {} login) return;
+        login.Waiting = stage == EveLoginStage.Waiting;
+        LoginButton.Content = login.Waiting ? "取消登录" : "验证中";
+        LoginButton.IsEnabled = login.Waiting;
+        login.Progress = stage switch
+        {
+            EveLoginStage.Waiting => ("等待网页授权（5 分钟）· 已关网页可点「取消登录」后重试", 20),
+            EveLoginStage.Exchange => ("已收到回调，正在换取令牌…", 25),
+            _ => ("正在验证 EVE 身份…", 30)
+        };
+        if (TaskSelector.SelectedItem == login) ShowTask(login);
+    }
+
     private async void OnLoginEve(object sender, RoutedEventArgs e) => await LoginEveAsync(this);
 
     internal Task LoginEveAsync(Window owner)
     {
+        if (_operations.FirstOrDefault(op => op.Login && op.Waiting) is {} waiting)
+        {
+            TaskSelector.SelectedItem = waiting;
+            OnCancelTask(this, new RoutedEventArgs());
+            return Task.CompletedTask;
+        }
         return RunWorkAsync("EVE SSO 登录", async (p, ct) =>
         {
             var app=Application.Current as App;
@@ -495,20 +529,32 @@ public partial class MainWindow : Window, IHostNavigator
             if(!await SettingsView.PrepareLoginAsync(_services,owner,ct))throw new OperationCanceledException();
             ct.ThrowIfCancellationRequested();
             app?.RecordStage("login certificate verified");
-            p.Report(("正在打开系统浏览器等待 EVE SSO 授权...", 30));
-            var scopes = SettingsView.ToolbarLoginScopes(_services.Config);
-            var rec = await Task.Run(() => _services.Sso.LoginInteractiveAsync(scopes, ct),ct);
+            p.Report(("正在获取 EVE 登录配置…", 15));
+            var rec = await Task.Run(() => _services.Sso.LoginInteractiveAsync(ct, stage =>
+            {
+                app?.RecordStage($"login {stage}");
+                Dispatcher.InvokeAsync(() => SetLoginStage(ct, stage));
+            }), ct);
+            LoginButton.Content = "同步中";
             app?.RecordStage("login sync begin");
             RefreshCharactersDropdown(rec.CharacterId);
             ClearPilotPages();
             p.Report(($"已登录 {rec.CharacterName} · 正在同步角色与今日净值", 35));
-            var result = await Task.Run(async () =>
+            string result;
+            try
             {
-                var prices=LoginPricesAsync(ct);
-                var sync=_services.CharacterSync.SyncSignedInAsync(_services.Extended,rec.CharacterId,prices,p,ct);
-                await Task.WhenAll(prices,sync);
-                return await sync;
-            },ct);
+                result = await Task.Run(async () =>
+                {
+                    var prices=LoginPricesAsync(ct);
+                    var sync=_services.CharacterSync.SyncSignedInAsync(_services.Extended,rec.CharacterId,prices,p,ct);
+                    await Task.WhenAll(prices,sync);
+                    return await sync;
+                },ct);
+            }
+            catch(Exception) when(!ct.IsCancellationRequested)
+            {
+                throw new InvalidDataException("登录成功，授权已保存。首次同步未完成，请点击「刷新数据」重试。");
+            }
             app?.RecordStage("login sync end");
             SetTaskDetail(ct,result);
             p.Report(($"已登录 {rec.CharacterName} · {result}",100));
@@ -961,7 +1007,7 @@ public partial class MainWindow : Window, IHostNavigator
             return;
         }
         _operations.Add(operation);
-        if (login) LoginButton.IsEnabled = false;
+        if (login) { LoginButton.Content = "准备登录"; LoginButton.IsEnabled = false; }
         StartReads();
         if (operation.Ready?.Task.IsCompleted == false) operation.Progress = ("排队中 · " + title, 0);
         TaskSelector.Visibility = _operations.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
@@ -998,6 +1044,8 @@ public partial class MainWindow : Window, IHostNavigator
         }
         catch (Exception ex)
         {
+            if (login && Application.Current is App app)
+                app.RecordStage("login failed", ex);
             var message = PublicIntel.DisplayError(ex);
             if (VisibleTask()) { TaskLabel.Text = $"失败：{message}"; TaskLabel.ToolTip = message; }
             if (!_closing) MessageBox.Show(message, title, MessageBoxButton.OK, MessageBoxImage.Warning);
@@ -1005,7 +1053,7 @@ public partial class MainWindow : Window, IHostNavigator
         finally
         {
             if (login && Application.Current is App app) app.RecordStage("login exit");
-            if (login) LoginButton.IsEnabled = true;
+            if (login) { LoginButton.Content = "登录 EVE"; LoginButton.IsEnabled = true; }
             if (startup) _startupPrices = null;
             _operations.Remove(operation);
             StartReads();
@@ -1028,6 +1076,7 @@ public partial class MainWindow : Window, IHostNavigator
         CancelTaskButton.IsEnabled = false;
         op.Progress = ("正在取消 · " + op.Title, op.Progress.Percent);
         TaskLabel.Text = op.Progress.Message;
+        if (op.Login) { op.Waiting = false; LoginButton.IsEnabled = false; LoginButton.Content = "取消中"; }
         op.Cancel.Cancel();
     }
 
@@ -1091,6 +1140,8 @@ public partial class MainWindow : Window, IHostNavigator
         IndustryJobsView jobs => jobs.RefreshData,
         AssetsLocationView locations => locations.RefreshData,
         HoldingsView holdings => holdings.RefreshData,
+        BlueprintCalcView calc => ()=>{calc.RefreshFees();calc.RefreshData();},
+        BatchView batch => batch.RefreshData,
         BlueprintLibraryView library => library.RefreshData,
         PlannerView planner => planner.RefreshData,
         WealthView wealth => wealth.RefreshData,

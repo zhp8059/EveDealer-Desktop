@@ -157,31 +157,43 @@ internal static class EveJwtValidator
             throw Invalid("The access token issuer is not EVE SSO.");
         }
 
-        var now = time.GetUtcNow();
-        var nowSeconds = now.ToUnixTimeSeconds();
-        var skew = (long)Math.Ceiling(Math.Max(0, options.ClockSkew.TotalSeconds));
-        if (!TryGetInt64(root, "exp", out var exp) || exp + skew <= nowSeconds)
+        var nowSeconds = time.GetUtcNow().ToUnixTimeSeconds();
+        var expirySkew = (long)Math.Ceiling(options.ClockSkew.TotalSeconds);
+        var futureSkew = (long)Math.Ceiling(options.FutureTokenTimeSkew.TotalSeconds);
+
+        long ReadTime(string name)
         {
-            throw Invalid("The access token has expired or has no valid exp claim.");
+            if (!TryGetInt64(root, name, out var value) ||
+                value < DateTimeOffset.MinValue.ToUnixTimeSeconds() || value > DateTimeOffset.MaxValue.ToUnixTimeSeconds())
+                throw new EveSsoException("invalid_token", $"Missing or malformed {name} claim.")
+                    { TimeError = EveTokenTimeError.InvalidClaim };
+            return value;
         }
 
-        DateTimeOffset? issuedAt = null;
-        if (root.TryGetProperty("iat", out var iatElement))
-        {
-            if (iatElement.ValueKind != JsonValueKind.Number || !iatElement.TryGetInt64(out var iat) || iat > nowSeconds + skew)
-            {
-                throw Invalid("The access token iat claim is invalid.");
-            }
+        var exp = ReadTime("exp");
+        if (exp <= nowSeconds - expirySkew)
+            throw new EveSsoException("invalid_token", "The access token has expired.")
+                { TimeError = EveTokenTimeError.Expired };
 
+        DateTimeOffset? issuedAt = null;
+        if (root.TryGetProperty("iat", out _))
+        {
+            var iat = ReadTime("iat");
+            if (iat > nowSeconds + futureSkew)
+                throw new EveSsoException("invalid_token", "The access token was issued in the future.")
+                    { TimeError = EveTokenTimeError.IssuedInFuture, ClockLeadSeconds = iat - nowSeconds };
             issuedAt = DateTimeOffset.FromUnixTimeSeconds(iat);
         }
 
-        if (root.TryGetProperty("nbf", out var nbfElement))
+        if (root.TryGetProperty("nbf", out _))
         {
-            if (nbfElement.ValueKind != JsonValueKind.Number || !nbfElement.TryGetInt64(out var nbf) || nbf > nowSeconds + skew)
-            {
-                throw Invalid("The access token is not valid yet.");
-            }
+            var nbf = ReadTime("nbf");
+            if (nbf > nowSeconds + futureSkew)
+                throw new EveSsoException("invalid_token", "The access token is not valid yet.")
+                    { TimeError = EveTokenTimeError.NotYetValid, ClockLeadSeconds = nbf - nowSeconds };
+            if (nbf >= exp)
+                throw new EveSsoException("invalid_token", "Inconsistent validity interval.")
+                    { TimeError = EveTokenTimeError.InvalidClaim };
         }
 
         var audience = new List<string>();
@@ -253,16 +265,6 @@ internal static class EveJwtValidator
             }
         }
 
-        DateTimeOffset expiresAt;
-        try
-        {
-            expiresAt = DateTimeOffset.FromUnixTimeSeconds(exp);
-        }
-        catch (ArgumentOutOfRangeException ex)
-        {
-            throw Invalid("The access token exp claim is out of range.", ex);
-        }
-
         string? jti = TryGetString(root, "jti", out var value) ? value : null;
         return new EveJwtClaims
         {
@@ -270,7 +272,7 @@ internal static class EveJwtValidator
             CharacterName = name,
             Scopes = scopes.AsReadOnly(),
             Issuer = issuer,
-            ExpiresAt = expiresAt,
+            ExpiresAt = DateTimeOffset.FromUnixTimeSeconds(exp),
             IssuedAt = issuedAt,
             JwtId = jti,
             AuthorizedParty = azp,

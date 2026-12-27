@@ -255,7 +255,7 @@ public partial class Shell
         var import=new Button{Content="导入完整资产快照 JSON"};
         bool allowImport=typeof(T)==typeof(AssetRow);
         if(!allowImport)import.Visibility=Visibility.Collapsed;
-        var hint=new TextBlock{Text=$"在线同步仅申请个人{label}读取权限。请填写应用 Client ID，登记下方回调。同步中换角会取消下载。",TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,15,0,6)};
+        var hint=new TextBlock{Text=$"{EveDealer.Core.Configuration.AppConfig.LoginNotice}本次仅同步个人{label}。同步中换角会取消下载。",TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,15,0,6)};
         var callback=new TextBox{Text=Login.Callback,IsReadOnly=true};
         var client=new TextBox{Text=Login.Config.ResolveClientId(),Padding=new Thickness(6),ToolTip="32 位 Client ID，无需密钥"};
         System.Windows.Automation.AutomationProperties.SetName(client,"应用 Client ID");

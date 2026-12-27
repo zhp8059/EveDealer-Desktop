@@ -8,6 +8,8 @@ using MaoshaPort.Common;
 
 namespace MaoshaPort.Auth;
 
+public enum EveLoginStage { Discovery, Waiting, Exchange, Validation }
+
 /// <summary>
 /// Native EVE Online OAuth 2.0 client for the registered "EVE工具集" application. Supports
 /// authorization-code login with PKCE through the registered loopback HTTPS callback, RS256 /
@@ -53,7 +55,8 @@ public sealed class EveSsoClient : IDisposable
         ValidatePositive(options.HttpTimeout, nameof(options.HttpTimeout));
         ValidatePositive(options.MetadataCacheDuration, nameof(options.MetadataCacheDuration));
         ValidatePositive(options.JwksCacheDuration, nameof(options.JwksCacheDuration));
-        if (options.ClockSkew < TimeSpan.Zero || options.RefreshBeforeExpiry < TimeSpan.Zero)
+        if (options.ClockSkew < TimeSpan.Zero || options.FutureTokenTimeSkew < TimeSpan.Zero ||
+            options.RefreshBeforeExpiry < TimeSpan.Zero)
         {
             throw new ArgumentOutOfRangeException(nameof(options), "Clock skew and refresh window cannot be negative.");
         }
@@ -136,34 +139,40 @@ public sealed class EveSsoClient : IDisposable
     /// exchanges the code, cryptographically validates the JWT and stores the session.
     /// </summary>
     public async Task<EveAuthSession> AuthenticateInteractiveAsync(Func<Uri, Task>? openBrowser = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, Action<EveLoginStage>? stage = null)
     {
         ThrowIfDisposed();
         await using var listener = new EveSsoCallbackListener(_options.RedirectUri, _options.CallbackCertificate);
         listener.Start();
         var request = await CreateAuthorizationRequestAsync(cancellationToken).ConfigureAwait(false);
-        if (openBrowser is null)
+        cancellationToken.ThrowIfCancellationRequested();
+        using var wait = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var callbackTask = listener.WaitForCallbackAsync(request.State, _options.CallbackTimeout, wait.Token);
+        try
         {
-            LaunchSystemBrowser(request.AuthorizationUri);
+            if (openBrowser is null) LaunchSystemBrowser(request.AuthorizationUri);
+            else await openBrowser(request.AuthorizationUri).WaitAsync(cancellationToken).ConfigureAwait(false);
         }
-        else
+        catch
         {
-            await openBrowser(request.AuthorizationUri).ConfigureAwait(false);
+            wait.Cancel();
+            try { await callbackTask.ConfigureAwait(false); }
+            catch (Exception e) when (e is OperationCanceledException or EveSsoException) { }
+            throw;
         }
-
-        var callback = await listener.WaitForCallbackAsync(request.State, _options.CallbackTimeout, cancellationToken)
-            .ConfigureAwait(false);
+        stage?.Invoke(EveLoginStage.Waiting);
+        var callback = await callbackTask.ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
         if (callback.IsError)
-        {
             throw new EveSsoException(callback.Error!, callback.ErrorDescription);
-        }
 
-        return await ExchangeAuthorizationCodeAsync(request, callback.Code!, cancellationToken).ConfigureAwait(false);
+        stage?.Invoke(EveLoginStage.Exchange);
+        return await ExchangeAuthorizationCodeAsync(request, callback.Code!, cancellationToken, stage).ConfigureAwait(false);
     }
 
     /// <summary>Exchanges a state-verified authorization code and validates the returned access-token JWT.</summary>
     public async Task<EveAuthSession> ExchangeAuthorizationCodeAsync(EveAuthorizationRequest request, string code,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, Action<EveLoginStage>? stage = null)
     {
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(request);
@@ -193,7 +202,9 @@ public sealed class EveSsoClient : IDisposable
         }
 
         var token = await RequestTokenAsync(form, cancellationToken).ConfigureAwait(false);
+        stage?.Invoke(EveLoginStage.Validation);
         var session = await BuildSessionAsync(token, fallbackRefreshToken: null, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
         _store.Save(session);
         return session;
     }
@@ -357,15 +368,26 @@ public sealed class EveSsoClient : IDisposable
             throw new EveSsoException("invalid_token_response", "EVE token response did not contain a refresh_token.");
         }
 
+        var received = _time.GetUtcNow();
         var claims = await EveJwtValidator.ValidateAsync(token.AccessToken, _clientId, _provider, _options, _time, cancellationToken)
             .ConfigureAwait(false);
+        // Start the local lifetime before key discovery. A slow clock must not delay refresh past server expiry.
+        var expiresAt = claims.ExpiresAt;
+        if (claims.IssuedAt is { } issued && issued > received)
+            expiresAt -= issued - received;
+        if (token.ExpiresIn > 0 && token.ExpiresIn < (expiresAt - received).TotalSeconds)
+            expiresAt = received.AddSeconds(token.ExpiresIn);
+        if (expiresAt <= _time.GetUtcNow())
+            throw new EveSsoException("invalid_token", "No usable lifetime remains.")
+                { TimeError = EveTokenTimeError.Expired };
+
         return new EveAuthSession
         {
             AccessToken = token.AccessToken,
             RefreshToken = refreshToken,
             TokenType = "Bearer",
-            ExpiresAt = claims.ExpiresAt,
-            IssuedAt = claims.IssuedAt ?? _time.GetUtcNow(),
+            ExpiresAt = expiresAt,
+            IssuedAt = claims.IssuedAt ?? received,
             CharacterId = claims.CharacterId,
             CharacterName = claims.CharacterName,
             Scopes = claims.Scopes,

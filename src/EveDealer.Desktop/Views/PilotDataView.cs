@@ -222,7 +222,7 @@ internal sealed partial class PilotDataView:UserControl
     {
         var saved=s.Db.GetToken(id);
         if(saved==null || saved.NeedsRelogin || !saved.Scopes.Split(' ').Contains(Required(source)))
-            throw new InvalidOperationException("缺少 "+Required(source)+"。请在设置中选择对应档位并重新登录。");
+            throw new InvalidOperationException("缺少 "+Required(source)+"。请重新登录对应角色授权。");
         return await s.Sso.GetValidAccessTokenAsync(id,ct);
     }
     internal Task ReadDivisions()=>Read("列表");

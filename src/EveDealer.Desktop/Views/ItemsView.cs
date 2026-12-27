@@ -250,12 +250,12 @@ public sealed class ItemsView : UserControl
         var bar = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
         bar.Children.Add(new TextBlock
         {
-            Text = "搜索（中/英文名、分组、Type ID）：",
+            Text = "全库搜索（中英文名、分组、Type ID）",
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(0, 0, 6, 0)
         });
 
-        _searchBox.ToolTip="Ctrl+F 搜索物品 · ↑↓ 选择 · Enter 确认";
+        _searchBox.ToolTip="Ctrl+F 全库搜索 · ↑↓ 选择 · Enter 确认 · Esc 返回原分组和页码";
         AttachSuggestions(_searchBox,_services,ExecuteSearch);
         _searchBox.KeyDown += (_, e) =>
         {
@@ -589,6 +589,8 @@ public sealed class ItemsView : UserControl
             return;
         }
 
+        if (!_searching) _beforeSearch = _currentItem?.TypeId;
+        _searching = true;
         _searchQueryCount++;
         List<ItemVm> items;
         try {items=Search(_services,query,MaxRows);}
@@ -604,8 +606,13 @@ public sealed class ItemsView : UserControl
             : $"显示 {items.Count:N0} 条（上限 {MaxRows} 条）";
     }
 
+    private int? _beforeSearch;
+    private bool _searching;
+
     private void ClearSearch()
     {
+        var restore=_searching?_beforeSearch:null;
+        _searching=false;
         _searchBox.Clear();
         if (_selectedNode is not null)
         {
@@ -614,6 +621,11 @@ public sealed class ItemsView : UserControl
         else
         {
             LoadDefaultItems();
+        }
+        if(restore.HasValue && _grid.Items.Cast<ItemVm>().FirstOrDefault(row=>row.TypeId==restore) is {} item)
+        {
+            _grid.SelectedItem=item;
+            _grid.ScrollIntoView(item);
         }
     }
 
@@ -740,6 +752,7 @@ public sealed class ItemsView : UserControl
                 return;
             }
             var matched=new HashSet<MarketNode>();
+            TreeViewItem? selection=null;
             bool Keep(MarketNode node)
             {
                 bool keep=node.Matches(query);
@@ -771,7 +784,10 @@ public sealed class ItemsView : UserControl
                     if(reselect && _searchBox.Text.Length>0)ClearSearch();
                     if(row.HasItems)row.IsExpanded=!row.IsExpanded;
                 };
+                if(node==_selectedNode)selection=row;
                 bool expand=filtering && !node.Matches(query);
+                bool restorePath=query.Length==0 && _selectedNode!=null && _selectedNode!=node &&
+                    node.MarketIds.Contains(_selectedNode.MarketIds[0]);
                 if(node.Children.Count>0)
                 {
                     row.Items.Add("…");
@@ -786,12 +802,13 @@ public sealed class ItemsView : UserControl
                         row.Items.Clear();
                         row.Items.Add("…");
                     };
-                    row.IsExpanded=expand;
+                    row.IsExpanded=expand || restorePath;
                 }
                 return row;
             }
             var roots=_roots.Where(n=>query.Length==0 || Keep(n)).Select(n=>Row(n,query.Length>0)).ToList();
             _categoryTree.ItemsSource=roots.Count==0 ? new[]{"没有匹配的市场目录"} : roots;
+            if(selection!=null)selection.IsSelected=true;
         }
         finally{_suppressTreeSelection=false;}
     }
@@ -800,6 +817,7 @@ public sealed class ItemsView : UserControl
     {
         if (_suppressTreeSelection || e.NewValue is not TreeViewItem { Tag: MarketNode node })return;
         _selectedNode=node;
+        _searching=false;
         _searchBox.Clear();
         LoadItemsForNode(node);
     }
@@ -850,7 +868,9 @@ public sealed class ItemsView : UserControl
     {
         _previous.Visibility=_next.Visibility=Visibility.Collapsed;
         var prevId = _currentItem?.TypeId;
+        var sorts=_grid.Items.SortDescriptions.ToArray();
         _grid.ItemsSource = items;
+        foreach(var sort in sorts)_grid.Items.SortDescriptions.Add(sort);
 
         if (items.Count == 0)
         {
