@@ -10,8 +10,8 @@
     <RootNamespace>EveDealer.Desktop</RootNamespace>
     <AssemblyName>EveDealer.Desktop</AssemblyName>
     <ApplicationIcon>app.ico</ApplicationIcon>
-    <Version>3.7.5</Version>
-    <FileVersion>3.7.5.2</FileVersion>
+    <Version>3.7.6</Version>
+    <FileVersion>3.7.6.4</FileVersion>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <StartupObject>EveDealer.Desktop.Program</StartupObject>
     <TieredCompilation>true</TieredCompilation>

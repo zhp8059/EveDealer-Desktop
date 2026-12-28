@@ -565,7 +565,8 @@ public sealed class TradeView : UserControl
                     });
                     if(batch==1 || batch%4==0 || deferred)
                     {
-                        deferred=!_grid.IsVisible || Window.GetWindow(_grid)?.WindowState==WindowState.Minimized;
+                        // Keep saving and reporting progress while the game has focus. Always show the final result.
+                        deferred=!_grid.IsVisible || Window.GetWindow(_grid) is not { IsActive:true, WindowState:not WindowState.Minimized };
                         if(!deferred)await Recalculate();
                     }
                 }

@@ -67,7 +67,16 @@ internal sealed partial class CombatView
             var now=runtime.Clock();
             var totals=new Breakdown();
             int skipped=0;
-            var owners=Task.WhenAll(data.Systems.Select(x=>OwnerLabel(x.System.Id,x.Sov,data.EndedAt)));
+            async Task<string[]> OwnerNames()
+            {
+                if(data.EndedAt!=null)
+                {
+                    await ResolveObservedAlliances(data.Systems.Select(x=>x.Sov).Append(data.Sov));
+                    read.Token.ThrowIfCancellationRequested();
+                }
+                return await Task.WhenAll(data.Systems.Select(x=>OwnerLabel(x.System.Id,x.Sov,data.EndedAt)));
+            }
+            var owners=OwnerNames();
             if(gateway is CcpCombatGateway ccp)
                 (totals,skipped)=await ccp.ReadIncursionLosses(data,now,read.Token);
             var names=await owners;

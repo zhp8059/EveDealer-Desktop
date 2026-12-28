@@ -25,7 +25,9 @@ public sealed class IndustryStore
             SELECT t.type_id, COALESCE(NULLIF(t.name_zh,''),t.name_en), t.name_en,
                    COALESCE(NULLIF(g.name_zh,''),g.name_en), t.group_id, t.portion_size
               FROM sde_groups g JOIN sde_types t ON t.group_id = g.group_id
-             WHERE g.category_id = 25 AND t.published = 1 AND t.portion_size > 0 AND NOT EXISTS(SELECT 1 FROM sde_random_materials r WHERE r.type_id=t.type_id)
+             WHERE t.group_id IN (SELECT group_id FROM sde_groups WHERE category_id = 25)
+               AND t.published = 1 AND t.portion_size > 0
+               AND NOT EXISTS (SELECT 1 FROM sde_random_materials r WHERE r.type_id = t.type_id)
                AND EXISTS (SELECT 1 FROM sde_type_materials m WHERE m.type_id = t.type_id)
              ORDER BY t.group_id, t.type_id
             """;

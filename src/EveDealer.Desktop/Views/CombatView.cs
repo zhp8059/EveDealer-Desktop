@@ -810,12 +810,35 @@ internal sealed partial class CombatView : UserControl
             }
         }
     }
-    static string? ObservedName(IncursionSovereignty sov)
+    // Resolve the observed alliance ID even if the system has since changed hands.
+    async Task ResolveObservedAlliances(IEnumerable<IncursionSovereignty> claims)
+    {
+        if(PublicIntel.Testing)return;
+        var ids=claims.Where(s=>s.FactionId<=0 && s.AllianceId>0 && string.IsNullOrWhiteSpace(s.AllianceName))
+            .Select(s=>s.AllianceId).Distinct();
+        await Task.WhenAll(ids.Select(async id=>
+        {
+            var key=$"alliances/{id}";
+            try
+            {
+                await gateway.Prime<Identity>(key);
+                if(string.IsNullOrWhiteSpace(gateway.Cached<Identity>(key)?.name))
+                    await gateway.ReadDefault<Identity>(key);
+            }
+            catch(Exception e) when(e is HttpRequestException or OperationCanceledException or IOException or JsonException or TimeoutException)
+            {
+                // Keep the observed ID for this entry. Other names can still be displayed.
+            }
+        }));
+    }
+
+    string? ObservedName(IncursionSovereignty sov)
     {
         if(sov.FactionId>0)return F(sov.FactionId);
         if(sov.AllianceId<=0)return null;
         if(!string.IsNullOrWhiteSpace(sov.AllianceName))return sov.AllianceName;
-        return PublicIntel.Cached<Identity>($"alliances/{sov.AllianceId}")?.Value.name??$"联盟 #{sov.AllianceId}";
+        var name=gateway.Cached<Identity>($"alliances/{sov.AllianceId}")?.name;
+        return string.IsNullOrWhiteSpace(name)?$"联盟 #{sov.AllianceId}":name;
     }
 
     async Task<string> OwnerLabel(long system,IncursionSovereignty recorded,DateTimeOffset? at)
@@ -858,11 +881,19 @@ internal sealed partial class CombatView : UserControl
         before=data.NextBefore;
         try
         {
-            var rows=await Task.WhenAll(data.Items.Select(async x=>new HistoryRow(x.Staging.Name.Resolve(),Security(x.Staging.Security),x.Constellation.Name.Resolve(),x.Region.Name.Resolve(),
-                "已结束",await OwnerLabel(x.Staging.Id,x.Sov,x.FirstSeenAt),x.FirstSeenAt.LocalDateTime,x.EndedAt.LocalDateTime,FormatDuration(x),x.BossSeenAt==null?"—":"◆",
-                KillCount(x.Id,x.LossesTotal.Count),KnownValue(x.Id,x.LossesTotal.Value),x.Id)));
-            if(version!=historyVersion) return;
-            SetRows(rows.OrderByDescending(r=>r.发现结束).ToList());
+            var names=ResolveObservedAlliances(data.Items.Select(x=>x.Sov));
+            if(!names.IsCompleted)await BindRows();
+            await names;
+            if(version==historyVersion)await BindRows();
+
+            async Task BindRows()
+            {
+                var rows=await Task.WhenAll(data.Items.Select(async x=>new HistoryRow(x.Staging.Name.Resolve(),Security(x.Staging.Security),x.Constellation.Name.Resolve(),x.Region.Name.Resolve(),
+                    "已结束",await OwnerLabel(x.Staging.Id,x.Sov,x.FirstSeenAt),x.FirstSeenAt.LocalDateTime,x.EndedAt.LocalDateTime,FormatDuration(x),x.BossSeenAt==null?"—":"◆",
+                    KillCount(x.Id,x.LossesTotal.Count),KnownValue(x.Id,x.LossesTotal.Value),x.Id)));
+                if(version!=historyVersion) return;
+                SetRows(rows.OrderByDescending(r=>r.发现结束).ToList());
+            }
         }catch(Exception e){if(version==historyVersion)status.Text=DisplayError(e);}
     }
     internal async Task Page(string? start)

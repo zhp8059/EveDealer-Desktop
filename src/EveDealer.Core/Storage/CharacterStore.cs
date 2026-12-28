@@ -1101,12 +1101,12 @@ public sealed partial class CharacterStore
     public sealed record AssetPlace(string Display, string Details, string Division="");
 
     public Func<string,long,long,string,AssetPlace> AssetPaths(IReadOnlyList<AssetRow> assets, IEnumerable<long> extra,
-        IReadOnlyDictionary<int,string>? types = null)
+        IReadOnlyDictionary<int,string>? types = null, bool concise = false)
     {
         var ids = assets.Select(a=>a.LocationId).Concat(extra).ToHashSet();
         var names = GetUniverseNames(ids);
         var containers = assets.Where(a=>ids.Contains(a.ItemId)).ToDictionary(a=>(a.OwnerType,a.OwnerId,a.ItemId));
-        var repeated = containers.Values.Where(a=>names.ContainsKey(a.ItemId))
+        HashSet<long> repeated = concise ? [] : containers.Values.Where(a=>names.ContainsKey(a.ItemId))
             .GroupBy(a=>(a.OwnerType,a.OwnerId,a.LocationId,names[a.ItemId]))
             .Where(g=>g.Count()>1).SelectMany(g=>g.Select(a=>a.ItemId)).ToHashSet();
         var hangars=new Lazy<Dictionary<(long,string),string>>(HangarNames);
@@ -1122,7 +1122,9 @@ public sealed partial class CharacterStore
                 var label=Label(slot);
                 return standard==label?standard:$"{label}（{standard}）";
             }
-            var division=Label(flag);
+            // Inventory and asset location keep IDs in Details. AutoFit is not a physical location.
+            bool ShowSlot(string slot)=>!string.IsNullOrWhiteSpace(slot) && !(concise && slot=="AutoFit");
+            var division=ShowSlot(flag)?Label(flag):"";
             var parts = new Stack<string>();
             var details = new Stack<string>();
             var seen = new HashSet<long>();
@@ -1131,30 +1133,31 @@ public sealed partial class CharacterStore
                 if (!seen.Add(id))
                 {
                     var cycle = $"容器链循环 #{id}";
-                    return cache[key] = new(cycle,cycle,division);
+                    return cache[key] = new(concise?"容器链循环":cycle,cycle,division);
                 }
                 var custom = names.GetValueOrDefault(id);
                 var name = custom ?? (types?.GetValueOrDefault(parent.TypeId) is {Length:>0} type ? type : "容器");
                 var safety = parent.LocationFlag == "AssetSafety" && parent.TypeId == 60;
                 // A blueprint inside a box can repeat the outer hangar instead of its slot.
-                if (!string.IsNullOrWhiteSpace(flag))
+                if (ShowSlot(flag))
                 {
                     details.Push(Detail(flag));
                     if (flag != "Hangar" && !(safety && flag == "AssetSafety")) parts.Push(Label(flag));
                 }
                 details.Push($"{name} #{id}");
-                if (!safety && parent.LocationFlag != "OfficeFolder") parts.Push(custom == null || repeated.Contains(id) ? $"{name} #{id}" : name);
+                if (!safety && parent.LocationFlag != "OfficeFolder")
+                    parts.Push(!concise && (custom == null || repeated.Contains(id)) ? $"{name} #{id}" : name);
                 flag = parent.LocationFlag;
                 if(kind=="corporation" && flag.StartsWith("CorpSAG",StringComparison.Ordinal))division=Label(flag);
                 id = parent.LocationId;
             }
-            if (!string.IsNullOrWhiteSpace(flag))
+            if (ShowSlot(flag))
             {
                 parts.Push(Label(flag));
                 details.Push(Detail(flag));
             }
             var root = id<=0 ? "ESI 未提供地点" : names.GetValueOrDefault(id) ?? $"未缓存地点或容器 #{id}";
-            parts.Push(root);
+            parts.Push(concise && id>0 && !names.ContainsKey(id) ? "未缓存地点或容器" : root);
             details.Push(names.ContainsKey(id) ? $"{root} #{id}" : root);
             return cache[key] = new(string.Join(" / ",parts),string.Join(" / ",details),division);
         };

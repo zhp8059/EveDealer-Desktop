@@ -139,6 +139,15 @@ public sealed class CorporationTests
             Assert.Contains("#404",path("character",1,404,"Cargo").Display);
             Assert.Equal("4-HWWF / Central Station / 物品机库 / 蓝图箱",path("character",1,100,"Hangar").Display);
             Assert.Contains("蓝图箱 #100",path("character",1,100,"Hangar").Details);
+            var concise=store.AssetPaths(items,[200],new Dictionary<int,string>{{42,"集装箱"}},concise:true);
+            var box=concise("character",1,200,"AutoFit");
+            Assert.Equal("4-HWWF / Central Station / 物品机库 / 蓝图箱 / 未锁定 / 集装箱",box.Display);
+            Assert.Empty(box.Division);
+            Assert.Contains("集装箱 #200",box.Details);
+            Assert.DoesNotContain("自动装配",box.Details);
+            Assert.Equal("9OO-LH / My 9OO-LH - Refinery / 军团机库 2 / 蓝图箱 / 货柜舱",concise("corporation",2,100,"Cargo").Display);
+            Assert.Equal("容器链循环",concise("character",1,300,"Cargo").Display);
+            Assert.Equal("未缓存地点或容器",concise("character",1,404,"AutoFit").Display);
             var safety=store.AssetPaths([new(1,"character",400,60,110,"item","AssetSafety",1,true,false)],[400]);
             Assert.Equal("4-HWWF / Central Station / 资产安全",safety("character",1,400,"AssetSafety").Display);
             Assert.Contains("#400",safety("character",1,400,"AssetSafety").Details);

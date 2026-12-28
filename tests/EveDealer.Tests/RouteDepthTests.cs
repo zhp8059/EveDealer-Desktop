@@ -10,6 +10,31 @@ public sealed class RouteDepthTests
     const int A=10000002, B=10000043;
 
     [Fact]
+    public void RouteCountsOnlyItsOwnHubsAndStillRejectsPartialBooks()
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var db=new DealerDb(Path.Combine(dir.FullName,"dealer.db"));
+            foreach(var region in new[]{A,B,10000032})
+                db.ReplaceHubOrders(region,1,[new(region,1,34,region!=A,100,5,1)]);
+            Assert.Equal(3,db.GetHubSyncInfos().Count);
+            Assert.Equal(A,Assert.Single(db.GetHubSyncInfos(A,null)).Key);
+            using var conn=db.OpenConnection();
+            using var cmd=conn.CreateCommand();
+            cmd.CommandText="DELETE FROM hub_orders WHERE region_id=$region";
+            cmd.Parameters.AddWithValue("$region",B);
+            Assert.Equal(1,cmd.ExecuteNonQuery());
+            var pair=db.GetHubSyncInfos(A,B);
+            Assert.Equal(new[]{A,B},pair.Keys.Order());
+            Assert.Equal(0,pair[B].OrderCount);
+            Assert.Equal(1,pair[B].StoredOrderCount);
+            Assert.Contains("缺少完整",new TradeEngine(db).Scan(A,B,new TradeParams()).SummaryText);
+        }
+        finally{dir.Delete(true);}
+    }
+
+    [Fact]
     public void LargeBudgetDoesNotSuppressSmallAffordableOrder()
     {
         var result=TradeEngine.Match([new(1,5,1)],[new(2,6,1)],1,

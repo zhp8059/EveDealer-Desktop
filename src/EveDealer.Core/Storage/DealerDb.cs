@@ -1069,15 +1069,23 @@ public sealed class DealerDb : IDisposable
         return map;
     }
 
-    public Dictionary<int, HubSyncInfo> GetHubSyncInfos()
+    public Dictionary<int, HubSyncInfo> GetHubSyncInfos() => GetHubSyncInfos(null,null);
+
+    internal Dictionary<int, HubSyncInfo> GetHubSyncInfos(int? origin, int? destination)
     {
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             SELECT s.region_id, s.stamp, s.pages, s.order_count,
                    (SELECT count(*) FROM hub_orders o WHERE o.region_id = s.region_id)
-            FROM hub_sync s;
+            FROM hub_sync s
             """;
+        if (origin.HasValue)
+        {
+            cmd.CommandText += " WHERE s.region_id IN ($a,$b)";
+            cmd.Parameters.AddWithValue("$a", origin.Value);
+            cmd.Parameters.AddWithValue("$b", destination ?? origin.Value);
+        }
         using var r = cmd.ExecuteReader();
         var map = new Dictionary<int, HubSyncInfo>();
         while (r.Read())

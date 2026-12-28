@@ -24,6 +24,7 @@ public sealed class InventoryView : UserControl
 
     private readonly ComboBox _scopeCombo = new() { Width = 200 };
     private readonly TextBox _searchBox = new() { Width = 200 };
+    private readonly Dealer.SystemSuggestions _suggestions;
     private readonly Button _readButton = new() { Content = "读取库存", Margin = new Thickness(4, 0, 0, 0) };
     private readonly Button _refreshEsiButton = new() { Content = "从 ESI 刷新", Margin = new Thickness(4, 0, 0, 0) };
     private readonly Button _clearButton = new() { Content = "清空搜索", Margin = new Thickness(4, 0, 0, 0) };
@@ -130,6 +131,7 @@ public sealed class InventoryView : UserControl
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
         // 1. 顶部筛选栏（对照 main.py bar2）
+        _suggestions = ItemsView.AttachSuggestions(_searchBox, services, () => LoadInventory(0), assetScope: _scopeCombo);
         var filterBar = BuildFilterBar();
         Grid.SetRow(filterBar, 0);
         root.Children.Add(filterBar);
@@ -148,6 +150,15 @@ public sealed class InventoryView : UserControl
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         _grid.SelectionMode = DataGridSelectionMode.Single;
         _grid.SelectionChanged += (_, _) => ShowDistribution();
+        _parts.AutoGeneratingColumn += (_, e) =>
+        {
+            if (e.PropertyName == nameof(Part.Details)) e.Cancel = true;
+            if (e.PropertyName == nameof(Part.位置) && e.Column is DataGridTextColumn column)
+                column.ElementStyle = new Style(typeof(TextBlock))
+                {
+                    Setters = { new Setter(ToolTipProperty, new Binding(nameof(Part.Details))) }
+                };
+        };
         _distribution.Content = _parts;
         root.SizeChanged += (_, e) => _parts.MaxHeight = e.NewSize.Height < 480 ? 88 : 150;
         _distribution.Expanded += (_, _) => ShowDistribution();
@@ -370,7 +381,7 @@ public sealed class InventoryView : UserControl
     private Func<string,long,long,string,EveDealer.Core.Storage.CharacterStore.AssetPlace>? _places;
     private Dictionary<(int,string), List<AssetRow>> _pageAssets = new();
     private string? _loadedScope;
-    private sealed record Part(string 归属, long 数量, int 堆叠数, string 位置, string 分区, long 位置ID, long 归属ID);
+    internal sealed record Part(string 归属, long 数量, int 堆叠数, string 位置, string 分区, long 位置ID, long 归属ID, string Details);
 
     private void ShowDistribution()
     {
@@ -388,11 +399,15 @@ public sealed class InventoryView : UserControl
                 .ToDictionary(x => (x.OwnerType, x.OwnerId!.Value), x => x.Label);
             if (_places == null) return;
             _parts.ItemsSource = assets.GroupBy(x => (x.OwnerType, x.OwnerId, x.LocationId, x.LocationFlag))
-                .Select(g => new Part(
-                    owners.GetValueOrDefault((g.Key.OwnerType, g.Key.OwnerId)) ??
-                        (g.Key.OwnerType == "corporation" ? "军团" : "角色") + $" #{g.Key.OwnerId}",
-                    g.Sum(x => x.Quantity), g.Count(), _places(g.Key.OwnerType,g.Key.OwnerId,g.Key.LocationId,g.Key.LocationFlag).Details,
-                    _places(g.Key.OwnerType,g.Key.OwnerId,g.Key.LocationId,g.Key.LocationFlag).Division, g.Key.LocationId, g.Key.OwnerId))
+                .Select(g =>
+                {
+                    var (kind, owner, location, flag) = g.Key;
+                    var place = _places(kind, owner, location, flag);
+                    var label = owners.GetValueOrDefault((kind, owner)) ??
+                        (kind == "corporation" ? "军团" : "角色") + $" #{owner}";
+                    return new Part(label, g.Sum(x => x.Quantity), g.Count(), place.Display, place.Division,
+                        location, owner, place.Details);
+                })
                 .OrderByDescending(p => p.数量).ThenBy(p => p.归属ID).ThenBy(p => p.位置ID).ToList();
         }
         catch (Exception ex) { _distribution.Header = $"位置明细读取失败 · {ex.Message}"; }
@@ -496,6 +511,7 @@ public sealed class InventoryView : UserControl
         var selected = _loadedScope == scope.Key ? _grid.SelectedItem as InventoryRowVm : null;
         if (_loadedScope != scope.Key) page = 0;
         var query = (_searchBox.Text ?? "").Trim();
+        var selectedType = _suggestions.SelectedTypeId;
 
         if (_loadedScope != scope.Key) { _grid.ItemsSource=null; _parts.ItemsSource=null; }
         _hintText.Text = "正在汇总库存…";
@@ -518,7 +534,7 @@ public sealed class InventoryView : UserControl
 
                 var grouped = new List<GroupedAsset>();
                 var places = _services.Characters.AssetPaths(rawAssets,[],typeMap.ToDictionary(k=>k.Key,
-                    k=>string.IsNullOrWhiteSpace(k.Value.NameZh) ? k.Value.NameEn : k.Value.NameZh));
+                    k=>string.IsNullOrWhiteSpace(k.Value.NameZh) ? k.Value.NameEn : k.Value.NameZh), concise:true);
                 var byType = rawAssets.GroupBy(a => (a.TypeId, a.BlueprintLabel));
                 foreach (var g in byType)
                 {
@@ -531,7 +547,8 @@ public sealed class InventoryView : UserControl
                         : (!string.IsNullOrWhiteSpace(nameEn) ? nameEn : $"物品 #{tid}");
 
                     displayName += g.Key.BlueprintLabel;
-                    if (!string.IsNullOrEmpty(query))
+                    if (selectedType.HasValue && tid != selectedType) continue;
+                    if (!selectedType.HasValue && !string.IsNullOrEmpty(query))
                     {
                         var match = displayName.Contains(query, StringComparison.OrdinalIgnoreCase)
                             || nameEn.Contains(query, StringComparison.OrdinalIgnoreCase)

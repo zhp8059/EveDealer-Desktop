@@ -273,7 +273,16 @@ public sealed partial class DashboardRefreshTests
         view.RefreshData();
         var plans=Field<object>(view,"_plans");
         var query=Field<TextBox>(view,"_planSearchBox");
+        var grid=Field<DataGrid>(view,"_planGrid");
+        var original=grid.ItemsSource;
         query.Text="Coolant";
+        var coolant=Assert.Single(grid.Items.Cast<object>());
+        query.Text="无匹配";
+        Assert.Empty(grid.Items);
+        query.Text="冷却";
+        Assert.Same(original,grid.ItemsSource);
+        Assert.Same(coolant,Assert.Single(grid.Items.Cast<object>()));
+        Assert.Same(coolant,grid.SelectedItem);
         Assert.Same(plans,Field<object>(view,"_plans"));
         var details=Field<TextBox>(view,"_planDetailBox");
         Assert.Contains("暂不计算利润",details.Text);
@@ -288,6 +297,9 @@ public sealed partial class DashboardRefreshTests
         Field<TextBox>(view,"_hoursBox").Text="48";
         Assert.Empty(Field<DataGrid>(view,"_planGrid").Items);
         Assert.Contains("重新计算",details.Text);
+        query.Text="";
+        Assert.Empty(grid.Items);
+        Assert.Contains("重新计算",details.Text);
         s.ExtendedStore.ReplaceSdeExtendedData([
             new(1,"环","Loop",3600,20,1,"""[{"type_id":20,"quantity":1}]""","[]")
         ],[],[]);
@@ -295,6 +307,48 @@ public sealed partial class DashboardRefreshTests
         Assert.Empty(Field<DataGrid>(view,"_planGrid").Items);
         Assert.Contains("循环",details.Text);
         return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public Task RefiningKeepsEligibleOresScrollableAndFiltersBeforeAdding()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        var ore=Enumerable.Range(1,312).Select(i=>new SdeTypeRecord(i,18,$"矿{i:D3}","Ore",1,1,true,null,100)).ToList();
+        ore.Add(new(500,465,"冰矿","Ice",1,1,true,5));
+        ore.Add(new(501,21,"其他","Other",1,1,true,5));
+        ore.Add(new(502,18,"随机矿","Random",1,1,true,5));
+        s.Db.ReplaceSdeData("sample",[new(18,25,"矿","Ore"),new(465,25,"冰","Ice"),new(21,4,"非矿","Other")],ore,[],[]);
+        using var db=new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={s.Db.DbPath};Pooling=False");
+        db.Open();
+        using var cmd=db.CreateCommand();
+        cmd.CommandText="""
+            INSERT INTO sde_type_materials SELECT type_id,900,1 FROM sde_types;
+            INSERT INTO sde_random_materials VALUES(502,900,1,2);
+            """;
+        cmd.ExecuteNonQuery();
+        Assert.Equal(Enumerable.Range(1,312).Append(500),s.IndustryStore.RefinableOres().Select(x=>x.TypeId));
+        var view=new AppraisalView(s,new Host());
+        view.SelectTab(0);
+        var grid=Field<DataGrid>(view,"_oreGrid");
+        var mode=Field<ComboBox>(view,"_oreModeCombo");
+        var window=new Window{Content=view,Width=1200,Height=720,Opacity=0,ShowActivated=false,ShowInTaskbar=false};
+        try
+        {
+            window.Show();
+            window.UpdateLayout();
+            Assert.Equal(312,grid.Items.Count);
+            Assert.Null(grid.ItemContainerGenerator.ContainerFromIndex(311));
+            grid.SelectedIndex=311;
+            grid.ScrollIntoView(grid.SelectedItem);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Assert.Equal("矿312",Assert.IsType<TextBlock>(grid.Columns[0].GetCellContent(grid.SelectedItem)).Text);
+            Field<TextBox>(view,"_oreSearchBox").Text="312";
+            mode.SelectedIndex=3;
+            Assert.Single(grid.Items.Cast<object>());
+            Assert.Equal(0,grid.SelectedIndex);
+            typeof(AppraisalView).GetMethod("AddSelectedOre",BindingFlags.NonPublic|BindingFlags.Instance)!.Invoke(view,null);
+            Assert.Equal(100,Field<Dictionary<int,long>>(view,"_mix")[312]);
+        }
+        finally { window.Close(); }
     }));
 
     [Fact]
@@ -3369,6 +3423,106 @@ public sealed partial class DashboardRefreshTests
         Assert.Equal(2,grid.Items.Count);
         Assert.Equal(1,grid.SelectedIndex);
         return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public Task InventoryAndLocationKeepBoxIdsOutOfPathsButSearchable()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        s.Characters.ReplaceAssets(7,"character",[
+            new(7,"character",100,900,55000,"item","Hangar",1,true,false),
+            new(7,"character",101,900,55000,"item","Hangar",1,true,false),
+            new(7,"character",102,24555,100,"item","AutoFit",35,true,true),
+            new(7,"character",103,24555,101,"item","AutoFit",7,true,true)]);
+        s.Characters.UpsertUniverseNames([(55000L,"A-1 / A-1 - Research 2","structure"),
+            (100L,"蓝图箱","item"),(101L,"蓝图箱","item")]);
+        const string expected="A-1 / Research 2 / 物品机库 / 蓝图箱";
+        var inv=new InventoryView(s,new Host());
+        inv.RefreshData();
+        var grid=Field<DataGrid>(inv,"_grid");
+        var row=grid.Items.Cast<InventoryView.InventoryRowVm>().Single(i=>i.TypeId==24555);
+        Assert.Equal("2 个位置",row.LocationName);
+        Assert.Equal(42,row.Quantity);
+        grid.SelectedItem=row;
+        Field<Expander>(inv,"_distribution").IsExpanded=true;
+        var parts=Field<DataGrid>(inv,"_parts");
+        var split=parts.Items.Cast<InventoryView.Part>().ToList();
+        Assert.Equal([100L,101L],split.Select(x=>x.位置ID));
+        Assert.All(split,part=>
+        {
+            Assert.Equal(expected,part.位置);
+            Assert.Empty(part.分区);
+            Assert.Contains($"#{part.位置ID}",part.Details);
+        });
+        parts.Measure(new Size(1100,150));
+        Assert.Equal(["归属","数量","堆叠数","位置","分区","位置ID","归属ID"],parts.Columns.Select(c=>c.Header.ToString()));
+        var view=new AssetsLocationView(s,new Host());
+        view.RefreshData();
+        await WaitUntil(()=>!Field<bool>(view,"_isLoading"),"定位资产");
+        Field<TextBox>(view,"_queryBox").Text="#100";
+        Field<Button>(view,"_btnFilter").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        var item=Assert.Single(Field<DataGrid>(view,"_grid").Items.Cast<AssetsLocationView.AssetLocationRow>());
+        Assert.Equal(102,item.ItemId);
+        Assert.Equal(expected,item.Place);
+        Assert.Contains("蓝图箱 #100",item.PlaceDetails);
+    }));
+
+    [Fact]
+    public Task AssetSuggestionsRespectScopeAndFilterBySelectedType()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        s.Db.ReplaceSdeData("snapshot",[new(18,4,"物品","Items")],
+            [new(34,18,"吉他材料","Jita Material",1,1,true,1),new(35,18,"吉他材料蓝图","Jita Material Blueprint",1,1,true,null),
+             new(36,18,"吉他材料箱","Jita Material Box",1,1,true,1)],[],[]);
+        s.Characters.ReplaceAssets(7,"character",[
+            new(7,"character",780,34,55000,"station","Hangar",2,false,false),
+            new(7,"character",781,34,55000,"station","Hangar",1,false,false),
+            new(7,"character",782,35,55000,"station","Hangar",34,true,true)]);
+        s.Characters.ReplaceAssets(8,"corporation",[new(8,"corporation",783,36,55000,"station","Hangar",3,false,false)]);
+        var inv=new InventoryView(s,new Host());
+        inv.RefreshData();
+        var view=new AssetsLocationView(s,new Host());
+        view.RefreshData();
+        await WaitUntil(()=>!Field<bool>(view,"_isLoading"),"定位资产");
+        foreach(var location in new[]{false,true})
+        {
+            object page=location?view:inv;
+            var input=Field<TextBox>(page,location?"_queryBox":"_searchBox");
+            var scope=Field<ComboBox>(page,location?"_ownerFilterCombo":"_scopeCombo");
+            var chooser=Field<Dealer.SystemSuggestions>(page,"_suggestions");
+            var grid=Field<DataGrid>(page,"_grid");
+            scope.SelectedItem=scope.Items.Cast<ScopeOption>().Single(x=>x.Key=="character");
+            foreach(var query in new[]{"吉他材","jita mat","3"})
+            {
+                var hits=await chooser.Find(query,CancellationToken.None);
+                Assert.Equal([34,35],hits.Where(x=>x.TypeId!=null).Select(x=>x.TypeId!.Value));
+            }
+            input.Text="吉他";
+            var rows=await chooser.Find(input.Text,CancellationToken.None);
+            Assert.Equal(location,rows.Any(x=>x.TypeId==null && x.Value=="吉他"));
+            var token=Dealer.SystemSuggestions.Current(input.Text,0,false);
+            chooser.Show(token,rows);
+            Assert.True(chooser.Handle(System.Windows.Input.Key.Tab));
+            Assert.Equal("吉他材料",input.Text);
+            if(location)
+                Assert.Equal([34,34],grid.Items.Cast<AssetsLocationView.AssetLocationRow>().Select(x=>x.TypeId));
+            else
+                Assert.Equal(34,Assert.Single(grid.Items.Cast<InventoryView.InventoryRowVm>()).TypeId);
+            input.Text="34";
+            Assert.Null(chooser.SelectedTypeId);
+            if(location)
+            {
+                Field<Button>(view,"_btnFilter").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert.Equal(3,grid.Items.Count);
+            }
+            scope.SelectedItem=scope.Items.Cast<ScopeOption>().Single(x=>x.Key=="corporation");
+            var corpRows=await chooser.Find("材料",CancellationToken.None);
+            Assert.Equal(36,Assert.Single(corpRows,x=>x.TypeId!=null).TypeId);
+            input.Text="材料";
+            chooser.Show(Dealer.SystemSuggestions.Current(input.Text,0,false),corpRows);
+            Assert.True(chooser.Handle(System.Windows.Input.Key.Down));
+            Assert.True(chooser.Handle(System.Windows.Input.Key.Enter));
+            Assert.Equal("吉他材料箱",input.Text);
+            Assert.Single(grid.Items.Cast<object>());
+        }
     }));
 
     [Fact]

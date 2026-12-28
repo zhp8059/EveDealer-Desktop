@@ -114,6 +114,10 @@ public class UpdateTests
         var candidate=JsonSerializer.Serialize(Release("3.7.5",prerelease:false));
         Assert.Equal("3.7.5",ReleaseUpdate.Parse(candidate,"3.7.4")!.Version);
         Assert.Null(ReleaseUpdate.Parse(candidate,"3.7.5"));
+        var release376=JsonSerializer.Serialize(Release("3.7.6",prerelease:false));
+        foreach(var current in new[]{"3.7.5","3.7.6-R1","3.7.6-R2","3.7.6-R3"})
+            Assert.Equal("3.7.6",ReleaseUpdate.Parse(release376,current)!.Version);
+        Assert.Null(ReleaseUpdate.Parse(release376,"3.7.6"));
         var stable=JsonSerializer.Serialize(new[]{Release("3.6.0",false,false),Release("3.6.0-preview.68")});
         Assert.True(ReleaseUpdate.Parse(stable,"3.5.0")!.IsArchive);
         Assert.Equal("3.6.0",ReleaseUpdate.Parse(stable,"3.6.0-preview.67")!.Version);

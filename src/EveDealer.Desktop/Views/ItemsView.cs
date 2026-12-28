@@ -988,22 +988,42 @@ public sealed class ItemsView : UserControl
         ? $"{side}：{price:N2} ISK    ·    月卡（500 枚）：{price.Value*500:N2} ISK"
         : $"{side}：暂无数据    ·    月卡（500 枚）：—";
 
-    internal static void AttachSuggestions(TextBox input,DesktopServices services,Action accepted,Func<bool>? enabled=null)
-        =>_=new Dealer.SystemSuggestions(input,null,false,accepted,enabled,mixed:true,
-            items:q=>Search(services,q,8).Select(x=>new Dealer.SystemSuggestions.Candidate(
-                x.NameZh==x.NameEn?x.NameZh:$"{x.NameZh}   {x.NameEn}",$"ID {x.TypeId}",x.TypeId.ToString())).ToArray());
+    internal static Dealer.SystemSuggestions AttachSuggestions(TextBox input,DesktopServices services,Action accepted,
+        Func<bool>? enabled=null,ComboBox? assetScope=null,Func<Task<Dealer.SystemCatalog>>? systems=null)
+    {
+        // Read the selection on the dispatcher. The query itself runs on a worker.
+        var scope=assetScope?.SelectedItem as ScopeOption;
+        var suggestions=new Dealer.SystemSuggestions(input,systems,false,accepted,enabled,mixed:true,items:q=>
+        {
+            var selected=scope;
+            if(assetScope!=null && selected==null)return [];
+            return Search(services,q,8,scope:selected).Select(x=>
+            {
+                var name=string.IsNullOrWhiteSpace(x.NameZh)?x.NameEn:x.NameZh;
+                var caption=string.IsNullOrWhiteSpace(x.NameEn)||name==x.NameEn?name:$"{name}   {x.NameEn}";
+                return new Dealer.SystemSuggestions.Candidate(caption,$"ID {x.TypeId}",
+                    selected==null || string.IsNullOrWhiteSpace(name)?x.TypeId.ToString():name,x.TypeId);
+            }).ToArray();
+        });
+        if(assetScope!=null)assetScope.SelectionChanged+=(_,_)=>
+        {
+            suggestions.Close();
+            scope=assetScope.SelectedItem as ScopeOption;
+        };
+        return suggestions;
+    }
 
     internal static List<ItemVm> Search(DesktopServices services,string query,int limit,
-        IReadOnlyList<int>? marketIds=null,int offset=0)
+        IReadOnlyList<int>? marketIds=null,int offset=0,ScopeOption? scope=null)
     {
         using var conn=OpenReadOnly(services);
         using var cmd=conn.CreateCommand();
-        cmd.CommandText="""
+        cmd.CommandText=$"""
             SELECT t.type_id,t.name_zh,t.name_en,COALESCE(NULLIF(g.name_zh,''),g.name_en,''),
                    COALESCE(NULLIF(c.name_zh,''),c.name_en,''),t.volume,t.packaged_volume,
                    CASE WHEN t.packaged_volume>0 THEN t.packaged_volume ELSE t.volume END,
                    p.average_price,p.adjusted_price,p.updated_at
-            FROM catalog_item_types t
+            FROM {(scope==null?"catalog_item_types":"sde_types")} t
             LEFT JOIN sde_groups g ON g.group_id=t.group_id
             LEFT JOIN sde_categories c ON c.category_id=g.category_id
             LEFT JOIN market_prices p ON p.type_id=t.type_id
@@ -1022,10 +1042,26 @@ public sealed class ItemsView : UserControl
             cmd.CommandText+=" WHERE t.market_group_id>0 ORDER BY t.type_id LIMIT $lim";
             return ReadItemVms(cmd,services);
         }
-        cmd.CommandText+=" " + """
-            WHERE t.type_id=$id OR CAST(t.type_id AS TEXT) LIKE $prefix OR
+        cmd.CommandText+=" WHERE ";
+        if(scope!=null)
+        {
+            cmd.CommandText+="t.type_id IN (SELECT type_id FROM assets WHERE type_id<>29668";
+            if(scope.OwnerType!=null)
+            {
+                cmd.CommandText+=" AND owner_type=$kind";
+                cmd.Parameters.AddWithValue("$kind",scope.OwnerType);
+            }
+            if(scope.OwnerId is long idOwner)
+            {
+                cmd.CommandText+=" AND owner_id=$owner";
+                cmd.Parameters.AddWithValue("$owner",idOwner);
+            }
+            cmd.CommandText+=") AND ";
+        }
+        cmd.CommandText+="""
+            (t.type_id=$id OR CAST(t.type_id AS TEXT) LIKE $prefix OR
                    t.name_zh LIKE $like OR t.name_en LIKE $like OR g.name_zh LIKE $like OR
-                   g.name_en LIKE $like OR c.name_zh LIKE $like OR c.name_en LIKE $like
+                   g.name_en LIKE $like OR c.name_zh LIKE $like OR c.name_en LIKE $like)
             ORDER BY CASE WHEN t.type_id=$id THEN 0 WHEN t.name_zh=$q OR t.name_en=$q COLLATE NOCASE THEN 1
                      WHEN t.name_zh LIKE $prefix OR t.name_en LIKE $prefix OR CAST(t.type_id AS TEXT) LIKE $prefix THEN 2
                      ELSE 3 END,t.type_id LIMIT $lim

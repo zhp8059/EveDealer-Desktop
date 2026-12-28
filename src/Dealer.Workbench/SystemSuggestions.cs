@@ -83,7 +83,8 @@ internal sealed class SystemSuggestions
     }
 
     readonly TextBox input;
-    internal record Candidate(string Caption,string Detail,string Value);
+    internal record Candidate(string Caption,string Detail,string Value,int? TypeId=null);
+    internal int? SelectedTypeId { get; private set; }
     readonly Func<Task<SystemCatalog>>? source;
     readonly Func<string,Candidate[]>? items;
     readonly bool multiple;
@@ -142,7 +143,7 @@ internal sealed class SystemSuggestions
             list.SetResourceReference(Control.BorderBrushProperty,"BorderBrushMain");
         }
         ScrollViewer.SetHorizontalScrollBarVisibility(list,ScrollBarVisibility.Disabled);
-        System.Windows.Automation.AutomationProperties.SetName(list,items==null?"星系候选":"物品候选");
+        System.Windows.Automation.AutomationProperties.SetName(list,items==null?"星系候选":source==null?"物品候选":"物品和星系候选");
         if(includeRegion)input.AddHandler(ButtonBase.ClickEvent,new RoutedEventHandler((_,e)=>
         {
             e.Handled=true;
@@ -150,7 +151,10 @@ internal sealed class SystemSuggestions
             input.Focus();
             Schedule(browse:true);
         }));
-        input.TextChanged+=(_,_)=>Schedule();
+        input.TextChanged+=(_,_)=>{
+            if(!applying)SelectedTypeId=null;
+            Schedule();
+        };
         input.SelectionChanged+=(_,_)=>{
             if(multiple && popup.IsOpen && Current(input.Text,input.CaretIndex,true)!=token)Schedule();
         };
@@ -170,7 +174,7 @@ internal sealed class SystemSuggestions
     }
 
     void Deactivate(object? sender,EventArgs args)=>Close();
-    void Close()
+    internal void Close()
     {
         request?.Cancel();
         request=null;
@@ -192,13 +196,7 @@ internal sealed class SystemSuggestions
             var part=Current(input.Text,input.CaretIndex,multiple);
             var query=includeRegion?part.Query.Split('·',2)[0].Trim():part.Query;
             if(query.Length==0 && !browse)return;
-            Candidate[] rows;
-            if(items!=null)rows=await Task.Run(()=>items(query),work.Token);
-            else
-            {
-                var catalogue=await source!().WaitAsync(work.Token);
-                rows=Candidates(query.Length==0?catalogue.FirstPage():await Task.Run(()=>catalogue.Find(query,work.Token),work.Token));
-            }
+            var rows=await Find(query,work.Token);
             if(work.IsCancellationRequested || enabled?.Invoke()==false || !input.IsKeyboardFocusWithin || !input.IsVisible ||
                 Current(input.Text,input.CaretIndex,multiple)!=part || rows.Length==0)return;
             Show(part,rows);
@@ -216,9 +214,26 @@ internal sealed class SystemSuggestions
         $"{star.Id}   ·   安等 {star.Star.Security?.ToString("0.0",CultureInfo.InvariantCulture)??"—"}",
         includeRegion?SystemCatalog.Label(star.Value,star.Star.Region):star.Value)).ToArray();
 
+    internal async Task<Candidate[]> Find(string query,CancellationToken ct)
+    {
+        var rows=items==null ? Array.Empty<Candidate>() : await Task.Run(()=>items(query),ct);
+        if(source==null)return rows;
+        try
+        {
+            var catalogue=await source().WaitAsync(ct);
+            var systems=Candidates(query.Length==0?catalogue.FirstPage():await Task.Run(()=>catalogue.Find(query,ct),ct));
+            return rows.Length==0 ? systems : [..rows,..systems];
+        }
+        catch(Exception e) when(rows.Length>0 && e is not OperationCanceledException and not OutOfMemoryException and not AccessViolationException)
+        {
+            System.Diagnostics.Debug.WriteLine($"星系联想不可用 {e.GetType().Name}");
+            return rows;
+        }
+    }
+
     internal void Show(Token part,SystemCatalog.Entry[] rows)=>Show(part,Candidates(rows));
 
-    void Show(Token part,Candidate[] rows)
+    internal void Show(Token part,Candidate[] rows)
     {
         token=part;
         list.Width=Math.Clamp(input.ActualWidth,360,460);
@@ -278,6 +293,7 @@ internal sealed class SystemSuggestions
             input.Select(token.Start,token.Length);
             var value=star.Value;
             input.SelectedText=value;
+            SelectedTypeId=star.TypeId;
             input.Select(token.Start+value.Length,0);
         }
         finally{applying=false;}

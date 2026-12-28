@@ -29,7 +29,7 @@ public sealed partial class AppraisalService
         }
         var now=at??DateTimeOffset.UtcNow;
         long nowUnix=now.ToUnixTimeSeconds();
-        var sync=_db.GetHubSyncInfos();
+        var sync=_db.GetHubSyncInfos(originRegion,destinationRegion);
         MarketDepthStation Station(int region)
         {
             var infoName=AppConfig.Hubs.TryGetValue(region,out var known)?known.Name:region.ToString();

@@ -1,4 +1,29 @@
-# 3.1.0-preview 验收记录
+# 3.7.6 正式版回归
+
+在隔离目录中确认 3.7.5 和 3.7.6-R3 都能识别正式版，3.7.6 不重复提示。核对下载地址、包大小、SHA-256、压缩包根目录和 EXE 的产品版本。
+
+## 资产与库存
+
+- AssetSuggestionsRespectScopeAndFilterBySelectedType 使用模拟个人和军团资产验证中英文和类型 ID 联想、物品与星系同时命中、Tab 和方向键加回车选择、精准过滤和修改输入后恢复普通搜索。
+- InventoryAndLocationKeepBoxIdsOutOfPathsButSearchable 验证同名容器、数量汇总、位置列与独立 ID 列，确保定位仍能按容器编号筛选。
+- LocationsUseOwnerAndPreserveCustomNamesWithoutRepeatingSystem 同时检查简洁路径与其他页面的原有路径，覆盖军团分区、嵌套容器、未缓存地点和容器循环。
+
+## 萨沙入侵与精炼
+
+- EndedIncursionsResolveRecordedAlliancesWithoutBlockingOrChangingSovereignty 使用模拟公开资料，检查本机入侵历史缺名、同页重复编号、旧名称、单条失败、详情补名、旧页迟到和重新打开缓存。不得按当前星系主权替换已记录的联盟编号。
+- RefiningKeepsEligibleOresScrollableAndFiltersBeforeAdding 验证普通矿、冰矿及无市场分组的可精炼矿种，排除随机产出和非矿种。从 312 行滚动到末行，筛选后将该矿种按每份数量加入配矿。
+- 首次打开对照使用两个解压目录和相同静态数据，R1、R2、R2、R1、R1、R2 各次启动都用新目录。保留全部页面验证步骤，星图样本操作也计入入口耗时。
+
+## 市场交易与行星加工
+
+在 Windows x64 使用 .NET 10 SDK，沿用 [开发指南](DEVELOPMENT.md) 中的静态数据与模拟环境。以下用例可独立筛选运行。
+
+- `RouteCountsOnlyItsOwnHubsAndStillRejectsPartialBooks` 建立三个星域，核对全部、单站和两站计数。删除测试库中的一笔目的地订单后，扫描必须提示缺少完整订单。
+- `ListingScanSeparatesSingleUnitPreviewsFromLoadableOrdersAndRefreshesInBatches` 分别验证切离页面和保持窗口可见但未激活。26 件商品分两批处理，首屏后只重绑一次，同时核对错误、取消、进度、已选商品与装货清单。
+- `Preview96PlanetSearchReusesPlansAndKeepsMissingPricesOutOfProfit` 依次筛选英文、无匹配、中文，检查复用表格和行对象、重算更新价格、改参数后清空结果并保留提示。
+- `PilotSyncDuringDetachedNavigation` 在同一设备的两个独立目录交替测试，记录 5、10、20 个模拟角色的同步请求数、切页及筛选 P95、CPU 时间、工作集和空闲采样。桌面空闲另用解压到新目录的单文件程序执行 `--verify-all-views views.log --verify-idle`。
+
+## 历史记录 · 3.1.0-preview
 
 仅限本地整合预览。Windows x64、SDK 10.0.405，单文件自包含。受测 `EveDealer.Desktop.exe` 为 86,817,283 字节，SHA256 为 `CC6F3863D547DDF3E14468BF6A819DEB771CF8784C2EF2A3739106415D9272FD`。
 

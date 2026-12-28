@@ -49,6 +49,7 @@ public sealed class AssetsLocationView : UserControl
     private bool _isLoading, _reloadPending;
 
     private readonly IHostNavigator _host;
+    private readonly Dealer.SystemSuggestions _suggestions;
     public sealed class AssetLocationRow
     {
         public string OwnerType { get; init; } = "";
@@ -67,6 +68,8 @@ public sealed class AssetsLocationView : UserControl
         _host=host;
         _services = services;
 
+        _suggestions = ItemsView.AttachSuggestions(_queryBox, services, ApplyFilter,
+            assetScope: _ownerFilterCombo, systems: services.Portal.Systems);
         InitFilters();
         BuildLayout();
         WireEvents();
@@ -191,7 +194,6 @@ public sealed class AssetsLocationView : UserControl
 
     private void WireEvents()
     {
-        Dealer.SystemSuggestions.Attach(_queryBox,_services.Portal.Systems,accepted:ApplyFilter,mixed:true);
         _queryBox.KeyDown += (_, e) =>
         {
             if (e.Key == Key.Enter)
@@ -292,6 +294,7 @@ public sealed class AssetsLocationView : UserControl
             if (ownerMode == "corporation" && !IsCorporationOwner(r.OwnerType))
                 return false;
 
+            if (_suggestions.SelectedTypeId is int typeId) return r.TypeId == typeId;
             if (string.IsNullOrEmpty(query))
                 return true;
 
@@ -368,7 +371,7 @@ public sealed class AssetsLocationView : UserControl
 
         try
         {
-            Clipboard.SetText(row.PlaceDetails);
+            Clipboard.SetText(row.Place);
             _statusText.Text = $"已复制位置：{row.Place}";
         }
         catch (Exception ex)
@@ -388,7 +391,7 @@ public sealed class AssetsLocationView : UserControl
 
         var typeIds = assets.Select(a=>a.TypeId).Where(id=>id>0).ToHashSet();
         var typeNames = QueryTypeNames(typeIds);
-        var path = _services.Characters.AssetPaths(assets,[],typeNames);
+        var path = _services.Characters.AssetPaths(assets,[],typeNames,concise:true);
         var result = new List<AssetLocationRow>(assets.Count);
         foreach (var a in assets)
         {

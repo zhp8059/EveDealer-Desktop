@@ -532,6 +532,10 @@ public sealed class AppraisalView : UserControl
         _oreGrid.MouseDoubleClick += (_, _) => AddSelectedOre();
         _oreGrid.KeyDown += (_, e) => { if (e.Key == Key.Enter) { AddSelectedOre(); e.Handled = true; } };
         BusinessWorkspace.FitColumns(_oreGrid);
+        BusinessWorkspace.UseFlatRows(_oreGrid);
+        VirtualizingPanel.SetCacheLength(_oreGrid, new VirtualizationCacheLength(0, 0.25));
+        var oreCell = PilotHubView.CenteredCell();
+        foreach (var column in _oreGrid.Columns.OfType<DataGridTextColumn>()) column.ElementStyle = oreCell;
         Grid.SetRow(_oreGrid, 1);
         left.Children.Add(_oreGrid);
 

@@ -96,9 +96,9 @@ public sealed class TradeEngine
     }
 
     // Private orders stay in the character's encrypted snapshot, never in the shared hub tables.
-    Dictionary<int,HubSyncInfo> RouteStamps(RegionalBook? central)
+    Dictionary<int,HubSyncInfo> RouteStamps(int originRegion,int destinationRegion,RegionalBook? central)
     {
-        var stamps=_db.GetHubSyncInfos();
+        var stamps=_db.GetHubSyncInfos(originRegion,destinationRegion);
         stamps.Remove(Vale);
         if(central!=null)
         {
@@ -126,7 +126,7 @@ public sealed class TradeEngine
         if (originRegion == destinationRegion || !IsHub(originRegion) || !IsHub(destinationRegion))
             throw new ArgumentException("请选择两个不同的贸易中心。");
 
-        var stamps = RouteStamps(central);
+        var stamps = RouteStamps(originRegion,destinationRegion,central);
         if (!stamps.TryGetValue(originRegion, out var a) || !stamps.TryGetValue(destinationRegion, out var b) ||
             a.OrderCount<=0 || b.OrderCount<=0 || a.OrderCount!=a.StoredOrderCount || b.OrderCount!=b.StoredOrderCount)
             return new TradeScanResult([], "缺少完整空间站订单，请先点击「同步整条路线」。", false);
@@ -461,7 +461,7 @@ public sealed class TradeEngine
     public MarketDepthSnapshot ReadMarketDepth(int typeId,int originRegion,int destinationRegion,DateTimeOffset? at=null,RegionalBook? central=null)
     {
         var now=at?.ToUnixTimeSeconds()??DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        var sync=RouteStamps(central);
+        var sync=RouteStamps(originRegion,destinationRegion,central);
         var stamps=new List<long>();
         MarketDepthStation Station(int region)
         {

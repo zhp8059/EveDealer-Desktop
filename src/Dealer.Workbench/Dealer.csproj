@@ -13,6 +13,7 @@
     <EmbeddedResource Include="../icons.pack" LogicalName="icons.pack"/>
     <InternalsVisibleTo Include="Dealer.Workbench.Tests" />
     <InternalsVisibleTo Include="EveDealer.Desktop" />
+    <InternalsVisibleTo Include="EveDealer.Desktop.Tests" />
     <ProjectReference Include="../EveDealer.Core/EveDealer.Core.csproj" />
   </ItemGroup>
 </Project>

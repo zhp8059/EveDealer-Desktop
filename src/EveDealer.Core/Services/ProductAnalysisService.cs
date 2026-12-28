@@ -158,7 +158,7 @@ public sealed class ProductAnalysisService
         if(trade)
         {
             if(haul && q.SourceRegionId==q.TargetRegionId)return new([], "跑商请选择不同的起点和终点。");
-            var sync=_db.GetHubSyncInfos();
+            var sync=_db.GetHubSyncInfos(q.SourceRegionId,haul ? q.TargetRegionId : null);
             long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             bool Ready(int id)=>sync.TryGetValue(id,out var hub) && hub.OrderCount>0 && hub.OrderCount==hub.StoredOrderCount &&
                 MarketFreshness.Hub(id,hub.StampUnix,now)==QuoteState.Current;

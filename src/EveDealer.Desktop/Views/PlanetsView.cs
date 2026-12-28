@@ -241,6 +241,7 @@ public sealed class PlanetsView : UserControl
         BuildChainGridColumns();
         BuildPlanGridColumns();
         BusinessWorkspace.UseFlatRows(_chainListGrid);
+        VirtualizingPanel.SetCacheLength(_chainListGrid, new VirtualizationCacheLength(0, 0.25));
         BusinessWorkspace.UseFlatRows(_planGrid);
         ConfigurePlanRowStyle();
         ApplySettingsToUi(LoadSettings());
@@ -545,7 +546,7 @@ public sealed class PlanetsView : UserControl
         };
         _planSearchBox.TextChanged += (_, _) =>
         {
-            if (!_suppressEvents && _hasData) RenderPlans();
+            if (!_suppressEvents && _planGrid.ItemsSource != null) FilterPlans();
         };
         row3.Children.Add(_planSearchBox);
 
@@ -596,26 +597,26 @@ public sealed class PlanetsView : UserControl
     private void BuildChainGridColumns()
     {
         _chainListGrid.Columns.Clear();
-        _chainListGrid.Columns.Add(MakeTextColumn("层级", nameof(ChainRowVm.TierText), 55, TextAlignment.Center));
-        _chainListGrid.Columns.Add(MakeTextColumn("产物", nameof(ChainRowVm.Name), 190, TextAlignment.Left));
-        _chainListGrid.Columns.Add(MakeTextColumn("周期", nameof(ChainRowVm.CycleTimeText), 70, TextAlignment.Right));
-        _chainListGrid.Columns.Add(MakeTextColumn("每周期产量", nameof(ChainRowVm.OutputQtyText), 90, TextAlignment.Right));
+        _chainListGrid.Columns.Add(MakeTextColumn("层级", nameof(ChainRowVm.TierText), 55));
+        _chainListGrid.Columns.Add(MakeTextColumn("产物", nameof(ChainRowVm.Name), 190));
+        _chainListGrid.Columns.Add(MakeTextColumn("周期", nameof(ChainRowVm.CycleTimeText), 70));
+        _chainListGrid.Columns.Add(MakeTextColumn("每周期产量", nameof(ChainRowVm.OutputQtyText), 90));
     }
 
     private void BuildPlanGridColumns()
     {
         _planGrid.Columns.Clear();
-        _planGrid.Columns.Add(MakeTextColumn("层级", nameof(PlanRowVm.TierText), 50, TextAlignment.Center));
-        _planGrid.Columns.Add(MakeTextColumn("产物", nameof(PlanRowVm.TargetName), 165, TextAlignment.Left));
-        _planGrid.Columns.Add(MakeTextColumn("评价", nameof(PlanRowVm.RatingText), 70, TextAlignment.Right));
-        _planGrid.Columns.Add(MakeTextColumn("产量/时", nameof(PlanRowVm.OutPerHourText), 75, TextAlignment.Right));
-        _planGrid.Columns.Add(MakeTextColumn("需要的设施", nameof(PlanRowVm.FacilitiesText), 170, TextAlignment.Left));
-        _planGrid.Columns.Add(MakeTextColumn("进口成本", nameof(PlanRowVm.ImportCostText), 95, TextAlignment.Right));
-        _planGrid.Columns.Add(MakeTextColumn("出口收入", nameof(PlanRowVm.RevenueText), 95, TextAlignment.Right));
-        _planGrid.Columns.Add(MakeTextColumn("利润/时", nameof(PlanRowVm.ProfitHourText), 95, TextAlignment.Right));
-        _planGrid.Columns.Add(MakeTextColumn("利润/天", nameof(PlanRowVm.ProfitDayText), 100, TextAlignment.Right));
-        _planGrid.Columns.Add(MakeTextColumn("利润率", nameof(PlanRowVm.MarginText), 70, TextAlignment.Right));
-        _planGrid.Columns.Add(MakeTextColumn("单星", nameof(PlanRowVm.FitText), 65, TextAlignment.Center));
+        _planGrid.Columns.Add(MakeTextColumn("层级", nameof(PlanRowVm.TierText), 50));
+        _planGrid.Columns.Add(MakeTextColumn("产物", nameof(PlanRowVm.TargetName), 165));
+        _planGrid.Columns.Add(MakeTextColumn("评价", nameof(PlanRowVm.RatingText), 70));
+        _planGrid.Columns.Add(MakeTextColumn("产量/时", nameof(PlanRowVm.OutPerHourText), 75));
+        _planGrid.Columns.Add(MakeTextColumn("需要的设施", nameof(PlanRowVm.FacilitiesText), 170));
+        _planGrid.Columns.Add(MakeTextColumn("进口成本", nameof(PlanRowVm.ImportCostText), 95));
+        _planGrid.Columns.Add(MakeTextColumn("出口收入", nameof(PlanRowVm.RevenueText), 95));
+        _planGrid.Columns.Add(MakeTextColumn("利润/时", nameof(PlanRowVm.ProfitHourText), 95));
+        _planGrid.Columns.Add(MakeTextColumn("利润/天", nameof(PlanRowVm.ProfitDayText), 100));
+        _planGrid.Columns.Add(MakeTextColumn("利润率", nameof(PlanRowVm.MarginText), 70));
+        _planGrid.Columns.Add(MakeTextColumn("单星", nameof(PlanRowVm.FitText), 65));
     }
 
     private void ConfigurePlanRowStyle()
@@ -640,21 +641,12 @@ public sealed class PlanetsView : UserControl
         _planGrid.RowStyle = rowStyle;
     }
 
-    private static DataGridTextColumn MakeTextColumn(string header, string bindingPath, double width, TextAlignment alignment)
-    {
-        var style = new Style(typeof(TextBlock));
-        style.Setters.Add(new Setter(TextBlock.TextAlignmentProperty, alignment));
-        style.Setters.Add(new Setter(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center));
-        style.Setters.Add(new Setter(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis));
+    private readonly Style _cell = PilotHubView.CenteredCell();
 
-        return new DataGridTextColumn
-        {
-            Header = header,
-            Width = new DataGridLength(width),
-            Binding = new Binding(bindingPath),
-            ElementStyle = style
-        };
-    }
+    private DataGridTextColumn MakeTextColumn(string header, string bindingPath, double width) => new()
+    {
+        Header = header, Width = width, Binding = new Binding(bindingPath), ElementStyle = _cell
+    };
 
     private static TextBlock Lbl(string text) => new()
     {
@@ -1483,12 +1475,7 @@ public sealed class PlanetsView : UserControl
 
     private void RenderPlans()
     {
-        var selectedType = (_planGrid.SelectedItem as PlanRowVm)?.TypeId;
-        var query = _planSearchBox.Text.Trim();
-        var vms = _plans.Where(plan => query.Length == 0 ||
-            plan.TargetName.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-            _byOutput[plan.TargetTypeId].Name.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-            _byOutput[plan.TargetTypeId].NameEn.Contains(query, StringComparison.OrdinalIgnoreCase)).Select(plan =>
+        var vms = _plans.Select(plan =>
         {
             var fit = !plan.MinCcSkill.HasValue
                 ? "多星"
@@ -1512,16 +1499,34 @@ public sealed class PlanetsView : UserControl
                 plan);
         }).ToList();
 
+        FilterPlans(vms);
+    }
+
+    private void FilterPlans(List<PlanRowVm>? rows = null)
+    {
+        var selectedType = (_planGrid.SelectedItem as PlanRowVm)?.TypeId;
+        var query = _planSearchBox.Text.Trim();
+        bool Matches(object item)
+        {
+            var row = (PlanRowVm)item;
+            return row.TargetName.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                _byOutput[row.TypeId].Name.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                _byOutput[row.TypeId].NameEn.Contains(query, StringComparison.OrdinalIgnoreCase);
+        }
+
         _suppressEvents = true;
         try
         {
-            _planGrid.ItemsSource = vms;
-            _planCountText.Text = $"共 {vms.Count} 个方案";
+            var view = rows == null ? (ListCollectionView)_planGrid.ItemsSource : new ListCollectionView(rows);
+            view.Filter = query.Length == 0 ? null : Matches;
+            if (rows != null) _planGrid.ItemsSource = view;
+            var items = _planGrid.Items;
+            _planCountText.Text = $"共 {items.Count} 个方案";
 
-            var match = selectedType.HasValue ? vms.FirstOrDefault(v => v.TypeId == selectedType.Value) : null;
-            if (match is not null)
+            var match = selectedType.HasValue ? items.Cast<PlanRowVm>().FirstOrDefault(v => v.TypeId == selectedType) : null;
+            if (match != null)
                 _planGrid.SelectedItem = match;
-            else if (vms.Count > 0)
+            else if (items.Count > 0)
                 _planGrid.SelectedIndex = 0;
         }
         finally
@@ -1529,7 +1534,7 @@ public sealed class PlanetsView : UserControl
             _suppressEvents = false;
         }
 
-        if (vms.Count > 0)
+        if (_planGrid.Items.Count > 0)
             ShowPlanDetail();
         else
             _planDetailBox.Text = "";

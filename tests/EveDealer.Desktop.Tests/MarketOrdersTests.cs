@@ -443,8 +443,10 @@ public sealed partial class DashboardRefreshTests
         Assert.Contains("近30天无成交",Row(4).Note);
     }));
 
-    [Fact]
-    public Task ListingScanSeparatesSingleUnitPreviewsFromLoadableOrdersAndRefreshesInBatches()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task ListingScanSeparatesSingleUnitPreviewsFromLoadableOrdersAndRefreshesInBatches(bool inactiveWindow)=>RunOnSta(()=>WithDashboard(async (_,s)=>
     {
         const int forge=10000002,amarr=10000043;
         var api=IsolateModules(s,1);
@@ -484,20 +486,27 @@ public sealed partial class DashboardRefreshTests
             return new HttpResponseMessage(HttpStatusCode.OK){Content=new StringContent(body)};
         };
         Task Run(string name)=>(Task)typeof(TradeView).GetMethod(name,System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance)!.Invoke(view,null)!;
-        var running=Run("RunScanAsync");
+        var window=inactiveWindow ? new Window { Content=view,ShowInTaskbar=false,ShowActivated=false,Opacity=0 } : null;
+        window?.Show();
         var status=Field<TextBlock>(view,"_historyText");
-        await WaitUntil(()=>status.Text.Contains("剩余 25 "),"首条成交历史和剩余数量");
-        Assert.False(Field<Button>(view,"_scanButton").IsEnabled);
-        Assert.False(grid.IsVisible);
-        grid.SelectedItem=grid.Items.Cast<TradeOpportunity>().Single(r=>r.TypeId==3);
-        var source=DependencyPropertyDescriptor.FromProperty(ItemsControl.ItemsSourceProperty,typeof(DataGrid))!;
-        int binds=0;
-        void Bound(object? sender,EventArgs e)=>binds++;
-        source.AddValueChanged(grid,Bound);
-        await Run("RunScanAsync");
-        await running;
-        source.RemoveValueChanged(grid,Bound);
-        Assert.Equal(1,binds);
+        try
+        {
+            var running=Run("RunScanAsync");
+            await WaitUntil(()=>status.Text.Contains("剩余 25 "),"首条成交历史和剩余数量");
+            Assert.False(Field<Button>(view,"_scanButton").IsEnabled);
+            Assert.Equal(inactiveWindow,grid.IsVisible);
+            Assert.False(window?.IsActive==true);
+            grid.SelectedItem=grid.Items.Cast<TradeOpportunity>().Single(r=>r.TypeId==3);
+            var source=DependencyPropertyDescriptor.FromProperty(ItemsControl.ItemsSourceProperty,typeof(DataGrid))!;
+            int binds=0;
+            void Bound(object? sender,EventArgs e)=>binds++;
+            source.AddValueChanged(grid,Bound);
+            await Run("RunScanAsync");
+            await running;
+            source.RemoveValueChanged(grid,Bound);
+            Assert.Equal(1,binds);
+        }
+        finally {window?.Close();}
         var selected=Assert.IsType<TradeOpportunity>(grid.SelectedItem);
         Assert.Equal(3,selected.TypeId);
         Assert.False(selected.IsListingPreview);

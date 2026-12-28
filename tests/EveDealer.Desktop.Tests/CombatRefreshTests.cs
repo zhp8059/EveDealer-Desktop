@@ -118,7 +118,8 @@ public sealed class CombatRefreshTests
             cache[key] = (value, clock() + Ttl);
             return value;
         }
-        public Task<T> ReadDefault<T>(string key) where T : class
+        public Func<string,Task<Identity>>? FetchAlliance { get; set; }
+        public async Task<T> ReadDefault<T>(string key) where T : class
         {
             Count(key);
             object value = key switch
@@ -126,11 +127,12 @@ public sealed class CombatRefreshTests
                 "universe/factions" => Array.Empty<Faction>(),
                 "fw/systems" => Array.Empty<Occupation>(),
                 "sovereignty/systems" => new Map([]),
+                _ when key.StartsWith("alliances/") && FetchAlliance!=null => await FetchAlliance(key),
                 _ => throw new InvalidOperationException("unexpected default feed " + key)
             };
             var typed = (T)value;
             cache[key] = (typed, clock() + Ttl);
-            return Task.FromResult(typed);
+            return typed;
         }
         public async Task<FwOverview> FetchOverviewAsync()
         {
@@ -386,6 +388,66 @@ public sealed class CombatRefreshTests
             finally { window.Close(); }
         });
     }
+
+    [Fact]
+    public Task EndedIncursionsResolveRecordedAlliancesWithoutBlockingOrChangingSovereignty() => RunOnSta(async () =>
+    {
+        using var lab=new Lab("萨沙入侵");
+        var feed=lab.Gateway;
+        var delayed=new TaskCompletionSource<Identity>(TaskCreationOptions.RunContinuationsAsynchronously);
+        feed.FetchAlliance=key=>key switch
+        {
+            "alliances/99003581"=>delayed.Task,
+            "alliances/99014986"=>throw new System.Net.Http.HttpRequestException(),
+            "alliances/99015350"=>Task.FromResult(new Identity("Detail Alliance","DET")),
+            _=>throw new InvalidOperationException(key)
+        };
+        IncursionHistoryItem Entry(long id,long alliance,string name="")=>new()
+        {
+            Id=id, FirstSeenAt=lab.Now.AddDays(-1), EndedAt=lab.Now,
+            Sov=new(){AllianceId=alliance,AllianceName=name}
+        };
+        feed.History.Items=[Entry(1,99003581),Entry(2,99003581),Entry(3,99014986),Entry(4,99003581,"旧名称")];
+        var grid=(DataGrid)typeof(CombatView).GetField("grid",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance)!.GetValue(lab.View)!;
+        string Owner(long id)
+        {
+            var row=grid.Items.Cast<object>().Single(x=>Equals(x.GetType().GetProperty("编号")!.GetValue(x),id));
+            return (string)row.GetType().GetProperty("主权")!.GetValue(row)!;
+        }
+        await lab.View.Page(null);
+        Assert.Equal("观测 · 联盟 #99003581",Owner(1));
+        Assert.Equal(1,feed.Calls.GetValueOrDefault("alliances/99003581"));
+        grid.SelectedIndex=1;
+        delayed.SetResult(new("Test Alliance","TST"));
+        await WaitUntil(()=>Owner(1)=="观测 · Test Alliance","history name");
+        Assert.Equal(Owner(1),Owner(2));
+        Assert.Equal(1,grid.SelectedIndex);
+        Assert.Equal("观测 · 联盟 #99014986",Owner(3));
+        Assert.Equal("观测 · 旧名称",Owner(4));
+        await lab.View.Page(null);
+        Assert.Equal(1,feed.Calls["alliances/99003581"]);
+        Assert.DoesNotContain("sovereignty/systems",feed.Calls.Keys);
+
+        feed.Detail.EndedAt=lab.Now;
+        feed.Detail.Sov=new(){AllianceId=99015350};
+        foreach(var system in feed.Detail.Systems)system.Sov=new(){AllianceId=99015350};
+        await lab.View.Detail(feed.Detail.Id);
+        Assert.Equal(feed.Detail.Systems.Count,lab.View.DetailRowCount);
+        Assert.Equal(1,feed.Calls["alliances/99015350"]);
+
+        var late=new TaskCompletionSource<Identity>(TaskCreationOptions.RunContinuationsAsynchronously);
+        feed.FetchAlliance=_=>late.Task;
+        feed.History.Items=[Entry(5,99014986)];
+        await lab.View.Page("two");
+        Assert.Equal("观测 · 联盟 #99014986",Owner(5));
+        feed.History.Items=[Entry(6,99003581)];
+        await lab.View.Page("three");
+        late.SetResult(new("Late Alliance","END"));
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Assert.Equal("观测 · Test Alliance",Owner(6));
+        await lab.View.Page("two");
+        Assert.Equal("观测 · Late Alliance",Owner(5));
+    });
 
     [Fact]
     public Task Incursion_history_page_and_detail_reuse_cache_then_refetch_after_ttl()
