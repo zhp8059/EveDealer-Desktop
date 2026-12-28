@@ -197,6 +197,8 @@ public sealed class EsiClient : IEsiClient
                 var reset=TryGetIntHeader(resp,"X-Esi-Error-Limit-Reset");
                 retry=resp.Headers.RetryAfter?.Delta??(resp.Headers.RetryAfter?.Date-DateTimeOffset.UtcNow);
                 ObserveLimits(path,code,remain,reset,retry);
+                if(resp.StatusCode==HttpStatusCode.PartialContent)
+                    throw new InvalidDataException("ESI 仅返回部分数据，保留上次快照。");
                 if(resp.IsSuccessStatusCode)
                     return new(resp.StatusCode,body,TryGetIntHeader(resp,"X-Pages"),remain,reset,resp.Content.Headers.Expires,resp.Headers.ETag?.Tag);
                 if(attempt>=maxRetries || code is not (420 or 429 or >=500))

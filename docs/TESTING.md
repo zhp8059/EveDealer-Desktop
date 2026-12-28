@@ -17,6 +17,10 @@
 
 ## 如何复测
 
+跨星域交易回归可用桌面测试筛选 `RouteSortingCoversAllRows`、`RouteInputsReject`、`InstantScanFills`、`ListingScanSeparates`、`ValeRouteUses`。分别核对单表滚动和排序、图表坐标与缺日、即时成交历史补齐、挂单分批与取消、静寂谷双向单站行情。滚动用例使用 26、105 和 5,749 条模拟结果，检查末行可见、重算后仍选中以及切换目的地时清空数据。
+
+3.7.5 增加可选的空闲测量。请在独立的全新副本中运行 `EveDealer.Desktop.exe --verify-all-views views.log --verify-idle`。自检结束前会依次记录切页后、再等待 4 秒后、最小化后的进程 CPU 时间和工作集。每次采样约 1.5 秒。CPU 时间是所有线程消耗的毫秒数，包含运行时编译开销，不能直接视作百分比。普通启动和未加 `--verify-idle` 的页面自检不会额外等待。
+
 仅对全新的程序副本运行。WPF 验收会生成测试数据库和配置，正常浏览不需要下列参数。若要检查四个新增页面，先将 EVE_VERIFY_FIXTURES 设为源码包中 tests/MaoshaPort.Tests/Fixtures 的绝对路径。
 
 ```powershell

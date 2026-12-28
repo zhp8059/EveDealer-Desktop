@@ -81,7 +81,7 @@ public sealed partial class DashboardRefreshTests(Xunit.Abstractions.ITestOutput
             var timer=Stopwatch.StartNew();
             await Task.Delay(1200);
             process.Refresh();
-            output.WriteLine($"pilots={count} idleMs={timer.ElapsedMilliseconds} cpuMs={(process.TotalProcessorTime-cpu).TotalMilliseconds:F1} rssMiB={process.WorkingSet64/1048576}");
+            output.WriteLine($"pilots={count} idleMs={timer.ElapsedMilliseconds} cpuMs={(process.TotalProcessorTime-cpu).TotalMilliseconds:F1} rssMiB={process.WorkingSet64/1048576} phase=after-open");
             using var cancel=new CancellationTokenSource();
             var aborted=sync.SyncIndustryAsync(s.Extended,null,cancel.Token);
             await esi.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -130,6 +130,18 @@ public sealed partial class DashboardRefreshTests(Xunit.Abstractions.ITestOutput
                 Assert.Equal(id,Assert.Single(s.Characters.GetIndustryJobs(id,"character")).JobId);
             Assert.Contains($"复用 {count}",await sync.SyncIndustryAsync(s.Extended,null,default));
             Assert.Equal(count,esi.Calls-before);
+            if(count==20)
+            {
+                await Task.Delay(4000);
+                process.Refresh();
+                cpu=process.TotalProcessorTime;
+                timer.Restart();
+                await Task.Delay(1200);
+                process.Refresh();
+                output.WriteLine($"pilots={count} idleMs={timer.ElapsedMilliseconds} cpuMs={(process.TotalProcessorTime-cpu).TotalMilliseconds:F1} rssMiB={process.WorkingSet64/1048576} phase=after-navigation");
+                Assert.Equal(0,esi.Active);
+                Assert.Equal(count,esi.Calls-before);
+            }
         }
         finally {shell.Close();}
     }));

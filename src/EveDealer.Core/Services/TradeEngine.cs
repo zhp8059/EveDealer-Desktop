@@ -156,8 +156,8 @@ public sealed class TradeEngine
         var ids=q.Length>0 ? items.Keys : null;
         var askBook = originRegion==Vale?CentralLevels(central!,false,ids):_db.LoadOrderBookByType(originRegion,false,ids,cancel);
         var bidBook = destinationRegion==Vale?CentralLevels(central!,!p.ListingMode,ids):_db.LoadOrderBookByType(destinationRegion,!p.ListingMode,ids,cancel);
-        var hist = _db.LoadRecent30DayHistory(destinationRegion);
-        var historyFreshness = p.ListingMode ? _db.LoadMarketHistoryFreshness(destinationRegion) : null;
+        var hist = _db.LoadRecent30DayHistory(destinationRegion,true,out var historyFreshness,
+            askBook.Keys.Where(bidBook.ContainsKey));
         var latest=_db.GetHubStamps();
         if((originRegion!=Vale && latest.GetValueOrDefault(originRegion)!=a.StampUnix) ||
            (destinationRegion!=Vale && latest.GetValueOrDefault(destinationRegion)!=b.StampUnix))
@@ -189,7 +189,10 @@ public sealed class TradeEngine
             }
 
             var hasHist = hist.TryGetValue(tid, out var h);
-            double? daily = hasHist ? h.DailyVolume : null;
+            bool known=historyFreshness!.TryGetValue(tid,out var source) && source.Fetched>0 &&
+                source.Fetched<=now && source.Expires>source.Fetched;
+            bool current=known && source.Expires>now;
+            double? daily = hasHist ? h.DailyVolume : current ? 0 : null;
             double? avg30 = hasHist ? h.WeightedAvg : null;
 
             IReadOnlyList<OrderLevel> effectiveBids = rawBids;
@@ -198,10 +201,8 @@ public sealed class TradeEngine
             if (p.ListingMode)
             {
                 int capQty;
-                bool known=historyFreshness!.TryGetValue(tid,out var source) && source.Fetched>0 &&
-                    source.Fetched<=now && source.Expires>source.Fetched;
                 // Backfill every quoted item on the selected route, independent of profit and loading filters.
-                if (!known || source.Expires<=now) pending.Add((tid,rawBids.Count));
+                if (!current) pending.Add((tid,rawBids.Count));
                 if (!known || source.Expires<=now && !p.AllowStale)
                 {
                     // A sell order provides a price, never proof of demand.
@@ -257,6 +258,9 @@ public sealed class TradeEngine
                 Inc("筛选排除");
                 continue;
             }
+            // Instant trades need history only after a profitable match, before volume and age filters.
+            if (!p.ListingMode && !current && matched.NetProfit>=p.MinProfit)
+                pending.Add((tid,rawBids.Count));
             if (preview)
             {
                 if (legacyListing || p.MinDailyVolume > 0 || p.MaxSellDays > 0 || matched.NetProfit < p.MinProfit)
@@ -284,14 +288,20 @@ public sealed class TradeEngine
             if(preview) notes.Add("单件试算·待核验");
             else if(p.ListingMode)
             {
-                itemValidUntil=Math.Min(validUntil,historyFreshness![tid].Expires);
-                if(!legacyListing && itemValidUntil<=now)notes.Add("历史过期·仅回放");
+                // Quote deadlines are inclusive, the history expiry is the first invalid second.
+                itemValidUntil=Math.Min(validUntil,historyFreshness![tid].Expires-1);
+                if(!legacyListing && historyFreshness[tid].Expires<=now)notes.Add("历史过期·仅回放");
                 notes.Add("挂单估算");
             }
             if (!synchronized) notes.Add("两站不同步");
             if (stale && !legacyListing) notes.Add("过期");
             if (abnormal && !legacyListing) notes.Add("异常价");
-            if (!daily.HasValue && !p.ListingMode) notes.Add("缺历史");
+            if (!p.ListingMode)
+            {
+                if (!daily.HasValue) notes.Add("缺历史");
+                else if (!current) notes.Add(known ? "历史过期" : "历史未核验");
+                else if (daily==0) notes.Add("近30天无成交");
+            }
 
             (preview ? previews : results).Add(new TradeOpportunity(
                 tid,
@@ -322,6 +332,7 @@ public sealed class TradeEngine
                       (previews.Count>0 ? $" · 单件试算 {previews.Count:N0} 项（缺有效历史，不装货）" : "") +
                       (stats.Count > 0 ? " | " + string.Join(" · ", stats.Select(kv => $"{kv.Key} {kv.Value:N0}")) : "");
         if (stale) summary+=" · 已过期，仅供回放";
+        else if(legacyListing && results.Any(r=>r.ValidUntilUnix<now))summary+=" · 含过期历史，仅供回放，相关行不装货";
         if (!synchronized) summary+=" · 采集相差超过 5 分钟，暂停装货";
         if (legacyListing)
             summary += $" | 旧工作台挂单口径：计划 {p.ListingPlanDays} 天，预计占星域成交量 {p.ListingVolumeSharePercent:0.##}%";
@@ -483,26 +494,18 @@ public sealed class TradeEngine
         var rows=new List<RegionalHistoryRow>();
         foreach(var hub in MarketSyncService.HistoryHubs(typeId))
         {
-            var freshness=_db.LoadMarketHistoryFreshness(hub.RegionId);
-            if(!freshness.TryGetValue(typeId,out var provenance))
+            if(_db.RegionalHistory(hub.RegionId,typeId,cutoff,today) is not {} provenance)
             {
                 rows.Add(new(hub.RegionId,hub.ShortName,hub.Name,days,null,null,null,RegionalHistoryState.NotCached));
                 continue;
             }
-            if(provenance.Fetched>now.ToUnixTimeSeconds() || provenance.Expires<provenance.Fetched)
+            if(provenance.Fetched<=0 || provenance.Fetched>now.ToUnixTimeSeconds() || provenance.Expires<=provenance.Fetched)
             {
                 rows.Add(new(hub.RegionId,hub.ShortName,hub.Name,days,null,null,null,RegionalHistoryState.InvalidTime));
                 continue;
             }
-            long volume=0;double value=0;
-            foreach(var r in _db.GetTypeHistory(hub.RegionId,typeId))
-            {
-                if(!DateOnly.TryParse(r.Date,out var date) || date>=today || date<cutoff)continue;
-                volume+=r.Volume;value+=r.Volume*r.Average;
-            }
-            double? average=volume>0?value/volume:null;
-            var state=provenance.Expires<=now.ToUnixTimeSeconds()?RegionalHistoryState.Expired:average.HasValue?RegionalHistoryState.Available:RegionalHistoryState.NoTrades;
-            rows.Add(new(hub.RegionId,hub.ShortName,hub.Name,days,volume,average,provenance.Fetched,state));
+            var state=provenance.Expires<=now.ToUnixTimeSeconds()?RegionalHistoryState.Expired:provenance.Average.HasValue?RegionalHistoryState.Available:RegionalHistoryState.NoTrades;
+            rows.Add(new(hub.RegionId,hub.ShortName,hub.Name,days,provenance.Volume,provenance.Average,provenance.Fetched,state));
         }
         return rows;
     }

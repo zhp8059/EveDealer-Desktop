@@ -400,13 +400,14 @@ public sealed class CharacterSyncService
             {
                 var path = $"/characters/{characterId}/orders/";
                 var oResp = await _esi.GetAsync(path, bearerToken: accessToken, ct: ct);
-                foreach (var o in await ReadPagesAsync<EsiOrderDto>(_esi,path,accessToken,ct,firstPage:oResp))
+                var times=new PageTimes();
+                foreach (var o in await ReadPagesAsync<EsiOrderDto>(_esi,path,accessToken,ct,times:times,firstPage:oResp))
                     activeOrders.Add(NormalizeOrder(characterId, o, true));
                 if(activeOrders.Any(o=>o.OrderId<=0 || o.TypeId<=0 || o.VolumeRemain<0 || o.Price<=0 || !double.IsFinite(o.Price)) ||
                    activeOrders.DistinctBy(o=>o.OrderId).Count()!=activeOrders.Count)
                     throw new InvalidDataException("当前订单存在无效或重复记录");
                 ct.ThrowIfCancellationRequested();
-                _chars.ReplaceCharacterOrders(characterId, true, activeOrders, oResp.Expires);
+                _chars.ReplaceCharacterOrders(characterId, true, activeOrders, times.Latest);
                 ordersSynced = true;
 
                 var history = await ReadPagesAsync<EsiOrderDto>(_esi,path+"history/",accessToken,ct,requirePages:true);
@@ -491,13 +492,13 @@ public sealed class CharacterSyncService
             assets.Count(a=>a.TypeId!=29668), blueprints.Count, jobs, activeOrders.Count(o=>!o.IsCorporation), skills.Count, wallet, warnings, notice);
     }
 
-    internal sealed class AssetPages
+    internal sealed class PageTimes
     {
-        public long? Expires;
-        public bool Incomplete;
+        public long Earliest=long.MaxValue;
+        public DateTimeOffset? Latest;
     }
 
-    internal static async Task<List<T>> ReadPagesAsync<T>(IEsiClient esi,string path,string? token,CancellationToken ct,bool completed=false,bool requirePages=false,AssetPages? assets=null,int? marketType=null,EsiResponse? firstPage=null)
+    internal static async Task<List<T>> ReadPagesAsync<T>(IEsiClient esi,string path,string? token,CancellationToken ct,bool completed=false,bool requirePages=false,PageTimes? times=null,int? marketType=null,EsiResponse? firstPage=null)
     {
         async Task<(List<T> Rows,int Pages)> Page(int page,int? expected)
         {
@@ -510,20 +511,22 @@ public sealed class CharacterSyncService
                 if(type>0)query["type_id"]=type.ToString();
             }
             var response=page==1 && firstPage!=null ? firstPage : await esi.GetAsync(path,query,token,ct:ct);
+            if(response.StatusCode!=System.Net.HttpStatusCode.OK)
+                throw new InvalidDataException("分页响应不完整，保留上次快照");
             if (response.XPages is null && (requirePages || typeof(T)==typeof(EsiAssetDto) || typeof(T)==typeof(EsiBlueprintDto)))
                 throw new InvalidDataException("分页数缺失，保留上次快照");
             var total=response.XPages??1;
             if(total<1 || total>10000 || (expected.HasValue && total!=expected))
                 throw new InvalidDataException("分页总数异常或发生变化，保留上次快照");
             var rows=EsiClient.Deserialize<List<T>>(response.Body);
-            if(total>1 && rows.Count==0 && typeof(T)!=typeof(EsiAssetDto))throw new InvalidDataException("分页内容为空，保留上次快照");
-            if (assets != null)
+            if(total>1 && rows.Count==0)throw new InvalidDataException("分页内容为空，保留上次快照");
+            if (times != null)
             {
-                lock (assets)
+                lock (times)
                 {
-                    var expiry=response.Expires?.ToUnixTimeSeconds() ?? 0;
-                    assets.Expires=Math.Min(assets.Expires??long.MaxValue,expiry);
-                    assets.Incomplete |= total>1 && rows.Count==0;
+                    // Stock deductions need every page fresh. Orders may lag until the last page expires.
+                    times.Earliest=Math.Min(times.Earliest,response.Expires?.ToUnixTimeSeconds()??0);
+                    if(times.Latest==null || response.Expires>times.Latest)times.Latest=response.Expires;
                 }
             }
             return (rows,total);
@@ -647,8 +650,8 @@ public sealed class CharacterSyncService
     static async Task<List<AssetRow>> ReadAssetsAsync(IEsiClient esi,CharacterStore chars,long id,bool corp,string token,CancellationToken ct,long? viewer=null)
     {
         var owner=corp?"corporation":"character";
-        var pages=new AssetPages();
-        var rows=await ReadPagesAsync<EsiAssetDto>(esi,$"/{owner}s/{id}/assets/",token,ct,assets:pages);
+        var times=new PageTimes();
+        var rows=await ReadPagesAsync<EsiAssetDto>(esi,$"/{owner}s/{id}/assets/",token,ct,times:times);
         var seen = new HashSet<long>(rows.Count);
         foreach (var a in rows)
             if(a.ItemId<=0 || a.TypeId<=0 || a.Quantity<=0 || a.LocationId<=0 || !seen.Add(a.ItemId))
@@ -656,7 +659,7 @@ public sealed class CharacterSyncService
         var result=rows.Select(a=>new AssetRow(id,owner,a.ItemId,a.TypeId,a.LocationId,a.LocationType??"",
             a.LocationFlag??"",a.Quantity,a.IsSingleton,a.IsBlueprintCopy??false)).ToList();
         ct.ThrowIfCancellationRequested();
-        chars.ReplaceAssets(id,owner,result,pages.Expires,pages.Incomplete,viewer);
+        chars.ReplaceAssets(id,owner,result,times.Earliest,viewer:viewer);
         return result;
     }
 

@@ -93,7 +93,8 @@ public sealed partial class DashboardRefreshTests
     [Fact]
     public Task CorpDashboardResolvesFuelJobsAndMoonsFromLocalSnapshots()=>RunOnSta(()=>WithDashboard(async (_,s)=>
     {
-        var api=IsolateModules(s,2);
+        var api=IsolateModules(s,3);
+        s.Characters.UpsertCharacter(new(3,"P3",998,"Other",0,0,"[]",0,0,1));
         using(var db=new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={s.Db.DbPath};Pooling=False"))
         {
             db.Open();
@@ -121,10 +122,10 @@ public sealed partial class DashboardRefreshTests
                     [{"structure_id":1000000000001,"name":"Lab","type_id":35825,"system_id":30000259,"state":"shield_vulnerable","services":[{"name":"Research","state":"online"}]},
                      {"structure_id":1000000000002,"name":"Miner","type_id":81826,"system_id":30000259,"services":[{"name":"Moon Drilling","state":"online"}]}]
                     """,
-                "/corporations/999/industry/jobs/" => """
-                    [{"job_id":1,"activity_id":1,"facility_id":1000000000001,"runs":900,"status":"delivered","end_date":"2020-10-01T00:00:00Z"},
-                     {"job_id":2,"activity_id":1,"facility_id":1000000000001,"runs":2,"status":"active","end_date":"2099-10-01T00:00:00Z"}]
-                    """,
+                "/corporations/999/industry/jobs/" => System.Text.Json.JsonSerializer.Serialize(
+                    Enumerable.Range(1,91).Select(id=>new{job_id=id,activity_id=1,facility_id=1000000000001L,
+                        runs=id==91?2:1,status=id==91?"active":"delivered",
+                        end_date=id==91?"2099-10-01T00:00:00Z":"2020-10-01T00:00:00Z"})),
                 "/corporation/999/mining/extractions/" => """[{"structure_id":1000000000002,"moon_id":40016269,"chunk_arrival_time":"2099-10-01T00:00:00Z"}]""",
                 "/corporation/999/mining/observers/" => """[{"observer_id":1000000000003,"observer_type":"structure"}]""",
                 "/corporation/999/mining/observers/1000000000003/" => """[{"character_id":2100000012,"type_id":34,"quantity":5,"last_updated":"2026-12-01"}]""",
@@ -155,6 +156,7 @@ public sealed partial class DashboardRefreshTests
             Assert.Contains("屹立三岛研究实验室",Field<TextBox>(view,"_structureDetailBox").Text);
             Assert.Equal(8400d,Cell("_structureGrid","CostPerDay",1));
             var viewers=Field<ComboBox>(view,"_viewerCombo");
+            Assert.Equal(2,viewers.Items.Count);
             var requests=api.Paths.Count;
             viewers.SelectedIndex=1;
             Assert.Null(Cell("_structureGrid","FuelPerDay"));
@@ -165,6 +167,7 @@ public sealed partial class DashboardRefreshTests
             tabs.SelectedIndex=0;
             await PressRefresh(refresh);
             Assert.Equal(1,Cell("_facilityGrid","Jobs"));
+            Assert.Equal(91,Field<DataGrid>(view,"_jobGrid").Items.Count);
             Assert.Equal(2L,Cell("_facilityGrid","Runs"));
             Assert.Equal("已交付",Cell("_jobGrid","StatusLabel",1));
             Assert.Equal("—",Cell("_jobGrid","RemainingText",1));

@@ -278,14 +278,21 @@ public sealed class MarketSyncService
             $"/markets/{regionId}/history/",
             new Dictionary<string, string> { ["type_id"] = typeId.ToString() },
             ct: ct);
+        if(resp.StatusCode!=System.Net.HttpStatusCode.OK)
+            throw new InvalidDataException("成交历史响应不完整，保留原有记录。");
         var dto = EsiClient.Deserialize<List<EsiHistoryDto>>(resp.Body);
+        var days=new HashSet<string>();
+        if(dto.Any(h=>h==null || !days.Add(h.Date) || h.Volume<0 || h.OrderCount<0 ||
+            !double.IsFinite(h.Average) || h.Average<=0 || !double.IsFinite(h.Highest) ||
+            !double.IsFinite(h.Lowest) || h.Lowest<0 || h.Highest<0))
+            throw new InvalidDataException("成交历史日期重复或数据无效，保留原有记录。");
         var rows = dto.Select(h => new MarketHistoryRow(
             regionId, typeId, h.Date, h.Average, h.Highest, h.Lowest, h.OrderCount, h.Volume)).ToList();
         var now = DateTimeOffset.UtcNow;
         var nextUtcDay = new DateTimeOffset(now.UtcDateTime.Date.AddDays(1), TimeSpan.Zero);
         var expires = resp.Expires.HasValue && resp.Expires.Value > nextUtcDay ? resp.Expires.Value : nextUtcDay;
         await SaveAsync(()=>_db.UpsertMarketHistory(regionId, typeId, rows, now.ToUnixTimeSeconds(), expires.ToUnixTimeSeconds(),
-            confirmedEmpty:resp.StatusCode==System.Net.HttpStatusCode.OK && dto.Count==0),ct);
+            confirmedEmpty:dto.Count==0),ct);
         return rows;
     }
 
@@ -336,6 +343,6 @@ public sealed class MarketSyncService
         [JsonPropertyName("highest")] public double Highest { get; set; }
         [JsonPropertyName("lowest")] public double Lowest { get; set; }
         [JsonPropertyName("order_count")] public long OrderCount { get; set; }
-        [JsonPropertyName("volume")] public long Volume { get; set; }
+        [JsonPropertyName("volume")] public long Volume { get; set; } = -1;
     }
 }

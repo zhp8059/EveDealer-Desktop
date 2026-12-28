@@ -15,7 +15,7 @@ namespace EveDealer.Desktop.Views;
 
 /// <summary>
 /// 1:1 复刻老版 desktop/dealer_ui/routes.py（跨星域机会）：
-/// 即时成交/挂单估算切换、起终点互换、12 项参数筛选、12 列分页表格、共享预算装货清单与底部历史明细（不跳转新页）。
+/// 即时成交/挂单估算切换、起终点互换、12 项参数筛选、12 列滚动表格、共享预算装货清单与底部历史明细（不跳转新页）。
 /// </summary>
 public sealed class TradeView : UserControl
 {
@@ -25,7 +25,7 @@ public sealed class TradeView : UserControl
     private long? _reader;
 
     private readonly RadioButton _instantRadio = new() { Content = "即时成交", IsChecked = true, GroupName = "TradeMode", Margin = new Thickness(0, 0, 10, 0),
-        ToolTip = "本页读取主程序自己的行情快照，即时成交按逐档买卖盘撮合。独立工作台另行计价，两个页面的数值不可直接互认。" };
+        ToolTip = "按两站买卖盘逐档撮合，自动补齐候选商品的目的星域成交历史。日均量按最近 30 个完整 UTC 日计算，占用天数为数量除以日均量。" };
     private readonly RadioButton _listingRadio = new() { Content = "挂单估算", GroupName = "TradeMode", Margin = new Thickness(0, 0, 10, 0),
         ToolTip = "以目的站最低卖价试算。扫描时自动分批补齐全部候选商品的目的星域成交历史。取消后保留已保存的历史，单件试算不计入装货清单。" };
     private readonly ComboBox _originCombo = new() { Width = 175 };
@@ -58,9 +58,8 @@ public sealed class TradeView : UserControl
     private readonly DataGrid _grid = new() { IsReadOnly=true, AutoGenerateColumns=false };
     private DataGridColumn? _sortColumn;
     private ListSortDirection _sortDirection;
-    private readonly TextBlock _pageLabel = new() { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 8, 0), Text = "第 0 / 0 页" };
     private readonly ComboBox _strategyCombo = new() { Width = 105 };
-    private readonly TextBlock _detailBar = new() { Margin = new Thickness(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, Opacity = 0.9, Text = "选中一行后显示该商品在终点的成交历史摘要。" };
+    private readonly TextBlock _detailBar = new() { Margin = new Thickness(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap, Opacity = 0.9, Text = "选中一行后显示该商品在终点的成交历史摘要。" };
     private readonly RadioButton _metricAvgRadio = new() { Content = "均价", IsChecked = true, GroupName = "RouteChartMetric", Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
     private readonly RadioButton _metricVolRadio = new() { Content = "成交量", GroupName = "RouteChartMetric", Margin = new Thickness(0, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center };
     private readonly RadioButton _days7Radio = new() { Content = "7 天", GroupName = "RouteChartDays", Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
@@ -80,11 +79,11 @@ public sealed class TradeView : UserControl
 
     private IReadOnlyList<TradeOpportunity> _allRows = [];
     private IReadOnlyList<ManifestItem> _lastManifest = [];
-    private List<(string Date, double Value)> _chartPoints = [];
+    private readonly List<(DateOnly Date, double Value)> _chartPoints = [];
+    private DateOnly _chartStart;
+    private int HistoryDays => _days7Radio.IsChecked == true ? 7 : _days90Radio.IsChecked == true ? 90 : 30;
     private readonly string _watchPath;
     private Dictionary<string, double> _watchMap = new(StringComparer.Ordinal);
-    private int _pageIndex;
-    private const int PageSize = 100;
 
     internal void RefreshFees()
     {
@@ -206,7 +205,7 @@ public sealed class TradeView : UserControl
         _grid.Columns.Add(new DataGridTextColumn { Header = "利润/m³", Binding = new Binding(nameof(TradeOpportunity.ProfitPerM3)) { StringFormat = "N1" }, Width = 88 });
         _grid.Columns.Add(new DataGridTextColumn { Header = "占用 m³", Binding = new Binding(nameof(TradeOpportunity.TotalVolume)) { StringFormat = "N1" }, Width = 80 });
         _grid.Columns.Add(new DataGridTextColumn { Header = "订单数", Binding = new Binding(nameof(TradeOpportunity.OrderCount)), Width = 62 });
-        _grid.Columns.Add(new DataGridTextColumn { Header = "日均量", Binding = new Binding(nameof(TradeOpportunity.DailyVolume)) { StringFormat = "N1", TargetNullValue="—" }, Width = 70 });
+        _grid.Columns.Add(new DataGridTextColumn { Header = "星域日均量", Binding = new Binding(nameof(TradeOpportunity.DailyVolume)) { StringFormat = "N1", TargetNullValue="—" }, Width = 90 });
         _grid.Columns.Add(new DataGridTextColumn { Header = "占用天数", Binding = new Binding(nameof(TradeOpportunity.EstimatedDays)) { StringFormat = "N1", TargetNullValue="—" }, Width = 76 });
         _grid.Columns.Add(new DataGridTextColumn { Header = "提示", Binding = new Binding(nameof(TradeOpportunity.Note)), Width = 140 });
         BusinessWorkspace.FitColumns(_grid);
@@ -219,17 +218,9 @@ public sealed class TradeView : UserControl
         Grid.SetRow(_grid, 5);
         layout.Children.Add(_grid);
 
-        // 分页 + 装货 + 更新历史
+        // 装货 + 更新历史
         var r6 = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
-        var btnPrev = new Button { Content = "上一页" };
-        btnPrev.Click += (_, _) => TurnPage(-1);
-        var btnNext = new Button { Content = "下一页" };
-        btnNext.Click += (_, _) => TurnPage(1);
-        r6.Children.Add(btnPrev);
-        r6.Children.Add(_pageLabel);
-        r6.Children.Add(btnNext);
-
-        _strategyCombo.Margin = new Thickness(10, 0, 6, 0);
+        _strategyCombo.Margin = new Thickness(0, 0, 6, 0);
         r6.Children.Add(_strategyCombo);
         var btnManifest = new Button { Content = "生成装货清单", Margin = new Thickness(0, 0, 6, 0) };
         btnManifest.Click += (_, _) => BuildManifestDialog();
@@ -239,7 +230,11 @@ public sealed class TradeView : UserControl
         btnCopy.Click += (_, _) =>
         {
             if (_lastManifest.Count == 0) { MessageBox.Show("请先点击「生成装货清单」。", "提示"); return; }
-            if (_allRows.Count==0 || _allRows.Where(r=>_lastManifest.Any(m=>m.TypeId==r.TypeId)).Any(r=>!r.CanLoad(DateTimeOffset.UtcNow.ToUnixTimeSeconds())))
+            var now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var required=_lastManifest.Select(m=>m.TypeId).ToHashSet();
+            foreach(var row in _allRows)
+                if(row.CanLoad(now))required.Remove(row.TypeId);
+            if (required.Count!=0)
             {
                 ClearScan();
                 _infoText.Text="盘口已过期，请同步后重新生成清单。";
@@ -320,7 +315,7 @@ public sealed class TradeView : UserControl
         var filters = GroupRows("税费、成交量与挂单筛选", r2, r3);
         var history = GroupRows("价格与成交量历史", r7, chartBorder);
         BusinessWorkspace.AlternatePanels(layout, filters, history);
-        layout.SizeChanged += (_, e) => _chartCanvas.Height = e.NewSize.Height < 560 ? 80 : 115;
+        layout.SizeChanged += (_, e) => _chartCanvas.Height = e.NewSize.Height < 560 ? 92 : 135;
         Content = layout;
         _originCombo.SelectionChanged += InputsChanged;
         _destCombo.SelectionChanged += InputsChanged;
@@ -355,7 +350,7 @@ public sealed class TradeView : UserControl
     {
         _services.Db.AuthorizationChanged-=AuthorizationChanged;
         _scan?.Cancel();
-        _scanButton.IsEnabled=true;
+        _scanButton.IsEnabled=_syncRoute.IsEnabled;
         _historyText.Visibility=Visibility.Collapsed;
         _central=null;
         _reader=null;
@@ -363,7 +358,6 @@ public sealed class TradeView : UserControl
         _lastManifest=[];
         _grid.ItemsSource=null;
         _detailBar.Text="";
-        _pageLabel.Text="第 0 / 0 页";
         _infoText.Text="路线或参数已变更，请重新扫描。";
     }
 
@@ -387,6 +381,7 @@ public sealed class TradeView : UserControl
 
         var title=$"同步路线 {origin.ShortName} → {dest.ShortName}";
         _syncRoute.IsEnabled=false;
+        _scanButton.IsEnabled=false;
         _syncRoute.Content="同步中…";
         _infoText.Text="";
         _syncText.Visibility=Visibility.Visible;
@@ -441,6 +436,7 @@ public sealed class TradeView : UserControl
         finally
         {
             _syncRoute.IsEnabled=true;
+            _scanButton.IsEnabled=true;
             _syncRoute.Content="同步整条路线";
             if(!completed && !failed)_syncText.Text=title+" 未完成，可重新同步。";
         }
@@ -449,22 +445,22 @@ public sealed class TradeView : UserControl
 
     private TradeParams ReadParams() => new()
     {
-        Cash = ParseDouble(_cashBox.Text, 1e8),
-        Cargo = ParseDouble(_cargoBox.Text, 10000),
-        FreightPerM3 = ParseDouble(_freightBox.Text, 0),
-        SlippagePercent = ParseDouble(_slipBox.Text, 1.0),
-        SalesTaxPercent = ParseDouble(_taxBox.Text, double.NaN),
-        BrokerFeePercent = ParseDouble(_brokerBox.Text, double.NaN),
-        MinProfit = ParseDouble(_minProfitBox.Text, 0),
-        MinRoiPercent = ParseDouble(_minRoiBox.Text, 0),
-        MinDensity = ParseDouble(_minDensityBox.Text, 0),
-        MinDailyVolume = ParseDouble(_minDailyBox.Text, 0),
-        MinOrders = (int)ParseDouble(_minOrdersBox.Text, 0),
-        MaxSellDays = (int)ParseDouble(_maxDaysBox.Text, 0),
+        Cash = Number(_cashBox, "资金"),
+        Cargo = Number(_cargoBox, "货舱"),
+        FreightPerM3 = Number(_freightBox, "运费"),
+        SlippagePercent = Number(_slipBox, "滑点"),
+        SalesTaxPercent = Number(_taxBox, "税率"),
+        BrokerFeePercent = Number(_brokerBox, "挂单费"),
+        MinProfit = Number(_minProfitBox, "最低净利"),
+        MinRoiPercent = Number(_minRoiBox, "ROI"),
+        MinDensity = Number(_minDensityBox, "利润/m³"),
+        MinDailyVolume = Number(_minDailyBox, "日均量"),
+        MinOrders = (int)Number(_minOrdersBox, "目的订单数", integer:true),
+        MaxSellDays = (int)Number(_maxDaysBox, "最多天数", integer:true),
         ListingMode = _listingRadio.IsChecked == true,
         LegacyListingCompatibility = _legacyListingCheck.IsChecked == true,
-        ListingPlanDays = (int)ParseDouble(_listingDaysBox.Text, 7),
-        ListingVolumeSharePercent = ParseDouble(_listingShareBox.Text, 10),
+        ListingPlanDays = _listingRadio.IsChecked==true && _legacyListingCheck.IsChecked==true ? (int)Number(_listingDaysBox, "计划天数", integer:true) : 7,
+        ListingVolumeSharePercent = _listingRadio.IsChecked==true && _legacyListingCheck.IsChecked==true ? Number(_listingShareBox, "占星域量") : 10,
         AllowAbnormalPrice = _abnormalCheck.IsChecked == true,
         AllowStale = _staleCheck.IsChecked == true
     };
@@ -475,6 +471,7 @@ public sealed class TradeView : UserControl
     private async Task ScanAsync(bool updateHistory)
     {
         if (_originCombo.SelectedItem is not HubInfo origin || _destCombo.SelectedItem is not HubInfo dest) return;
+        var restore=updateHistory ? null : _grid.SelectedItem as TradeOpportunity;
         ClearScan();
         using var scan = _scan = new CancellationTokenSource();
         _scanButton.IsEnabled=false;
@@ -482,6 +479,7 @@ public sealed class TradeView : UserControl
         {
             _host.UpdateRouteBadge(origin.RegionId, dest.RegionId);
             var parameters = ReadParams();
+            TradeEngine.Validate(parameters);
             var query = _queryBox.Text;
             _infoText.Text = "正在扫描本地盘口…";
             bool vale=origin.RegionId==RegionalMarket.Vale || dest.RegionId==RegionalMarket.Vale;
@@ -497,18 +495,22 @@ public sealed class TradeView : UserControl
                 && ReferenceEquals(_originCombo.SelectedItem,origin) && ReferenceEquals(_destCombo.SelectedItem,dest);
             void Display()
             {
-                var page=_pageIndex;
+                var selected=_grid.SelectedItem as TradeOpportunity ?? restore;
+                bool follow=restore!=null || (selected!=null && _grid.ItemContainerGenerator.ContainerFromItem(selected)!=null);
                 _central=snapshot;
                 _allRows = res.ListingPreviews.Count==0 ? ApplyWatchNotes(dest.RegionId,res.Opportunities)
                     : [..res.Opportunities,..res.ListingPreviews];
                 _lastManifest = [];
                 _infoText.Text = (parameters.ListingMode ? "挂单估算 · " : "即时撮合 · ")+res.SummaryText;
+                _grid.ItemsSource=_allRows;
                 if(_sortColumn!=null)SortRows(_sortColumn,false);
-                else RenderPage();
-                if(_pageIndex!=page){_pageIndex=page;RenderPage();}
+                if(selected!=null && _allRows.FirstOrDefault(row=>row.TypeId==selected.TypeId) is {} match)
+                {
+                    _grid.SelectedItem=match;
+                    if(follow)_grid.ScrollIntoView(match);
+                }
             }
             if(!Current())return;
-            _pageIndex=0;
             Display();
             var pending=res.PendingListingHistory;
             if(!updateHistory || pending.Count==0)return;
@@ -528,13 +530,15 @@ public sealed class TradeView : UserControl
                 shown=updated;
                 Display();
             }
-            await _host.RunReadAsync($"挂单估算 · {dest.ShortName}成交历史",async (progress,ct)=>{
+            var mode=parameters.ListingMode ? "挂单估算" : "即时成交";
+            await _host.RunReadAsync($"{mode} · {dest.ShortName}成交历史",async (progress,ct)=>{
                 using var linked=CancellationTokenSource.CreateLinkedTokenSource(scan.Token,ct);
                 var options=new ParallelOptions{MaxDegreeOfParallelism=2,CancellationToken=linked.Token};
                 var paint=new MainWindow.TaskProgress(Dispatcher,x=>{
                     if(Current() && !finished)_historyText.Text=x.Message;
                 });
                 int batch=0;
+                bool deferred=false;
                 foreach(var ids in pending.Chunk(batchSize))
                 {
                     linked.Token.ThrowIfCancellationRequested();
@@ -559,9 +563,13 @@ public sealed class TradeView : UserControl
                             progress.Report(value);
                         }
                     });
-                    if(batch==1 || batch%4==0)await Recalculate();
+                    if(batch==1 || batch%4==0 || deferred)
+                    {
+                        deferred=!_grid.IsVisible || Window.GetWindow(_grid)?.WindowState==WindowState.Minimized;
+                        if(!deferred)await Recalculate();
+                    }
                 }
-            },resourceKey:$"listing-history:{dest.RegionId}");
+            },resourceKey:$"route-history:{dest.RegionId}");
             finished=true;
             if(!Current())return;
             _historyText.Text=Status(done<pending.Count ? "已停止" : updated==done ? "已补齐" : "已处理");
@@ -576,7 +584,7 @@ public sealed class TradeView : UserControl
             if (_scan == scan)
             {
                 _scan = null;
-                _scanButton.IsEnabled=true;
+                _scanButton.IsEnabled=_syncRoute.IsEnabled;
             }
         }
     }
@@ -587,139 +595,129 @@ public sealed class TradeView : UserControl
             _sortDirection=column==_sortColumn && _sortDirection==ListSortDirection.Ascending
                 ? ListSortDirection.Descending : ListSortDirection.Ascending;
         _sortColumn=column;
-        var view=new ListCollectionView(_allRows.ToList());
+        var view=_grid.Items;
         using(view.DeferRefresh())
         {
+            view.SortDescriptions.Clear();
             view.SortDescriptions.Add(new(nameof(TradeOpportunity.IsListingPreview),ListSortDirection.Ascending));
             view.SortDescriptions.Add(new(column.SortMemberPath,_sortDirection));
             view.SortDescriptions.Add(new(nameof(TradeOpportunity.TypeId),ListSortDirection.Ascending));
         }
-        _allRows=view.Cast<TradeOpportunity>().ToList();
-        _pageIndex=0;
-        RenderPage();
-    }
-
-    private void RenderPage()
-    {
-        var totalPages = Math.Max(1, (_allRows.Count + PageSize - 1) / PageSize);
-        _pageIndex = Math.Clamp(_pageIndex, 0, totalPages - 1);
-        _grid.ItemsSource = _allRows.Skip(_pageIndex * PageSize).Take(PageSize).ToList();
-        foreach(var column in _grid.Columns)column.SortDirection=column==_sortColumn?_sortDirection:null;
-        _pageLabel.Text = _allRows.Count == 0 ? "第 0 / 0 页" : $"第 {_pageIndex + 1} / {totalPages} 页（共 {_allRows.Count:N0} 项）";
-    }
-
-    private void TurnPage(int delta)
-    {
-        if (_allRows.Count == 0) return;
-        _pageIndex += delta;
-        RenderPage();
+        foreach(var c in _grid.Columns)c.SortDirection=c==_sortColumn?_sortDirection:null;
     }
 
     private void UpdateInlineDetail()
     {
+        _chartPoints.Clear();
         if (_grid.SelectedItem is not TradeOpportunity opp || _destCombo.SelectedItem is not HubInfo dest)
         {
-            _chartPoints = [];
+            _detailBar.Text="";
             DrawHistoryChart();
             return;
         }
-        var hist = _services.Db.GetTypeHistory(dest.RegionId, opp.TypeId);
+        var hist = _services.Db.GetTypeHistory(dest.RegionId, opp.TypeId,out var checkedAt);
         if (hist.Count == 0)
         {
-            _chartPoints = [];
             DrawHistoryChart();
-            _detailBar.Text = $"{opp.Name}（ID {opp.TypeId}）：{dest.ShortName} 暂无本地成交历史，可点「更新所选历史」获取。";
+            _detailBar.Text = $"{opp.Name}（ID {opp.TypeId}） · {dest.ShortName}星域 · " +
+                (checkedAt>0?"已核对，暂无成交记录":"暂无有效成交历史，可点「更新所选历史」获取。");
             return;
         }
-        var days = _days7Radio.IsChecked == true ? 7 : _days90Radio.IsChecked == true ? 90 : 30;
-        var cutoff = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(-(days - 1));
+        var today = DateOnly.FromDateTime(DateTime.UtcNow);
+        _chartStart = today.AddDays(-HistoryDays);
         var useVol = _metricVolRadio.IsChecked == true;
-        _chartPoints = hist
-            .Where(h => DateOnly.TryParse(h.Date, out var d) && d >= cutoff)
-            .OrderBy(h => h.Date, StringComparer.Ordinal)
-            .Select(h => (h.Date, useVol ? (double)h.Volume : h.Average))
-            .ToList();
+        foreach (var row in hist)
+            if (DateOnly.TryParse(row.Date, out var day) && day >= _chartStart && day < today)
+                _chartPoints.Add((day, useVol ? row.Volume : row.Average));
+        _chartPoints.Sort((a,b) => a.Date.CompareTo(b.Date));
         DrawHistoryChart();
 
         var sums = TradeEngine.SummarizeHistory(hist);
         var stamp = opp.SnapshotStampUnix > 0
             ? DateTimeOffset.FromUnixTimeSeconds(opp.SnapshotStampUnix).ToLocalTime().ToString("MM-dd HH:mm")
             : "未知";
-        _detailBar.Text = $"{opp.Name} · 较早报价 {stamp} · " + string.Join("  |  ",
-            sums.Select(s => $"近 {s.Days} 天（记录 {s.RecordedDays} 天）日均 {s.DailyAverageVolume:N0} / 均价 {s.WeightedAveragePrice:N2} ISK"));
+        _detailBar.Text = $"{opp.Name} · 较早报价 {stamp} · {dest.ShortName}星域 · " + string.Join("  |  ",
+            sums.Select(s => $"近 {s.Days} 天（记录 {s.RecordedDays} 天）有成交日均量 {s.DailyAverageVolume:N0} / 均价 {s.WeightedAveragePrice:N2} ISK"));
     }
 
     private void DrawHistoryChart()
     {
         _chartCanvas.Children.Clear();
-        var w = Math.Max(300, _chartCanvas.ActualWidth > 0 ? _chartCanvas.ActualWidth : 640);
-        var h = Math.Max(90, _chartCanvas.ActualHeight > 0 ? _chartCanvas.ActualHeight : 115);
-
+        var w = _chartCanvas.ActualWidth > 0 ? _chartCanvas.ActualWidth : 640;
+        var h = _chartCanvas.ActualHeight > 0 ? _chartCanvas.ActualHeight : _chartCanvas.Height;
+        var muted = new SolidColorBrush(Color.FromRgb(0xab, 0xc5, 0xdf));
+        var teal = new SolidColorBrush(Color.FromRgb(0x42, 0xd2, 0xbc));
+        void Line(double x1, double y1, double x2, double y2, bool axis = false) =>
+            _chartCanvas.Children.Add(new Line { X1=x1, Y1=y1, X2=x2, Y2=y2, Stroke=muted, Opacity=axis ? 0.7 : 0.19 });
+        TextBlock Label(string text, double x, double y)
+        {
+            var label = new TextBlock { Text=text, Foreground=muted, FontSize=11 };
+            label.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            Canvas.SetLeft(label,x);
+            Canvas.SetTop(label,y);
+            _chartCanvas.Children.Add(label);
+            return label;
+        }
         if (_chartPoints.Count == 0)
         {
-            var empty = new TextBlock
-            {
-                Text = "当前周期暂无数据",
-                Foreground = new SolidColorBrush(Color.FromRgb(0xae, 0xc6, 0xde)),
-                FontSize = 12
-            };
-            Canvas.SetLeft(empty, 18);
-            Canvas.SetTop(empty, 24);
-            _chartCanvas.Children.Add(empty);
+            Label("当前周期暂无数据",18,24);
             return;
         }
 
-        var unit = _metricVolRadio.IsChecked == true ? "件" : "ISK";
+        var volume = _metricVolRadio.IsChecked == true;
+        var unit = volume ? "件" : "ISK";
+        string Format(double n) => n.ToString(volume ? "N0" : "N2");
         var hi = _chartPoints.Max(p => p.Value);
         var lo = _chartPoints.Min(p => p.Value);
-        var span = hi - lo;
-        if (span <= 0) span = 1;
+        var summary = Label($"{unit}    最新 {Format(_chartPoints[^1].Value)}    最低 {Format(lo)}    最高 {Format(hi)}    {_chartPoints.Count} 个记录日",10,3);
+        summary.Foreground = Brushes.White;
+        summary.MaxWidth = Math.Max(0,w-20);
+        summary.TextTrimming = TextTrimming.CharacterEllipsis;
+        summary.ToolTip = summary.Text;
 
-        var teal = new SolidColorBrush(Color.FromRgb(0x42, 0xd2, 0xbc));
-        var pts = new PointCollection(_chartPoints.Count);
-        for (var i = 0; i < _chartPoints.Count; i++)
+        const double top=28;
+        double bottom=h-24, right=w-28;
+        double Y(double v) => hi==lo ? (top+bottom)/2 : bottom-(bottom-top)*((v-lo)/(hi-lo));
+        var middle = volume ? Math.Round(lo+(hi-lo)/2) : lo+(hi-lo)/2;
+        double[] ticks = bottom-top>=42 ? [lo,middle,hi] : [lo,hi];
+        var labels = ticks.DistinctBy(Format).Select(v => Label(Format(v),0,Y(v)-8)).ToArray();
+        double left=labels.Max(label => label.DesiredSize.Width)+16;
+        if (right-left<60) return;
+        foreach (var label in labels)
         {
-            var x = 18 + (w - 36) * i / Math.Max(1, _chartPoints.Count - 1);
-            var y = h - 28 - (h - 56) * (_chartPoints[i].Value - lo) / span;
-            pts.Add(new Point(x, y));
+            Canvas.SetLeft(label,left-label.DesiredSize.Width-8);
+            var y=Canvas.GetTop(label)+8;
+            Line(left-4,y,right,y);
         }
+        Line(left,top,left,bottom,true);
+        Line(left,bottom,right,bottom,true);
 
-        if (pts.Count > 1)
+        // Position points by UTC day so missing days still occupy time on the axis.
+        var lastDay = HistoryDays-1;
+        double X(int day) => left+(right-left)*day/lastDay;
+        var intervals = Math.Clamp((int)((right-left)/86),1,Math.Min(8,lastDay));
+        for (int i=0;i<=intervals;i++)
         {
-            _chartCanvas.Children.Add(new Polyline
-            {
-                Points = pts,
-                Stroke = teal,
-                StrokeThickness = 2
-            });
+            int day=(int)Math.Round((double)i*lastDay/intervals);
+            double x=X(day);
+            Line(x,i==0 ? bottom : top,x,bottom+4);
+            var date=_chartStart.AddDays(day);
+            var label=Label(date.ToString("MM-dd"),x,bottom+5);
+            label.ToolTip=date.ToString("yyyy-MM-dd");
+            Canvas.SetLeft(label,x-label.DesiredSize.Width/2);
         }
-
-        var lastPt = pts[^1];
-        var dot = new Ellipse { Width = 6, Height = 6, Fill = teal };
-        Canvas.SetLeft(dot, lastPt.X - 3);
-        Canvas.SetTop(dot, lastPt.Y - 3);
-        _chartCanvas.Children.Add(dot);
-
-        var legend = new TextBlock
+        var points = new PointCollection(_chartPoints.Select(p => new Point(X(p.Date.DayNumber-_chartStart.DayNumber),Y(p.Value))));
+        if (points.Count>1)
+            _chartCanvas.Children.Add(new Polyline { Points=points, Stroke=teal, StrokeThickness=2 });
+        for (int i=0;i<points.Count;i++)
         {
-            Text = $"{unit}    最新 {_chartPoints[^1].Value:N2}    最低 {lo:N2}    最高 {hi:N2}    {_chartPoints.Count} 个记录日",
-            Foreground = Brushes.White,
-            FontSize = 11.5
-        };
-        Canvas.SetLeft(legend, 18);
-        Canvas.SetTop(legend, 6);
-        _chartCanvas.Children.Add(legend);
-
-        var dateColor = new SolidColorBrush(Color.FromRgb(0xab, 0xc5, 0xdf));
-        var dStart = new TextBlock { Text = _chartPoints[0].Date, Foreground = dateColor, FontSize = 11 };
-        Canvas.SetLeft(dStart, 18);
-        Canvas.SetTop(dStart, h - 20);
-        _chartCanvas.Children.Add(dStart);
-
-        var dEnd = new TextBlock { Text = _chartPoints[^1].Date, Foreground = dateColor, FontSize = 11 };
-        Canvas.SetRight(dEnd, 18);
-        Canvas.SetTop(dEnd, h - 20);
-        _chartCanvas.Children.Add(dEnd);
+            var point=_chartPoints[i];
+            double size=i==points.Count-1 ? 7 : 4;
+            var dot=new Ellipse { Width=size,Height=size,Fill=teal,ToolTip=$"{point.Date:yyyy-MM-dd} · {Format(point.Value)} {unit}" };
+            Canvas.SetLeft(dot,points[i].X-size/2);
+            Canvas.SetTop(dot,points[i].Y-size/2);
+            _chartCanvas.Children.Add(dot);
+        }
     }
 
     private Dictionary<string, double> LoadWatchMap()
@@ -797,7 +795,7 @@ public sealed class TradeView : UserControl
         dlg.Content = panel;
 
         if (dlg.ShowDialog() != true) return;
-        if (!double.TryParse(box.Text.Replace(",", "").Trim(), out var target) || target < 0)
+        if (!double.TryParse(box.Text.Replace(",", "").Trim(), out var target) || !double.IsFinite(target) || target < 0)
         {
             MessageBox.Show("请输入有效的非负数值。", "提示");
             return;
@@ -1269,7 +1267,7 @@ public sealed class TradeView : UserControl
             updated=true;
             p.Report(($"已更新 {rows.Count} 天历史", 100));
         }, resourceKey: $"history:{dest.RegionId}:{opp.TypeId}");
-        if(updated && _scan == null && opp.ListingMode && ReferenceEquals(_grid.SelectedItem,opp) && ReferenceEquals(_destCombo.SelectedItem,dest))
+        if(updated && _scan == null && ReferenceEquals(_grid.SelectedItem,opp) && ReferenceEquals(_destCombo.SelectedItem,dest))
             await ScanAsync(updateHistory:false);
         else UpdateInlineDetail();
     }
@@ -1295,8 +1293,15 @@ public sealed class TradeView : UserControl
             $"{mode} · 装货清单（{_strategyCombo.SelectedItem} · {_lastManifest.Count} 项）");
     }
 
-    private static double ParseDouble(string text, double fallback) =>
-        double.TryParse((text ?? "").Replace(",", "").Trim(), out var v) ? v : fallback;
+    private static double Number(TextBox box,string field,bool integer=false)
+    {
+        var text=box.Text.Trim();
+        if (!System.Text.RegularExpressions.Regex.IsMatch(text,@"\A(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)?(?:\.[0-9]+)?\z") ||
+            !decimal.TryParse(text,System.Globalization.NumberStyles.Number,System.Globalization.CultureInfo.InvariantCulture,out var value) ||
+            integer && (value>int.MaxValue || value!=decimal.Truncate(value)))
+            throw new ArgumentException(field+(integer?"请输入非负整数。":"请输入非负数，千位用逗号分隔。"));
+        return (double)value;
+    }
 
     private static TextBlock Lbl(string text) => new() { Text = text, VerticalAlignment = VerticalAlignment.Center };
 }

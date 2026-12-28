@@ -1038,7 +1038,19 @@ public sealed class DealerDb : IDisposable
     {
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT type_id, fetched, expires FROM market_history_sync WHERE region_id = $region;";
+        return HistoryFreshness(cmd,regionId);
+    }
+
+    static string HistoryTypeFilter(SqliteCommand cmd,string? ids)
+    {
+        if(ids==null)return "";
+        cmd.Parameters.AddWithValue("$ids",ids);
+        return " AND type_id IN (SELECT value FROM json_each($ids))";
+    }
+
+    static Dictionary<int,(long Fetched,long Expires)> HistoryFreshness(SqliteCommand cmd,int regionId,string? ids=null)
+    {
+        cmd.CommandText = "SELECT type_id, fetched, expires FROM market_history_sync WHERE region_id = $region"+HistoryTypeFilter(cmd,ids);
         cmd.Parameters.AddWithValue("$region", regionId);
         using var r = cmd.ExecuteReader();
         var map = new Dictionary<int, (long, long)>();
@@ -1230,16 +1242,47 @@ public sealed class DealerDb : IDisposable
         return list;
     }
 
-    public Dictionary<int, (double DailyVolume, double? WeightedAvg)> LoadRecent30DayHistory(int regionId)
+    internal (long Fetched,long Expires,long Volume,double? Average)? RegionalHistory(int regionId,int typeId,DateOnly from,DateOnly until)
     {
+        using var conn=OpenConnection();
+        using var cmd=conn.CreateCommand();
+        cmd.CommandText="""
+            SELECT s.fetched,s.expires,coalesce(sum(h.volume),0),
+                   sum(h.volume*h.average)/nullif(sum(h.volume),0)
+            FROM market_history_sync s LEFT JOIN market_history h
+              ON h.region_id=s.region_id AND h.type_id=s.type_id AND h.date >= $from AND h.date < $until
+            WHERE s.region_id=$region AND s.type_id=$type GROUP BY s.region_id,s.type_id
+            """;
+        cmd.Parameters.AddWithValue("$region",regionId);
+        cmd.Parameters.AddWithValue("$type",typeId);
+        cmd.Parameters.AddWithValue("$from",from.ToString("O"));
+        cmd.Parameters.AddWithValue("$until",until.ToString("O"));
+        using var reader=cmd.ExecuteReader();
+        return reader.Read() ? (reader.GetInt64(0),reader.GetInt64(1),reader.GetInt64(2),
+            reader.IsDBNull(3)?null:reader.GetDouble(3)) : null;
+    }
+
+    public Dictionary<int, (double DailyVolume, double? WeightedAvg)> LoadRecent30DayHistory(int regionId)
+        => LoadRecent30DayHistory(regionId,false,out _);
+
+    internal Dictionary<int, (double DailyVolume, double? WeightedAvg)> LoadRecent30DayHistory(
+        int regionId,bool listing,out Dictionary<int,(long Fetched,long Expires)>? freshness,IEnumerable<int>? types=null)
+    {
+        // Restrict the (region_id, type_id, date) index to the route before summing the 30-day window.
+        var ids=types==null?null:System.Text.Json.JsonSerializer.Serialize(types);
         using var conn = OpenConnection();
+        // A concurrent backfill must not pair old volume with a new expiry.
+        using var tx = listing ? conn.BeginTransaction(deferred:true) : null;
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
+        cmd.Transaction=tx;
+        freshness=listing?HistoryFreshness(cmd,regionId,ids):null;
+        cmd.Parameters.Clear();
+        cmd.CommandText = $"""
             SELECT type_id,
                    SUM(volume) / 30.0,
                    SUM(volume * average) / NULLIF(SUM(volume), 0)
             FROM market_history
-            WHERE region_id = $reg
+            WHERE region_id = $reg{HistoryTypeFilter(cmd,ids)}
               AND date >= date('now', '-30 days') AND date < date('now')
             GROUP BY type_id;
             """;

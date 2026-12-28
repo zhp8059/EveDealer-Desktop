@@ -325,6 +325,12 @@ public sealed class CorporationTests
             Assert.Equal(0,store.ReadPlexAccounts().Pilots.Single().Quantity);
             Assert.Equal(stamp,store.SnapshotTimes()[(102,"assets")]);
             Assert.Equal(prior,store.GetWealthSnapshots(102).Single());
+            esi.EmptyMiddle=true;
+            Assert.Contains("资产",(await service.SyncCharacterAsync(102)).SnapshotNotice);
+            Assert.Equal(stamp,store.SnapshotTimes()[(102,"assets")]);
+            Assert.Equal(prior,store.GetWealthSnapshots(102).Single());
+            Assert.Null(Account().Total);
+            esi.EmptyMiddle=false;
             await service.SyncCharacterAsync(102);
             Assert.Equal(10,Account().Total);
             Assert.Null(Account().Value);
@@ -607,6 +613,7 @@ public sealed class CorporationTests
         public bool FailSecond {get;set;}
         public CancellationTokenSource? CancelSecond {get;set;}
         public bool SmallStacks {get;set;}
+        public bool EmptyMiddle {get;set;}
         public List<string> Paths { get; } = [];
         public bool Plex {get;set;}
         public bool Hub {get;set;}
@@ -690,8 +697,8 @@ public sealed class CorporationTests
             if(Plex && path=="/characters/102/assets/")
             {
                 var bodyPage=page switch {
-                    1 => """[{"item_id":1,"type_id":44992,"location_id":55,"quantity":3000000000},{"item_id":4,"type_id":29668,"location_id":55,"quantity":250}]""",
-                    2 => "[]",
+                    1 => """[{"item_id":1,"type_id":44992,"location_id":55,"quantity":3000000000}]""",
+                    2 => EmptyMiddle?"[]":"""[{"item_id":4,"type_id":29668,"location_id":55,"quantity":250}]""",
                     _ => $$$"""[{"item_id":{{{(Duplicate?1:3)}}},"type_id":44992,"location_id":55,"quantity":10}]"""
                 };
                 if(SmallStacks)bodyPage=bodyPage.Replace("3000000000","3").Replace("\"quantity\":10}","\"quantity\":7}");

@@ -6,6 +6,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
+    <!-- Match desktop tiering when measuring repeated navigation in the test host. -->
+    <TieredPGO>false</TieredPGO>
     <LangVersion>latest</LangVersion>
   </PropertyGroup>
 

@@ -74,6 +74,16 @@ public sealed class MarketHistoryProvenanceTests
             await sync.SyncHistoryAsync(Region, Type);
             var unstamped = Assert.Single(db.LoadMarketHistoryFreshness(Region)).Value;
             Assert.Equal(NextMidnight(unstamped.Fetched), unstamped.Expires);
+            foreach(string invalid in new[]{
+                $"[{esi.Body[1..^1]},{esi.Body[1..^1]}]",
+                """[{"date":"2026-01-01","average":100}]""",
+                """[{"date":"2026-01-01","average":-1,"volume":1}]"""})
+            {
+                esi.Body=invalid;
+                await Assert.ThrowsAsync<InvalidDataException>(()=>sync.SyncHistoryAsync(Region,Type));
+                Assert.Equal(stored,Assert.Single(db.GetTypeHistory(Region,Type)));
+                Assert.Equal(unstamped,db.LoadMarketHistoryFreshness(Region)[Type]);
+            }
             esi.Body="[]";
             await Assert.ThrowsAsync<InvalidDataException>(()=>sync.SyncHistoryAsync(Region,Type));
             Assert.Equal(unstamped,db.LoadMarketHistoryFreshness(Region)[Type]);
@@ -84,6 +94,92 @@ public sealed class MarketHistoryProvenanceTests
             Assert.Equal(RegionalHistoryState.NoTrades,new TradeEngine(db).CompareRegionalHistory(Type+1,7).Single(r=>r.RegionId==Region).State);
         }
         finally { try { temp.Delete(true); } catch { } }
+    }
+
+    [Fact]
+    public void RouteHistoryScopesVolumeAndExpiryToTheSameQuotedItems()
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var db=new DealerDb(Path.Combine(dir.FullName,"history.db"));
+            long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var yesterday=DateOnly.FromDateTime(DateTime.UtcNow).AddDays(-1).ToString("O");
+            foreach(var id in new[]{Type,Type+1})
+                db.UpsertMarketHistory(Region,id,[new(Region,id,yesterday,100,101,99,2,300)],now,now+600);
+            db.UpsertMarketHistory(Region,Type+2,[],now,now+600,confirmedEmpty:true);
+
+            var scoped=db.LoadRecent30DayHistory(Region,true,out var expiry,[Type,Type+2,Type+3]);
+            Assert.Equal(Type,Assert.Single(scoped).Key);
+            Assert.Equal(10d,scoped[Type].DailyVolume);
+            Assert.Equal(new[]{Type,Type+2},expiry!.Keys.Order());
+            Assert.Equal(now+600,expiry[Type].Expires);
+            Assert.Empty(db.LoadRecent30DayHistory(Region,true,out var empty,[]));
+            Assert.Empty(empty!);
+            var instant=db.LoadRecent30DayHistory(Region,false,out var none,[Type+1]);
+            Assert.Equal(Type+1,Assert.Single(instant).Key);
+            Assert.Null(none);
+            Assert.Equal(2,db.LoadRecent30DayHistory(Region).Count);
+        }
+        finally {dir.Delete(true);}
+    }
+
+    [Fact]
+    public async Task ListingHistory5749ResumesAfterRestartWithoutRepeatingSuccessfulItems()
+    {
+        const int origin=10000002, count=5749;
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            var path=Path.Combine(dir.FullName,"test.db");
+            var ids=Enumerable.Range(1,count).ToArray();
+            var p=new TradeParams{ListingMode=true};
+            using var esi=new HistoryEsi();
+            string data=History(DateTime.UtcNow.AddDays(-1).ToString("yyyy-MM-dd"),200);
+            using(var db=new DealerDb(path))
+            {
+                db.ReplaceSdeData("test",[new(1,25,"测试","Test")],
+                    ids.Select(i=>new SdeTypeRecord(i,1,$"T{i}","",2,2,true,1)).ToArray(),[],[]);
+                foreach(int region in new[]{origin,Region})
+                    db.ReplaceHubOrders(region,1,ids.Select(i=>new HubOrderRow(region,i,i,false,region==origin?100:200,50,1)).ToArray());
+                var scan=new TradeEngine(db).Scan(origin,Region,p);
+                Assert.Equal(ids,scan.PendingListingHistory);
+                var sync=new MarketSyncService(esi,db);
+                foreach(var id in ids.Take(96))
+                {
+                    esi.Body=id==1?"[]":id==2?"[":data;
+                    if(id==2)await Assert.ThrowsAsync<System.Text.Json.JsonException>(()=>sync.SyncHistoryAsync(Region,id));
+                    else await sync.SyncHistoryAsync(Region,id);
+                }
+                using var stop=new CancellationTokenSource();
+                stop.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(()=>sync.SyncHistoryAsync(Region,97,stop.Token));
+            }
+            using var reopened=new DealerDb(path);
+            var engine=new TradeEngine(reopened);
+            var pending=engine.Scan(origin,Region,p).PendingListingHistory;
+            Assert.Equal(ids.Skip(96).Prepend(2),pending);
+            Assert.Equal(new[]{count},engine.Scan(origin,Region,p,$"T{count}").PendingListingHistory);
+            esi.Requests.Clear();
+            var resume=new MarketSyncService(esi,reopened);
+            esi.Body=data;
+            foreach(var batch in pending.Chunk(24))
+                foreach(int id in batch)await resume.SyncHistoryAsync(Region,id);
+            Assert.Equal(pending,esi.Requests.Select(r=>int.Parse(r.TypeId!)));
+            var final=engine.Scan(origin,Region,p);
+            Assert.Empty(final.PendingListingHistory);
+            Assert.Equal(count-1,final.Opportunities.Count);
+            Assert.DoesNotContain(final.Opportunities,x=>x.TypeId==1);
+            var filtered=engine.Scan(origin,Region,p,$"T{count}");
+            Assert.Empty(filtered.PendingListingHistory);
+            Assert.Equal(final.Opportunities.Single(x=>x.TypeId==count).DailyVolume,Assert.Single(filtered.Opportunities).DailyVolume);
+            var expiry=DateTimeOffset.UtcNow.ToUnixTimeSeconds()+120;
+            reopened.UpsertMarketHistory(Region,2,reopened.GetTypeHistory(Region,2),expiry-150,expiry);
+            var order=engine.Scan(origin,Region,p).Opportunities.Single(x=>x.TypeId==2);
+            Assert.True(order.CanLoad(expiry-1));
+            Assert.False(order.CanLoad(expiry));
+        }
+        finally {dir.Delete(true);}
     }
 
     [Fact]

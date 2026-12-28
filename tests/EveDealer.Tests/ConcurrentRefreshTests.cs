@@ -17,6 +17,8 @@ public sealed class ConcurrentRefreshTests
             Interlocked.Increment(ref Calls);
             await Release.Task.WaitAsync(TimeSpan.FromSeconds(10),ct);
             string path=request.RequestUri!.AbsolutePath;
+            if(path.EndsWith("/partial/"))
+                return new(HttpStatusCode.PartialContent){Content=new StringContent("[]")};
             if(path.EndsWith("/limited/"))
                 return new(HttpStatusCode.TooManyRequests){Headers={RetryAfter=new(TimeSpan.FromSeconds(20))}};
             if(path.EndsWith("/low/"))
@@ -29,6 +31,16 @@ public sealed class ConcurrentRefreshTests
                     """[{"order_id":13,"type_id":34,"location_id":60003760,"price":10,"volume_remain":5}]""")};
             return new(HttpStatusCode.OK){Content=new StringContent("[]")};
         }
+    }
+
+    [Fact]
+    public async Task PartialContentCannotBeMistakenForAnEmptyList()
+    {
+        var handler=new Handler();
+        handler.Release.SetResult();
+        using var esi=new EsiClient("tests/1.0",handler);
+        await Assert.ThrowsAsync<InvalidDataException>(()=>esi.GetAsync("/partial/"));
+        Assert.Equal("[]",(await esi.GetAsync("/test/")).Body);
     }
 
     [Fact]

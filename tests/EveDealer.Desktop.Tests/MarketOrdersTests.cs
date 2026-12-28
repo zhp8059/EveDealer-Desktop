@@ -71,7 +71,7 @@ public sealed partial class DashboardRefreshTests
             var row=new{order_id=second?22:11,type_id=second?93357:96649,price=1,is_buy_order=true,
                 volume_remain=1,volume_total=1,min_volume=1,range="station",state=history?"closed":"active"};
             var response=new HttpResponseMessage(HttpStatusCode.OK){Content=new StringContent(JsonSerializer.Serialize(new[]{row}))};
-            response.Content.Headers.Expires=expires;
+            response.Content.Headers.Expires=second?expires:expires.AddMinutes(-5);
             if(!broken || !second)response.Headers.Add("X-Pages",history?"1":"2");
             return response;
         };
@@ -84,6 +84,12 @@ public sealed partial class DashboardRefreshTests
         broken=true;
         Assert.NotEmpty((await s.CharacterSync.SyncModuleAsync(1,"orders",default)).Warnings);
         Assert.Equal(orders,s.Characters.GetCharacterOrders(1,true));
+        api.Override=_=>new HttpResponseMessage(HttpStatusCode.PartialContent){Content=new StringContent("[]")};
+        Assert.NotEmpty((await s.CharacterSync.SyncModuleAsync(1,"orders",default)).Warnings);
+        Assert.Equal(orders,s.Characters.GetCharacterOrders(1,true));
+        api.Override=null;
+        Assert.Empty((await s.CharacterSync.SyncModuleAsync(1,"orders",default)).Warnings);
+        Assert.Empty(s.Characters.GetCharacterOrders(1,true));
     }));
 
     [Fact]
@@ -332,6 +338,112 @@ public sealed partial class DashboardRefreshTests
     }));
 
     [Fact]
+    public Task RouteInputsRejectWrongBudgetsAndChartUsesCompletedUtcDays()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        const int forge=10000002,amarr=10000043;
+        s.Db.ReplaceSdeData("test",[new(1,25,"测试","Test")],[new(34,1,"矿","Ore",1,1,true,1)],[],[]);
+        s.Db.ReplaceHubOrders(forge,1,[new(forge,1,34,false,100,20,1)]);
+        s.Db.ReplaceHubOrders(amarr,1,[new(amarr,2,34,true,200,20,1)]);
+        var today=DateTime.UtcNow.Date;
+        string Date(int ago)=>today.AddDays(-ago).ToString("yyyy-MM-dd");
+        long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        s.Db.UpsertMarketHistory(amarr,34,new[]{0,1,7,8,30,31,90,91}.Select(i=>
+            new MarketHistoryRow(amarr,34,Date(i),200+i,300,190,1,30)).ToArray(),now,now+600);
+        var view=new TradeView(s,new Host());
+        Field<ComboBox>(view,"_destCombo").SelectedItem=AppConfig.Hubs[amarr];
+        var grid=Field<DataGrid>(view,"_grid");
+        var cash=Field<TextBox>(view,"_cashBox");
+        var orders=Field<TextBox>(view,"_minOrdersBox");
+        var info=Field<TextBlock>(view,"_infoText");
+        Task Scan()=>(Task)typeof(TradeView).GetMethod("RunScanAsync",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!.Invoke(view,null)!;
+        foreach(var text in new[]{"abc","NaN","1,00",""})
+        {
+            cash.Text=text;
+            await Scan();
+            Assert.Contains("资金",info.Text);
+            Assert.Empty(grid.Items);
+        }
+        cash.Text="10,000.50";
+        orders.Text="0.9";
+        await Scan();
+        Assert.Contains("目的订单数",info.Text);
+        orders.Text="1";
+        await Scan();
+        Assert.Single(grid.Items);
+        grid.SelectedIndex=0;
+        foreach(var days in new[]{7,30,90})
+        {
+            Field<RadioButton>(view,$"_days{days}Radio").IsChecked=true;
+            var canvas=Field<Canvas>(view,"_chartCanvas");
+            var labels=canvas.Children.OfType<TextBlock>().Select(x=>x.Text).ToArray();
+            Assert.Contains(Date(days)[5..],labels);
+            Assert.Contains(Date(1)[5..],labels);
+            Assert.Contains((200+days).ToString("N2"),labels);
+            Assert.Contains(201.ToString("N2"),labels);
+            var line=Assert.Single(canvas.Children.OfType<System.Windows.Shapes.Polyline>());
+            if(days==30)
+                Assert.Equal(6d/29,(line.Points[^1].X-line.Points[^2].X)/(line.Points[^1].X-line.Points[0].X),6);
+        }
+        Field<RadioButton>(view,"_metricVolRadio").IsChecked=true;
+        var flat=Field<Canvas>(view,"_chartCanvas");
+        Assert.Single(flat.Children.OfType<TextBlock>(),x=>x.Text=="30");
+        Assert.Contains(flat.Children.OfType<TextBlock>(),x=>x.Text.StartsWith("件"));
+        Assert.Single(flat.Children.OfType<System.Windows.Shapes.Polyline>().Single().Points.Select(p=>p.Y).Distinct());
+        grid.SelectedIndex=-1;
+        Assert.Empty(Field<TextBlock>(view,"_detailBar").Text);
+    }));
+
+    [Fact]
+    public Task InstantScanFillsOnlyViableMatchesBeforeVolumeFiltersAndReusesVerifiedHistory()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        const int from=10000002,to=10000043;
+        var api=IsolateModules(s,1);
+        int[] ids=[1,2,3,4,5];
+        s.Db.ReplaceSdeData("test",[new(1,25,"测试","Test")],
+            ids.Select(i=>new SdeTypeRecord(i,1,$"T{i}","",2,2,true,1)).ToArray(),[],[]);
+        s.Db.ReplaceHubOrders(from,1,ids.Select(i=>new HubOrderRow(from,i,i,false,100,40,1)).ToArray());
+        s.Db.ReplaceHubOrders(to,1,ids.Select(i=>new HubOrderRow(to,i,i,true,i==5?80:200,20,1)).ToArray());
+        var now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var date=DateTime.UtcNow.AddDays(-1).ToString("yyyy-MM-dd");
+        s.Db.UpsertMarketHistory(to,2,[new(to,2,date,200,210,190,1,300)],now-60,now-30);
+        s.Db.UpsertMarketHistory(to,3,[new(to,3,date,200,210,190,1,300)],now,now+600);
+        bool fail=true;
+        var requests=new System.Collections.Concurrent.ConcurrentQueue<int>();
+        api.Override=req=>{
+            Assert.EndsWith("/markets/10000043/history/",req.RequestUri!.AbsolutePath);
+            int id=int.Parse(System.Web.HttpUtility.ParseQueryString(req.RequestUri.Query)["type_id"]!);
+            requests.Enqueue(id);
+            var body=id==4?"[]":id==2 && fail?"[":JsonSerializer.Serialize(new[]{new{date,average=200,volume=600}});
+            return new HttpResponseMessage(HttpStatusCode.OK){Content=new StringContent(body)};
+        };
+        var view=new TradeView(s,new Host());
+        Field<ComboBox>(view,"_destCombo").SelectedItem=AppConfig.Hubs[to];
+        var grid=Field<DataGrid>(view,"_grid");
+        Task Run(string name="RunScanAsync")=>(Task)typeof(TradeView).GetMethod(name,System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!.Invoke(view,null)!;
+        TradeOpportunity Row(int id)=>grid.Items.Cast<TradeOpportunity>().Single(r=>r.TypeId==id);
+        Field<TextBox>(view,"_minDailyBox").Text="1";
+        await Run();
+        Assert.Equal(new[]{1,2,4},requests.Order());
+        Assert.Equal(20d,Row(1).DailyVolume);
+        Assert.Equal(1d,Row(1).EstimatedDays);
+        Assert.Equal(10d,Row(3).DailyVolume);
+        Assert.Contains("未取得 1",Field<TextBlock>(view,"_historyText").Text);
+        Assert.Contains("历史过期",Row(2).Note);
+        grid.SelectedItem=Row(2);
+        fail=false;
+        await Run("FetchSelectedHistoryAsync");
+        Assert.Equal(1d,Row(2).EstimatedDays);
+        Assert.Same(Row(2),grid.SelectedItem);
+        Field<TextBox>(view,"_minDailyBox").Text="0";
+        await Run();
+        Assert.Equal(4,requests.Count);
+        Assert.Equal(4,grid.Items.Count);
+        Assert.Equal(0d,Row(4).DailyVolume);
+        Assert.Null(Row(4).EstimatedDays);
+        Assert.Contains("近30天无成交",Row(4).Note);
+    }));
+
+    [Fact]
     public Task ListingScanSeparatesSingleUnitPreviewsFromLoadableOrdersAndRefreshesInBatches()=>RunOnSta(()=>WithDashboard(async (_,s)=>
     {
         const int forge=10000002,amarr=10000043;
@@ -376,8 +488,20 @@ public sealed partial class DashboardRefreshTests
         var status=Field<TextBlock>(view,"_historyText");
         await WaitUntil(()=>status.Text.Contains("剩余 25 "),"首条成交历史和剩余数量");
         Assert.False(Field<Button>(view,"_scanButton").IsEnabled);
+        Assert.False(grid.IsVisible);
+        grid.SelectedItem=grid.Items.Cast<TradeOpportunity>().Single(r=>r.TypeId==3);
+        var source=DependencyPropertyDescriptor.FromProperty(ItemsControl.ItemsSourceProperty,typeof(DataGrid))!;
+        int binds=0;
+        void Bound(object? sender,EventArgs e)=>binds++;
+        source.AddValueChanged(grid,Bound);
         await Run("RunScanAsync");
         await running;
+        source.RemoveValueChanged(grid,Bound);
+        Assert.Equal(1,binds);
+        var selected=Assert.IsType<TradeOpportunity>(grid.SelectedItem);
+        Assert.Equal(3,selected.TypeId);
+        Assert.False(selected.IsListingPreview);
+        Assert.Contains("T3",Field<TextBlock>(view,"_detailBar").Text);
         Assert.True(Field<Button>(view,"_scanButton").IsEnabled);
         Assert.Contains("26/26",status.Text);
         Assert.Contains("剩余 0",status.Text);
@@ -397,6 +521,7 @@ public sealed partial class DashboardRefreshTests
         await Run("FetchSelectedHistoryAsync");
         Assert.Equal(27,requests.Count);
         Assert.False(grid.Items.Cast<TradeOpportunity>().Single(r=>r.TypeId==1).IsListingPreview);
+        Assert.Equal(1,Assert.IsType<TradeOpportunity>(grid.SelectedItem).TypeId);
         await Run("RunScanAsync");
         await Run("RunScanAsync");
         Assert.Equal(27,requests.Count);
@@ -434,6 +559,8 @@ public sealed partial class DashboardRefreshTests
         int rounds=0;
         api.Override=req=>{
             var path=req.RequestUri!.AbsolutePath;
+            if(path.EndsWith("/markets/10000003/history/") || path.EndsWith("/markets/10000002/history/"))
+                return new HttpResponseMessage(HttpStatusCode.OK){Content=new StringContent("[]")};
             bool building=path.EndsWith("/markets/structures/"+central+"/");
             if(!building && !path.EndsWith("/markets/10000002/orders/"))throw new InvalidOperationException(path);
             if(!building && !releaseJita.Wait(TimeSpan.FromSeconds(8)))throw new TimeoutException();
@@ -451,23 +578,29 @@ public sealed partial class DashboardRefreshTests
         {
             for(int i=0;i<6;i++)sync.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             Assert.False(sync.IsEnabled);
+            Assert.False(Field<Button>(view,"_scanButton").IsEnabled);
             await WaitUntil(()=>status.Text.Contains("4-HWWF 已保存") && api.Paths.Any(p=>p.EndsWith("/markets/10000002/orders/")),"两站分别读取进度");
             Assert.Contains("吉他",status.Text);
             Assert.Single(api.Paths,p=>p.EndsWith("/markets/10000002/orders/"));
         }
         finally{releaseJita.Set();}
-        await WaitUntil(()=>sync.IsEnabled && grid.Items.Count==1,"同步完成后自动扫描");
+        await WaitUntil(()=>sync.IsEnabled && Field<Button>(view,"_scanButton").IsEnabled && grid.Items.Count==1,"同步完成后自动扫描");
         Assert.Contains("吉他 2 单",status.Text);
         Assert.Contains("静寂谷 4 单",status.Text);
         Assert.Equal(2,rounds);
         var go=Assert.Single(grid.Items.Cast<TradeOpportunity>());
         Assert.Equal(51.01,go.AvgBid);
         Assert.Equal(20,go.Quantity);
+        Assert.Equal(0d,go.DailyVolume);
+        Assert.Null(go.EstimatedDays);
+        Assert.Contains("近30天无成交",go.Note);
         Assert.False(s.Db.GetHubSyncInfos().ContainsKey(vale));
         var snap=Field<RegionalBook>(view,"_central");
         var depth=s.Trade.ReadMarketDepth(81350,forge,vale,central:snap);
         Assert.Equal(5000,depth.Destination.Asks[0].Price);
         Assert.Equal(51.01,depth.Destination.Bids[0].Price);
+        var expired=DateTimeOffset.UtcNow.ToUnixTimeSeconds()-60;
+        s.Db.UpsertMarketHistory(vale,81350,[],expired,expired+30,confirmedEmpty:true);
         Field<RadioButton>(view,"_listingRadio").IsChecked=true;
         api.Override=req=>{
             Assert.EndsWith("/markets/10000003/history/",req.RequestUri!.AbsolutePath);
@@ -508,6 +641,10 @@ public sealed partial class DashboardRefreshTests
         finally{detached.Close();page.Close();}
         Field<RadioButton>(view,"_instantRadio").IsChecked=true;
         (from.SelectedItem,to.SelectedItem)=(to.SelectedItem,from.SelectedItem);
+        api.Override=req=>{
+            Assert.EndsWith("/markets/10000002/history/",req.RequestUri!.AbsolutePath);
+            return new HttpResponseMessage(HttpStatusCode.OK){Content=new StringContent("[]")};
+        };
         await Run("RunScanAsync");
         var back=Assert.Single(grid.Items.Cast<TradeOpportunity>());
         Assert.Equal(5000,back.AvgAsk);

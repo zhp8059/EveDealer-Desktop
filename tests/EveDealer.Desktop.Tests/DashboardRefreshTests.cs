@@ -971,6 +971,37 @@ public sealed partial class DashboardRefreshTests
     }));
 
     [Fact]
+    public Task InventionReplaysEagleAndOnyxQuotesWithSeparateConsumables()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        s.Db.ReplaceSdeData("test",[new(1,9,"蓝图","Blueprint")],[
+            new(10,1,"巨鸟级蓝图","Moa",1,1,true,1),new(20,1,"银鹰级蓝图","Eagle",1,1,true,1),
+            new(21,1,"奥尼克斯级蓝图","Onyx",1,1,true,1)],[],[]);
+        s.IndustryStore.ReplaceSdeIndustryData([new(10,"invention",60,1)],
+            [new(10,"invention",35,2),new(20,"manufacturing",34,1),new(21,"manufacturing",36,1)],
+            [new(10,"invention",20,1,.26),new(10,"invention",21,1,.26)],[],[]);
+        s.Db.ReplaceGlobalPrices([new(34,129533400,1),new(35,1,10),new(36,188098100,1)]);
+        var view=new ResearchView(s,new Host());
+        Field<TabItem>(view,"_invention").IsSelected=true;
+        var structure=Field<ComboBox>(view,"_invStructure");
+        structure.SelectedIndex=structure.Items.Count-1;
+        var tax=Field<TextBox>(view,"_invFacilityTax");
+        tax.Text="0";
+        var eagle=new InventionQuote(7.1506653882m,2590668,"巨鸟级蓝图",279614);
+        var onyx=new InventionQuote(7.1506570242m,3761962,"巨鸟级蓝图",406033);
+        foreach(var quote in new[]{eagle,onyx,eagle})
+        {
+            await view.ApplyScreenshotAsync(()=>Task.FromResult(quote));
+            Assert.Contains(quote==eagle?"银鹰级蓝图":"奥尼克斯级蓝图",Field<ComboBox>(view,"_invTarget").Text);
+            Assert.Contains("安装费与截图一致",Field<TextBlock>(view,"_inventionStatus").Text);
+            Assert.Empty(Field<TextBox>(view,"_invPreviewFee").Text);
+            Assert.Equal((quote.Total+20).ToString(),Field<TextBox>(view,"_invAttemptCostBox").Text);
+        }
+        tax.Text="1";
+        await view.ApplyScreenshotAsync(()=>Task.FromResult(onyx));
+        Assert.Equal("443673",Field<TextBox>(view,"_invAttemptCostBox").Text);
+    }));
+
+    [Fact]
     public Task InventionPasteSelectsOnlyUniqueSourceAndJobCostAndSwitchesTarget()=>RunOnSta(()=>WithDashboard(async (_,s)=>
     {
         s.Db.ReplaceSdeData("test",[new(1,9,"蓝图","Blueprint")],[
@@ -2482,11 +2513,14 @@ public sealed partial class DashboardRefreshTests
         public void Dispose(){}
     }
 
-    [Fact]
-    public Task RouteSortingCoversAllPagesAndChangingHubClearsRows()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    [Theory]
+    [InlineData(26)]
+    [InlineData(105)]
+    [InlineData(5749)]
+    public Task RouteSortingCoversAllRowsAndChangingHubClearsRows(int count)=>RunOnSta(()=>WithDashboard(async (_,s)=>
     {
         const int a=10000002,b=10000043;
-        var ids=Enumerable.Range(1,105).ToArray();
+        var ids=Enumerable.Range(1,count).ToArray();
         s.Db.ReplaceSdeData("test",[new(1,1,"G","G")],
             ids.Select(i=>new SdeTypeRecord(i,1,$"T{i}","",2,2,true,1)).ToArray(),[],[]);
         s.Db.ReplaceHubOrders(a,1,ids.Select(i=>new HubOrderRow(a,i,i,false,i,10,1)).ToArray());
@@ -2496,18 +2530,33 @@ public sealed partial class DashboardRefreshTests
         var dest=Field<ComboBox>(view,"_destCombo");
         dest.SelectedItem=AppConfig.Hubs[b];
         Field<ComboBox>(view,"_originCombo").SelectedItem=AppConfig.Hubs[a];
-        await (Task)typeof(TradeView).GetMethod("RunScanAsync",BindingFlags.NonPublic|BindingFlags.Instance)!.Invoke(view,null)!;
-        Assert.Equal(100,grid.Items.Count);
-        Assert.Equal(105,((TradeOpportunity)grid.Items[0]).TypeId);
-        view.SortRows(grid.Columns[1]);
-        Assert.Equal(Enumerable.Range(1,100),grid.Items.Cast<TradeOpportunity>().Select(x=>x.TypeId));
-        typeof(TradeView).GetMethod("TurnPage",BindingFlags.NonPublic|BindingFlags.Instance)!.Invoke(view,[1]);
-        Assert.Equal(Enumerable.Range(101,5),grid.Items.Cast<TradeOpportunity>().Select(x=>x.TypeId));
-        view.SortRows(grid.Columns[1]);
-        Assert.Equal(105,((TradeOpportunity)grid.Items[0]).TypeId);
-        dest.SelectedItem=AppConfig.Hubs[a];
-        Assert.Empty(grid.Items);
-        Assert.Empty(Field<IReadOnlyList<TradeOpportunity>>(view,"_allRows"));
+        await (Task)typeof(TradeView).GetMethod("ScanAsync",BindingFlags.NonPublic|BindingFlags.Instance)!.Invoke(view,[false])!;
+        Assert.Equal(count,grid.Items.Count);
+        Assert.Equal(count,((TradeOpportunity)grid.Items[0]).TypeId);
+        var window=new Window{Content=view,Width=1200,Height=700,Opacity=0,ShowActivated=false,ShowInTaskbar=false};
+        try
+        {
+            window.Show();
+            window.UpdateLayout();
+            view.SortRows(grid.Columns[1]);
+            Assert.Equal(ids,grid.Items.Cast<TradeOpportunity>().Select(x=>x.TypeId));
+            if(count>100)Assert.Null(grid.ItemContainerGenerator.ContainerFromIndex(count-1));
+            grid.ScrollIntoView(grid.Items[count-1]);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Assert.NotNull(grid.ItemContainerGenerator.ContainerFromIndex(count-1));
+            grid.SelectedIndex=count-1;
+            await (Task)typeof(TradeView).GetMethod("ScanAsync",BindingFlags.NonPublic|BindingFlags.Instance)!.Invoke(view,[false])!;
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Assert.Equal(count,Assert.IsType<TradeOpportunity>(grid.SelectedItem).TypeId);
+            Assert.NotNull(grid.ItemContainerGenerator.ContainerFromIndex(count-1));
+            view.SortRows(grid.Columns[1]);
+            Assert.Equal(ids.Reverse(),grid.Items.Cast<TradeOpportunity>().Select(x=>x.TypeId));
+            Assert.Equal(count,Assert.IsType<TradeOpportunity>(grid.SelectedItem).TypeId);
+            dest.SelectedItem=AppConfig.Hubs[a];
+            Assert.Empty(grid.Items);
+            Assert.Empty(Field<IReadOnlyList<TradeOpportunity>>(view,"_allRows"));
+        }
+        finally {window.Close();}
     }));
 
     [Fact]

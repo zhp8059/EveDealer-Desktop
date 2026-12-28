@@ -128,7 +128,8 @@ public partial class App : Application
             "maintenance", "设置", "secretary"
         ];
 
-        if(!main.IntelVisible)routes=routes.Where(r=>!EveDealer.Desktop.MainWindow.Restricted(r)).ToArray();
+        var skipped=routes.Where(r=>!main.IntelVisible && EveDealer.Desktop.MainWindow.Restricted(r)).ToArray();
+        routes=routes.Except(skipped).ToArray();
         var lines = new List<string>();
         var originalDark = Services.Config.DarkTheme;
         var exitCode = 0;
@@ -139,6 +140,7 @@ public partial class App : Application
             main.Opacity = 0;
             lines.Add($"VERIFY START {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
             lines.Add($"VERSION={VersionLabel}");
+            foreach(var route in skipped)lines.Add($"SKIP route={route} reason=restricted");
             var dbCheck=Services.Db.QuickCheck();
             lines.Add($"DB_QUICK_CHECK={dbCheck}");
             if(dbCheck!="ok")throw new InvalidDataException("数据库快速检查失败");
@@ -317,6 +319,26 @@ public partial class App : Application
             var floatingQueries=await main.VerifyFloatingItemsGlobalSearchAsync("691");
             if(floatingQueries!=1)throw new InvalidDataException($"浮动物品全局搜索查询次数：{floatingQueries} 次（期望 1 次）");
             lines.Add($"PASS floating global search queries={floatingQueries}");
+            if(Environment.GetCommandLineArgs().Contains("--verify-idle"))
+            {
+                // Keep runtime warm-up CPU separate from sustained idle after navigating the full app.
+                using var process=Process.GetCurrentProcess();
+                foreach(var phase in new[]{"after-navigation","later","minimized"})
+                {
+                    if(phase=="later")await Task.Delay(4000);
+                    if(phase=="minimized")
+                    {
+                        main.WindowState=WindowState.Minimized;
+                        await Task.Delay(500);
+                    }
+                    process.Refresh();
+                    var cpu=process.TotalProcessorTime;
+                    start.Restart();
+                    await Task.Delay(1500);
+                    process.Refresh();
+                    lines.Add($"IDLE phase={phase} elapsedMs={start.ElapsedMilliseconds} cpuMs={(process.TotalProcessorTime-cpu).TotalMilliseconds:F1} rssMiB={process.WorkingSet64/1048576}");
+                }
+            }
             lines.Add($"VERIFY PASS total={routes.Length}");
         }
         catch (Exception ex)
