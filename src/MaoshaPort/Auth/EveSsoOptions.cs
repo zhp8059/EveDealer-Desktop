@@ -21,6 +21,8 @@ public static class EveSsoDefaults
         "esi-skills.read_skills.v1",
         "esi-wallet.read_character_wallet.v1",
         "esi-universe.read_structures.v1",
+        "esi-search.search_structures.v1",
+        "esi-killmails.read_killmails.v1",
         "esi-assets.read_assets.v1",
         "esi-planets.manage_planets.v1",
         "esi-markets.structure_markets.v1",

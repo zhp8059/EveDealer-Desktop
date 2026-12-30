@@ -152,22 +152,6 @@ public sealed class ItemsView : UserControl
     public ItemsView(DesktopServices services, IHostNavigator host)
     {
         _services = services;
-        VirtualizingStackPanel.SetIsVirtualizing(_categoryTree,true);
-        VirtualizingStackPanel.SetVirtualizationMode(_categoryTree,VirtualizationMode.Recycling);
-        VirtualizingPanel.SetCacheLength(_categoryTree, new VirtualizationCacheLength(0));
-        ScrollViewer.SetCanContentScroll(_categoryTree,true);
-
-        // 快捷键：Ctrl+F 聚焦搜索框（对齐 desktop/main.py L306-L310）
-        KeyDown += (_, e) =>
-        {
-            if (e.Key == Key.F && (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control)
-            {
-                _searchBox.Focus();
-                _searchBox.SelectAll();
-                e.Handled = true;
-            }
-        };
-
         var root = new Grid();
         root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(292), MinWidth = 200 });
         root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
@@ -202,40 +186,8 @@ public sealed class ItemsView : UserControl
 
     private UIElement BuildLeftTreePane()
     {
-        var leftGrid = new Grid();
-        leftGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        leftGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-
-        var fold=new Button { Content="全部收起",Padding=new(6,2,6,2),Margin=new(0,0,0,5) };
-        fold.Click+=(_,_)=>{
-            _filter.Clear();
-            foreach(var row in _categoryTree.Items.OfType<TreeViewItem>())row.IsExpanded=false;
-        };
-        var all=new Button { Content="全部物品",ToolTip="返回全部市场物品",Padding=new(6,2,6,2),Margin=new(0,0,4,5) };
-        all.Click+=(_,_)=>{
-            _filter.Clear();
-            if(_categoryTree.SelectedItem is TreeViewItem selected)selected.IsSelected=false;
-            _selectedNode=null;
-            ClearSearch();
-        };
-        var title=new DockPanel { Children={fold,all,new TextBlock {Text="市场目录",FontWeight=FontWeights.SemiBold,Margin=new(4)}} };
-        DockPanel.SetDock(fold,Dock.Right);
-        DockPanel.SetDock(all,Dock.Right);
-        var label=new Label{Content="筛选",Target=_filter,Padding=new(2,4,6,2)};
-        label.SetResourceReference(Control.ForegroundProperty,"TextPrimaryBrush");
-        var header=new StackPanel {Children={title,new DockPanel{Children={label,_filter}}}};
-        _filter.TextChanged+=(_,_)=>ShowGroups();
-        Grid.SetRow(header, 0);
-        leftGrid.Children.Add(header);
-
-        _categoryTree.SetResourceReference(Control.BackgroundProperty, "PanelBgBrush");
-        _categoryTree.SetResourceReference(Control.BorderBrushProperty, "BorderBrushMain");
-        ScrollViewer.SetHorizontalScrollBarVisibility(_categoryTree,ScrollBarVisibility.Disabled);
-        _categoryTree.SelectedItemChanged += OnTreeSelectedItemChanged;
-        Grid.SetRow(_categoryTree, 1);
-        leftGrid.Children.Add(_categoryTree);
-
-        return leftGrid;
+        _categoryTree.SelectedItemChanged+=OnTreeSelectedItemChanged;
+        return Dealer.TQ.MarketDirectory.Pane(_categoryTree,_filter,ShowGroups,()=>{_selectedNode=null;ClearSearch();});
     }
 
     private UIElement BuildRightPane(IHostNavigator host)
@@ -257,19 +209,7 @@ public sealed class ItemsView : UserControl
 
         _searchBox.ToolTip="Ctrl+F 全库搜索 · ↑↓ 选择 · Enter 确认 · Esc 返回原分组和页码";
         AttachSuggestions(_searchBox,_services,ExecuteSearch);
-        _searchBox.KeyDown += (_, e) =>
-        {
-            if (e.Key == Key.Enter)
-            {
-                ExecuteSearch();
-                e.Handled = true;
-            }
-            else if (e.Key == Key.Escape)
-            {
-                ClearSearch();
-                e.Handled = true;
-            }
-        };
+        BusinessWorkspace.BindSearch(this, _searchBox, ExecuteSearch, ClearSearch);
         bar.Children.Add(_searchBox);
 
         var btnSearch = new Button { Content = "搜索", Margin = new Thickness(6, 0, 0, 0) };
@@ -609,6 +549,12 @@ public sealed class ItemsView : UserControl
     private int? _beforeSearch;
     private bool _searching;
 
+    internal DataGrid PrepareTableForIdleCheck()
+    {
+        ClearSearch();
+        return _grid;
+    }
+
     private void ClearSearch()
     {
         var restore=_searching?_beforeSearch:null;
@@ -637,6 +583,7 @@ public sealed class ItemsView : UserControl
         public int Count;
         public int Sample;
         public int RootId = group.Id;
+        public int NameRank = -1;
         public string Path = group.Name;
         public bool Matches(string query) =>
             Group.Name.Contains(query,StringComparison.OrdinalIgnoreCase) ||
@@ -685,13 +632,16 @@ public sealed class ItemsView : UserControl
             }
         }
 
+        // The bundled names are already in display order. SDE IDs may be reused or renamed.
+        var bundled=BuiltInGroups.Value;
+        for(int i=0; i<bundled.Length; i++)
+            if(nodes.TryGetValue(bundled[i].Id,out var known) && known.Group.Name==bundled[i].Name)
+                known.NameRank=i;
+
         var roots=new List<MarketNode>();
-        var chinese=StringComparer.Create(CultureInfo.GetCultureInfo("zh-CN"),true);
-        var populated=nodes.Values.Where(n=>n.Count>0)
-            .OrderBy(n=>char.IsAsciiLetterOrDigit(n.Group.Name.FirstOrDefault()) ? 0 : 1)
-            .ThenBy(n=>n.Group.Name,chinese).ThenBy(n=>n.Group.Id);
-        foreach(var node in populated)
+        foreach(var node in nodes.Values)
         {
+            if(node.Count==0)continue;
             var parent=node.Group.ParentId;
             (parent==0 ? roots : nodes[parent].Children).Add(node);
             while(parent!=0)
@@ -702,8 +652,15 @@ public sealed class ItemsView : UserControl
                 parent=ancestor.ParentId;
             }
         }
-        return roots;
+        return OrderedGroups(roots).ToList();
     }
+
+    // A new or renamed group requires a common comparer for the entire sibling set.
+    private static readonly StringComparer GroupNames=StringComparer.Create(CultureInfo.GetCultureInfo("zh-CN"),true);
+    private static IEnumerable<MarketNode> OrderedGroups(IEnumerable<MarketNode> groups) =>
+        groups.All(n=>n.NameRank>=0) ? groups.OrderBy(n=>n.NameRank) :
+        groups.OrderBy(n=>char.IsAsciiLetterOrDigit(n.Group.Name[0]) ? 0 : 1)
+              .ThenBy(n=>n.Group.Name,GroupNames).ThenBy(n=>n.Group.Id);
 
     private void LoadTreeRoots()
     {
@@ -724,21 +681,8 @@ public sealed class ItemsView : UserControl
         }
     }
 
-    private static readonly Geometry SkinIcon=(Geometry)Geometry.Parse("M4 0 H16 L12 6 H0 Z M5 8 H13 L15 5 H18 L14 11 H3 Z").GetAsFrozen();
-    private static readonly Geometry FolderIcon=(Geometry)Geometry.Parse("M0 2 H6 L8 4 H16 V14 H0 Z").GetAsFrozen();
-
-    private FrameworkElement MarketIcon(MarketNode node)
-    {
-        var type=node.Group.IconType;
-        var icon=type>0 ? _services.GetIconImage(type) : null;
-        if(node.Group.Id!=1659 && node.RootId!=1954)icon??=_services.GetIconImage(node.Sample);
-        if(icon!=null)return new Image{Width=14,Height=14,Source=icon,Stretch=Stretch.Uniform};
-        // The local item pack does not include individual ship SKINs.
-        var glyph=new System.Windows.Shapes.Path {Width=13,Height=12,Stretch=Stretch.Uniform,
-            Data=node.RootId==1954 ? SkinIcon : FolderIcon};
-        glyph.SetResourceReference(System.Windows.Shapes.Shape.FillProperty,"TextMutedBrush");
-        return glyph;
-    }
+    private static readonly Lazy<Dictionary<int,SdeMarketGroup>> GroupInfo=new(()=>BuiltInGroups.Value.ToDictionary(x=>x.Id));
+    internal static (string English,int Icon) GroupMeta(int id)=>GroupInfo.Value.TryGetValue(id,out var group)?(group.English,group.IconType):("",0);
 
     private void ShowGroups()
     {
@@ -763,27 +707,9 @@ public sealed class ItemsView : UserControl
             TreeViewItem Row(MarketNode node,bool filtering)
             {
                 var group=node.Group;
-                var image=MarketIcon(node);
-                image.Margin=new(0,0,5,0);
-                var header=new DockPanel {LastChildFill=true,Background=Brushes.Transparent};
-                header.Children.Add(image);
-                var label=new TextBlock {Text=group.Name,VerticalAlignment=VerticalAlignment.Center,
-                    TextTrimming=TextTrimming.CharacterEllipsis};
-                header.Children.Add(label);
-                var row=new TreeViewItem {Header=header,Tag=node,ToolTip=$"{node.Path}  ·  {node.Count:N0} 个物品",
-                    Padding=new(2,2,4,2),HorizontalContentAlignment=HorizontalAlignment.Stretch};
-                row.Selected+=(_,e)=>{if(e.OriginalSource==row)label.SetResourceReference(TextBlock.ForegroundProperty,SystemColors.HighlightTextBrushKey);};
-                row.Unselected+=(_,e)=>{if(e.OriginalSource==row)label.ClearValue(TextBlock.ForegroundProperty);};
-                System.Windows.Automation.AutomationProperties.SetName(row,group.Name);
-                header.PreviewMouseLeftButtonDown+=(_,e)=>{
-                    e.Handled=true;
-                    if(e.ClickCount!=1)return;
-                    bool reselect=row.IsSelected;
-                    row.Focus();
-                    row.IsSelected=true;
-                    if(reselect && _searchBox.Text.Length>0)ClearSearch();
-                    if(row.HasItems)row.IsExpanded=!row.IsExpanded;
-                };
+                var image=Dealer.TQ.MarketDirectory.Icon(group.Id,node.RootId,group.IconType,node.Sample,_services.GetIconImage);
+                var row=Dealer.TQ.MarketDirectory.Row(group.Name,$"{node.Path}  ·  {node.Count:N0} 个物品",node,image,
+                    ()=>{if(_searchBox.Text.Length>0)ClearSearch();});
                 if(node==_selectedNode)selection=row;
                 bool expand=filtering && !node.Matches(query);
                 bool restorePath=query.Length==0 && _selectedNode!=null && _selectedNode!=node &&
@@ -794,8 +720,8 @@ public sealed class ItemsView : UserControl
                     row.Expanded+=(_,e)=>{
                         if(e.OriginalSource!=row || row.Items[0] is not string)return;
                         row.Items.Clear();
-                        foreach(var child in node.Children)
-                            if(!expand || matched.Contains(child))row.Items.Add(Row(child,expand));
+                        var visible=expand ? node.Children.Where(matched.Contains) : node.Children;
+                        foreach(var child in OrderedGroups(visible))row.Items.Add(Row(child,expand));
                     };
                     row.Collapsed+=(_,e)=>{
                         if(e.OriginalSource!=row)return;

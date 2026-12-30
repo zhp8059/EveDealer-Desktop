@@ -116,7 +116,7 @@ public sealed class CcpDataTests
             store.UpsertUniverseNames([(1,"local","character")]);
             using var esi=new NameBatches();
             var at=DateTimeOffset.UtcNow;
-            var pilots=Enumerable.Range(1,1002).Select(i=>new Pilot(i,0,0,603,1)).ToArray();
+            var pilots=Enumerable.Range(1,1002).Select(i=>new Pilot(i,99998,0,603,1)).ToArray();
             var loss=new Loss(1,"",at,1,1,pilots[0],null,pilots);
             var snapshot=new BattleSnapshot(1,Guid.NewGuid(),new([1],at,at.AddMinutes(1)),"sample",[loss],0,[],[]);
             await BattleAssets.Names(esi,store,snapshot,default);
@@ -140,10 +140,9 @@ public sealed class CcpDataTests
         var loss=new Loss(1,"",at,1,1,corp,null,[..pilots,a,a,a with{Character=101}]);
         var snapshot=new BattleSnapshot(1,Guid.NewGuid(),new([1],at,at.AddHours(1)),"sample",[loss],0,[],[]);
         var rows=BattleAssets.Organizations(snapshot);
-        Assert.Equal(37,rows.Length);
+        Assert.Equal(36,rows.Length);
         Assert.Equal((99003581L,2,"盟"),(rows[0].Id,rows[0].Count,rows[0].Initial));
-        var corporation=Assert.Single(rows,r=>!r.Alliance);
-        Assert.Equal("团",corporation.Initial);
+        Assert.DoesNotContain(rows,r=>!r.Alliance || r.Id==1000044);
         var root=Directory.CreateTempSubdirectory();
         try
         {
@@ -155,7 +154,7 @@ public sealed class CcpDataTests
             await BattleAssets.LoadLogos(rows,root.FullName,false,default);
             Assert.True(rows[0].Logo?.IsFrozen);
             Assert.Empty(rows[0].Initial);
-            Assert.Null(corporation.Logo);
+            Assert.Equal("bad image",File.ReadAllText(Path.Combine(root.FullName,"-1000044.img")));
             Assert.Equal(2,root.GetFiles().Length);
             await Assert.ThrowsAnyAsync<OperationCanceledException>(()=>BattleAssets.LoadLogos(rows,root.FullName,true,new CancellationToken(true)));
         }

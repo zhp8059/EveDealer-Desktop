@@ -12,10 +12,22 @@ internal static class PublicIntel
     internal static string DisplayError(Exception error) => error switch
     {
         TimeoutException or TaskCanceledException => "CCP 服务请求超时，请稍后重试。",
-        HttpRequestException { StatusCode: {} code } => $"CCP 服务返回 HTTP {(int)code}。",
+        EveDealer.Core.Networking.EsiHttpException http => HttpError((int)http.StatusCode),
+        HttpRequestException { StatusCode: {} code } => HttpError((int)code),
+        Microsoft.Data.Sqlite.SqliteException { SqliteErrorCode: 5 or 6 } => "本地数据库忙，请稍后重试。",
+        Microsoft.Data.Sqlite.SqliteException => "本地数据库操作失败，请在设置与维护中检查数据库。",
         HttpRequestException => "无法连接 CCP 服务，请检查网络。",
         _ => error.Message
     };
+
+    static string HttpError(int code)=>$"HTTP {code} · "+(code switch
+    {
+        401 => "登录已失效，请重新登录。",
+        403 => "访问被拒绝，请检查角色权限。",
+        420 or 429 => "服务限流，请稍后重试。",
+        >=500 and <600 => "服务暂时不可用，请稍后重试。",
+        _ => "服务请求失败，请检查请求条件。"
+    });
 
     static readonly HttpClient Client = new(new SocketsHttpHandler { AllowAutoRedirect=false, UseCookies=false, AutomaticDecompression=DecompressionMethods.All }) { Timeout=TimeSpan.FromSeconds(15) };
     static readonly string DirectoryPath = Path.Combine(AppContext.BaseDirectory,"data","intel","ccp-v1");
@@ -98,7 +110,7 @@ internal static class PublicIntel
     internal record Map(SystemClaim[] solar_systems);
     internal record SystemClaim(long solar_system_id,Claim? claim);
     internal record Claim(Alliance? alliance,Npc? faction,bool unclaimed);
-    internal record Alliance(long alliance_id,DateTimeOffset? claimed_since);
+    internal record Alliance(long alliance_id,DateTimeOffset? claimed_since,bool is_capital_system=false);
     internal record Npc(long faction_id);
     internal record Identity(string name,string ticker);
     internal record Icon(string px64x64);

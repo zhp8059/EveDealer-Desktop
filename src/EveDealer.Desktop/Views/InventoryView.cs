@@ -115,16 +115,6 @@ public sealed class InventoryView : UserControl
         Loaded += (_,_) => _services.HangarsChanged += RefreshData;
         Unloaded += (_,_) => _services.HangarsChanged -= RefreshData;
 
-        KeyDown += (_, e) =>
-        {
-            if (e.Key == Key.F && (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control)
-            {
-                _searchBox.Focus();
-                _searchBox.SelectAll();
-                e.Handled = true;
-            }
-        };
-
         var root = new Grid { Margin = new Thickness(8) };
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -195,26 +185,14 @@ public sealed class InventoryView : UserControl
         });
 
         _searchBox.Margin = new Thickness(0, 0, 4, 0);
-        _searchBox.KeyDown += (_, e) =>
-        {
-            if (e.Key == Key.Enter)
-            {
-                LoadInventory(0);
-                e.Handled = true;
-            }
-            else if (e.Key == Key.Escape)
-            {
-                _searchBox.Clear();
-                LoadInventory(0);
-                e.Handled = true;
-            }
-        };
+        BusinessWorkspace.BindSearch(this, _searchBox, () => LoadInventory(0));
         bar.Children.Add(_searchBox);
 
         _readButton.SetResourceReference(FrameworkElement.StyleProperty, "PrimaryButtonStyle");
         _readButton.Click += (_, _) => RefreshData();
         bar.Children.Add(_readButton);
 
+        _refreshEsiButton.ToolTip = "按查看范围刷新资产及位置。全部归属包括已授权个人和军团，同一军团只更新一次。";
         _refreshEsiButton.Click += OnRefreshFromEsiClick;
         bar.Children.Add(_refreshEsiButton);
 
@@ -369,7 +347,7 @@ public sealed class InventoryView : UserControl
         catch (Exception ex)
         {
             _scopeCombo.SelectedIndex = -1;
-            ClearInventory(ex);
+            ClearInventory($"读取库存失败：{PublicIntel.DisplayError(ex)}");
             return;
         }
         finally { _suppressScopeSelection = false; }
@@ -410,10 +388,10 @@ public sealed class InventoryView : UserControl
                 })
                 .OrderByDescending(p => p.数量).ThenBy(p => p.归属ID).ThenBy(p => p.位置ID).ToList();
         }
-        catch (Exception ex) { _distribution.Header = $"位置明细读取失败 · {ex.Message}"; }
+        catch (Exception ex) { _distribution.Header = $"位置明细读取失败 · {PublicIntel.DisplayError(ex)}"; }
     }
 
-    private void ClearInventory(Exception ex)
+    private void ClearInventory(string message)
     {
         _loadVersion++;
         _loadedScope = null;
@@ -422,7 +400,8 @@ public sealed class InventoryView : UserControl
         _grid.ItemsSource = null;
         _parts.ItemsSource = null;
         _prevButton.IsEnabled = _nextButton.IsEnabled = false;
-        _hintText.Text = $"读取库存失败：{ex.Message}";
+        _distribution.Header = "选择物品查看归属和位置";
+        _hintText.Text = message;
     }
 
     internal static void VerifyDistribution(DesktopServices services, IHostNavigator host)
@@ -507,7 +486,7 @@ public sealed class InventoryView : UserControl
     {
         int version = ++_loadVersion;
         if (page < 0) page = 0;
-        if (_scopeCombo.SelectedItem is not ScopeOption scope) return;
+        if (_scopeCombo.SelectedItem is not ScopeOption scope) { ClearInventory("请选择归属"); return; }
         var selected = _loadedScope == scope.Key ? _grid.SelectedItem as InventoryRowVm : null;
         if (_loadedScope != scope.Key) page = 0;
         var query = (_searchBox.Text ?? "").Trim();
@@ -523,11 +502,9 @@ public sealed class InventoryView : UserControl
             if (version != _loadVersion) return;
             var sortKeys = _sortKeys.ToArray();
             (Dictionary<(int,string),List<AssetRow>> Assets, List<GroupedAsset> Items, int Total,
-                Func<string,long,long,string,EveDealer.Core.Storage.CharacterStore.AssetPlace> Places) Read()
+                Func<string,long,long,string,EveDealer.Core.Storage.CharacterStore.AssetPlace> Places,string Status) Read()
             {
-                IReadOnlyList<AssetRow> rawAssets = scope.Key == "all"
-                    ? _services.Characters.GetAssets(null, null)
-                    : _services.Characters.GetAssets(scope.OwnerId, scope.OwnerType);
+                var (rawAssets,stamps)=_services.Characters.GetAssetSnapshot(scope.OwnerId,scope.OwnerType);
 
                 var typeIds = rawAssets.Select(a => a.TypeId).Distinct().ToList();
                 var typeMap = LoadTypeMetadata(typeIds);
@@ -580,10 +557,10 @@ public sealed class InventoryView : UserControl
                 page = Math.Min(page, Math.Max(0, grouped.Count - 1) / PageSize);
                 var items = ApplySorting(grouped,sortKeys).Skip(page * PageSize).Take(PageSize).ToList();
                 var assets = items.ToDictionary(x=>(x.TypeId,x.Kind),x=>x.Rows.ToList());
-                return (assets,items,grouped.Count,places);
+                return (assets,items,grouped.Count,places,scope.AssetStatus(stamps));
             }
 
-            var (pageAssets,pageItems,total,paths) = IsLoaded ? await Task.Run(Read) : Read();
+            var (pageAssets,pageItems,total,paths,status) = IsLoaded ? await Task.Run(Read) : Read();
             if (version != _loadVersion) return;
             _places=paths;
             _page = page;
@@ -634,11 +611,11 @@ public sealed class InventoryView : UserControl
             UpdateColumnSortHeaders();
 
             var filterSuffix = string.IsNullOrEmpty(query) ? "" : $"　筛选：「{query}」";
-            _hintText.Text = $"共 {total} 种 · 第 {page + 1} / {Math.Max(1,(total+PageSize-1)/PageSize)} 页 · 本页 {pageItems.Count} 行，同行容器内容不重复累计 · 现状 {pageTotalVol:N2} m³ · 可重包装假设 {packedTotal:N2} m³ · 缺体积 {missingVolume} 栈{filterSuffix}";
+            _hintText.Text = $"共 {total} 种 · 第 {page + 1} / {Math.Max(1,(total+PageSize-1)/PageSize)} 页 · 本页 {pageItems.Count} 行，同行容器内容不重复累计 · 现状 {pageTotalVol:N2} m³ · 可重包装假设 {packedTotal:N2} m³ · 缺体积 {missingVolume} 栈{filterSuffix}\n{status}";
         }
         catch (Exception ex)
         {
-            if (version == _loadVersion) ClearInventory(ex);
+            if (version == _loadVersion) ClearInventory($"读取库存失败：{PublicIntel.DisplayError(ex)}");
         }
         finally { _inventoryGate.Release(); }
     }
@@ -729,47 +706,10 @@ public sealed class InventoryView : UserControl
 
     private async void OnRefreshFromEsiClick(object sender, RoutedEventArgs e)
     {
-        if (_scopeCombo.SelectedItem is ScopeOption { OwnerType: "corporation" } scope)
-        {
-            await _host.RunReadAsync("刷新军团库存", async (progress,ct) =>
-            {
-                var result=await Task.Run(()=>_services.CharacterSync.SyncCorporationAssetsAsync(scope.OwnerId,ct),ct);
-                progress.Report((result,100));
-            }, refreshSnapshots:true, resourceKey: $"corp-assets:{scope.OwnerId}");
-            return;
-        }
-        var targetCharacterId = ResolveRefreshCharacterId();
-        if (!targetCharacterId.HasValue)
-        {
-            MessageBox.Show("请先点「登录 EVE」。", "未登录", MessageBoxButton.OK, MessageBoxImage.Information);
-            return;
-        }
-
+        if (_scopeCombo.SelectedItem is not ScopeOption scope) return;
         _refreshEsiButton.IsEnabled = false;
-        try
-        {
-            var cid = targetCharacterId.Value;
-            await _host.RunReadAsync("正在从 ESI 拉取（工业项目 / 蓝图 / 库存）…", async (progress, ct) =>
-            {
-                var summary = await Task.Run(()=>_services.CharacterSync.SyncCharacterAsync(cid, progress, ct),ct);
-                var msg = summary.Warnings.Count == 0
-                    ? $"同步完成：{summary.CharacterName}（资产 {summary.AssetsCount} 条）"
-                    : $"同步完成（含 {summary.Warnings.Count} 项警告）：{string.Join("；", summary.Warnings.Take(3))}";
-                progress.Report((summary.SnapshotNotice == null ? msg : $"{msg} · {summary.SnapshotNotice}", 100));
-            }, refreshSnapshots: true, resourceKey: $"character:{cid}");
-        }
-        finally
-        {
-            _refreshEsiButton.IsEnabled = true;
-        }
-    }
-
-    private long? ResolveRefreshCharacterId()
-    {
-        if (_scopeCombo.SelectedItem is ScopeOption { OwnerType: "character", OwnerId: long selectedCid })
-            return selectedCid;
-
-        return _host.ActiveCharacterId;
+        try { await scope.RefreshAsync(_services,_host,inventory:true); }
+        finally { _refreshEsiButton.IsEnabled = true; }
     }
 
     private SqliteConnection OpenReadOnly()

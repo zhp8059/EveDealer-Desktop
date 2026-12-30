@@ -28,6 +28,34 @@ public sealed class CombatRefreshTests
         Assert.Equal("文件读取失败", DisplayError(new IOException("文件读取失败")));
     }
 
+    [Theory]
+    [InlineData(5,"稍后")]
+    [InlineData(6,"稍后")]
+    [InlineData(1,"检查数据库")]
+    public void DatabaseFailuresDoNotDisplaySql(int code,string action)
+    {
+        var text=DisplayError(new Microsoft.Data.Sqlite.SqliteException("SELECT private_field",code));
+        Assert.Contains(action,text);
+        Assert.DoesNotContain("private_field",text);
+    }
+
+    [Theory]
+    [InlineData(401,"登录")]
+    [InlineData(403,"权限")]
+    [InlineData(404,"请求条件")]
+    [InlineData(420,"限流")]
+    [InlineData(429,"限流")]
+    [InlineData(503,"稍后")]
+    public void ServiceFailuresDoNotDisplayServerPayload(int status,string action)
+    {
+        var code=(System.Net.HttpStatusCode)status;
+        var message=DisplayError(new EveDealer.Core.Networking.EsiHttpException(code,"request-id-test","body-test"));
+        Assert.Contains(status.ToString(),message);
+        Assert.Contains(action,message);
+        Assert.DoesNotContain("-test",message);
+        Assert.Equal(message,DisplayError(new System.Net.Http.HttpRequestException("request-id-test",null,code)));
+    }
+
     sealed class Host : IHostNavigator
     {
         public long? ActiveCharacterId => null;

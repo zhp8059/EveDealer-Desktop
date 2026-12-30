@@ -31,6 +31,9 @@ public static class LocalNavigation
         return Math.Sqrt(x*x+y*y+z*z)/JumpLy;
     }
 
+    public static double FuelForDistance(JumpShip ship,double ly,int conservation,int freighter) =>
+        ly*ship.FuelPerLy*(1-0.1*conservation)*(StarmapAnalyzer.IsJumpFreighter(ship)?1-0.1*freighter:1);
+
     // Static reachability only. A valid cyno, system access and the pilot's timers are not in the SDE.
     public static JumpRouteResponse Jump(StarmapIndex map,JumpShip ship,JumpRouteQuery query,CancellationToken ct)
     {
@@ -47,46 +50,60 @@ public static class LocalNavigation
         if (!map.SystemsById.TryGetValue(query.From,out var from) || !Located(from))
             throw new InvalidDataException("起点或坐标无效。");
         if(blocked.Contains(from.Id)||from.RegionId is 10000070 or >=11000000) throw new InvalidDataException("起点在避开列表或属于特殊空间。");
-        var candidates=map.SystemsById.Values.Where(s=>s.Security<0.45 && !blocked.Contains(s.Id)
+        bool highGates=query.UseGates && (StarmapAnalyzer.IsJumpFreighter(ship) || ship.GroupId==898);
+        var candidates=map.SystemsById.Values.Where(s=>(highGates || s.Security<0.45) && !blocked.Contains(s.Id)
             && s.RegionId!=10000070 && s.RegionId<11000000 && map.GetNeighbourIds(s.Id).Count>0 && Located(s)).ToArray();
         // Nearby X/Z cells only narrow the search. Each edge still uses the full 3D distance.
         double size=Math.BitIncrement(radius*JumpLy);
         (int X,int Z) Cell(StarSystem s) => ((int)Math.Floor(s.Position[0]/size),(int)Math.Floor(s.Position[2]/size));
         var cells=Enumerable.Range(0,candidates.Length).ToLookup(i=>Cell(candidates[i]));
         var nextIds=new List<int>();
-        double fatigue=0,waitBeforeNext=0;
+        if(!double.IsFinite(query.Fatigue)||!double.IsFinite(query.Cooldown)||query.Fatigue is <0 or >300 || query.Cooldown is <0 or >30)
+            throw new InvalidDataException("当前疲劳应在 0–300 分，冷却在 0–30 分。");
+        double fatigue=query.Fatigue,waitBeforeNext=query.Cooldown;
         foreach(var end in (query.Waypoints??[]).Append(query.To))
         {
             if(end==from.Id)continue;
             if(!candidates.Any(s=>s.Id==end))throw new InvalidDataException("途经或终点无效、位于高安、特殊空间或避开列表。");
-            var visited=new bool[candidates.Length];
-            var queue=new Queue<StarSystem>();
-            queue.Enqueue(from);
             var previous=new Dictionary<long,StarSystem>();
-            while(!previous.ContainsKey(end) && queue.TryDequeue(out var current))
+            var gates=new HashSet<long>();
+            var visited=new bool[candidates.Length];
+            var eligible=candidates.ToDictionary(a=>a.Id);
+            var best=new Dictionary<long,(int Steps,int Jumps)>{{from.Id,default}};
+            var queue=new PriorityQueue<StarSystem,(int Steps,int Jumps,int Order)>();
+            int order=0;
+            queue.Enqueue(from,default);
+            while(queue.TryDequeue(out var current,out var score))
             {
+                if(best[current.Id]!=(score.Steps,score.Jumps))continue;
+                if(current.Id==end)break;
                 ct.ThrowIfCancellationRequested();
+                void Next(StarSystem next,bool gate)
+                {
+                    var rank=(score.Steps+1,score.Jumps+(gate?0:1));
+                    if(best.TryGetValue(next.Id,out var prior) && prior.CompareTo(rank)<=0)return;
+                    best[next.Id]=rank;
+                    previous[next.Id]=current;
+                    if(gate)gates.Add(next.Id);else gates.Remove(next.Id);
+                    queue.Enqueue(next,(rank.Item1,rank.Item2,++order));
+                }
+                if(query.UseGates)
+                    foreach(var n in map.GetNeighbourIds(current.Id))
+                        if(eligible.TryGetValue(n,out var next))Next(next,true);
                 var (x,z)=Cell(current);
                 nextIds.Clear();
                 for(int dx=-1;dx<=1;dx++)
                 for(int dz=-1;dz<=1;dz++)
                 foreach(int i in cells[(x+dx,z+dz)])
                 {
-                    if(visited[i] || candidates[i].Id==from.Id)continue;
+                    if(visited[i] || candidates[i].Id==from.Id || candidates[i].Security>=.45)continue;
                     var distance=Distance(current,candidates[i]);
                     if(!(distance>0 && distance<=radius))continue;
                     visited[i]=true;
                     nextIds.Add(i);
                 }
-                // Preserve atlas order when multiple shortest paths exist.
                 nextIds.Sort();
-                foreach(int i in nextIds)
-                {
-                    var next=candidates[i];
-                    previous.Add(next.Id,current);
-                    if(next.Id==end)break;
-                    queue.Enqueue(next);
-                }
+                foreach(int i in nextIds)Next(candidates[i],false);
             }
             if(!previous.ContainsKey(end))throw new InvalidDataException("当前射程和避开条件下没有可用的跳跃路线。");
             var path=new Stack<StarSystem>();
@@ -94,7 +111,14 @@ public static class LocalNavigation
             foreach(var next in path)
             {
                 var ly=Distance(from,next);
-                var fuel=Math.Ceiling(ly*ship.FuelPerLy*(1-0.1*query.Jfc)*(StarmapAnalyzer.IsJumpFreighter(ship)?1-0.1*query.Jf:1));
+                if(gates.Contains(next.Id))
+                {
+                    result.Hops.Add(new(){From=from.Id,To=next.Id,Gate=true,DistanceLy=ly,ArrivalMinutes=result.WaitMinutes,
+                        FatigueBeforeMinutes=fatigue,FatigueMinutes=fatigue,CooldownMinutes=waitBeforeNext});
+                    from=next;
+                    continue;
+                }
+                var fuel=Math.Ceiling(FuelForDistance(ship,ly,query.Jfc,query.Jf));
                 // Both timers decay together. Only waits before departure count towards arrival.
                 result.WaitMinutes+=waitBeforeNext;
                 fatigue=Math.Max(0,fatigue-waitBeforeNext);

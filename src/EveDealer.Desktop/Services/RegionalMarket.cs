@@ -17,7 +17,12 @@ internal sealed class RegionalMarket(DesktopServices s)
     }
     sealed record Place(string name,int solar_system_id);
     readonly PilotReads api=new(s.Esi);
-    static bool Recent(RegionalBook? book)=>book!=null && DateTimeOffset.UtcNow-book.Fetched<TimeSpan.FromMinutes(5);
+    static bool Recent(RegionalBook? book)
+    {
+        if(book==null)return false;
+        var age=DateTimeOffset.UtcNow-book.Fetched;
+        return age>=TimeSpan.Zero && age<TimeSpan.FromMinutes(5);
+    }
 
     readonly System.Collections.Concurrent.ConcurrentDictionary<(long Pilot,long Location),DateTimeOffset> deniedUntil=new();
     internal static string Key(long location)=>"vale-market/"+location;
@@ -213,6 +218,8 @@ internal sealed class RegionalMarket(DesktopServices s)
                 $"  ·  已发现的玩家市场 {saved.Count}/{candidates.Count}"+(denied>0?$"，无权或已关闭 {denied}":"")+
                 (failed>0?$"，更新失败 {failed}（沿用旧记录 {old}）":"");
         if(centralError!="")status+=$" · 4-HWWF {centralError}，"+(saved.ContainsKey(CentralStation)?"显示旧快照":"站内订单可能缺失");
+        if((book!=null && !Recent(book)) || saved.Values.Any(x=>!Recent(x.Book)))
+            status+=" · 含过期或时间异常的行情，请刷新市场";
         if(saved.Values.Any(x=>x.Unsaved))status+=" · 部分建筑行情仅本次可见，本地保存失败";
         var result=Snapshot(status);
         if(!local)

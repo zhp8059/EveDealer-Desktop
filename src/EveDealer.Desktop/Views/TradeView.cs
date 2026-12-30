@@ -8,6 +8,7 @@ using System.Windows.Media;
 using System.Windows.Shapes;
 using EveDealer.Core.Configuration;
 using EveDealer.Core.Models;
+using EveDealer.Core.Networking;
 using EveDealer.Core.Services;
 using EveDealer.Desktop.Services;
 
@@ -99,7 +100,7 @@ public sealed class TradeView : UserControl
         Loaded+=(_,_)=>{
             RefreshFees();
             var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            if (_allRows.Any(row => row.ValidUntilUnix < now) && !_infoText.Text.Contains("已过期"))
+            if (_allRows.Any(row => row.ValidUntilUnix > 0 && row.ValidUntilUnix < now) && !_infoText.Text.Contains("已过期"))
                 _infoText.Text += " · 存在已过期数据，仅供回放";
         };
         _watchPath = System.IO.Path.Combine(_services.Config.DataDirectory, "route-watch.json");
@@ -161,6 +162,7 @@ public sealed class TradeView : UserControl
         slip.Children.Add(Lbl("  单侧滑点 % "));
         slip.Children.Add(_slipBox);
         r1.Children.Add(slip);
+        BusinessWorkspace.BindSearch(this, _queryBox);
         _queryBox.KeyDown += async (_, e) => { if (e.Key == System.Windows.Input.Key.Enter) await RunScanAsync(); };
         Grid.SetRow(r1, 1);
         layout.Children.Add(r1);
@@ -237,7 +239,7 @@ public sealed class TradeView : UserControl
             if (required.Count!=0)
             {
                 ClearScan();
-                _infoText.Text="盘口已过期，请同步后重新生成清单。";
+                _infoText.Text="盘口或成交历史已过期，请同步后重新生成清单。";
                 return;
             }
             Clipboard.SetText(TradeEngine.FormatMultibuy(_lastManifest));
@@ -416,8 +418,7 @@ public sealed class TradeView : UserControl
                     catch(Exception ex) when(!ct.IsCancellationRequested)
                     {
                         progress.Report(($"{label} 同步失败",0));
-                        var reason=ex is EveDealer.Core.Networking.EsiHttpException http
-                            ? $"HTTP {(int)http.StatusCode}" : PublicIntel.DisplayError(ex);
+                        var reason=PublicIntel.DisplayError(ex);
                         throw new InvalidOperationException($"{label} 同步失败，{reason}",ex);
                     }
                 }
@@ -425,7 +426,7 @@ public sealed class TradeView : UserControl
                 var p2=ProgressFor(1);
                 int[] results;
                 try{results=await Task.WhenAll(Task.Run(()=>Sync(origin,p1),ct),Task.Run(()=>Sync(dest,p2),ct));}
-                catch(Exception ex) when(!ct.IsCancellationRequested){failed=true;_syncText.Text=ex.Message;throw;}
+                catch(Exception ex) when(!ct.IsCancellationRequested){failed=true;_syncText.Text=PublicIntel.DisplayError(ex);throw;}
                 finally{finished=true;}
                 ct.ThrowIfCancellationRequested();
                 _syncText.Text=$"路线同步完成 · {origin.ShortName} {results[0]:N0} 单  →  {dest.ShortName} {results[1]:N0} 单";
@@ -516,18 +517,19 @@ public sealed class TradeView : UserControl
             if(!updateHistory || pending.Count==0)return;
 
             const int batchSize=24;
-            int done=0,updated=0,shown=0,empty=0;
+            int done=0,updated=0,reused=0,shown=0,empty=0,retries=0;
+            string? paused=null;
             bool finished=false;
-            string Status(string state) => $"{dest.ShortName}成交历史 · {state} {done:N0}/{pending.Count:N0}（{100d*done/pending.Count:0.0}%） · 剩余 {pending.Count-done:N0} · 已保存 {updated:N0}（其中暂无成交记录 {empty:N0}） · 未取得 {done-updated:N0}";
+            string Status(string state) => $"{dest.ShortName}成交历史 · {state} {done:N0}/{pending.Count:N0}（{100d*done/pending.Count:0.0}%） · 队列剩余 {pending.Count-done:N0} · 复用 {reused:N0} · 已保存 {updated:N0}（暂无成交记录 {empty:N0}） · 未取得 {done-updated-reused:N0} · 重试 {retries:N0} 次";
             _historyText.Visibility=Visibility.Visible;
             _historyText.Text=Status("等待补齐");
-            async Task Recalculate()
+            async Task Recalculate(bool force=false)
             {
-                if(!Current() || updated==shown)return;
+                if(!Current() || (!force && updated+reused==shown))return;
                 // A long backfill can outlive the quote TTL. Keep historical results visible but never load expired quotes.
                 res=await Task.Run(()=>_services.Trade.Scan(origin.RegionId,dest.RegionId,parameters,query,scan.Token,snapshot,replayExpiredOrders:true),scan.Token);
                 if(!Current())return;
-                shown=updated;
+                shown=updated+reused;
                 Display();
             }
             var mode=parameters.ListingMode ? "挂单估算" : "即时成交";
@@ -543,26 +545,48 @@ public sealed class TradeView : UserControl
                 {
                     linked.Token.ThrowIfCancellationRequested();
                     batch++;
-                    await Parallel.ForEachAsync(ids,options,async (id,token)=>
+                    // Another window may have filled these items while this scan was queued.
+                    var cached=await Task.Run(()=>_services.Db.LoadMarketHistoryFreshness(dest.RegionId,ids),linked.Token);
+                    void Report()
                     {
-                        int? count=null;
-                        try
+                        var value=(Status($"第 {batch} 批"),100d*done/pending.Count);
+                        paint.Report(value);
+                        progress.Report(value);
+                    }
+                    void Retry()
+                    {
+                        lock(ids){retries++;Report();}
+                    }
+                    try
+                    {
+                        await Parallel.ForEachAsync(ids,options,async (id,token)=>
                         {
-                            count=(await _services.MarketSync.SyncHistoryAsync(dest.RegionId,id,token)).Count;
-                        }
-                        catch(Exception ex) when(!token.IsCancellationRequested &&
-                            (ex is System.Net.Http.HttpRequestException or IOException or InvalidDataException or JsonException or TimeoutException or OperationCanceledException ||
-                             ex is EveDealer.Core.Networking.EsiHttpException http && (int)http.StatusCode is not (420 or 429 or 503))) { }
-                        lock(ids)
-                        {
-                            if(count.HasValue)updated++;
-                            if(count==0)empty++;
-                            done++;
-                            var value=(Status($"第 {batch} 批"),100d*done/pending.Count);
-                            paint.Report(value);
-                            progress.Report(value);
-                        }
-                    });
+                            bool reuse=cached.TryGetValue(id,out var stamp) &&
+                                MarketFreshness.HistoryCurrent(stamp.Fetched,stamp.Expires,DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+                            int? count=null;
+                            try
+                            {
+                                if(!reuse)count=(await _services.MarketSync.SyncHistoryAsync(dest.RegionId,id,token,Retry)).Count;
+                            }
+                            catch(Exception ex) when(!token.IsCancellationRequested &&
+                                (ex is System.Net.Http.HttpRequestException or IOException or InvalidDataException or JsonException or TimeoutException or OperationCanceledException ||
+                                 ex is EsiHttpException http && (int)http.StatusCode is not (420 or 429 or 503))) { }
+                            lock(ids)
+                            {
+                                if(reuse)reused++;
+                                else if(count.HasValue)updated++;
+                                if(count==0)empty++;
+                                done++;
+                                Report();
+                            }
+                        });
+                    }
+                    catch(EsiHttpException ex) when((int)ex.StatusCode is 420 or 429 or 503)
+                    {
+                        paused=(int)ex.StatusCode==503 ? "服务暂不可用，已暂停" : "接口限流，已暂停";
+                        progress.Report((Status(paused),100d*done/pending.Count));
+                        break;
+                    }
                     if(batch==1 || batch%4==0 || deferred)
                     {
                         // Keep saving and reporting progress while the game has focus. Always show the final result.
@@ -572,13 +596,17 @@ public sealed class TradeView : UserControl
                 }
             },resourceKey:$"route-history:{dest.RegionId}");
             finished=true;
+            bool stopped=done<pending.Count;
+            await Recalculate(force:stopped);
             if(!Current())return;
-            _historyText.Text=Status(done<pending.Count ? "已停止" : updated==done ? "已补齐" : "已处理");
-            await Recalculate();
+            var remaining=res.PendingListingHistory.Count;
+            _historyText.Text=Status(paused ?? (stopped ? "已停止 · 已处理" : remaining==0 ? "已补齐" : "已处理"));
+            if(remaining>0)
+                _historyText.Text+=$" · 仍需补齐 {remaining:N0} 项，稍后点击「扫描」继续，自动跳过有效历史。";
         }
         catch (Exception ex)
         {
-            if (!scan.IsCancellationRequested) _infoText.Text = ex.Message;
+            if (!scan.IsCancellationRequested) _infoText.Text = PublicIntel.DisplayError(ex);
         }
         finally
         {
@@ -616,12 +644,12 @@ public sealed class TradeView : UserControl
             DrawHistoryChart();
             return;
         }
-        var hist = _services.Db.GetTypeHistory(dest.RegionId, opp.TypeId,out var checkedAt);
+        var hist = _services.Db.GetTypeHistory(dest.RegionId, opp.TypeId,out _,out var current);
         if (hist.Count == 0)
         {
             DrawHistoryChart();
             _detailBar.Text = $"{opp.Name}（ID {opp.TypeId}） · {dest.ShortName}星域 · " +
-                (checkedAt>0?"已核对，暂无成交记录":"暂无有效成交历史，可点「更新所选历史」获取。");
+                (current?"已核对，暂无成交记录":"暂无有效成交历史，可点「更新所选历史」获取。");
             return;
         }
         var today = DateOnly.FromDateTime(DateTime.UtcNow);
@@ -637,7 +665,7 @@ public sealed class TradeView : UserControl
         var stamp = opp.SnapshotStampUnix > 0
             ? DateTimeOffset.FromUnixTimeSeconds(opp.SnapshotStampUnix).ToLocalTime().ToString("MM-dd HH:mm")
             : "未知";
-        _detailBar.Text = $"{opp.Name} · 较早报价 {stamp} · {dest.ShortName}星域 · " + string.Join("  |  ",
+        _detailBar.Text = (current?"":"历史已过期或时间异常，仅供参考 · ")+$"{opp.Name} · 较早报价 {stamp} · {dest.ShortName}星域 · " + string.Join("  |  ",
             sums.Select(s => $"近 {s.Days} 天（记录 {s.RecordedDays} 天）有成交日均量 {s.DailyAverageVolume:N0} / 均价 {s.WeightedAveragePrice:N2} ISK"));
     }
 
@@ -1027,7 +1055,7 @@ public sealed class TradeView : UserControl
             catch (Exception ex)
             {
                 legacy = null;
-                if (win.IsVisible) note.Text = "旧库对照失败，未写入数据。"+ex.Message;
+                if (win.IsVisible) note.Text = "旧库对照失败，未写入数据。"+PublicIntel.DisplayError(ex);
             }
             finally
             {
@@ -1060,7 +1088,7 @@ public sealed class TradeView : UserControl
                 }
             }
             catch (OperationCanceledException) { outcome = "补齐已取消或超时；已完成的记录已保存。"; }
-            catch (Exception ex) { outcome = "补齐中断；已完成的记录已保存。" + ex.Message; }
+            catch (Exception ex) { outcome = "补齐中断，已完成的记录已保存。" + PublicIntel.DisplayError(ex); }
             finally
             {
                 pending = null;
@@ -1077,7 +1105,7 @@ public sealed class TradeView : UserControl
     {
         LogisticsRouteGraph graph;
         try { graph = LogisticsRouteGraph.Load(_services.Db); }
-        catch (Exception ex) { MessageBox.Show("无法读取主库星图：" + ex.Message, "任意星系路线"); return; }
+        catch (Exception ex) { MessageBox.Show("无法读取主库星图：" + PublicIntel.DisplayError(ex), "任意星系路线"); return; }
         if (graph.SystemCount == 0)
         {
             MessageBox.Show("主库尚无星系与星门数据：请先在「设置与维护 → 设置」导入官方 SDE。", "任意星系路线");
@@ -1125,7 +1153,7 @@ public sealed class TradeView : UserControl
             bindingPreset = false;
         }
         try { presetRows = LogisticsRoutePreset.Read(presetPath); }
-        catch (Exception ex) { presetError = ex.Message; }
+        catch (Exception ex) { presetError = PublicIntel.DisplayError(ex); }
         BindPresets();
         string lastSaveNote = "";
         var grid = new DataGrid { AutoGenerateColumns = false, IsReadOnly = true, CanUserAddRows = false };
@@ -1157,7 +1185,7 @@ public sealed class TradeView : UserControl
                 if (lastSaveNote.Length > 0) status.Text += "\n" + lastSaveNote;
                 lastSaveNote = "";
             }
-            catch (Exception ex) { grid.ItemsSource = null; status.Text = "无法计算：" + ex.Message; }
+            catch (Exception ex) { grid.ItemsSource = null; status.Text = "无法计算：" + PublicIntel.DisplayError(ex); }
         }
         calculate.Click += (_, _) => { lastSaveNote = ""; Run(); };
         savedBox.SelectionChanged += (_, _) =>
@@ -1179,7 +1207,7 @@ public sealed class TradeView : UserControl
                 presetRows = LogisticsRoutePreset.Update(presetPath, preset, false);
                 BindPresets(); lastSaveNote = "已保存常用路线：" + preset; status.Text = lastSaveNote;
             }
-            catch (Exception ex) { status.Text = "无法保存常用路线：" + ex.Message; }
+            catch (Exception ex) { status.Text = "无法保存常用路线：" + PublicIntel.DisplayError(ex); }
         };
         deletePreset.Click += (_, _) =>
         {
@@ -1189,7 +1217,7 @@ public sealed class TradeView : UserControl
                 presetRows = LogisticsRoutePreset.Update(presetPath, preset, true);
                 BindPresets(); lastSaveNote = ""; status.Text = "已删除常用路线：" + preset + "；当前输入保留。";
             }
-            catch (Exception ex) { status.Text = "无法删除常用路线：" + ex.Message; }
+            catch (Exception ex) { status.Text = "无法删除常用路线：" + PublicIntel.DisplayError(ex); }
         };
         status.Text = presetError is null ? "填写起终点后计算；可从常用路线载入，或把当前条件保存到主程序本地数据目录。" : "常用路线文件无法读取：" + presetError;
         win.ShowDialog();
@@ -1290,7 +1318,7 @@ public sealed class TradeView : UserControl
         var preview = string.Join("\n", _lastManifest.Select(m =>
             $"{m.Name} x{m.Quantity:N0} | 成本 {m.TotalCost:N0} | 净利 {m.NetProfit:N0} ISK | {m.TotalVolume:N1} m³"));
         MessageBox.Show(
-            string.IsNullOrEmpty(preview) ? "没有符合预算和货舱限制的商品，或报价已过期、两站不同步。" : preview,
+            string.IsNullOrEmpty(preview) ? "没有可装货商品，请检查成交历史、报价时效、两站同步、预算和货舱限制。" : preview,
             $"{mode} · 装货清单（{_strategyCombo.SelectedItem} · {_lastManifest.Count} 项）");
     }
 

@@ -124,7 +124,7 @@ internal sealed class SystemSuggestions
         combo.DropDownOpened+=(_,_)=>current?.Close();
     }
 
-    internal SystemSuggestions(TextBox input,Func<Task<SystemCatalog>>? source,bool multiple,Action? accepted,Func<bool>? enabled,bool mixed=false,bool includeRegion=false,Func<string,Candidate[]>? items=null)
+    internal SystemSuggestions(TextBox input,Func<Task<SystemCatalog>>? source,bool multiple,Action? accepted,Func<bool>? enabled,bool mixed=false,bool includeRegion=false,Func<string,Candidate[]>? items=null,string? listName=null)
     {
         this.input=input;
         this.source=source;
@@ -143,7 +143,7 @@ internal sealed class SystemSuggestions
             list.SetResourceReference(Control.BorderBrushProperty,"BorderBrushMain");
         }
         ScrollViewer.SetHorizontalScrollBarVisibility(list,ScrollBarVisibility.Disabled);
-        System.Windows.Automation.AutomationProperties.SetName(list,items==null?"星系候选":source==null?"物品候选":"物品和星系候选");
+        System.Windows.Automation.AutomationProperties.SetName(list,listName??(items==null?"星系候选":source==null?"物品候选":"物品和星系候选"));
         if(includeRegion)input.AddHandler(ButtonBase.ClickEvent,new RoutedEventHandler((_,e)=>
         {
             e.Handled=true;

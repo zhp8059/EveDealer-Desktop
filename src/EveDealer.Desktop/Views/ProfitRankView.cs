@@ -53,13 +53,15 @@ public sealed class ProfitRankView : UserControl
     private readonly TextBlock _footerText = new()
     {
         Margin = new Thickness(2, 6, 0, 0),
+        TextWrapping = TextWrapping.Wrap,
         Text = "利润排行：就绪"
     };
 
     private IReadOnlyList<ProfitRankRow> _rawRows = [];
     private int _scanVersion;
     private int _resultLimit=200;
-    private (int Version,DateTime Day,bool Enabled)? _lastIndex;
+    private (int Version,DateTime Day,long? Pilot)? _lastIndex;
+    private SettingsView.ExtendedSettings? _scanFees;
 
     private enum RankSortKind
     {
@@ -136,6 +138,7 @@ public sealed class ProfitRankView : UserControl
         }
         _regionCombo.SelectionChanged+=Invalidate;
         foreach(var box in new[]{_searchBox,_taxBox,_brokerBox,_meBox,_teBox,_limitBox})box.TextChanged+=Invalidate;
+        BusinessWorkspace.BindSearch(this, _searchBox);
         _searchBox.KeyDown += (_, e) =>
         {
             if (e.Key == Key.Enter) _ = ScanAsync(allowNetworkRefresh: true);
@@ -203,7 +206,11 @@ public sealed class ProfitRankView : UserControl
 
     public void RefreshData()
     {
-        if (_rawRows.Count==0 || _lastIndex!=(_services.IndustryStore.CostVersion,DateTime.UtcNow.Date,SettingsView.Calculation(_services,_host.ActiveCharacterId).IncludeJobCost))
+        var fees=SettingsView.Calculation(_services,_host.ActiveCharacterId);
+        if (_rawRows.Count==0 || _lastIndex!=(_services.IndustryStore.CostVersion,DateTime.UtcNow.Date,_host.ActiveCharacterId)
+            || _scanFees is not {} old || old.IncludeJobCost!=fees.IncludeJobCost
+            || old.Facility!=fees.Facility || old.Scc!=fees.Scc || old.Alpha!=fees.Alpha
+            || old.InputPrice!=fees.InputPrice || old.OutputPrice!=fees.OutputPrice)
         {
             _ = ScanAsync(allowNetworkRefresh: false);
         }
@@ -235,7 +242,9 @@ public sealed class ProfitRankView : UserControl
         var version = Interlocked.Increment(ref _scanVersion);
         _rawRows=[];
         _grid.ItemsSource=null;
-        _lastIndex=(_services.IndustryStore.CostVersion,DateTime.UtcNow.Date,fees.IncludeJobCost);
+        _lastIndex=(_services.IndustryStore.CostVersion,DateTime.UtcNow.Date,_host.ActiveCharacterId);
+        _scanFees=fees;
+        _footerText.Text="";
         _scanButton.IsEnabled = false;
         _hintText.Text = doRefresh ? $"正在刷新 {hub.ShortName} 盘口并扫描…" : "扫描中…";
 
@@ -278,8 +287,8 @@ public sealed class ProfitRankView : UserControl
         {
             if (version == _scanVersion)
             {
-                _hintText.Text = $"扫描失败：{ex.Message}";
-                _footerText.Text = $"利润排行失败：{ex.Message}";
+                _hintText.Text = $"扫描失败：{PublicIntel.DisplayError(ex)}";
+                _footerText.Text = $"利润排行失败：{PublicIntel.DisplayError(ex)}";
             }
         }
         finally
@@ -319,7 +328,8 @@ public sealed class ProfitRankView : UserControl
 
         _grid.ItemsSource = display;
 
-        var index=_services.IndustryStore.Index(enabled:SettingsView.Calculation(_services,_host.ActiveCharacterId).IncludeJobCost);
+        var fees=_scanFees??SettingsView.Calculation(_services,_host.ActiveCharacterId);
+        var index=_services.IndustryStore.Index(enabled:fees.IncludeJobCost);
         if (display.Count == 0)
         {
             _hintText.Text = !index.Reliable?index.Label+" · 暂停排行，请刷新工业系数":"无可用候选（请检查配方、调整价、本站有效卖盘和供给量）";
@@ -328,7 +338,7 @@ public sealed class ProfitRankView : UserControl
         else
         {
             _hintText.Text = $"共 {_rawRows.Count:N0} 个可估算产品，显示前 {display.Count:N0} 个（按{sortOpt.Label}降序）";
-            _footerText.Text = $"{index.Label} · 仅已发布且调整价齐全 · 利润排行：{display.Count:N0} 个产品（星域：{hub.ShortName} · ME {_meBox.Text.Trim()} / TE {_teBox.Text.Trim()} · 单流程，自动或卖一材料用本站整单预算，其他价源按设置试算，未计库存及运费）";
+            _footerText.Text = $"{index.Label} · {fees.JobTaxLabel} · 仅已发布且调整价齐全 · 利润排行：{display.Count:N0} 个产品（星域：{hub.ShortName} · ME {_meBox.Text.Trim()} / TE {_teBox.Text.Trim()} · 单流程，自动或卖一材料用本站整单预算，其他价源按设置试算，未计库存及运费）";
         }
     }
 

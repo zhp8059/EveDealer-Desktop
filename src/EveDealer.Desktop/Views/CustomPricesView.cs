@@ -75,6 +75,7 @@ public sealed class CustomPricesView : UserControl
         });
 
         _queryBox.Margin = new Thickness(0, 0, 6, 0);
+        BusinessWorkspace.BindSearch(this, _queryBox);
         _queryBox.KeyDown += (_, e) =>
         {
             if (e.Key == Key.Enter)

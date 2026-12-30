@@ -244,8 +244,9 @@ public sealed class ResearchView : UserControl
         _services = services;
         _host = host;
         var prefs=SettingsView.Calculation(services,host.ActiveCharacterId);
-        _facTaxBox.Text=prefs.Facility.ToString("G",CultureInfo.InvariantCulture);
-        if(!prefs.IncludeJobTax)_sccTaxBox.Text="0";
+        SettingsView.SetJobRate(_facTaxBox,prefs.Facility,reset:true);
+        SettingsView.SetJobRate(_sccTaxBox,prefs.IncludeJobTax?2:0,reset:true);
+        _sccTaxBox.ToolTip="ME / TE 研究默认 2%，可手填。发明另按设置中的 SCC 费率计算。";
         void SetIndex(TextBox box,string activity)
         {
             var index=services.IndustryStore.Index(30000142,activity,prefs.IncludeJobCost);
@@ -352,6 +353,7 @@ public sealed class ResearchView : UserControl
         var rBp = new WrapPanel { Margin = new Thickness(0, 2, 0, 6) };
         rBp.Children.Add(Lbl("搜索蓝图 "));
         rBp.Children.Add(_bpSearchBox);
+        BusinessWorkspace.BindSearch(this, _bpSearchBox);
         _bpSearchBox.KeyDown += (_, e) =>
         {
             if (e.Key == Key.Enter) LoadBlueprints(_bpSearchBox.Text);
@@ -785,6 +787,8 @@ public sealed class ResearchView : UserControl
         var sysIndex=fromMe==toMe?0:Percent(_sysIndexBox);
         var meKnown=fromMe==toMe || _sysIndexBox.Tag is not IndustryIndex {Reliable:false};
         var teKnown=fromTe==toTe || _teIndexBox.Tag is not IndustryIndex {Reliable:false};
+        SettingsView.SetJobRate(_facTaxBox,preferences.Facility);
+        SettingsView.SetJobRate(_sccTaxBox,preferences.IncludeJobTax?2:0);
         var facTax=ParseDouble(_facTaxBox.Text,double.NaN);
         var sccTax=ParseDouble(_sccTaxBox.Text,double.NaN);
         if(facTax>10 || facTax+sccTax+preferences.Alpha>=100 || fromMe<0 || fromTe<0 || toMe>10 || toTe>10 || toMe<fromMe || toTe<fromTe ||
@@ -969,9 +973,12 @@ public sealed class ResearchView : UserControl
         double? estimate=null;
         if(index.Reliable && basis.HasValue)
         {
-            estimate=IndustryEngine.ScienceJobFee(basis.Value,index.Rate*structure.CostFactor,p.Scc/100,tax/100,p.Alpha/100);
-            detail+=$" · 目标 EIV {basis/.02:N0} · JCB {basis:N0} · 建筑减免 {1-structure.CostFactor:P0}"+
-                $" · 设施税 {tax:G}% / SCC {p.Scc:G}% / Alpha {p.Alpha:G}% · 安装费约 {estimate:N0} ISK";
+            var fees=IndustryEngine.ScienceJobFees(basis.Value,index.Rate*structure.CostFactor,p.Scc/100,tax/100,p.Alpha/100);
+            estimate=fees.Total;
+            detail+=$" · 目标 EIV {basis/.02:N2} × 2% = JCB {basis:N2}"+
+                $"\n分项取整（ISK）　星系费 {fees.SystemFee:N0}（建筑减免 {1-structure.CostFactor:P0}）"+
+                $" · 设施税 {tax:G}% {fees.Facility:N0} · SCC {p.Scc:G}% {fees.Scc:N0} · Alpha {p.Alpha:G}% {fees.Alpha:N0}"+
+                $" · 安装费约 {estimate:N0} ISK";
         }
         double fee;
         if(raw.Length>0)
@@ -991,7 +998,7 @@ public sealed class ResearchView : UserControl
         var materials=inputs.Sum(x=>x.Price!.Value*x.Units);
         var total=materials+fee;
         if(!double.IsFinite(total))return ("",index,"单次成本无效",null);
-        return (total.ToString("G",CultureInfo.InvariantCulture),index,detail+$" · 耗材 {materials:N2} ISK",fee);
+        return (total.ToString("G",CultureInfo.InvariantCulture),index,detail+$"\n耗材 {materials:N2} + 采用安装费 {fee:N2} = 单次合计 {total:N2} ISK（不含源图和解码器）",fee);
     }
 
     private double? RunInventionSimulation()

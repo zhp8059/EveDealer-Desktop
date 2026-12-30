@@ -10,6 +10,44 @@ public sealed class RouteDepthTests
     const int A=10000002, B=10000043;
 
     [Fact]
+    public void InstantManifestRequiresVerifiedHistoryAndExpiresWithIt()
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            using var db=new DealerDb(Path.Combine(dir.FullName,"dealer.db"));
+            db.ReplaceSdeData("test",[new(1,1,"G","G")],[new(6,1,"T6","",2,2,true,1)],[],[]);
+            db.ReplaceHubOrders(A,1,[new(A,1,6,false,100,10,1)]);
+            db.ReplaceHubOrders(B,1,[new(B,2,6,true,150,4,1),new(B,3,6,true,140,2,1)]);
+            var engine=new TradeEngine(db);
+            var param=new TradeParams {SalesTaxPercent=0,SlippagePercent=0};
+            var route=Assert.Single(engine.Scan(A,B,param,"T6").Opportunities);
+            var now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            Assert.False(route.CanLoad(now));
+            foreach(var strategy in Enum.GetValues<ManifestStrategy>())
+                Assert.Empty(TradeEngine.BuildManifest([route],param,strategy));
+            var date=DateTime.UtcNow.AddDays(-1).ToString("yyyy-MM-dd");
+            MarketHistoryRow[] history=[new(B,6,date,150,150,150,2,300)];
+            db.UpsertMarketHistory(B,6,history,now-120,now-1);
+            var expired=Assert.Single(engine.Scan(A,B,param with {AllowStale=true},"T6").Opportunities);
+            Assert.Contains("历史过期",expired.Note);
+            Assert.False(expired.CanLoad(now));
+            db.UpsertMarketHistory(B,6,history,now,now+90);
+            route=Assert.Single(engine.Scan(A,B,param,"T6").Opportunities);
+            Assert.Equal(now+89,route.ValidUntilUnix);
+            Assert.True(route.CanLoad(route.ValidUntilUnix));
+            Assert.False(route.CanLoad(route.ValidUntilUnix+1));
+            foreach(var strategy in Enum.GetValues<ManifestStrategy>())
+            {
+                Assert.Empty(TradeEngine.BuildManifest([route with {Synchronized=false}],param,strategy));
+                Assert.Empty(TradeEngine.BuildManifest([expired],param,strategy));
+                Assert.Single(TradeEngine.BuildManifest([route],param,strategy));
+            }
+        }
+        finally{dir.Delete(true);}
+    }
+
+    [Fact]
     public void RouteCountsOnlyItsOwnHubsAndStillRejectsPartialBooks()
     {
         var dir=Directory.CreateTempSubdirectory();
@@ -116,10 +154,7 @@ public sealed class RouteDepthTests
             Assert.Equal(5,route.Quantity);
             Assert.Equal(104,route.AvgAsk);
             Assert.Equal(220,route.NetProfit);
-            Assert.True(route.CanLoad(route.ValidUntilUnix));
-            Assert.False(route.CanLoad(route.ValidUntilUnix+1));
-            foreach(var strategy in Enum.GetValues<ManifestStrategy>())
-                Assert.Empty(TradeEngine.BuildManifest([route with {Synchronized=false}],param,strategy));
+            Assert.False(route.CanLoad(DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
             db.ReplaceHubOrders(B,1,[new(B,1,6,false,200,1000,1)]);
             var estimate=Assert.Single(service.Analyze(query).Rows);
             Assert.Equal("挂单估算",estimate.Method);

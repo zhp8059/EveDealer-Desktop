@@ -77,9 +77,10 @@ public sealed class DashboardView : UserControl
     private DashboardPrefs _prefs = new();
     private bool _suppressPrefEvents;
     private IReadOnlyList<(string Date, double Value)> _trendSeries = [];
-    private readonly List<Button> restrictedFeeds=[];
+    private readonly List<Button> restrictedFeeds=[],intelShortcuts=[];
     internal void ShowIntel(bool visible)
     {
+        foreach(var button in intelShortcuts)button.Visibility=_host is MainWindow {IntelBlocked:true}?Visibility.Collapsed:Visibility.Visible;
         foreach(var button in restrictedFeeds)button.Visibility=visible?Visibility.Visible:Visibility.Collapsed;
         if(visible && IsVisible)foreach(var update in _feedUpdates)_=update();
     }
@@ -192,8 +193,11 @@ public sealed class DashboardView : UserControl
         topBar.Children.Add(layoutBtn);
         topBar.Children.Add(_infoText);
 
-        Grid.SetRow(topBar, 0);
-        root.Children.Add(topBar);
+        var header = new Border {Child=topBar,CornerRadius=new(6),BorderThickness=new(1,1,1,2),
+            Padding=new(9,5,9,2),Margin=new(4,3,4,10),Background=new LinearGradientBrush(Color.FromRgb(230,241,255),Colors.White,0)};
+        header.SetResourceReference(Border.BorderBrushProperty,"BorderBrushMain");
+        Grid.SetRow(header,0);
+        root.Children.Add(header);
 
         // 2. 指标卡片区（对照 desktop/dealer_ui/dashboard.py L29-40）
         (string Label, string RouteKey, Color Accent)[] cardDefs =
@@ -259,7 +263,7 @@ public sealed class DashboardView : UserControl
         [
             ("导入 SDE", "设置"),
             ("蓝图实物", "instances"),
-            ("生产规划", "生产规划"),
+            ("生产规划", "tq/industry_plan"), ("精炼","tq/refining"), ("快捷估价","tq/appraisal"), ("行情","tq/market"),
             ("批量采购", "batch"),
             ("跨星域交易", "routes"),
             ("资产定位", "locations"), ("技能与槽位", "overview")
@@ -276,7 +280,7 @@ public sealed class DashboardView : UserControl
             var shortcut = new Button { Content = text, Margin = new Thickness(2) };
             shortcut.Click += (_,_) => host.NavigateTo(key);
             feeds.Children.Add(shortcut);
-            if(MainWindow.Restricted(key))restrictedFeeds.Add(shortcut);
+            if(MainWindow.Restricted(key))restrictedFeeds.Add(shortcut);else intelShortcuts.Add(shortcut);
         }
         var api=services.Portal;
         void Feed<T>(string key,string label,string target,Func<Task<T>> load,Func<T,string> describe) where T:class
@@ -726,9 +730,11 @@ public sealed class DashboardView : UserControl
     {
         var template = new ControlTemplate(typeof(Button));
         var borderFactory = new FrameworkElementFactory(typeof(Border), "CardBd");
-        borderFactory.SetResourceReference(Border.BackgroundProperty, "CardBgBrush");
+        borderFactory.SetResourceReference(Border.BackgroundProperty, "PanelBgBrush");
+        borderFactory.SetResourceReference(Border.BorderBrushProperty,"BorderBrushMain");
+        borderFactory.SetValue(Border.BorderThicknessProperty,new Thickness(1));
         borderFactory.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Button.PaddingProperty));
-        borderFactory.SetValue(Border.CornerRadiusProperty, new CornerRadius(5));
+        borderFactory.SetValue(Border.CornerRadiusProperty, new CornerRadius(7));
 
         var presenterFactory = new FrameworkElementFactory(typeof(ContentPresenter));
         presenterFactory.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Stretch);
@@ -738,7 +744,7 @@ public sealed class DashboardView : UserControl
         template.VisualTree = borderFactory;
 
         var hoverTrigger = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
-        hoverTrigger.Setters.Add(new Setter(Border.BackgroundProperty, new DynamicResourceExtension("BorderBrushMain"), "CardBd"));
+        hoverTrigger.Setters.Add(new Setter(Border.BackgroundProperty, new DynamicResourceExtension("CardBgBrush"), "CardBd"));
         template.Triggers.Add(hoverTrigger);
 
         return template;

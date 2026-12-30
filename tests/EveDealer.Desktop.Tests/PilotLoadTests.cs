@@ -54,6 +54,10 @@ public sealed partial class DashboardRefreshTests(Xunit.Abstractions.ITestOutput
         using var process=Process.GetCurrentProcess();
         try
         {
+            shell.Resources.MergedDictionaries.Add(new ResourceDictionary
+            {
+                Source=new Uri("/EveDealer.Desktop;component/Themes/LightTheme.xaml",UriKind.Relative)
+            });
             shell.Show();
             s.ExtendedStore.ReplaceSdeExtendedData([
                 new(1,"水","Water",1800,20,20,"""[{"type_id":10,"quantity":3000}]""","[]"),
@@ -72,6 +76,8 @@ public sealed partial class DashboardRefreshTests(Xunit.Abstractions.ITestOutput
             ((TabItem)parent).IsSelected=true;
             shell.UpdateLayout();
             Assert.True(search.IsVisible);
+            Assert.False(grid.AutoGenerateColumns);
+            Assert.Equal(11,grid.Columns.Count);
             for(int id=1;id<=count;id++)
                 s.Db.SaveToken(new(id,$"P{id}","esi-industry.read_character_jobs.v1",TokenProtector.Protect("test"),
                     TokenProtector.Protect($"pilot-{id}"),DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds(),false));
@@ -100,30 +106,45 @@ public sealed partial class DashboardRefreshTests(Xunit.Abstractions.ITestOutput
             s.Esi.SetBackground(false);
             floating.Close();
             Assert.Same(shell,Window.GetWindow(search));
+            var syncTime=Stopwatch.StartNew();
+            Assert.Equal(11,grid.Columns.Count);
             esi.Resume.SetResult();
+            var parts=new List<(string Stage,double Work,double Layout)>();
+            int resets=0;
             var pages=new List<double>();
             var filters=new List<double>();
             for(int i=0;i<22;i++)
             {
+                if(work.IsCompleted)syncTime.Stop();
                 if(i==2){pages.Clear();filters.Clear();}
+                var previous=grid.ItemsSource;
                 foreach(var route in routes)
                 {
                     var watch=Stopwatch.StartNew();
                     shell.NavigateToImmediate(route);
+                    var assigned=watch.Elapsed.TotalMilliseconds;
                     shell.UpdateLayout();
                     pages.Add(watch.Elapsed.TotalMilliseconds);
+                    if(i>=2)parts.Add((route,assigned,pages[^1]-assigned));
                 }
+                if(i>=2 && !ReferenceEquals(previous,grid.ItemsSource))resets++;
                 var filter=Stopwatch.StartNew();
                 search.Text=i%2==0?"Coolant":"无匹配";
+                var filtered=filter.Elapsed.TotalMilliseconds;
                 shell.UpdateLayout();
                 filters.Add(filter.Elapsed.TotalMilliseconds);
+                if(i>=2)parts.Add((i%2==0?"show":"empty",filtered,filters[^1]-filtered));
                 Assert.Equal(i%2==0?1:0,grid.Items.Count);
                 await Task.Yield();
             }
             Assert.Contains($"{count} 个角色",await work.WaitAsync(TimeSpan.FromSeconds(10)));
             process.Refresh();
+            syncTime.Stop();
             static double P95(List<double> values)=>values.Order().ElementAt((int)Math.Ceiling(values.Count*.95)-1);
             output.WriteLine($"pilots={count} elapsedMs={timer.ElapsedMilliseconds} cpuMs={(process.TotalProcessorTime-cpu).TotalMilliseconds:F1} rssMiB={process.WorkingSet64/1048576} peakMiB={process.PeakWorkingSet64/1048576} requests={esi.Calls-before} peak={esi.Peak} pageP95={P95(pages):F2} filterP95={P95(filters):F2}");
+            output.WriteLine($"syncObservedMs={syncTime.ElapsedMilliseconds} planRebinds={resets}");
+            foreach(var group in parts.GroupBy(x=>x.Stage))
+                output.WriteLine($"stage={group.Key} workP95={P95(group.Select(x=>x.Work).ToList()):F2} layoutP95={P95(group.Select(x=>x.Layout).ToList()):F2} totalP95={P95(group.Select(x=>x.Work+x.Layout).ToList()):F2}");
             Assert.InRange(esi.Peak,1,3);
             Assert.Equal(0,esi.Active);
             for(int id=1;id<=count;id++)

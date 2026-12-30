@@ -669,15 +669,13 @@ public sealed class AppraisalView : UserControl
             return mode == "asteroids" || kind == mode;
         }
 
-        var selected = (_oreGrid.SelectedItem as OreRow)?.TypeId;
         var rows = _services.IndustryStore.RefinableOres()
             .Where(x => Matches(x.GroupId) && (query.Length == 0 || x.Name.Contains(query, StringComparison.OrdinalIgnoreCase) ||
                 x.English.Contains(query, StringComparison.OrdinalIgnoreCase) || x.Group.Contains(query, StringComparison.OrdinalIgnoreCase) ||
                 x.TypeId.ToString() == query))
             .Select(x => new OreRow(x.TypeId, x.Name, x.Group, $"{rate:F2}%", x.Portion))
             .ToList();
-        _oreGrid.ItemsSource = rows;
-        if (selected != null) _oreGrid.SelectedItem = rows.FirstOrDefault(x => x.TypeId == selected);
+        BusinessWorkspace.RefreshRows(_oreGrid, rows, row => row.TypeId);
     }
 
     private void AddSelectedOre()

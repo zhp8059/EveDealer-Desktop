@@ -685,8 +685,6 @@ public sealed class CorpDirectorView : UserControl
         }
 
         OnViewerSelected();
-        LoadOverview();
-        LoadJobs();
     }
 
     private void OnViewerSelected()
@@ -713,6 +711,8 @@ public sealed class CorpDirectorView : UserControl
         if((previousViewer!=_viewerCharacterId || !previousScopes.SetEquals(_viewerScopes)) &&
            (!_viewerScopes.Contains(CorporationRead.Divisions.Scope) || Session?.Divisions==null))
             InitWalletDivisions();
+        LoadOverview();
+        LoadJobs();
         LoadWallet();
         LoadMining();
         LoadStructures();
@@ -776,22 +776,25 @@ public sealed class CorpDirectorView : UserControl
         counts.Read();
         var times = _services.Characters.SnapshotTimes();
         _overviewText.Visibility = Visibility.Collapsed;
-        void Metric(string label, string module)
+        void Metric(string label, string module, CorporationRead required)
         {
             var count = counts.GetInt64(_metrics.Children.Count);
             var stamped = times.TryGetValue((cid,"corp."+module),out var ts);
-            var value = stamped || count>0 ? count.ToString("N0") : "—";
+            var allowed = _viewerScopes.Contains(required.Scope);
+            var value = !allowed ? "未授权" : stamped || count>0 ? count.ToString("N0") : "—";
             var panel = new StackPanel();
             panel.Children.Add(PilotHubView.Text(label,12,"TextMutedBrush"));
             panel.Children.Add(PilotHubView.Text(value,17));
             var card = PilotHubView.Card(panel);
-            card.ToolTip = $"{corpName} · {label} · " + (stamped ? FormatTimestamp(ts) : value=="—" ? "未同步" : "本地记录，时间未知");
+            var status = stamped ? FormatTimestamp(ts) : value=="—" ? "未同步" : "本地记录，时间未知";
+            if (times.ContainsKey((cid,"corp."+module+".failed"))) status += " · 上次失败，仅显示本地记录";
+            card.ToolTip = $"{corpName} · {label} · " + (allowed ? status : "当前读取角色未授权");
             _metrics.Children.Add(card);
         }
-        Metric("工业任务记录（含历史）","jobs");
-        Metric("蓝图","blueprints");
-        Metric("库存条目","assets");
-        Metric("建筑记录","structures");
+        Metric("工业任务记录（含历史）","jobs",CorporationRead.Jobs);
+        Metric("蓝图","blueprints",CorporationRead.Prints);
+        Metric("库存条目","assets",CorporationRead.Assets);
+        Metric("建筑记录","structures",CorporationRead.Structures);
     }
 
     private static void Meter(DataGrid grid,string label,string path)
@@ -807,9 +810,9 @@ public sealed class CorpDirectorView : UserControl
 
     private void LoadJobs()
     {
-        if (!_corpId.HasValue)
+        if (!_corpId.HasValue || !_viewerScopes.Contains(CorporationRead.Jobs.Scope))
         {
-            _jobsSummaryText.Text = "";
+            _jobsSummaryText.Text = _corpId.HasValue ? "当前读取角色未授权，请切换读取角色或重新授权。" : "";
             _facilityGrid.ItemsSource = null;
             _jobGrid.ItemsSource = null;
             return;
@@ -924,9 +927,9 @@ public sealed class CorpDirectorView : UserControl
 
     private void LoadStructures()
     {
-        if (!_corpId.HasValue)
+        if (!_corpId.HasValue || !_viewerScopes.Contains(CorporationRead.Structures.Scope))
         {
-            _fuelSummaryText.Text = "";
+            _fuelSummaryText.Text = _corpId.HasValue ? "当前读取角色未授权，请切换读取角色或重新授权。" : "";
             _structureGrid.ItemsSource = null;
             _structureById.Clear();
             _structureDetailBox.Text = "";
@@ -1066,9 +1069,9 @@ public sealed class CorpDirectorView : UserControl
 
     private void LoadMining()
     {
-        if (!_corpId.HasValue)
+        if (!_corpId.HasValue || !_viewerScopes.Contains(CorporationRead.Mining.Scope))
         {
-            _miningSummaryText.Text = "";
+            _miningSummaryText.Text = _corpId.HasValue ? "当前读取角色未授权，请切换读取角色或重新授权。" : "";
             _miningExtractionGrid.ItemsSource = null;
             _miningObserverGrid.ItemsSource = null;
             _miningDetailBox.Text = "";
@@ -1077,7 +1080,7 @@ public sealed class CorpDirectorView : UserControl
 
         var corpId = _corpId.Value;
         var dbExtractions = _services.ExtendedStore.ListCorpMiningExtractions(corpId);
-        var session=_viewerScopes.Contains(MiningScope)?Session?.Mining:null;
+        var session=Session?.Mining;
 
         var structIds = new HashSet<long>();
         var moonIds = new HashSet<int>();
@@ -1159,9 +1162,11 @@ public sealed class CorpDirectorView : UserControl
         _miningObserverGrid.ItemsSource = observerRows;
 
         var fetchedTs = session is not null ? FormatTimestamp(session.FetchedAtUnix) : "-";
-        var cycles=extractionRows.Count>0 || _services.Characters.SnapshotTimes().ContainsKey((corpId,"corp.mining"))
+        var stamped=_services.Characters.SnapshotTimes().TryGetValue((corpId,"corp.mining"),out var extractionTime);
+        var cycles=extractionRows.Count>0 || stamped
             ?extractionRows.Count.ToString():"未知";
-        _miningSummaryText.Text = $"本地提取周期 {cycles} ｜ "+(session==null?"观察者未读取":
+        var cycleTime=stamped ? FormatTimestamp(extractionTime) : "时间未知";
+        _miningSummaryText.Text = $"本地提取周期 {cycles} · {cycleTime} ｜ "+(session==null?"观察者未读取":
             $"观察者 {observerRows.Count} ｜ 更新 {fetchedTs} ｜ 读取错误 {session.Errors.Count}");
 
         if (observerRows.Count > 0)

@@ -22,7 +22,7 @@ public sealed class IndustryJobsView : UserControl
     private readonly IHostNavigator _host;
 
     private readonly System.Windows.Threading.DispatcherTimer _clock=new(){Interval=TimeSpan.FromSeconds(30)};
-    private List<IndustryJobRowVm> _rows=[];
+    private List<IndustryJobRowVm>? _rows;
     private bool _hasLogin;
     private readonly Button _refreshEsiButton = new() { Content = "从 ESI 刷新" };
     private readonly ComboBox _scopeCombo = new() { Width = 178 };
@@ -147,7 +147,7 @@ public sealed class IndustryJobsView : UserControl
                 UpdateProgress(DateTimeOffset.UtcNow);
         };
         IsVisibleChanged+=(_,_)=>{
-            _clock.IsEnabled=IsVisible && _rows.Any(x=>x.StatusCode=="active");
+            _clock.IsEnabled=IsVisible && _rows?.Any(x=>x.StatusCode=="active")==true;
             if(_clock.IsEnabled)UpdateProgress(DateTimeOffset.UtcNow);
         };
         Unloaded+=(_,_)=>_clock.Stop();
@@ -188,6 +188,7 @@ public sealed class IndustryJobsView : UserControl
         var bar = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
 
         _refreshEsiButton.SetResourceReference(FrameworkElement.StyleProperty, "PrimaryButtonStyle");
+        _refreshEsiButton.ToolTip = "按范围刷新个人工业任务。军团任务请在军团总览选择读取角色刷新。";
         _refreshEsiButton.Click += OnRefreshFromEsiClick;
         bar.Children.Add(_refreshEsiButton);
 
@@ -414,6 +415,7 @@ public sealed class IndustryJobsView : UserControl
     {
         _suppressFilters = true;
         try { ScopeOption.Bind(_scopeCombo, _services, _host.ActiveCharacterId, keepSelection); }
+        catch (Exception ex) { ClearJobs(ex); return; }
         finally { _suppressFilters = false; }
         LoadJobs();
     }
@@ -493,18 +495,24 @@ public sealed class IndustryJobsView : UserControl
         }
     }
 
+    private void ClearJobs(Exception? error=null)
+    {
+        _clock.Stop();
+        _rows=null;
+        _grid.ItemsSource=null;
+        _summaryCountText.Text=_summaryCostText.Text=_summaryActivityText.Text=_summaryEndText.Text="";
+        _hintText.Text=error==null ? "请选择归属" : $"读取工业项目失败：{PublicIntel.DisplayError(error)}";
+    }
+
     private void LoadJobs()
     {
         try
         {
-            _clock.Stop();
-            _rows=[];
-            _grid.ItemsSource=null;
-            if(_scopeCombo.SelectedItem is not ScopeOption scope)return;
+            if(_scopeCombo.SelectedItem is not ScopeOption scope){ClearJobs();return;}
             var filtered=_services.Characters.GetIndustryJobs(scope.OwnerId,scope.OwnerType);
-        if(scope.OwnerType==null)
-            filtered=filtered.GroupBy(j=>j.JobId).Select(g=>g.OrderBy(j=>j.Status=="unconfirmed")
-                .ThenByDescending(j=>j.Status is "delivered" or "cancelled" or "reverted").ThenByDescending(j=>j.CostKnown).First()).ToArray();
+            if(scope.OwnerType==null)
+                filtered=filtered.GroupBy(j=>j.JobId).Select(g=>g.OrderBy(j=>j.Status=="unconfirmed")
+                    .ThenByDescending(j=>j.Status is "delivered" or "cancelled" or "reverted").ThenByDescending(j=>j.CostKnown).First()).ToArray();
             var nowUtc = DateTimeOffset.UtcNow;
             var typeIds = new HashSet<int>();
             var locationIds = new HashSet<long>();
@@ -567,6 +575,7 @@ public sealed class IndustryJobsView : UserControl
                     endUtc){Source=j,IconLoader=_services.GetIconImage});
             }
 
+            _grid.SelectedItem=null;
             _rows=rows;
             _hasLogin=_services.Db.ListPilots().Count>0;
             RenderJobs();
@@ -574,13 +583,14 @@ public sealed class IndustryJobsView : UserControl
         }
         catch (Exception ex)
         {
-            _hintText.Text = $"读取工业项目失败：{ex.Message}";
+            ClearJobs(ex);
         }
     }
 
     internal void UpdateProgress(DateTimeOffset now)
     {
         bool changed=false;
+        if(_rows==null)return;
         for(int i=0;i<_rows.Count;i++)
         {
             var row=_rows[i];
@@ -598,7 +608,7 @@ public sealed class IndustryJobsView : UserControl
 
     private void RenderJobs()
     {
-        if(_scopeCombo.SelectedItem is not ScopeOption scope || _statusCombo.SelectedItem is not FilterOption filter ||
+        if(_rows==null || _scopeCombo.SelectedItem is not ScopeOption scope || _statusCombo.SelectedItem is not FilterOption filter ||
             _activityCombo.SelectedItem is not ActivityOption activity)return;
         var selected=(_grid.SelectedItem as IndustryJobRowVm)?.JobId;
         var rows=ApplySorting(_rows.Where(r=>
@@ -734,40 +744,15 @@ public sealed class IndustryJobsView : UserControl
     {
         if (_scopeCombo.SelectedItem is ScopeOption { OwnerType: "corporation" })
         {
-            MessageBox.Show("请在「军团总监 → 产线占用」选择有权限的角色，点击「刷新当前模块」。", "军团同步");
+            MessageBox.Show("请在「军团总览 → 产线占用」选择有权限的角色，点击「刷新当前模块」。", "军团同步");
             return;
         }
-        var targetCharacterId = ResolveRefreshCharacterId();
-        if (!targetCharacterId.HasValue)
-        {
-            MessageBox.Show("请先点「登录 EVE」。", "未登录", MessageBoxButton.OK, MessageBoxImage.Information);
-            return;
-        }
-
+        if (_scopeCombo.SelectedItem is not ScopeOption scope) return;
         _refreshEsiButton.IsEnabled = false;
-        try
-        {
-            var cid = targetCharacterId.Value;
-            await _host.RunReadAsync("正在从 ESI 拉取（工业项目 / 蓝图 / 库存）…", async (progress, ct) =>
-            {
-                var summary = await Task.Run(() => _services.CharacterSync.SyncCharacterAsync(cid, progress, ct), ct);
-                var msg = summary.Warnings.Count == 0
-                    ? $"同步完成：{summary.CharacterName}（工业项目 {summary.JobsCount} 条）"
-                    : $"同步完成（含 {summary.Warnings.Count} 项警告）：{string.Join("；", summary.Warnings.Take(3))}";
-                progress.Report((summary.SnapshotNotice == null ? msg : $"{msg} · {summary.SnapshotNotice}", 100));
-            }, refreshSnapshots: true, resourceKey: $"character:{cid}");
-        }
-        finally
-        {
-            _refreshEsiButton.IsEnabled = true;
-        }
+        try { await scope.RefreshAsync(_services,_host,inventory:false); }
+        finally { _refreshEsiButton.IsEnabled = true; }
     }
 
-    private long? ResolveRefreshCharacterId()
-    {
-        if(_scopeCombo.SelectedItem is ScopeOption {OwnerType:"character",OwnerId:long id})return id;
-        return _host.ActiveCharacterId;
-    }
     internal static string NormalizeEffectiveStatus(IndustryJobRow job, DateTimeOffset nowUtc)
     {
         var raw = (job.Status ?? "").Trim().ToLowerInvariant();

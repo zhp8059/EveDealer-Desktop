@@ -330,9 +330,17 @@ public sealed class IndustryEngine
         return (decimal)firstLevel*(ResearchSeconds[level]-ResearchSeconds[level-1])/105;
     }
 
+    public readonly record struct ScienceFees(double SystemFee, double Scc, double Facility, double Alpha)
+    {
+        public double Total => SystemFee + Scc + Facility + Alpha;
+    }
+
     // Match preview line items before summing. Keep the PTV/JCB and the discounted index unrounded.
+    public static ScienceFees ScienceJobFees(double basis, double index, double scc, double facility, double alpha) =>
+        new(Math.Round(basis * index), Math.Round(basis * scc), Math.Round(basis * facility), Math.Round(basis * alpha));
+
     public static double ScienceJobFee(double basis, double index, double scc, double facility, double alpha = 0) =>
-        Math.Round(basis * index) + Math.Round(basis * scc) + Math.Round(basis * facility) + Math.Round(basis * alpha);
+        ScienceJobFees(basis, index, scc, facility, alpha).Total;
 
     public ResearchSimResult? SimulateResearch(
         int blueprintTypeId,

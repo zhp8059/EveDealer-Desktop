@@ -104,23 +104,54 @@
             </Setter>
         </Style>
     </UserControl.Resources>
-    <Grid Background="#090E16">
+    <Grid Background="#F1F6FC">
         <Grid.ColumnDefinitions>
             <ColumnDefinition Width="0.34*" MinWidth="326" MaxWidth="352"/>
             <ColumnDefinition/>
         </Grid.ColumnDefinitions>
-        <Grid x:Name="MapArea" Grid.Column="1" ClipToBounds="True">
+        <Grid x:Name="MapArea" Background="#05090F" Grid.Column="1" ClipToBounds="True">
             <Grid x:Name="Viewport" Background="Transparent" Cursor="Hand">
                 <Viewbox x:Name="Camera">
                     <Canvas Width="800" Height="800">
                         <Image x:Name="plot" Width="800" Height="800"/>
+                        <Path x:Name="RouteWake" IsHitTestVisible="False" Visibility="Hidden" Fill="{x:Null}" Stroke="White" StrokeDashCap="Round" StrokeLineJoin="Round"/>
+                        <Path x:Name="RouteLight" IsHitTestVisible="False" Visibility="Hidden" Fill="{x:Null}" Stroke="White" StrokeDashCap="Round" StrokeLineJoin="Round"/>
+                        <Image x:Name="MapInk" Width="800" Height="800" IsHitTestVisible="False"/>
                         <Image x:Name="Reach" Width="800" Height="800" IsHitTestVisible="False"/>
-                        <Ellipse x:Name="Marker" Width="16" Height="16" Stroke="White" StrokeThickness="2" Visibility="Collapsed"/>
+                        <Ellipse x:Name="Marker" Width="12" Height="12" Stroke="#F2FFFFFF" StrokeThickness="1.25" IsHitTestVisible="False" RenderTransformOrigin="0.5,0.5" Visibility="Collapsed"/>
                     </Canvas>
                 </Viewbox>
             </Grid>
-            <TextBlock Text="滚轮缩放 · 左键平移 · 3D 右键拖动旋转" Foreground="#ADBCCD"
+            <TextBlock Text="滚轮缩放 · 左键平移 · 3D 右键拖动旋转" Foreground="#AFBFD3"
                        Margin="12" VerticalAlignment="Bottom" IsHitTestVisible="False"/>
+                        <Border x:Name="ZoneKey" Visibility="Collapsed" Background="#F7FFFFFF" CornerRadius="8" Padding="12,8" BorderBrush="#D3E0F1" BorderThickness="1" VerticalAlignment="Bottom" HorizontalAlignment="Left" Margin="12,12,12,35" IsHitTestVisible="False">
+                <StackPanel>
+                    <TextBlock x:Name="CapitalName" FontWeight="SemiBold" MaxWidth="180" TextTrimming="CharacterEllipsis"/>
+                    <TextBlock Foreground="#047961" Text="● 1 区　 5 光年内　免费"/>
+                    <TextBlock Foreground="#175DBE" Text="● 2 区　10 光年内　×2"/>
+                    <TextBlock Foreground="#936300" Text="● 3 区　15 光年内　×6"/>
+                    <TextBlock Foreground="#BC501A" Text="● 4 区　20 光年内　×9"/>
+                    <TextBlock Foreground="#AB3041" Text="● 5 区　20 光年外　×15"/>
+                </StackPanel>
+            </Border>
+            <Border x:Name="Course" Background="#F9FFFFFF" Visibility="Collapsed" CornerRadius="8" BorderBrush="#CFDDF0" BorderThickness="1" Padding="10" Width="228" VerticalAlignment="Top" HorizontalAlignment="Right" Margin="10">
+                <DockPanel>
+                    <DockPanel DockPanel.Dock="Top"><Button DockPanel.Dock="Right" x:Name="HideCourse" Content="×" ToolTip="收起路线"/>
+                        <TextBlock x:Name="Trip" FontSize="16" FontWeight="Bold" Foreground="#1253AC" VerticalAlignment="Center"/>
+                    </DockPanel>
+                    <TextBlock DockPanel.Dock="Top" TextWrapping="Wrap" Margin="2,5" x:Name="TripSummary"/>
+                    <ListBox MaxHeight="280" BorderThickness="0" x:Name="Directions" ScrollViewer.HorizontalScrollBarVisibility="Disabled" AutomationProperties.Name="路线逐步明细"/>
+                </DockPanel>
+            </Border>
+            <Border x:Name="PopupPanel" Margin="10" Background="White" Visibility="Collapsed" CornerRadius="10" BorderThickness="1" BorderBrush="#BCD0EA" Padding="15" HorizontalAlignment="Left" VerticalAlignment="Top" MaxWidth="640">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel>
+                        <DockPanel Margin="0,0,0,8"><Button DockPanel.Dock="Right" Content="关闭 ×" x:Name="CloseSheet"/><TextBlock x:Name="SheetTitle" FontSize="17" FontWeight="Bold" VerticalAlignment="Center"/></DockPanel>
+                        <ContentControl x:Name="SheetBody" HorizontalContentAlignment="Stretch"/>
+                        <TextBlock x:Name="SheetNote" TextWrapping="Wrap" Margin="0,6,0,0" Foreground="#234F81"/>
+                    </StackPanel>
+                </ScrollViewer>
+            </Border>
             <Border x:Name="Inspector" HorizontalAlignment="Right" VerticalAlignment="Top" Width="212"
                     Margin="10" Background="{DynamicResource AppBgBrush}" Padding="12" Visibility="Collapsed"
                     BorderBrush="{DynamicResource BorderBrushMain}" BorderThickness="1">
@@ -156,6 +187,7 @@
                     </DockPanel>
                     <StackPanel x:Name="Planner" Visibility="Collapsed">
                         <StackPanel x:Name="JumpOptions" Margin="0,10,0,2">
+                            <TextBlock Text="此页仅规划自身跳跃 · 金色弧线为跳跃" Margin="0,0,0,5"/>
                             <ComboBox x:Name="ShipGroups" Style="{StaticResource JumpPicker}" AutomationProperties.Name="旗舰船型" DisplayMemberPath="Label" SelectedValuePath="Hulls" Height="29" MaxDropDownHeight="315"/>
                             <DockPanel Margin="0,8,0,0">
                                 <TextBlock Text="具体舰船" VerticalAlignment="Center" Margin="0,0,10,0"/>
@@ -169,6 +201,12 @@
                                 <ComboBox x:Name="Jfc" Style="{StaticResource JumpPicker}" Width="68" DockPanel.Dock="Right" AutomationProperties.Name="跳跃燃料节约"/>
                                 <TextBlock Text="跳跃燃料节约" VerticalAlignment="Center"/>
                             </DockPanel>
+                            <DockPanel x:Name="FreighterSkill" Margin="0,5,0,0" Visibility="Collapsed">
+                                <ComboBox x:Name="Jf" Style="{StaticResource JumpPicker}" Width="68" DockPanel.Dock="Right" AutomationProperties.Name="战略货舰操作"/>
+                                <TextBlock Text="战略货舰操作" VerticalAlignment="Center"/>
+                            </DockPanel>
+                            <CheckBox x:Name="MixGates" Content="走星门" Margin="0,6"/>
+                            <WrapPanel><TextBlock Text="疲劳 (分) " VerticalAlignment="Center"/><TextBox x:Name="Fatigue" Text="0" Width="48" AutomationProperties.Name="现有疲劳"/><TextBlock Text="　冷却 (分) " VerticalAlignment="Center"/><TextBox x:Name="Cooldown" Text="0" Width="48" AutomationProperties.Name="剩余冷却"/></WrapPanel>
                             <TextBlock x:Name="RangeText" Margin="0,6,0,0" TextWrapping="Wrap" Foreground="{DynamicResource TextMutedBrush}"/>
                         </StackPanel>
                         <DockPanel Margin="0,8,0,0">
@@ -181,7 +219,7 @@
                         </DockPanel>
                         <TextBox x:Name="Waypoints" Style="{StaticResource RouteBox}" Tag="途经" AutomationProperties.Name="途经" ToolTip="途经星系，多个用逗号分隔"/>
                         <TextBox x:Name="Avoid" Style="{StaticResource RouteBox}" Tag="避开" AutomationProperties.Name="避开" ToolTip="避开星系，多个用逗号分隔"/>
-                        <CheckBox x:Name="ShowRange" Content="显示射程" IsChecked="True" Margin="0,5,0,6"
+                        <CheckBox x:Name="ShowRange" Content="跳跃半径" IsChecked="True" Margin="0,5,0,6"
                                   ToolTip="按起点的三维距离标记范围内星系，不代表允许跳入">
                             <CheckBox.Template>
                                 <ControlTemplate TargetType="CheckBox">
@@ -198,8 +236,30 @@
                                 </ControlTemplate>
                             </CheckBox.Template>
                         </CheckBox>
+                                                <StackPanel x:Name="GateOptions">
+                            <DockPanel Margin="0,4">
+                                <TextBlock Text="船型" VerticalAlignment="Center"/>
+                                <TextBox x:Name="ShipCount" DockPanel.Dock="Right" Text="1" Width="50" ToolTip="编队数量" AutomationProperties.Name="编队数量"/>
+                                <ComboBox x:Name="GateHull" IsTextSearchEnabled="True" TextSearch.TextPath="Name" DisplayMemberPath="Name" MaxDropDownHeight="290" Margin="6,0" AutomationProperties.Name="过桥船型" ToolTip="只列可过桥船型。同类耗电不同时按最高值估算。"/>
+                            </DockPanel>
+                            <WrapPanel Margin="0,4">
+                                <CheckBox x:Name="UseBridges" Content="使用跳桥" ToolTip="战斗旗舰禁用。长须鲸请选旗舰级工业舰，货舰和战略货舰均可选。"/>
+                                <CheckBox x:Name="CanWait" Content="允许等待回充" Margin="9,0"/>
+                            </WrapPanel>
+                            <DockPanel Margin="0,4">
+                                <TextBlock Text="跳桥电容" VerticalAlignment="Center"/>
+                                <TextBlock DockPanel.Dock="Right" Width="116" TextAlignment="Right" x:Name="CapText"/>
+                                <Slider x:Name="Charge" Minimum="0" Maximum="100" Value="100" TickFrequency="1" IsSnapToTickEnabled="True" Margin="6,0" AutomationProperties.Name="当前电量百分比"/>
+                            </DockPanel>
+                            <WrapPanel><CheckBox x:Name="AvoidHot" Content="避开击毁 ≥" VerticalAlignment="Center"/>
+                                <TextBox x:Name="KillLimit" Width="48" Text="10" Margin="5,0" AutomationProperties.Name="上小时击毁阈值"/>
+                                <TextBlock VerticalAlignment="Center" Text="艘 / 小时"/>
+                            </WrapPanel>
+                        </StackPanel>
                         <ComboBox x:Name="Prefer" SelectedIndex="0" Margin="0,6">
                             <ComboBoxItem Content="最短" Tag="shortest"/>
+                            <ComboBoxItem Content="省电容" Tag="save"/>
+                            <ComboBoxItem Content="全高安" Tag="high"/>
                             <ComboBoxItem Content="偏好高安" Tag="secure"/>
                             <ComboBoxItem Content="偏好低安" Tag="insecure"/>
                         </ComboBox>
@@ -259,6 +319,35 @@
                     <Border BorderBrush="{DynamicResource MapLineBrush}" BorderThickness="0,1,0,0" Padding="0,9,0,0">
                         <TextBlock Text="图层" FontWeight="SemiBold"/>
                     </Border>
+                                        <StackPanel x:Name="MapOptions" Margin="0,4">
+                        <DockPanel>
+                            <Button x:Name="SetCapital" DockPanel.Dock="Right" Content="选中为首都"/>
+                            <TextBox x:Name="Capital" Style="{StaticResource RouteBox}" Tag="联盟首都 · 星系名或 ID" ToolTip="联盟没有有效首都时请留空，按第 5 区计算" AutomationProperties.Name="联盟首都"/>
+                        </DockPanel>
+                        <WrapPanel Margin="0,5">
+                            <CheckBox x:Name="CapitalLayer" Content="首都范围" IsChecked="True"/>
+                            <CheckBox x:Name="BridgeLayer" Content="跳桥" ToolTip="绿色实线弧形连接手动登记或 ESI 双端匹配的星系，禁用战斗旗舰。货舰、战略货舰、旗舰级工业舰可在星门路线过桥" Margin="10,0" IsChecked="True"/>
+                            <CheckBox x:Name="HeatLayer" Content="击毁热度"/>
+                            <Button x:Name="ReadHeat" Content="刷新" Padding="6,2"/>
+                        </WrapPanel>
+                        <WrapPanel>
+                            <Button x:Name="BridgeList" Content="跳桥清单"/>
+                            <Button x:Name="Estimate" Content="过桥估算"/>
+                            <Button x:Name="CopyCourse" Content="复制路线"/>
+                        </WrapPanel>
+                        <WrapPanel><Button x:Name="UsePilot" Content="当前位置与舰船"/><Button x:Name="FlipCourse" Content="计算回程"/><Button x:Name="JumpExample" Content="跳跃示例" ToolTip="按录像填入 4-HWWF 经 GKP-YT 至 J-CIJV，使用奥鸟级、满技能与零起始计时。将替换当前起终点和途经、避开条件。"/></WrapPanel>
+                        <WrapPanel Margin="0,4">
+                            <Button x:Name="RouteBridges" Content="按起终点查桥" ToolTip="用当前角色在欧服 ESI 搜索零安起终点和直接对端，不要求本联盟主权。完成后替换当前临时配对，保留手动清单。"/>
+                            <Button x:Name="ReadBridges" Content="读取联盟跳桥" ToolTip="快查先检索标准桥名，再按名称分组搜索，未找到时自动用双星系名筛查。配对后立即显示，可中途停止。"/>
+                        </WrapPanel>
+                        <WrapPanel><CheckBox x:Name="CrossBridges" Content="含跨主权跳桥" ToolTip="在本联盟一端发现跨区跳桥时加查直接对端。两端仍需角色可见且互相匹配，不代表盟友关系或通行许可。"/>
+                            <CheckBox x:Name="DeepBridges" Margin="12,0,0,0" Content="逐星深查" ToolTip="默认按 » 和星系首字符快查，可能漏掉特殊命名。深查对每座可见建筑逐一核实，耗时较长。"/>
+                            <CheckBox x:Name="AutoBridges" Content="到期复查" IsChecked="True" Margin="8,0,8,0" ToolTip="联盟快查完成后，在星图显示期间到期复查。手动停止后不继续。增强及拆除状态仅限拥有建筑的军团且有相应职位。"/>
+                            <Button x:Name="LocateBridges" Content="定位跳桥" ToolTip="将已匹配的跳桥居中，自动缩放到可见范围。"/>
+                        </WrapPanel>
+                        <TextBlock x:Name="BridgeNote" TextWrapping="Wrap" Foreground="#365D82" Text="等待星图和角色载入"/>
+                        <TextBlock x:Name="HeatNote" TextWrapping="Wrap" Foreground="#476380" Margin="0,5"/>
+                    </StackPanel>
                     <WrapPanel Margin="0,10">
                         <CheckBox x:Name="War" Content="势力战争"/>
                         <CheckBox x:Name="Raid" Content="萨沙入侵" Margin="12,0"/>

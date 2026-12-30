@@ -576,6 +576,7 @@ public sealed class BlueprintLibraryView : UserControl
         _searchGrid.SelectionChanged += (_, _) => OnSearchSelected();
         _libraryGrid.SelectionChanged += (_, _) => OnLibrarySelected();
 
+        BusinessWorkspace.BindSearch(this, _libraryFilterBox, clear: _libraryFilterBox.Clear);
         _libraryFilterBox.TextChanged += (_, _) => ApplyLibraryFilter();
         _libraryKindFilterCombo.SelectionChanged += (_, _) => ApplyLibraryFilter();
 

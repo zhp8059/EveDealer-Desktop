@@ -33,7 +33,7 @@ public sealed class SettingsView : UserControl
         "  本版本基于 MIT 许可的 eve-industry-calculator 内核重构，许可证见 LICENSE / NOTICE.md。\n\n" +
         "隐私\n" +
         "  登录使用 EVE 官方 SSO（PKCE，公开客户端）；令牌经 Windows DPAPI 加密保存在本机 data/ 目录，\n" +
-        "不会提供给第三方。仅在战场复盘中手动选择 zKillboard 并点击导入，才向该站发送星系 ID、年月与页码。\n从链接导入只向对应战报站点（br.evetools.org、scit.scers.cn 或 warbeacon.net）发送战报编号，WarBeacon 还会按公开击毁编号查询详情。启动时向 GitHub 查询公开更新，点击下载后获取安装程序。以上网站可见 IP。资产、钱包和备份等本地文件可能包含隐私，请勿分享整个数据目录。";
+        "不会提供给第三方。战场复盘保留本地文件和 CCP 战争 ID 导入。测试功能的本地记录按角色使用 Windows DPAPI 加密，角色登录统一申请建筑搜索、建筑详情与个人击毁报告权限。启动时向 GitHub 查询公开更新，点击下载后获取安装程序。以上网站可见 IP。资产、钱包和备份等本地文件可能包含隐私，请勿分享整个数据目录。";
 
     private sealed record ChoiceItem(string Code, string Label)
     {
@@ -66,6 +66,7 @@ public sealed class SettingsView : UserControl
         internal double Facility=>IncludeJobTax && TryParseRate(JobTaxRate??"",out var n) && n<=.10?n*100:IncludeJobTax?.25:0;
         internal double Alpha=>IncludeJobTax && TryParseRate(AlphaCloneTax??"",out var n) && n<=.0025?n*100:0;
         internal double Scc=>IncludeJobTax && TryParseRate(SccSurcharge??"",out var n) && n<1?n*100:IncludeJobTax?4:0;
+        internal string JobTaxLabel=>$"设施税 {Facility:0.########}% · SCC {Scc:0.########}% · Alpha {Alpha:0.########}%";
         internal IndustryEngine.Pricing InputPrice=>(IndustryEngine.Pricing)PriceIndex(MaterialPriceSource);
         internal IndustryEngine.Pricing OutputPrice=>(IndustryEngine.Pricing)PriceIndex(ProductPriceSource);
         internal int PriceIndex(string code)=>(string.IsNullOrEmpty(code)?PriceSource:code) switch
@@ -834,6 +835,11 @@ public sealed class SettingsView : UserControl
     {
         var all=AppConfig.LoginScopes;
         var report=new StringBuilder();
+        report.AppendLine("星图跳桥按角色授权读取，旧角色缺少权限时请重新登录。");
+        report.AppendLine("建筑搜索    esi-search.search_structures.v1");
+        report.AppendLine("建筑详情    esi-universe.read_structures.v1");
+        report.AppendLine("个人击毁报告    esi-killmails.read_killmails.v1");
+        report.AppendLine();
         report.AppendLine("本地清单仅反映角色上次登录时授予的权限。军团数据另需游戏内职位。");
         if(_charGrid.SelectedItem is CharRow row)
         {
@@ -1120,6 +1126,13 @@ public sealed class SettingsView : UserControl
         }
         return p;
     }
+    internal static void SetJobRate(TextBox box,double percent,bool reset=false)
+    {
+        if(!reset && box.Text!=box.Tag as string)return;
+        box.Text=percent.ToString("G",CultureInfo.InvariantCulture);
+        box.Tag=box.Text;
+    }
+
     internal static void SetFees(DesktopServices services,IHostNavigator host,TextBox sales,TextBox broker,bool reset=true)
     {
         if(!reset && (sales.Tag as string!=sales.Text || broker.Tag as string!=broker.Text))return;

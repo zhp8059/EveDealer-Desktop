@@ -143,6 +143,7 @@ public sealed class JumpRouteResponse
 
 public sealed class JumpHop
 {
+    [JsonIgnore] public bool Gate { get; set; }
     [JsonIgnore] public double ArrivalMinutes { get; set; }
     [JsonIgnore] public double FatigueBeforeMinutes { get; set; }
 
@@ -195,6 +196,9 @@ public sealed class MapRouteQuery
 
 public sealed class JumpRouteQuery
 {
+    [JsonIgnore] public bool UseGates { get; set; }
+    [JsonIgnore] public double Fatigue { get; set; }
+    [JsonIgnore] public double Cooldown { get; set; }
     public long From { get; set; }
     public long To { get; set; }
     public long Ship { get; set; } = 23757;

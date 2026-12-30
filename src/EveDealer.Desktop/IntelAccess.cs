@@ -1,3 +1,4 @@
+using System.IO;
 using EveDealer.Core.Networking;
 using System.Windows;
 using System.Windows.Controls;
@@ -15,6 +16,7 @@ public partial class MainWindow
     bool sampling;
     async void SampleIntel(object? sender,EventArgs args)
     {
+        if(sender==observations){if(_membership==null)CheckIntel(true);return;}
         if(sampling || _awaitingUpdate || _closing || !IntelVisible || SuppressStartupAutomation || !IsLoaded)return;
         sampling=true;
         try { await SampleIntelAsync(_services.Portal); }
@@ -32,31 +34,60 @@ public partial class MainWindow
     }
     CancellationTokenSource? _membership;
     internal static bool Restricted(string key)=>key is "萨沙入侵" or "势力战争" or "叛乱" or "战场复盘" or "主权" or "工业系数";
-    // Both IDs must belong to the same signed-in pilot, independent of the current selection.
-    internal static bool IntelMember(long corp,long alliance)=>corp==98598862 && alliance==99003581;
-    internal sealed record Affiliation(long character_id,long corporation_id,long alliance_id=0);
-    long[] _intelPilots=[];
-    long? _verifiedPilot;
+    internal static bool IntelMember(long alliance)=>alliance==99003581;
+    // Goonswarm Federation and The Initiative. take precedence over any qualifying login.
+    internal static bool ExcludedAlliance(long id)=>id is 1354830081 or 1900696668;
+    internal async Task<Services.AllianceBridges.Origin> BridgeOrigin(long pilot,CancellationToken ct)
+    {
+        if(CharacterCombo.SelectedItem is not Pilot p || p.Id!=pilot)
+            throw new InvalidDataException("当前角色已改变，请重新读取");
+        var response=await _services.Esi.PostAsync("/characters/affiliation/",new[]{pilot},ct:ct);
+        ct.ThrowIfCancellationRequested();
+        if(ActiveCharacterId!=pilot)throw new InvalidDataException("当前角色已改变，请重新读取");
+        return Services.AllianceBridges.Resolve(pilot,p.Label,EsiClient.Deserialize<Affiliation[]>(response.Body));
+    }
 
-    internal static async Task<long?> FindIntelMember(long[] pilots,Func<long[],Task<Affiliation[]>> lookup,
+    internal sealed record Affiliation(long character_id,long alliance_id=0);
+    internal readonly record struct IntelDecision(long? Pilot,bool Blocked);
+    long[] _intelPilots=[];
+    internal bool IntelBlocked {get;private set;}
+    bool HiddenIntel(string route)=>Restricted(route)?!IntelVisible:IntelBlocked && route is "定向扫描" or "星图与跳跃";
+
+    internal static async Task<IntelDecision> FindIntelMember(long[] pilots,Func<long[],Task<Affiliation[]>> lookup,
         Func<long,Task<bool>> signedIn,CancellationToken ct)
     {
-        foreach(var batch in pilots.Chunk(1000))
+        var candidates=new List<long>();
+        foreach(var batch in pilots.Distinct().Chunk(1000))
         {
             ct.ThrowIfCancellationRequested();
-            var affiliations=await lookup(batch);
-            foreach(var member in affiliations)
+            var expected=batch.ToHashSet();
+            foreach(var member in await lookup(batch))
             {
                 ct.ThrowIfCancellationRequested();
-                if(!IntelMember(member.corporation_id,member.alliance_id) || !batch.Contains(member.character_id))continue;
-                try
+                if(!expected.Remove(member.character_id))
                 {
-                    if(await signedIn(member.character_id))return member.character_id;
+                    if(batch.Contains(member.character_id))throw new System.IO.InvalidDataException("联盟资料重复");
+                    continue;
                 }
-                catch(Exception) when(!ct.IsCancellationRequested){ /* Another eligible pilot may still be signed in. */ }
+                if(ExcludedAlliance(member.alliance_id))return new(null,true);
+                if(IntelMember(member.alliance_id))candidates.Add(member.character_id);
             }
+            if(expected.Count>0)throw new System.IO.InvalidDataException("联盟资料未返回完整");
         }
-        return null;
+        foreach(var pilot in candidates)
+        {
+            ct.ThrowIfCancellationRequested();
+            try { if(await signedIn(pilot))return new(pilot,false); }
+            catch(Exception) when(!ct.IsCancellationRequested){ /* Try another eligible pilot. */ }
+        }
+        ct.ThrowIfCancellationRequested();
+        return default;
+    }
+
+    internal void ApplyIntelAccess(IntelDecision decision)
+    {
+        IntelBlocked=decision.Blocked;
+        ShowIntel(!IntelBlocked && decision.Pilot.HasValue);
     }
 
     async void CheckIntel(bool force=false)
@@ -64,16 +95,23 @@ public partial class MainWindow
         if(_closing || _awaitingUpdate || SuppressStartupAutomation)return;
         long[] pilots;
         try { pilots=_services.Db.ListPilots(signedInOnly:true).Select(p=>p.CharacterId).ToArray(); }
-        catch(Microsoft.Data.Sqlite.SqliteException){pilots=[];}
-        if(!force && pilots.SequenceEqual(_intelPilots))return;
+        catch(Microsoft.Data.Sqlite.SqliteException)
+        {
+            _membership?.Cancel();_membership=null;
+            ApplyIntelAccess(new(null,true));StatusText.Text="无法核对已登录角色，战况情报已暂停";
+            _intelPilots=[];observations.Start();return;
+        }
+        var changed=!pilots.SequenceEqual(_intelPilots);
+        if(!force && !changed && !(IntelBlocked && pilots.Length==0))return;
         _intelPilots=pilots;
         _membership?.Cancel();
         _membership=null;
-        if(pilots.Length==0){ShowIntel(false);return;}
-        if(_verifiedPilot is long previous && !pilots.Contains(previous))ShowIntel(false);
+        if(pilots.Length==0){ApplyIntelAccess(default);return;}
+        if(changed)ApplyIntelAccess(new(null,true));
         using var check=new CancellationTokenSource(TimeSpan.FromSeconds(30));
         _membership=check;
-        long? verified=null;
+        IntelDecision verified=default;
+        bool failed=false;
         try
         {
             verified=await FindIntelMember(pilots,async batch=>
@@ -86,26 +124,37 @@ public partial class MainWindow
                 return _services.Db.GetToken(id) is { NeedsRelogin:false };
             },check.Token);
         }
-        catch(Exception){verified=null;}
+        catch(Exception){failed=true;}
         finally
         {
             if(_membership==check)
             {
                 _membership=null;
-                _verifiedPilot=check.IsCancellationRequested?null:verified;
-                if(!_closing)ShowIntel(_verifiedPilot.HasValue);
+                if(!_closing)
+                {
+                    failed|=check.IsCancellationRequested;
+                    bool resume=observations.IsEnabled;
+                    ApplyIntelAccess(failed?new(null,true):verified);
+                    if(resume && IntelVisible)SampleIntel(null,EventArgs.Empty);
+                    if(failed)StatusText.Text="联盟资料核对未完成，战况情报已暂停，将自动重试";
+                    else if(verified.Blocked)StatusText.Text="已登录角色中存在受限联盟成员，战况情报已屏蔽";
+                    if(!observations.IsEnabled)observations.Start();
+                }
             }
         }
     }
 
     void ShowIntel(bool allowed)
     {
+        allowed&=!IntelBlocked;
         IntelVisible=allowed;
-        if(!allowed)_verifiedPilot=null;
         foreach(var top in NavTree.Items.OfType<TreeViewItem>())
+        {
+            if(top.Header is not "战况情报")continue;
+            top.Visibility=IntelBlocked?Visibility.Collapsed:Visibility.Visible;
             foreach(var item in top.Items.OfType<TreeViewItem>())
-                if(item.Tag is string key && Restricted(key))
-                    item.Visibility=allowed?Visibility.Visible:Visibility.Collapsed;
+                if(item.Tag is string key)item.Visibility=HiddenIntel(key)?Visibility.Collapsed:Visibility.Visible;
+        }
         foreach(var dashboard in _viewCache.Values.OfType<DashboardView>())dashboard.ShowIntel(allowed);
         if(allowed)
         {
@@ -122,7 +171,7 @@ public partial class MainWindow
         }
         observations.Stop();
         if(_viewCache.GetValueOrDefault("战场复盘") is BattleView battle)battle.CloseReport();
-        foreach(var pair in _floating.Where(p=>Restricted(p.Key)).ToArray())pair.Value.Close();
-        if(_currentRoute!=null && Restricted(_currentRoute))NavigateTo("home",false);
+        foreach(var pair in _floating.Where(p=>HiddenIntel(p.Key)).ToArray())pair.Value.Close();
+        if(_currentRoute!=null && HiddenIntel(_currentRoute))NavigateTo("home",false);
     }
 }

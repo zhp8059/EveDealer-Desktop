@@ -267,17 +267,21 @@ public sealed class MarketSyncService
         ? [new HubInfo(19000001,0,"伊甸币全球市场","全球")] : AppConfig.Hubs.Values;
 
     public Task<IReadOnlyList<MarketHistoryRow>> SyncHistoryAsync(int regionId, int typeId, CancellationToken ct = default)
-        {
+        => SyncHistoryAsync(regionId,typeId,ct,null);
+
+    public Task<IReadOnlyList<MarketHistoryRow>> SyncHistoryAsync(int regionId, int typeId, CancellationToken ct, Action? onRetry)
+    {
         regionId=HistoryRegion(regionId,typeId);
-        return histories.RunAsync((regionId,typeId),()=>FetchHistoryAsync(regionId,typeId,ct),ct);
+        return histories.RunAsync((regionId,typeId),()=>FetchHistoryAsync(regionId,typeId,ct,onRetry),ct);
     }
 
-    private async Task<IReadOnlyList<MarketHistoryRow>> FetchHistoryAsync(int regionId, int typeId, CancellationToken ct)
+    private async Task<IReadOnlyList<MarketHistoryRow>> FetchHistoryAsync(int regionId, int typeId, CancellationToken ct, Action? onRetry)
     {
-        var resp = await _esi.GetAsync(
-            $"/markets/{regionId}/history/",
-            new Dictionary<string, string> { ["type_id"] = typeId.ToString() },
-            ct: ct);
+        var path = $"/markets/{regionId}/history/";
+        var query = new Dictionary<string, string> { ["type_id"] = typeId.ToString() };
+        var resp = onRetry != null && _esi is EsiClient client
+            ? await client.GetWithRetryProgressAsync(path,query,onRetry,ct)
+            : await _esi.GetAsync(path,query,ct:ct);
         if(resp.StatusCode!=System.Net.HttpStatusCode.OK)
             throw new InvalidDataException("成交历史响应不完整，保留原有记录。");
         var dto = EsiClient.Deserialize<List<EsiHistoryDto>>(resp.Body);

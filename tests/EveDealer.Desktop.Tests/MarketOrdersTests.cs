@@ -39,6 +39,16 @@ public sealed partial class DashboardRefreshTests
         };
         Task<RegionalMarket.Result> Read(long? pilot,bool local=false,bool force=false)=>
             market.Read(RegionalMarket.Forge,93357,pilot,map,local,force,default,new Progress<RegionalMarket.Result>());
+        using(var db=new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={s.Db.DbPath};Pooling=False"))
+        {
+            db.Open();
+            using var cmd=db.CreateCommand();
+            cmd.CommandText="INSERT INTO regional_books(region_id,type_id,payload) VALUES(10000002,93357,$book)";
+            cmd.Parameters.AddWithValue("$book",JsonSerializer.Serialize(new RegionalBook(DateTimeOffset.UtcNow.AddHours(1),[])));
+            cmd.ExecuteNonQuery();
+        }
+        Assert.Contains("时间异常",(await Read(null,local:true)).Status);
+        Assert.Empty(api.Paths);
         Assert.Empty((await Read(null)).Names);
         Assert.Equal(new[]{"/markets/10000002/orders/"},api.Paths.ToArray());
         api.Paths.Clear();
@@ -156,7 +166,7 @@ public sealed partial class DashboardRefreshTests
         };
         var view=new MarketOrdersView(s,new Host{ActiveCharacterId=1});
         T Control<T>(string name)=>Field<T>(view,name);
-        var window=new Window{Content=view,Width=1430,Height=800,Opacity=0,ShowInTaskbar=false,ShowActivated=false};
+        var window=new Window{Content=view,Width=1430,Height=800,Left=-32000,Top=-32000,Opacity=0,ShowInTaskbar=false,ShowActivated=false};
         var note=Control<TextBlock>("quoteNote");
         var asks=Control<DataGrid>("sellers");
         var bids=Control<DataGrid>("buyers");
@@ -194,6 +204,7 @@ public sealed partial class DashboardRefreshTests
             Aligned();
             bids.SelectedIndex=0;
             view.UpdateLayout();
+            await window.Dispatcher.InvokeAsync(()=>{},System.Windows.Threading.DispatcherPriority.ApplicationIdle);
             foreach(var grid in new[]{asks,bids,mine,Control<DataGrid>("buying")})
             {
                 Assert.Equal(DataGridRowDetailsVisibilityMode.Collapsed,grid.RowDetailsVisibilityMode);
@@ -203,7 +214,13 @@ public sealed partial class DashboardRefreshTests
                 Assert.Equal(Visibility.Collapsed,row.DetailsVisibility);
                 var cell=Assert.IsType<TextBlock>(grid.Columns.OfType<DataGridTextColumn>().First().GetCellContent(row));
                 Assert.Equal(TextWrapping.NoWrap,cell.TextWrapping);
-                Assert.Equal(row.Item is MarketOrdersView.Personal order ? order.Details : ((MarketOrdersView.Quote)row.Item).Details,cell.ToolTip);
+                // The tooltip was bound earlier. Its countdown may cross a second before this assertion.
+                var details=row.Item is MarketOrdersView.Personal order ? order.Details : ((MarketOrdersView.Quote)row.Item).Details;
+                var tipPrefix=details[..(details.LastIndexOf("剩余 ",StringComparison.Ordinal)+"剩余 ".Length)];
+                var tip=Assert.IsType<string>(cell.ToolTip);
+                Assert.StartsWith(tipPrefix,tip);
+                var remaining=TimeSpan.ParseExact(tip[tipPrefix.Length..],@"d'天 'hh\:mm\:ss",System.Globalization.CultureInfo.InvariantCulture);
+                Assert.InRange(remaining.TotalSeconds,Math.Floor((now.AddDays(90)-DateTimeOffset.UtcNow).TotalSeconds),TimeSpan.FromDays(90).TotalSeconds);
                 var first=grid.Columns[0].GetCellContent(row);
                 var left=first.TranslatePoint(new Point(),grid).X;
                 DependencyObject parent=row;
@@ -211,9 +228,9 @@ public sealed partial class DashboardRefreshTests
                 var scroll=(ScrollViewer)parent;
                 Assert.True(scroll.ScrollableWidth>0);
                 scroll.ScrollToRightEnd();
-                await WaitUntil(()=>first.TranslatePoint(new Point(),grid).X<left,"首列随横向滚动移动");
+                await WaitUntil(()=>scroll.HorizontalOffset>0 && first.TranslatePoint(new Point(),grid).X<left,"首列随横向滚动移动");
                 scroll.ScrollToLeftEnd();
-                await WaitUntil(()=>scroll.HorizontalOffset==0,"返回首列");
+                await WaitUntil(()=>scroll.HorizontalOffset==0 && Math.Abs(first.TranslatePoint(new Point(),grid).X-left)<0.5,"返回首列");
             }
             Assert.Contains(place,((MarketOrdersView.Personal)mine.Items[0]).Details);
             Assert.Contains("最小成交量",((MarketOrdersView.Quote)bids.Items[0]).Details);
@@ -394,6 +411,228 @@ public sealed partial class DashboardRefreshTests
     }));
 
     [Fact]
+    public Task OrdersPriceHistoryRefreshesExpiredRowsAndRetainsThemOnFailure()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        const int region=10000002;
+        var api=IsolateModules(s,1);
+        var now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var date=DateTime.UtcNow.AddDays(-1).ToString("yyyy-MM-dd");
+        s.Db.UpsertMarketHistory(region,34,[new(region,34,date,200,210,190,1,300)],now-120,now-60);
+        var view=new MarketOrdersView(s,new Host());
+        Field<TabControl>(view,"left").SelectedIndex=1;
+        var grid=Field<DataGrid>(view,"history");
+        var note=Field<TextBlock>(view,"quoteNote");
+        bool fail=true;
+        api.Override=req=>new HttpResponseMessage(HttpStatusCode.OK){Content=new StringContent(
+            fail?"[":JsonSerializer.Serialize(new[]{new{date,average=200,volume=600}}))};
+        async Task Load(bool local=false,bool force=false)
+        {
+            typeof(MarketOrdersView).GetMethod("LoadMarket",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!.Invoke(view,[force,local]);
+            await WaitUntil(()=>Field<CancellationTokenSource?>(view,"quotes")==null,"读取价格历史");
+        }
+        await Load(local:true);
+        Assert.Empty(api.Paths);
+        Assert.Contains("过期",note.Text);
+        await Load();
+        Assert.Single(api.Paths);
+        Assert.Contains("更新失败",note.Text);
+        Assert.Equal(300,Assert.Single(grid.Items.Cast<MarketHistoryRow>()).Volume);
+        fail=false;
+        await Load();
+        Assert.Equal(600,Assert.Single(grid.Items.Cast<MarketHistoryRow>()).Volume);
+        await Load();
+        Assert.Equal(2,api.Paths.Count);
+        await Load(force:true);
+        Assert.Equal(3,api.Paths.Count);
+        s.Db.UpsertMarketHistory(region,34,s.Db.GetTypeHistory(region,34),now+3600,now+7200);
+        await Load();
+        Assert.Equal(4,api.Paths.Count);
+    }));
+
+    [Theory]
+    [InlineData(true,false)]
+    [InlineData(false,false)]
+    [InlineData(true,true)]
+    public Task RouteHistoryInterruptionKeepsSavedItemsAcrossNavigationAndRestart(bool listing,bool maintenance)=>RunOnSta(async ()=>
+    {
+        const int from=10000002,to=10000043;
+        var folder=System.IO.Directory.CreateTempSubdirectory("eve-route-resume-");
+        int saved=0;
+        int[] ids=[1,2,3,4];
+        var date=DateTime.UtcNow.AddDays(-1).ToString("yyyy-MM-dd");
+        var body=JsonSerializer.Serialize(new[]{new{date,average=200,volume=600}});
+        TradeView Page(DesktopServices services,IHostNavigator host)
+        {
+            var page=new TradeView(services,host);
+            Field<ComboBox>(page,"_destCombo").SelectedItem=AppConfig.Hubs[to];
+            if(listing)Field<RadioButton>(page,"_listingRadio").IsChecked=true;
+            return page;
+        }
+        Task Run(TradeView view)=>(Task)typeof(TradeView).GetMethod("RunScanAsync",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!.Invoke(view,null)!;
+        try
+        {
+            using(var s=new DesktopServices(folder.FullName))
+            {
+                var api=IsolateModules(s,0);
+                s.Db.ReplaceSdeData("test",[new(1,25,"测试","Test")],
+                    ids.Select(i=>new SdeTypeRecord(i,1,$"T{i}","",2,2,true,1)).ToArray(),[],[]);
+                s.Db.ReplaceHubOrders(from,1,ids.Select(i=>new HubOrderRow(from,i,i,false,100,40,1)).ToArray());
+                s.Db.ReplaceHubOrders(to,1,ids.Select(i=>new HubOrderRow(to,i,i,!listing,200,20,1)).ToArray());
+                var shell=new MainWindow(s){SuppressStartupAutomation=true};
+                var page=Page(s,shell);
+                var status=Field<TextBlock>(page,"_historyText");
+                var window=new Window{Content=page,ShowActivated=false,ShowInTaskbar=false,Opacity=0};
+                using var release=new ManualResetEventSlim();
+                api.Override=req=>{
+                    int id=int.Parse(System.Web.HttpUtility.ParseQueryString(req.RequestUri!.Query)["type_id"]!);
+                    if(Interlocked.CompareExchange(ref saved,id,0)!=0)
+                    {
+                        release.Wait(TimeSpan.FromSeconds(8));
+                        if(maintenance)return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable){Content=new StringContent("maintenance mode")};
+                    }
+                    return new HttpResponseMessage(HttpStatusCode.OK){Content=new StringContent(body)};
+                };
+                try
+                {
+                    window.Show();
+                    var scan=Run(page);
+                    await WaitUntil(()=>status.Text.Contains("已保存 1"),"等待首项写入");
+                    window.Content=null;
+                    await WaitUntil(()=>!page.IsLoaded,"切出跨星域页面");
+                    window.Content=page;
+                    await WaitUntil(()=>page.IsLoaded,"回到跨星域页面");
+                    Assert.False(Field<Button>(page,"_scanButton").IsEnabled);
+                    if(!maintenance)shell.CancelTaskButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    release.Set();
+                    await scan.WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.Contains(maintenance?"服务暂不可用，已暂停":"已停止",status.Text);
+                    Assert.Contains("已保存 1",status.Text);
+                    Assert.Contains("队列剩余 3",status.Text);
+                    Assert.Contains("仍需补齐 3",status.Text);
+                    Assert.Contains("重试 0",status.Text);
+                    Assert.True(Field<Button>(page,"_scanButton").IsEnabled);
+                }
+                finally{release.Set();window.Close();shell.Close();}
+            }
+            using var reopened=new DesktopServices(folder.FullName);
+            var network=IsolateModules(reopened,0);
+            var requested=new System.Collections.Concurrent.ConcurrentQueue<int>();
+            network.Override=req=>{
+                requested.Enqueue(int.Parse(System.Web.HttpUtility.ParseQueryString(req.RequestUri!.Query)["type_id"]!));
+                return new HttpResponseMessage(HttpStatusCode.OK){Content=new StringContent(body)};
+            };
+            var restored=Page(reopened,new Host());
+            await Run(restored);
+            Assert.Equal(ids.Where(id=>id!=saved),requested.Order());
+            Assert.Contains("已补齐 3/3",Field<TextBlock>(restored,"_historyText").Text);
+            var rows=Field<DataGrid>(restored,"_grid").Items.Cast<TradeOpportunity>().ToArray();
+            Assert.Equal(4,rows.Length);
+            Assert.All(rows,row=>{
+                Assert.Equal(20d,row.DailyVolume);
+                Assert.Equal(listing?2d:1d,row.EstimatedDays);
+            });
+        }
+        finally{folder.Delete(true);}
+    });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task RouteHistorySeparatesRetryAttemptsFromPendingProducts(bool limited)=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        const int from=10000002,to=10000043;
+        var api=IsolateModules(s,0);
+        s.Db.ReplaceSdeData("test",[new(1,25,"测试","Test")],[new(1,1,"T1","",2,2,true,1)],[],[]);
+        s.Db.ReplaceHubOrders(from,1,[new(from,1,1,false,100,40,1)]);
+        s.Db.ReplaceHubOrders(to,1,[new(to,1,1,true,200,20,1)]);
+        var page=new TradeView(s,new Host());
+        Field<ComboBox>(page,"_destCombo").SelectedItem=AppConfig.Hubs[to];
+        var status=Field<TextBlock>(page,"_historyText");
+        int calls=0;
+        api.Override=req=>{
+            if(++calls==1)
+            {
+                var response=new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+                response.Headers.RetryAfter=new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromSeconds(limited?301:1));
+                return response;
+            }
+            return new HttpResponseMessage(HttpStatusCode.OK){Content=new StringContent("[]")};
+        };
+        await (Task)typeof(TradeView).GetMethod("RunScanAsync",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!.Invoke(page,null)!;
+        Assert.Equal(limited?1:2,calls);
+        Assert.Contains(limited?"限流":"已补齐 1/1",status.Text);
+        Assert.Contains(limited?"仍需补齐 1":"队列剩余 0",status.Text);
+        Assert.Contains(limited?"重试 0":"重试 1",status.Text);
+        Assert.Contains(limited?"已保存 0":"已保存 1",status.Text);
+        Assert.Equal(limited?1:0,s.Trade.Scan(from,to,new()).PendingListingHistory.Count);
+        Assert.True(Field<Button>(page,"_scanButton").IsEnabled);
+    }));
+
+    [Fact]
+    public Task QueuedHistorySkipsNewlyConfirmedItemsAndResumesOnlyFailures()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        const int from=10000002,to=10000043;
+        var api=IsolateModules(s,1);
+        int[] ids=[1,2,3,4];
+        s.Db.ReplaceSdeData("test",[new(1,25,"测试","Test")],
+            ids.Select(i=>new SdeTypeRecord(i,1,$"T{i}","",2,2,true,1)).ToArray(),[],[]);
+        s.Db.ReplaceHubOrders(from,1,ids.Select(i=>new HubOrderRow(from,i,i,false,100,400,1)).ToArray());
+        s.Db.ReplaceHubOrders(to,1,ids.Select(i=>new HubOrderRow(to,i,i,false,200,50,1)).ToArray());
+        var shell=new MainWindow(s){SuppressStartupAutomation=true};
+        var view=new TradeView(s,shell);
+        Field<ComboBox>(view,"_destCombo").SelectedItem=AppConfig.Hubs[to];
+        Field<RadioButton>(view,"_listingRadio").IsChecked=true;
+        var status=Field<TextBlock>(view,"_historyText");
+        var date=DateTime.UtcNow.AddDays(-1).ToString("yyyy-MM-dd");
+        var now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var requests=new System.Collections.Concurrent.ConcurrentQueue<int>();
+        bool fail=true;
+        api.Override=req=>{
+            requests.Enqueue(int.Parse(System.Web.HttpUtility.ParseQueryString(req.RequestUri!.Query)["type_id"]!));
+            var body=fail?"[":JsonSerializer.Serialize(new[]{new{date,average=200,volume=600}});
+            return new HttpResponseMessage(HttpStatusCode.OK){Content=new StringContent(body)};
+        };
+        Task Run()=>(Task)typeof(TradeView).GetMethod("RunScanAsync",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!.Invoke(view,null)!;
+        var release=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var first=shell.RunReadAsync("同星域任务",(_,ct)=>release.Task.WaitAsync(ct),resourceKey:$"route-history:{to}");
+        try
+        {
+            var cancelled=Run();
+            await WaitUntil(()=>shell.TaskLabel.Text.StartsWith("排队中"),"等待同星域任务");
+            s.Db.UpsertMarketHistory(to,4,[],now,now+600,confirmedEmpty:true);
+            shell.CancelTaskButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await cancelled.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Contains("已停止",status.Text);
+            Assert.Contains("仍需补齐 3",status.Text);
+            Assert.Empty(requests);
+
+            var next=Run();
+            await WaitUntil(()=>shell.TaskLabel.Text.StartsWith("排队中"),"等待恢复");
+            s.Db.UpsertMarketHistory(to,1,[new(to,1,date,200,210,190,1,300)],now,now+600);
+            s.Db.UpsertMarketHistory(to,2,[],now,now+600,confirmedEmpty:true);
+            s.Db.UpsertMarketHistory(from,3,[],now,now+600,confirmedEmpty:true);
+            release.SetResult();
+            await next;
+            Assert.Equal(new[]{3},requests.ToArray());
+            Assert.Contains("复用 2",status.Text);
+            Assert.Contains("仍需补齐 1",status.Text);
+            var grid=Field<DataGrid>(view,"_grid");
+            Assert.Equal(10d,grid.Items.Cast<TradeOpportunity>().Single(x=>x.TypeId==1).DailyVolume);
+            fail=false;
+            await Run();
+            Assert.Equal(new[]{3,3},requests.ToArray());
+            Assert.Contains("已补齐",status.Text);
+            Assert.Equal(20d,grid.Items.Cast<TradeOpportunity>().Single(x=>x.TypeId==3).DailyVolume);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await first;
+            shell.Close();
+        }
+    }));
+
+    [Fact]
     public Task InstantScanFillsOnlyViableMatchesBeforeVolumeFiltersAndReusesVerifiedHistory()=>RunOnSta(()=>WithDashboard(async (_,s)=>
     {
         const int from=10000002,to=10000043;
@@ -441,6 +680,7 @@ public sealed partial class DashboardRefreshTests
         Assert.Equal(0d,Row(4).DailyVolume);
         Assert.Null(Row(4).EstimatedDays);
         Assert.Contains("近30天无成交",Row(4).Note);
+        Assert.True(Row(4).CanLoad(DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
     }));
 
     [Theory]
@@ -486,7 +726,7 @@ public sealed partial class DashboardRefreshTests
             return new HttpResponseMessage(HttpStatusCode.OK){Content=new StringContent(body)};
         };
         Task Run(string name)=>(Task)typeof(TradeView).GetMethod(name,System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance)!.Invoke(view,null)!;
-        var window=inactiveWindow ? new Window { Content=view,ShowInTaskbar=false,ShowActivated=false,Opacity=0 } : null;
+        var window=inactiveWindow ? new Window { Content=view,Left=-32000,Top=-32000,ShowInTaskbar=false,ShowActivated=false,Opacity=0 } : null;
         window?.Show();
         var status=Field<TextBlock>(view,"_historyText");
         try

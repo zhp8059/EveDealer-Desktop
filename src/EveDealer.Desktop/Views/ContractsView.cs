@@ -260,7 +260,7 @@ public sealed class ContractsView : UserControl
             InvCostIndex=inv.Rate;
             _mfgKnown=mfg.Reliable;
             _invKnown=inv.Reliable;
-            CostNote=$"成品挂卖扣费 {1-_saleFactor:P3} · {mfg.Label} · {inv.Label} · 材料按整单预算，手工价优先 · 自研发明按目标图估费，按使用流程摊销，购入拷贝不另扣发明费";
+            CostNote=$"成品挂卖扣费 {1-_saleFactor:P3} · {mfg.Label} · {inv.Label} · {prefs.JobTaxLabel} · 材料按整单预算，手工价优先 · 自研发明按目标图估费，按使用流程摊销，购入拷贝不另扣发明费";
 
             try
             {
@@ -929,6 +929,7 @@ public sealed class ContractsView : UserControl
 
         _categoryCombo.SelectionChanged += (_, _) => ApplyFilter();
         _filterBtn.Click += (_, _) => ApplyFilter();
+        BusinessWorkspace.BindSearch(this, _searchBox);
         _searchBox.KeyDown += (_, e) =>
         {
             if (e.Key == Key.Enter)

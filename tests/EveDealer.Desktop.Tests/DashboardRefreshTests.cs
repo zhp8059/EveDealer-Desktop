@@ -3,7 +3,9 @@ using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Automation.Peers;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Threading;
 using EveDealer.Core.Configuration;
 using EveDealer.Core.Services;
@@ -44,6 +46,67 @@ public sealed partial class DashboardRefreshTests
         view.Modes.SelectedIndex=1;
         Assert.Empty(Field<IReadOnlyList<long>>(view,"currentPath"));
         Assert.Equal(Visibility.Collapsed,view.Results.Visibility);
+    }));
+
+    [Fact]
+    public void BundledMarketGroupsFollowCatalogDisplayOrder()
+    {
+        using var stream=typeof(ItemsView).Assembly.GetManifestResourceStream("market-groups.json")!;
+        var groups=System.Text.Json.JsonSerializer.Deserialize<SdeMarketGroup[]>(stream)!;
+        Assert.NotEmpty(groups);
+        Assert.Equal(groups.Length,groups.Select(g=>g.Id).Distinct().Count());
+        var comparer=StringComparer.Create(System.Globalization.CultureInfo.GetCultureInfo("zh-CN"),true);
+        var expected=groups.OrderBy(g=>char.IsAsciiLetterOrDigit(g.Name[0]) ? 0 : 1)
+            .ThenBy(g=>g.Name,comparer).ThenBy(g=>g.Id);
+        Assert.Equal(expected.Select(g=>g.Id),groups.Select(g=>g.Id));
+    }
+
+    [Fact]
+    public Task MarketTreeSortsVisibleSiblingsByNameThenId()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        SdeMarketGroup[] groups=[
+            new(9,0,"制造","Manufacture",0),new(8,0,"B组","B",0),
+            new(6,9,"子类","Child",0),new(5,9,"子类","Child",0),
+            new(4,9,"A类","Alpha",0),new(3,9,"D类","Delta",0)
+        ];
+        var types=groups.Skip(1).Select(g=>new SdeTypeRecord(100+g.Id,18,g.Name,g.English,1,1,true,g.Id)).ToList();
+        s.Db.ReplaceSdeData("test",[new(18,4,"测试","Test")],types,[],[]);
+        using(var conn=new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={s.Db.DbPath};Pooling=False"))
+        {
+            conn.Open();
+            using var cmd=conn.CreateCommand();
+            cmd.CommandText="UPDATE sde_meta SET value=$json WHERE key='market_groups'";
+            cmd.Parameters.AddWithValue("$json",System.Text.Json.JsonSerializer.Serialize(groups));
+            Assert.Equal(1,cmd.ExecuteNonQuery());
+        }
+        var view=ItemsView.OpenCatalog(s,new Host());
+        view.RefreshList();
+        var tree=Field<TreeView>(view,"_categoryTree");
+        var filter=Field<TextBox>(view,"_filter");
+        static string[] Names(ItemsControl parent)=>parent.Items.Cast<TreeViewItem>()
+            .Select(x=>System.Windows.Automation.AutomationProperties.GetName(x)).ToArray();
+        var window=new Window{Content=view,Width=1280,Height=800,Opacity=0,ShowActivated=false,ShowInTaskbar=false};
+        try
+        {
+            window.Show();
+            Assert.Equal(new[]{"B组","制造"},Names(tree));
+            var root=(TreeViewItem)tree.Items[1];
+            root.IsExpanded=true;
+            Assert.Equal(new[]{"A类","D类","子类","子类"},Names(root));
+            root.IsExpanded=false;
+            filter.Text="Child";
+            window.UpdateLayout();
+            root=Assert.Single(tree.Items.Cast<TreeViewItem>());
+            Assert.Equal(new[]{"子类","子类"},Names(root));
+            var grid=Field<DataGrid>(view,"_grid");
+            foreach(int i in new[]{0,1})
+            {
+                ((TreeViewItem)root.Items[i]).IsSelected=true;
+                Assert.Equal(105+i,Assert.Single(grid.Items.Cast<ItemsView.ItemVm>()).TypeId);
+            }
+        }
+        finally{window.Close();}
+        return Task.CompletedTask;
     }));
 
     [Fact]
@@ -127,12 +190,20 @@ public sealed partial class DashboardRefreshTests
             Assert.Empty(view.Hops.Items);
             Assert.Equal(atlas.Ships.Ships.Count(x=>x.GroupId==902),view.Ships.Items.Count);
             view.Ships.SelectedItem=atlas.Ships.Ships.Single(x=>x.TypeId==28846);
-            Assert.Contains("8200 氢同位素",view.RangeText.Text);
+            Assert.Contains("2050 氢同位素/ly",view.RangeText.Text);
+            view.Jf.SelectedIndex=0;
+            Assert.Contains("4100 氢同位素/ly",view.RangeText.Text);
+            view.Jfc.SelectedIndex=0;
+            Assert.Contains("8200 氢同位素/ly",view.RangeText.Text);
             await WaitUntil(()=>view.Hops.Items.Count==1,"游牧者级路线");
             Assert.Contains("氢同位素",view.HopCost.Text);
             view.Ships.SelectedItem=atlas.Ships.Ships.Single(x=>x.TypeId==28844);
             Assert.Empty(view.Hops.Items);
-            Assert.Contains("10000 氮同位素",view.RangeText.Text);
+            Assert.Contains("10000 氮同位素/ly",view.RangeText.Text);
+            view.Jf.SelectedIndex=5;
+            Assert.Contains("5000 氮同位素/ly",view.RangeText.Text);
+            view.Jfc.SelectedIndex=5;
+            Assert.Contains("2500 氮同位素/ly",view.RangeText.Text);
             await WaitUntil(()=>view.Hops.Items.Count==1,"奥鸟级路线");
             Assert.Contains("氮同位素",view.HopCost.Text);
             apply.Invoke(view,[atlas]);
@@ -227,6 +298,65 @@ public sealed partial class DashboardRefreshTests
         Assert.Equal(Visibility.Collapsed,grid.Visibility);
     }));
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task IdleCheckCountsVisibleRowsAndTimerTicksOnlyWhileAttached(bool closeWindow)=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        var shell=new MainWindow(s){SuppressStartupAutomation=true,Opacity=0,ShowInTaskbar=false,ShowActivated=false};
+        var timer=Field<DispatcherTimer>(shell,"observations");
+        try
+        {
+            shell.Show();
+            var grid=new DataGrid{IsReadOnly=true,AutoGenerateColumns=false};
+            grid.Columns.Add(new DataGridTextColumn{Header="物品"});
+            shell.PageHost.Content=grid;
+            var probe=new MainWindow.IdleActivity(shell,grid);
+            Assert.False(timer.IsEnabled);
+            var fired=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            timer.Tick+=(_,_)=>{timer.Stop();fired.TrySetResult();};
+            async Task Fire()
+            {
+                fired=new(TaskCreationOptions.RunContinuationsAsynchronously);
+                timer.Interval=TimeSpan.FromMilliseconds(20);
+                timer.Start();
+                await fired.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            using var cleanup=probe;
+            var start=probe.UiCpuTime();
+            Assert.True(start>=TimeSpan.Zero);
+            probe.Reset(System.Diagnostics.Stopwatch.GetTimestamp());
+            await Task.Run(()=>Assert.Throws<InvalidOperationException>(()=>probe.UiCpuTime()));
+            grid.ItemsSource=new[]{"三钛合金"};
+            shell.UpdateLayout();
+            Assert.True(probe.LoadedRows>0);
+            Assert.True(probe.Layouts>0);
+            grid.ItemsSource=null;
+            shell.UpdateLayout();
+            Assert.True(probe.UnloadedRows>0);
+            Assert.Equal(probe.Layouts,probe.LayoutOffsetsMs.Count);
+            Assert.True(probe.LayoutOffsetsMs[0]>=0);
+            Assert.Equal(probe.LayoutOffsetsMs.Order(),probe.LayoutOffsetsMs);
+            probe.Reset();
+            Assert.Empty(probe.LayoutOffsetsMs);
+            grid.ItemsSource=new[]{"类晶体胶矿"};
+            shell.UpdateLayout();
+            Assert.True(probe.Layouts>0);
+            Assert.Empty(probe.LayoutOffsetsMs);
+            await Fire();
+            Assert.Equal(1,probe.Ticks);
+            Assert.True(probe.UiCpuTime()>=start);
+            if(closeWindow)shell.Close();
+            else probe.Dispose();
+            probe.Reset();
+            grid.ItemsSource=new[]{"类晶体胶矿"};
+            shell.UpdateLayout();
+            await Fire();
+            Assert.Equal((0,0,0,0),(probe.Layouts,probe.LoadedRows,probe.UnloadedRows,probe.Ticks));
+        }
+        finally{timer.Stop();shell.Close();}
+    }));
+
     [Fact]
     public Task Preview96DetachedRefiningTabsKeepDistinctInputs()=>RunOnSta(()=>WithDashboard((_,s)=>
     {
@@ -262,6 +392,558 @@ public sealed partial class DashboardRefreshTests
     }));
 
     [Fact]
+    public Task HiddenIndustryPagesUseTheNewPilotOnReturn()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        File.WriteAllText(Path.Combine(s.Config.DataDirectory,"settings-prefs.json"),"""{"AutomaticFees":true}""");
+        foreach(var id in new[]{1,2})s.Db.SaveToken(new(id,"P"+id,"publicData","","",0,false));
+        s.Characters.ReplaceSkills(2,[new(2,16622,5,5,0),new(2,3446,5,5,0)]);
+        s.ExtendedStore.ReplaceSdeExtendedData([
+            new(1,"水","Water",1800,20,20,"""[{"type_id":10,"quantity":3000}]""","[]")
+        ],[],[]);
+        s.ExtendedStore.UpsertCustomPrice(20,"水",1000);
+        var shell=new MainWindow(s){SuppressStartupAutomation=true,Opacity=0,ShowInTaskbar=false,ShowActivated=false};
+        try
+        {
+            shell.Show();
+            shell.RefreshCharactersDropdown(1);
+            shell.NavigateToImmediate("蓝图计算");
+            var calc=Assert.IsType<BlueprintCalcView>(shell.PageHost.Content);
+            shell.NavigateToImmediate("planets");
+            var planets=Assert.IsType<PlanetsView>(shell.PageHost.Content);
+            var detail=Field<TextBox>(planets,"_planDetailBox");
+            Assert.Contains("利润/小时 34,200.00",detail.Text);
+            shell.NavigateToImmediate("refining");
+            shell.RefreshCharactersDropdown(2);
+            Assert.Contains("利润/小时 34,200.00",detail.Text);
+            shell.NavigateTo("planets");
+            Assert.Same(planets,shell.PageHost.Content);
+            Assert.Contains("利润/小时 36,450.00",detail.Text);
+            shell.NavigateTo("蓝图计算");
+            Assert.Same(calc,shell.PageHost.Content);
+            Assert.Equal("3.375",Field<TextBox>(calc,"_salesTaxBox").Text);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        }
+        finally{shell.Close();}
+    }));
+
+    [Fact]
+    public Task IndustryNavigationKeepsOnlyLocalCalculatorsMounted()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        var shell=new MainWindow(s){SuppressStartupAutomation=true,Opacity=0,ShowInTaskbar=false,ShowActivated=false};
+        try
+        {
+            shell.Resources.MergedDictionaries.Add(new ResourceDictionary
+            {
+                Source=new Uri("/EveDealer.Desktop;component/Themes/LightTheme.xaml",UriKind.Relative)
+            });
+            shell.Show();
+            async Task<UserControl> Open(string route)
+            {
+                shell.NavigateToImmediate(route);
+                await Dispatcher.Yield(DispatcherPriority.Loaded);
+                shell.UpdateLayout();
+                var page=Assert.IsAssignableFrom<UserControl>(shell.PageHost.Content);
+                Assert.True(page.IsVisible);
+                return page;
+            }
+            var calc=Assert.IsType<BlueprintCalcView>(await Open("蓝图计算"));
+            var search=Field<TextBox>(calc,"_searchBox");
+            Assert.True(search.IsVisible);
+            search.Text="123";
+            var fee=Field<TextBox>(calc,"_salesTaxBox");
+            fee.Text="2.25";
+            var appraisal=Assert.IsType<AppraisalView>(await Open("refining"));
+            var planets=Assert.IsType<PlanetsView>(await Open("planets"));
+            Assert.True(calc.IsLoaded && appraisal.IsLoaded);
+            Assert.False(calc.IsVisible || appraisal.IsVisible);
+            Assert.False(ApplicationCommands.Find.CanExecute(null,calc));
+            Assert.Same(calc,await Open("蓝图计算"));
+            Assert.True(ApplicationCommands.Find.CanExecute(null,calc));
+            Assert.Equal("123",search.Text);
+            Assert.Equal("2.25",fee.Text);
+            Assert.Same(appraisal,await Open("smelting"));
+            Assert.Equal("smelting",appraisal.SelectedRoute);
+            Assert.Same(planets,await Open("planets"));
+            var colony=Field<PilotDataView>(planets,"_colonies");
+            Assert.IsType<TabItem>(colony.Parent).IsSelected=true;
+            shell.UpdateLayout();
+            Assert.True(colony.IsVisible);
+            Assert.Same(calc,await Open("蓝图计算"));
+            Assert.False(colony.IsLoaded);
+            shell.Detach(null,new RoutedEventArgs());
+            var floating=Window.GetWindow(calc);
+            Assert.NotSame(shell,floating);
+            Assert.Same(appraisal,await Open("refining"));
+            Assert.Same(floating,Window.GetWindow(calc));
+            floating.Close();
+            Assert.Same(calc,shell.PageHost.Content);
+            Assert.Same(shell,Window.GetWindow(calc));
+            await Open("home");
+            Assert.False(calc.IsLoaded || planets.IsLoaded || appraisal.IsLoaded);
+        }
+        finally{shell.Close();}
+    }));
+
+    [Fact]
+    public Task PlanetChainFilteringKeepsTreeAndResetsEmptySelection()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        void Load(int seconds)=>s.ExtendedStore.ReplaceSdeExtendedData([
+            new(1,"水","Water",1800,20,20,"""[{"type_id":10,"quantity":3000}]""","[]"),
+            new(2,"冷却剂","Coolant",seconds,30,5,"""[{"type_id":20,"quantity":40}]""","[]"),
+            new(3,"冷气","Cold",3600,40,5,"""[{"type_id":20,"quantity":40}]""","[]")
+        ],[],[]);
+        Load(3600);
+        var view=new PlanetsView(s,new Host());
+        view.RefreshData();
+        var grid=Field<DataGrid>(view,"_chainListGrid");
+        var search=Field<TextBox>(view,"_chainSearchBox");
+        var tier=Field<ComboBox>(view,"_chainTierBox");
+        var tree=Field<TreeView>(view,"_chainTree");
+        var title=Field<TextBlock>(view,"_chainTitleText");
+        var usage=Field<TextBlock>(view,"_chainUsageText");
+        var state=Field<TextBlock>(view,"_statusText");
+        var source=grid.ItemsSource;
+        grid.Items.SortDescriptions.Add(new("Name",System.ComponentModel.ListSortDirection.Descending));
+        search.Text="coo";
+        var selected=Assert.Single(grid.Items.Cast<object>());
+        var node=Assert.IsType<TreeViewItem>(tree.Items[0]);
+        node.IsExpanded=false;
+        search.Text="冷";
+        Assert.Equal(2,grid.Items.Count);
+        Assert.Same(source,grid.ItemsSource);
+        Assert.Same(selected,grid.SelectedItem);
+        Assert.Single(grid.Items.SortDescriptions);
+        Assert.Same(node,tree.Items[0]);
+        Assert.False(node.IsExpanded);
+        tier.SelectedIndex=1;
+        Assert.Empty(grid.Items);
+        Assert.Empty(tree.Items);
+        Assert.Empty(usage.Text);
+        Assert.Contains("没有匹配",title.Text);
+        int resets=0;
+        ((System.Collections.Specialized.INotifyCollectionChanged)grid.Items).CollectionChanged+=(_,_)=>resets++;
+        search.Text="无匹配";
+        Assert.Equal(0,resets);
+        search.Text="冷";
+        tier.SelectedIndex=2;
+        Assert.Equal(2,grid.Items.Count);
+        Assert.DoesNotContain("没有匹配",state.Text);
+        grid.SelectedIndex=-1;
+        Assert.Empty(tree.Items);
+        Assert.Empty(usage.Text);
+        Assert.Contains("请选择",title.Text);
+        search.Text="Coolant";
+        Assert.Contains("3600 秒",title.Text);
+        Load(7200);
+        view.RefreshData();
+        Assert.Contains("7200 秒",title.Text);
+        Assert.Single(grid.Items.Cast<object>());
+        return Task.CompletedTask;
+    }));
+
+    private static void SeedPlanetProducts(DesktopServices s,int count)
+    {
+        // Synthetic output IDs overlap the bundled catalog. Keep names and recipes in the same fixture.
+        var products=Enumerable.Range(0,count).Select(i=>
+        {
+            var label=i.ToString(count>100?"D3":"D2");
+            return new SdePlanetSchematicRow(100+i,"产物"+label,"Product"+label,1800,1000+i,20,
+                """[{"type_id":10,"quantity":3000}]""","[]");
+        }).ToList();
+        s.Db.ReplaceSdeData("test",[new(1,6,"物品","Item")],
+            [new(10,1,"原料","Input",1,1,true,1),..products.Select(p=>
+                new SdeTypeRecord(p.OutputTypeId,1,p.NameZh,p.NameEn,1,1,true,1))],[],[]);
+        s.ExtendedStore.ReplaceSdeExtendedData(products,[],[]);
+    }
+
+    [Fact]
+    public Task PlanetFilterCommitsCompositionOnceAndClearsWithUndo()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        SeedPlanetProducts(s,12);
+        var view=new PlanetsView(s,new Host());
+        var window=new Window{Content=view,Width=1100,Height=800,Opacity=0,ShowActivated=false,ShowInTaskbar=false};
+        try
+        {
+            var tabs=Assert.Single(((Grid)view.Content).Children.OfType<TabControl>());
+            view.RefreshData();
+            window.Show();
+            foreach(var plan in new[]{false,true})
+            {
+                tabs.SelectedIndex=plan?1:0;
+                if(plan) Assert.Single(((Grid)tabs.SelectedContent).Children.OfType<Expander>()).IsExpanded=true;
+                window.UpdateLayout();
+                var grid=Field<DataGrid>(view,plan?"_planGrid":"_chainListGrid");
+                var box=Field<TextBox>(view,plan?"_planSearchBox":"_chainSearchBox");
+                bool KeyDown(Key key)
+                {
+                    var e=new KeyEventArgs(Keyboard.PrimaryDevice,PresentationSource.FromVisual(box),Environment.TickCount,key)
+                        {RoutedEvent=Keyboard.KeyDownEvent};
+                    box.RaiseEvent(e);
+                    return e.Handled;
+                }
+                var ime=new TextComposition(InputManager.Current,box,"",TextCompositionAutoComplete.Off);
+                void Compose(RoutedEvent phase)=>box.RaiseEvent(new TextCompositionEventArgs(Keyboard.PrimaryDevice,ime)
+                    {RoutedEvent=phase,Handled=phase==TextCompositionManager.TextInputEvent});
+                box.Text="Product01";
+                var selected=Assert.Single(grid.Items.Cast<object>());
+                int changes=0;
+                grid.SelectionChanged+=(_,_)=>changes++;
+                Compose(TextCompositionManager.PreviewTextInputStartEvent);
+                box.Text="chan";
+                Assert.Same(selected,grid.SelectedItem);
+                Assert.False(KeyDown(Key.Escape));
+                Assert.False(KeyDown(Key.Enter));
+                Assert.Equal("chan",box.Text);
+                box.Text="Product01"; // Cancel composition and restore the original query.
+                Compose(TextCompositionManager.TextInputEvent);
+                Assert.Same(selected,grid.SelectedItem);
+                Assert.Equal(0,changes);
+                Compose(TextCompositionManager.PreviewTextInputStartEvent);
+                box.Text="chan";
+                box.Text="产物01";
+                Compose(TextCompositionManager.TextInputEvent);
+                Assert.Equal(0,changes);
+                box.CaretIndex=box.Text.Length;
+                KeyDown(Key.Left);
+                Assert.Equal(box.Text.Length-1,box.CaretIndex);
+                Assert.True(KeyDown(Key.Escape));
+                Assert.Empty(box.Text);
+                Assert.Equal(12,grid.Items.Count);
+                Assert.Same(selected,grid.SelectedItem);
+                Assert.False(KeyDown(Key.Escape));
+                Assert.True(box.Undo());
+                Assert.Equal("产物01",box.Text);
+                Assert.Same(selected,Assert.Single(grid.Items.Cast<object>()));
+                Assert.True(box.Redo());
+                Assert.Equal(12,grid.Items.Count);
+                Compose(TextCompositionManager.PreviewTextInputStartEvent);
+                box.Text="产物03";
+                Compose(TextCompositionManager.TextInputEvent);
+                Assert.Equal("产物03",grid.Columns[1].OnCopyingCellClipboardContent(Assert.Single(grid.Items.Cast<object>())));
+                Assert.Same(grid.Items[0],grid.SelectedItem);
+                Compose(TextCompositionManager.PreviewTextInputStartEvent);
+                box.Text="无匹配";
+                box.RaiseEvent(new KeyboardFocusChangedEventArgs(Keyboard.PrimaryDevice,Environment.TickCount,box,grid)
+                    {RoutedEvent=Keyboard.LostKeyboardFocusEvent});
+                Assert.Empty(grid.Items);
+                box.Clear();
+                Assert.Equal(12,grid.Items.Count);
+            }
+        }
+        finally{window.Close();}
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public Task PlanetFilteringKeepsSelectedCellsWhenRowsMove()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        SeedPlanetProducts(s,80);
+        var view=new PlanetsView(s,new Host());
+        var window=new Window{Content=view,Width=1100,Height=800,Opacity=0,ShowActivated=false,ShowInTaskbar=false};
+        try
+        {
+            window.Resources.MergedDictionaries.Add(new ResourceDictionary
+            {
+                Source=new Uri("/EveDealer.Desktop;component/Themes/LightTheme.xaml",UriKind.Relative)
+            });
+            var tabs=Assert.Single(((Grid)view.Content).Children.OfType<TabControl>());
+            view.RefreshData();
+            window.Show();
+            foreach(var plan in new[]{false,true})
+            {
+                tabs.SelectedIndex=plan?1:0;
+                var grid=Field<DataGrid>(view,plan?"_planGrid":"_chainListGrid");
+                var search=Field<TextBox>(view,plan?"_planSearchBox":"_chainSearchBox");
+                search.Text="Product00";
+                window.UpdateLayout();
+                var first=grid.SelectedItem;
+                search.Text="无匹配";
+                window.UpdateLayout();
+                Assert.Null(grid.SelectedItem);
+                Assert.Empty(grid.SelectedCells);
+                search.Text="产物00";
+                window.UpdateLayout();
+                Assert.Same(first,grid.SelectedItem);
+                Assert.Equal(grid.Columns.Count,grid.SelectedCells.Count);
+                Assert.Equal("产物00",grid.Columns[1].OnCopyingCellClipboardContent(first));
+                int changes=0, notifications=0;
+                ((System.Collections.Specialized.INotifyCollectionChanged)grid.Items).CollectionChanged+=(_,_)=>notifications++;
+                search.Clear();
+                window.UpdateLayout();
+                Assert.Equal(80,grid.Items.Count);
+                Assert.Same(first,grid.SelectedItem);
+                Assert.Equal(79,notifications);
+                search.Text="Product01";
+                window.UpdateLayout();
+                var item=Assert.Single(grid.Items.Cast<object>());
+                grid.Items.SortDescriptions.Add(new(plan?"TargetName":"Name",System.ComponentModel.ListSortDirection.Descending));
+                window.UpdateLayout();
+                grid.SelectedCellsChanged+=(_,_)=>changes++;
+                foreach(var (term,index) in new[]{("Product0",8),("产物01",0),("",78),("Product01",0)})
+                {
+                    var oldCount=grid.Items.Count;
+                    notifications=0;
+                    search.Text=term;
+                    window.UpdateLayout();
+                    Assert.Equal(index,grid.SelectedIndex);
+                    Assert.Same(item,grid.SelectedItem);
+                    Assert.Equal(grid.Columns.Count,grid.SelectedCells.Count);
+                    Assert.All(grid.SelectedCells,cell=>Assert.Same(item,cell.Item));
+                    Assert.Equal(0,changes);
+                    if(Math.Abs(grid.Items.Count-oldCount)==79)Assert.Equal(1,notifications);
+                    Assert.Equal("产物01",grid.Columns[1].OnCopyingCellClipboardContent(item));
+                }
+                search.Text="无匹配";
+                window.UpdateLayout();
+                Assert.Empty(grid.SelectedCells);
+                Assert.True(changes>0);
+                changes=0;
+                search.Clear();
+                window.UpdateLayout();
+                Assert.Equal(80,grid.Items.Count);
+                Assert.NotNull(grid.SelectedItem);
+                Assert.Equal("产物79",grid.SelectedItem.ToString());
+                Assert.True(changes>0);
+                grid.CurrentCell=new DataGridCellInfo(grid.SelectedItem,grid.Columns[1]);
+                var cell=Assert.IsType<DataGridCell>(grid.Columns[1].GetCellContent(grid.SelectedItem).Parent);
+                cell.Focus();
+                changes=0;
+                cell.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice,PresentationSource.FromVisual(grid),0,Key.Down)
+                    {RoutedEvent=Keyboard.KeyDownEvent});
+                window.UpdateLayout();
+                Assert.Equal("产物78",grid.SelectedItem.ToString());
+                Assert.True(changes>0);
+                Assert.Equal("产物78",grid.Columns[1].OnCopyingCellClipboardContent(grid.SelectedItem));
+                Assert.Contains("产物78",plan?Field<TextBox>(view,"_planDetailBox").Text:Field<TextBlock>(view,"_chainTitleText").Text);
+                foreach(var index in new[]{79,0})
+                {
+                    grid.SelectedIndex=index;
+                    grid.ScrollIntoView(grid.SelectedItem);
+                    window.UpdateLayout();
+                    var name=index==79?"产物00":"产物79";
+                    Assert.Equal(name,Assert.IsType<TextBlock>(grid.Columns[1].GetCellContent(grid.SelectedItem)).Text);
+                    Assert.Equal(name,grid.Columns[1].OnCopyingCellClipboardContent(grid.SelectedItem));
+                    Assert.Equal(grid.Columns.Count,grid.SelectedCells.Count);
+                    Assert.Contains(name,plan?Field<TextBox>(view,"_planDetailBox").Text:Field<TextBlock>(view,"_chainTitleText").Text);
+                }
+            }
+        }
+        finally{window.Close();}
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public Task PlanetFilterReusesRowsAcrossTabsButReleasesThemWithPage()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        SeedPlanetProducts(s,12);
+        var page=new PlanetsView(s,new Host());
+        var shell=new Window{Content=page,Width=1200,Height=840,ShowActivated=false,ShowInTaskbar=false,Opacity=0};
+        try
+        {
+            var tabs=Assert.Single(((Grid)page.Content).Children.OfType<TabControl>());
+            page.RefreshData();
+            shell.Show();
+            async Task Layout()
+            {
+                shell.UpdateLayout();
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            }
+            foreach(bool plan in new[]{false,true})
+            {
+                tabs.SelectedIndex=plan?1:0;
+                var grid=Field<DataGrid>(page,plan?"_planGrid":"_chainListGrid");
+                var box=Field<TextBox>(page,plan?"_planSearchBox":"_chainSearchBox");
+                await Layout();
+                Assert.Equal(plan?11:4,grid.Columns.Count);
+                Assert.True(grid.IsReadOnly);
+                var rows=grid.Items.Cast<object>().Select(grid.ItemContainerGenerator.ContainerFromItem).OfType<DataGridRow>().ToHashSet();
+                Assert.True(rows.Count>1);
+                box.Text="无匹配";
+                await Layout();
+                tabs.SelectedIndex=plan?0:1;
+                await Layout();
+                Assert.False(grid.IsLoaded);
+                shell.Resources.MergedDictionaries.Add(new ResourceDictionary
+                {
+                    Source=new Uri($"/EveDealer.Desktop;component/Themes/LightTheme.xaml",UriKind.Relative)
+                });
+                tabs.SelectedIndex=plan?1:0;
+                await Layout();
+                box.Clear();
+                await Layout();
+                Assert.Equal(12,grid.Items.Count);
+                Assert.Equal(plan?11:4,grid.Columns.Count);
+                Assert.True(grid.IsReadOnly);
+                var first=Assert.IsType<DataGridRow>(grid.ItemContainerGenerator.ContainerFromIndex(0));
+                Assert.Contains(first,rows);
+                Assert.Same(grid.SelectedItem,first.Item);
+                Assert.Equal("产物00",Assert.IsType<TextBlock>(grid.Columns[1].GetCellContent(first)).Text);
+                Assert.Equal("产物00",grid.Columns[1].OnCopyingCellClipboardContent(first.Item));
+
+                box.Text="无匹配";
+                await Layout();
+                shell.Content=null;
+                await Layout();
+                shell.Content=page;
+                await Layout();
+                box.Text="Product03";
+                await Layout();
+                var next=Assert.IsType<DataGridRow>(grid.ItemContainerGenerator.ContainerFromIndex(0));
+                Assert.DoesNotContain(next,rows);
+                Assert.Equal("产物03",Assert.IsType<TextBlock>(grid.Columns[1].GetCellContent(next)).Text);
+            }
+        }
+        finally{shell.Close();}
+    }));
+
+    [Fact]
+    public Task PlanetFilterReusesRowsWithoutStaleValues()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        SeedPlanetProducts(s,80);
+        s.ExtendedStore.UpsertCustomPrice(1000,"产物00",1000);
+        s.ExtendedStore.UpsertCustomPrice(1001,"产物01",0.1);
+        var view=new PlanetsView(s,new Host());
+        var window=new Window{Content=view,Width=1100,Height=800,Opacity=0,ShowActivated=false,ShowInTaskbar=false};
+        try
+        {
+            window.Resources.MergedDictionaries.Add(new ResourceDictionary
+            {
+                Source=new Uri("/EveDealer.Desktop;component/Themes/LightTheme.xaml",UriKind.Relative)
+            });
+            var tabs=Assert.Single(((Grid)view.Content).Children.OfType<TabControl>());
+            var grid=Field<DataGrid>(view,"_planGrid");
+            var query=Field<TextBox>(view,"_planSearchBox");
+            var details=Field<TextBox>(view,"_planDetailBox");
+            view.RefreshData();
+            query.Text="Product00";
+            tabs.SelectedIndex=1;
+            window.Show();
+            window.UpdateLayout();
+            Assert.Equal(11,grid.Columns.Count);
+            Assert.True(grid.IsReadOnly);
+            var peer=new DataGridAutomationPeer(grid);
+            var seen=new HashSet<DataGridRow>();
+            for(int i=0;i<6;i++)
+            {
+                var name=$"产物{i%3:D2}";
+                query.Text=name;
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                var row=Assert.IsType<DataGridRow>(grid.ItemContainerGenerator.ContainerFromIndex(0));
+                seen.Add(row);
+                Assert.Same(Assert.Single(grid.Items.Cast<object>()),row.Item);
+                Assert.Same(row.Item,grid.SelectedItem);
+                Assert.True(row.IsSelected);
+                Assert.Equal(name,Assert.IsType<TextBlock>(grid.Columns[1].GetCellContent(row)).Text);
+                Assert.Equal(name,new DataGridItemAutomationPeer(row.Item,peer).GetName());
+                Assert.Equal(name,grid.Columns[1].OnCopyingCellClipboardContent(row.Item));
+                var profit=Assert.IsType<TextBlock>(grid.Columns[7].GetCellContent(row)).Text;
+                Assert.Equal(i%3==2,profit=="—");
+                Assert.Equal(i%3==1,profit.StartsWith('-'));
+                Assert.Contains(name,details.Text);
+                Assert.True(details.IsReadOnly);
+                Assert.False(details.IsUndoEnabled);
+                details.SelectAll();
+                Assert.Equal(details.Text,details.SelectedText);
+                grid.SelectedIndex=-1;
+                Assert.Equal(i%3==1,Equals(row.Foreground,window.FindResource("DangerBrush")));
+                query.Text="无匹配";
+                window.UpdateLayout();
+                Assert.Empty(grid.Items);
+                Assert.Null(grid.SelectedItem);
+                Assert.Empty(details.Text);
+            }
+            Assert.Single(seen);
+            int selections=0,updates=0;
+            var cells=new List<(int Added,int Removed)>();
+            grid.SelectedCellsChanged+=(_,e)=>cells.Add((e.AddedCells.Count,e.RemovedCells.Count));
+            grid.SelectionChanged+=(_,_)=>selections++;
+            details.TextChanged+=(_,_)=>updates++;
+            query.Text="Product01";
+            window.UpdateLayout();
+            Assert.Equal((1,1),(selections,updates));
+            Assert.Equal(grid.Columns.Count,grid.SelectedCells.Count);
+            Assert.Contains("产物01",details.Text);
+            var firstDetail=details.Text;
+            query.Text="产物01";
+            window.UpdateLayout();
+            Assert.Equal((1,1),(selections,updates));
+            query.Text="无匹配";
+            window.UpdateLayout();
+            Assert.Equal((2,2),(selections,updates));
+            Assert.Empty(grid.SelectedCells);
+            Assert.Empty(details.Text);
+            Assert.Equal(new[]{(11,0),(0,11)},cells);
+
+            query.Text="Product00";
+            window.UpdateLayout();
+            cells.Clear();
+            selections=updates=0;
+            query.Text="Product01";
+            window.UpdateLayout();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            // The same 11 cell coordinates can stay selected when the item at index zero changes.
+            Assert.Equal((1,1),(selections,updates));
+            Assert.InRange(cells.Sum(change=>change.Added),0,11);
+            Assert.Equal(cells.Sum(change=>change.Added),cells.Sum(change=>change.Removed));
+            Assert.Equal(11,grid.SelectedCells.Count);
+            Assert.Same(Assert.Single(grid.Items.Cast<object>()),grid.SelectedItem);
+            Assert.All(grid.SelectedCells,cell=>Assert.Same(grid.SelectedItem,cell.Item));
+            Assert.Equal(firstDetail,details.Text);
+            Assert.Equal("产物01",grid.Columns[1].OnCopyingCellClipboardContent(grid.SelectedItem));
+            Assert.Equal("产物01",new DataGridItemAutomationPeer(grid.SelectedItem,peer).GetName());
+
+            query.Clear();
+            grid.Items.SortDescriptions.Add(new("TargetName",System.ComponentModel.ListSortDirection.Descending));
+            foreach(int index in new[]{0,79,25,0})
+            {
+                grid.SelectedIndex=index;
+                grid.ScrollIntoView(grid.SelectedItem);
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                Assert.Equal($"产物{79-index:D2}",Assert.IsType<TextBlock>(grid.Columns[1].GetCellContent(grid.SelectedItem)).Text);
+            }
+            query.Text="Product01";
+            window.UpdateLayout();
+            Assert.Single(grid.Items.SortDescriptions);
+            Assert.Equal(firstDetail,details.Text);
+            query.Text="无匹配";
+            window.UpdateLayout();
+            Assert.Null(grid.SelectedItem);
+            Assert.Empty(grid.SelectedCells);
+            Assert.Empty(details.Text);
+            query.Text="Product02";
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Assert.Single(grid.Items.SortDescriptions);
+            Assert.Same(Assert.Single(grid.Items.Cast<object>()),grid.SelectedItem);
+            Assert.Equal(grid.Columns.Count,grid.SelectedCells.Count);
+            Assert.Equal("产物02",grid.Columns[1].OnCopyingCellClipboardContent(grid.SelectedItem));
+            Assert.Equal("产物02",new DataGridItemAutomationPeer(grid.SelectedItem,peer).GetName());
+            Assert.Contains("产物02",details.Text);
+            query.Text="无匹配";
+            window.UpdateLayout();
+            s.ExtendedStore.UpsertCustomPrice(1001,"产物01",1000);
+            view.RefreshData();
+            query.Text="Product01";
+            window.UpdateLayout();
+            Assert.NotEqual(firstDetail,details.Text);
+            Assert.Equal("34,200.00",Assert.IsType<TextBlock>(grid.Columns[7].GetCellContent(grid.SelectedItem)).Text);
+            Assert.Equal("34,200.00",grid.Columns[7].OnCopyingCellClipboardContent(grid.SelectedItem));
+            Assert.Contains("34,200.00",details.Text);
+            tabs.SelectedIndex=0;
+            var chain=Field<DataGrid>(view,"_chainListGrid");
+            var input=Field<TextBox>(view,"_chainSearchBox");
+            input.Text="Product00";
+            window.UpdateLayout();
+            var first=Assert.IsType<DataGridRow>(chain.ItemContainerGenerator.ContainerFromIndex(0));
+            input.Text="Product01";
+            window.UpdateLayout();
+            Assert.Same(first,chain.ItemContainerGenerator.ContainerFromIndex(0));
+            Assert.Equal("产物01",Assert.IsType<TextBlock>(chain.Columns[1].GetCellContent(first)).Text);
+            Assert.Equal("产物01",new DataGridItemAutomationPeer(first.Item,new DataGridAutomationPeer(chain)).GetName());
+        }
+        finally{window.Close();}
+    }));
+
+    [Fact]
     public Task Preview96PlanetSearchReusesPlansAndKeepsMissingPricesOutOfProfit()=>RunOnSta(()=>WithDashboard((_,s)=>
     {
         s.ExtendedStore.ReplaceSdeExtendedData([
@@ -287,6 +969,25 @@ public sealed partial class DashboardRefreshTests
         var details=Field<TextBox>(view,"_planDetailBox");
         Assert.Contains("暂不计算利润",details.Text);
         Assert.Contains("1,000",details.Text);
+        var status=Field<TextBlock>(view,"_statusText");
+        status.Text="旧提示";
+        view.RefreshData();
+        Assert.Contains("已核算",status.Text);
+        Assert.Same(original,grid.ItemsSource);
+        Assert.Same(coolant,grid.SelectedItem);
+        Assert.Same(plans,Field<object>(view,"_plans"));
+        int changes=0;
+        ((System.Collections.Specialized.INotifyCollectionChanged)grid.Items).CollectionChanged+=(_,_)=>changes++;
+        query.Text="Cool";
+        Assert.Equal(0,changes);
+        grid.SelectedIndex=-1;
+        Assert.Empty(details.Text);
+        grid.SelectedItem=coolant;
+        details.Select(2,4);
+        query.Clear();
+        Assert.Same(coolant,grid.SelectedItem);
+        Assert.Equal(4,details.SelectionLength);
+        query.Text="冷却";
         s.ExtendedStore.UpsertCustomPrice(20,"水",10);
         view.RefreshData();
         Assert.DoesNotContain("暂不计算利润",details.Text);
@@ -433,6 +1134,325 @@ public sealed partial class DashboardRefreshTests
     }));
 
     [Fact]
+    public Task BlueprintCostReconcilesWithProcurementAndDisclosesRepricing()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        const int hub=10000002;
+        File.WriteAllText(Path.Combine(s.Config.DataDirectory,"settings-prefs.json"),
+            """{"JobTaxRate":"0.0125","AlphaCloneTax":"0.0025","SccSurcharge":"0.04","SalesTaxPercent":0,"BrokerFeePercent":0}""");
+        s.Db.ReplaceSdeData("test",[new(1,9,"蓝图","BP"),new(2,6,"物品","Item")],
+            [new(10,1,"蓝图","BP",1,1,true,null),new(22,2,"产品","Output",1,1,true,1),new(34,2,"材料","Input",1,1,true,1)],[],[]);
+        s.IndustryStore.ReplaceSdeIndustryData([new(10,"manufacturing",60,1)],
+            [new(10,"manufacturing",34,10)],[new(10,"manufacturing",22,2,null)],[],[]);
+        s.IndustryStore.ReplaceCostIndices([new(30000142,"manufacturing",.04),new(30002187,"manufacturing",.06)]);
+        s.Db.ReplaceHubOrders(hub,1,[new(hub,1,34,false,6,10,1),new(hub,2,34,false,8,30,1)]);
+        s.ExtendedStore.UpsertCustomPrice(22,"成品",100);
+        var view=new BlueprintCalcView(s,new Host());
+        view.RefreshData();
+        string Text(string field)=>Field<TextBlock>(view,field).Text;
+        Assert.Equal("待核",Text("_valInstallFee"));
+        Assert.Contains("安装费待核",Text("_feeInfoText"));
+        Assert.DoesNotContain("安装费合计",Text("_feeInfoText"));
+        s.Db.ReplaceGlobalPrices([new(34,100,6)]);
+        Field<TextBox>(view,"_meBox").Text="10";
+        Field<TextBox>(view,"_runsBox").Text="3";
+        void Calculate()=>typeof(BlueprintCalcView).GetMethod("Calculate",BindingFlags.Instance|BindingFlags.NonPublic)!.Invoke(view,null);
+        Calculate();
+        Assert.Equal("285.00",Text("_valInstallFee"));
+        Assert.Equal("74.50",Text("_valUnitCost"));
+        Assert.Contains("Alpha 0.25% 7.50",Text("_feeInfoText"));
+        Assert.Contains("设施税 1.25% 37.50",Text("_feeInfoText"));
+        Assert.Contains("447.00 ÷ 6",Text("_feeInfoText"));
+        var quote=new ProductionQuote(s,null,hub);
+        var job=quote.Calculate(10,"manufacturing",3,10,0,0,0)!;
+        Assert.Equal(3000,job.Eiv);
+        Assert.Equal(447,job.TotalCost);
+        Assert.Equal(27,Assert.Single(job.Materials).RequiredQty);
+        Assert.Contains("设施税 1.25%",quote.Description);
+        var order=new Procurement(s,null,hub,new Dictionary<int,long>{{34,27}},new Dictionary<int,long>{{34,7}},
+            new Dictionary<int,long>{{22,job.ProductQuantity}},job.InstallFee,5,job.TimeSeconds);
+        Assert.Contains("卖一估算 120.00　逐档采购 140.00　整单预算 160.00",order.Summary);
+        Assert.Contains("现金需求 450.00",order.Summary);
+        Assert.Contains("库存价值 42.00",order.Summary);
+        Assert.Contains("总投入 492.00",order.Summary);
+        Assert.Contains("单件成本 82.00",order.Summary);
+        Assert.Equal("材料 20",Assert.Single(order.Multibuy()));
+        IndustrySystemPicker.ShowIndex(Field<TextBox>(view,"_costIndexBox"),s.IndustryStore.Index(30002187));
+        Field<TextBox>(view,"_systemBonusBox").Text="25";
+        Calculate();
+        Assert.Equal("300.00",Text("_valInstallFee"));
+        Assert.Equal("77.00",Text("_valUnitCost"));
+        Assert.Contains("30002187",Text("_feeInfoText"));
+        File.WriteAllText(Path.Combine(s.Config.DataDirectory,"settings-prefs.json"),
+            """{"JobTaxRate":"0.0225","AlphaCloneTax":"0.0025","SccSurcharge":"0.04"}""");
+        Calculate();
+        Assert.Equal("330.00",Text("_valInstallFee"));
+        Field<TextBox>(view,"_facilityTaxBox").Text="1.25";
+        Calculate();
+        Assert.Equal("300.00",Text("_valInstallFee"));
+        Field<TextBox>(view,"_sccTaxBox").Text="98.5";
+        Calculate();
+        Assert.Contains("Alpha",Text("_actionHint"));
+        Assert.False(Field<Button>(view,"_btnAddPlan").IsEnabled);
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public Task InventionCostShowsRoundedComponentsAcrossSystemsAndPreview()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        File.WriteAllText(Path.Combine(s.Config.DataDirectory,"settings-prefs.json"),
+            """{"JobTaxRate":"0.0125","AlphaCloneTax":"0.0025","SccSurcharge":"0.04"}""");
+        s.Db.ReplaceSdeData("test",[new(1,9,"蓝图","Blueprint")],[new(10,1,"源图","Source",1,1,true,1),new(20,1,"目标图","Target",1,1,true,1)],[],[]);
+        s.IndustryStore.ReplaceSdeIndustryData([new(10,"invention",60,1)],[new(10,"invention",35,2),new(20,"manufacturing",34,4)],[new(10,"invention",20,10,.34)],[],[]);
+        s.IndustryStore.ReplaceCostIndices([new(30000142,"invention",.04),new(30002187,"invention",.06)]);
+        s.Db.ReplaceGlobalPrices([new(34,100150,1),new(35,1,10)]);
+        var view=new ResearchView(s,new Host());
+        Field<TabItem>(view,"_invention").IsSelected=true;
+        Field<ComboBox>(view,"_invTarget").SelectedIndex=0;
+        var index=Field<TextBox>(view,"_invIndexBox");
+        var amount=Field<TextBox>(view,"_invAttemptCostBox");
+        var summary=Field<TextBlock>(view,"_invSummary");
+        Assert.Equal("780",amount.Text);
+        Assert.Contains("设施税 1.25% 100",summary.Text);
+        Assert.Contains("Alpha 0.25% 20",summary.Text);
+        Assert.Contains("SCC 4% 320",summary.Text);
+        Field<TextBox>(view,"_invPreviewFee").Text="701";
+        Assert.Equal("721",amount.Text);
+        Assert.Contains("单次合计 721.00",summary.Text);
+        IndustrySystemPicker.ShowIndex(index,s.IndustryStore.Index(30002187,"invention"));
+        Assert.Empty(Field<TextBox>(view,"_invPreviewFee").Text);
+        Assert.Equal("941",amount.Text);
+        Assert.Contains("30002187",summary.Text);
+        Assert.Contains("星系费 481",summary.Text);
+        Assert.Contains("单次合计 941.00",summary.Text);
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public Task BlueprintSkillsRespectSnapshotAndMultibuyFollowsRuns()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        s.Db.ReplaceSdeData("test",[new(1,9,"蓝图","BP"),new(2,6,"物品","Item")],
+            [new(10,1,"蓝图","BP",1,1,true,null),new(22,2,"产品","Output",1,1,true,1),
+             new(34,2,"材料","Input",1,1,true,1),new(3380,2,"工业理论","Industry",1,1,true,null)],[],[]);
+        s.IndustryStore.ReplaceSdeIndustryData([new(10,"manufacturing",60,1)],
+            [new(10,"manufacturing",34,4)],[new(10,"manufacturing",22,1,null)],[new(10,"manufacturing",3380,2)],[]);
+        var host=new Host();
+        var view=new BlueprintCalcView(s,host);
+        view.RefreshData();
+        var materials=Field<DataGrid>(view,"_materialsGrid");
+        var skills=Field<DataGrid>(view,"_skillsGrid");
+        var footer=Field<TextBlock>(view,"_footerText");
+        var copy=Field<Button>(view,"_btnCopyMultibuy");
+        string Skill()=>Assert.Single(skills.Items.Cast<object>()).ToString()!;
+        void Recalculate()=>typeof(BlueprintCalcView).GetMethod("Calculate",BindingFlags.Instance|BindingFlags.NonPublic)!.Invoke(view,null);
+        Assert.Equal("工业理论 Lv.2 / 未选角色",Skill());
+        Assert.Equal("缺价",Field<TextBlock>(view,"_valTotalCost").Text);
+        Assert.Equal("—",Field<TextBlock>(view,"_valProfit").Text);
+        Assert.Contains("缺价材料",Field<TextBlock>(view,"_feeInfoText").Text);
+
+        host.ActiveCharacterId=7;
+        s.Db.SaveToken(new(7,"P7","esi-skills.read_skills.v1","","",0,false));
+        Recalculate();
+        Assert.Contains("技能未同步",Skill());
+        Assert.Contains("未计角色技能",footer.Text);
+        s.Characters.ReplaceSkills(7,[]);
+        Recalculate();
+        Assert.Contains("无记录",Skill());
+        s.Characters.ReplaceSkills(7,[new(7,3380,3,5,0)]);
+        Recalculate();
+        Assert.Contains("缓存 Lv.3",Skill());
+        s.Db.SaveToken(new(7,"P7","publicData","","",0,false));
+        Field<TextBox>(view,"_runsBox").Text="3";
+        Assert.False(copy.IsEnabled);
+        Assert.Empty(materials.Items);
+        Recalculate();
+        Assert.Contains("无技能权限",Skill());
+        Assert.Contains("未计角色技能",footer.Text);
+        Assert.True(copy.IsEnabled);
+        Assert.Equal("材料，需求 12，原料",Assert.Single(materials.Items.Cast<object>()).ToString());
+        var result=Field<BlueprintCalcResult>(view,"_lastResult");
+        Assert.Equal("材料\t12",Assert.Single(BlueprintCalcView.ShoppingLines(result.Materials,null)));
+        Assert.Equal("材料\t7",Assert.Single(BlueprintCalcView.ShoppingLines(result.Materials,new Dictionary<int,long>{{34,5}})));
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public Task ResultPanesOccupySeparateCellsBeforeFirstLayout()=>RunOnSta(()=>
+    {
+        foreach(bool horizontal in new[]{true,false})
+        {
+            var first=new Border();
+            var second=new Border();
+            var pair=new ResultPair("主表",first,"副表",second,sideBySide:horizontal,preferSecond:true);
+            Assert.Equal(2,horizontal?Grid.GetColumn(second):Grid.GetRow(second));
+            void Layout(Size size){pair.Measure(size);pair.Arrange(new Rect(size));pair.UpdateLayout();}
+            Layout(new Size(1000,500));
+            Assert.Equal(Visibility.Visible,first.Visibility);
+            Assert.Equal(Visibility.Visible,second.Visibility);
+            Layout(new Size(600,240));
+            Assert.Equal(Visibility.Collapsed,first.Visibility);
+            Assert.Equal(Visibility.Visible,second.Visibility);
+            pair.RevealFirst();
+            Layout(new Size(1000,500));
+            Assert.Equal(Visibility.Visible,first.Visibility);
+            Assert.Equal(Visibility.Collapsed,second.Visibility);
+        }
+        return Task.CompletedTask;
+    });
+
+
+    [Fact]
+    public Task BlueprintRefreshKeepsMissingRecipeNoticeStable()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        var page=new BlueprintCalcView(s,new Host());
+        page.RefreshData();
+        foreach(var field in new[]{"_calcTitle","_feeInfoText","_footerText"})
+        {
+            var label=Field<TextBlock>(page,field);
+            Assert.NotEmpty(label.Text);
+            var prop=System.ComponentModel.DependencyPropertyDescriptor.FromProperty(TextBlock.TextProperty,typeof(TextBlock))!;
+            int changes=0;
+            EventHandler changed=(_,_)=>changes++;
+            prop.AddValueChanged(label,changed);
+            try { page.RefreshData(); }
+            finally { prop.RemoveValueChanged(label,changed); }
+            Assert.Equal(0,changes);
+        }
+        return Task.CompletedTask;
+    }));
+
+    [Theory]
+    [InlineData("UnitPrice",true)]
+    [InlineData("UnitPrice",false)]
+    [InlineData("Name",true)]
+    [InlineData("Name",false)]
+    public Task BlueprintRepricingKeepsSortedSelectionAndCopy(string sort,bool descending)=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        s.Db.ReplaceSdeData("test",[new(1,9,"蓝图","BP"),new(2,6,"物品","Item")],
+            [new(10,1,"蓝图","BP",1,1,true,null),new(22,2,"产品","Output",1,1,true,1),
+             new(34,2,"材料A","InputA",1,1,true,1),new(35,2,"材料B","InputB",1,1,true,1),
+             new(3380,2,"工业理论","Industry",1,1,true,null)],[],[]);
+        s.IndustryStore.ReplaceSdeIndustryData([new(10,"manufacturing",60,1)],
+            [new(10,"manufacturing",34,4),new(10,"manufacturing",35,2)],
+            [new(10,"manufacturing",22,1,null)],[new(10,"manufacturing",3380,2)],[]);
+        s.ExtendedStore.UpsertCustomPrice(34,"材料A",2);
+        s.ExtendedStore.UpsertCustomPrice(35,"材料B",3);
+        var page=new BlueprintCalcView(s,new Host());
+        page.RefreshData();
+        var grid=Field<DataGrid>(page,"_materialsGrid");
+        var skills=Field<DataGrid>(page,"_skillsGrid");
+        var column=grid.Columns[sort=="Name"?1:4];
+        var order=descending?System.ComponentModel.ListSortDirection.Descending:System.ComponentModel.ListSortDirection.Ascending;
+        grid.Items.SortDescriptions.Add(new(sort,order));
+        column.SortDirection=order;
+        grid.SelectedIndex=descending?1:0;
+        skills.SelectedIndex=0;
+        int resets=0;
+        ((System.Collections.Specialized.INotifyCollectionChanged)grid.Items).CollectionChanged+=(_,e)=>
+        {
+            if(e.Action==System.Collections.Specialized.NotifyCollectionChangedAction.Reset) resets++;
+        };
+        foreach(double price in new[]{5,3,2})
+        {
+            var old=grid.SelectedItem;
+            Assert.Equal("材料A",grid.Columns[1].OnCopyingCellClipboardContent(old));
+            resets=0;
+            s.ExtendedStore.UpsertCustomPrice(34,"材料A",price);
+            page.RefreshData();
+            Assert.Equal(1,resets);
+            var active=Assert.Single(grid.Items.SortDescriptions);
+            Assert.Equal(sort,active.PropertyName);
+            Assert.Equal(order,active.Direction);
+            Assert.Equal(order,column.SortDirection);
+            if(price!=3 || sort=="Name")
+            {
+                bool firstAscending=sort=="Name" || price<3;
+                Assert.Equal(firstAscending!=descending?0:1,grid.SelectedIndex);
+            }
+            Assert.NotSame(old,grid.SelectedItem);
+            Assert.Same(grid.Items[grid.SelectedIndex],grid.SelectedItem);
+            Assert.Equal("材料A",grid.Columns[1].OnCopyingCellClipboardContent(grid.SelectedItem));
+            Assert.Equal(price,grid.Columns[4].OnCopyingCellClipboardContent(grid.SelectedItem));
+            Assert.Equal("工业理论 Lv.2 / 未选角色",skills.SelectedItem.ToString());
+            var lines=BlueprintCalcView.ShoppingLines(Field<BlueprintCalcResult>(page,"_lastResult").Materials,null);
+            Assert.Contains("材料A\t4",lines);
+            Assert.Contains("材料B\t2",lines);
+        }
+        void Search(string query)
+        {
+            Field<TextBox>(page,"_searchBox").Text=query;
+            typeof(BlueprintCalcView).GetMethod("SearchBlueprints",BindingFlags.Instance|BindingFlags.NonPublic)!.Invoke(page,[query,true]);
+        }
+        Search("无匹配");
+        page.RefreshData();
+        Assert.Empty(grid.Items);
+        Assert.Null(grid.SelectedItem);
+        Assert.Empty(skills.Items);
+        Assert.False(Field<Button>(page,"_btnCopyMultibuy").IsEnabled);
+        Assert.Contains("未找到",Field<TextBlock>(page,"_calcTitle").Text);
+        Search("蓝图");
+        Assert.Equal(order,column.SortDirection);
+        Assert.Null(grid.SelectedItem);
+        Assert.Equal(descending?"材料B":"材料A",grid.Columns[1].OnCopyingCellClipboardContent(grid.Items[0]));
+        Assert.True(Field<Button>(page,"_btnCopyMultibuy").IsEnabled);
+        Field<TextBox>(page,"_runsBox").Text="0";
+        page.RefreshData();
+        Assert.Empty(grid.Items);
+        Assert.Empty(skills.Items);
+        Assert.False(Field<Button>(page,"_btnCopyMultibuy").IsEnabled);
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public Task RefiningFilterKeepsSortAndDropsAbsentSelection()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        s.Db.ReplaceSdeData("sample",[new(18,25,"矿","Ore")],
+            Enumerable.Range(1,12).Select(i=>new SdeTypeRecord(i,18,$"矿{i:D2}","Ore",1,1,true,null,100)).ToList(),[],[]);
+        using var db=new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={s.Db.DbPath};Pooling=False");
+        db.Open();
+        using var cmd=db.CreateCommand();
+        cmd.CommandText="INSERT INTO sde_type_materials SELECT type_id,900,1 FROM sde_types";
+        cmd.ExecuteNonQuery();
+        var page=new AppraisalView(s,new Host());
+        var grid=Field<DataGrid>(page,"_oreGrid");
+        var input=Field<TextBox>(page,"_oreSearchBox");
+        void Search(string text)
+        {
+            input.Text=text;
+            typeof(AppraisalView).GetMethod("RefreshOreList",BindingFlags.Instance|BindingFlags.NonPublic)!.Invoke(page,null);
+        }
+        const System.ComponentModel.ListSortDirection order=System.ComponentModel.ListSortDirection.Descending;
+        grid.Items.SortDescriptions.Add(new("Name",order));
+        grid.Columns[0].SortDirection=order;
+        grid.SelectedIndex=7;
+        Assert.Equal("矿05",grid.Columns[0].OnCopyingCellClipboardContent(grid.SelectedItem));
+        Search("矿0");
+        Assert.Equal(order,Assert.Single(grid.Items.SortDescriptions).Direction);
+        Assert.Equal(order,grid.Columns[0].SortDirection);
+        Assert.Equal(4,grid.SelectedIndex);
+        Assert.Equal("矿05",grid.Columns[0].OnCopyingCellClipboardContent(grid.SelectedItem));
+        int resets=0;
+        ((System.Collections.Specialized.INotifyCollectionChanged)grid.Items).CollectionChanged+=(_,e)=>
+        {
+            if(e.Action==System.Collections.Specialized.NotifyCollectionChangedAction.Reset) resets++;
+        };
+        Search("矿01");
+        Assert.Single(grid.Items.Cast<object>());
+        Assert.Null(grid.SelectedItem);
+        Assert.Equal(1,resets);
+        resets=0;
+        Search("无匹配");
+        Assert.Empty(grid.Items);
+        Assert.Null(grid.SelectedItem);
+        Assert.Equal(1,resets);
+        resets=0;
+        Search("");
+        Assert.Equal(1,resets);
+        Assert.Null(grid.SelectedItem);
+        Assert.Equal("矿12",grid.Columns[0].OnCopyingCellClipboardContent(grid.Items[0]));
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
     public Task BlueprintRefreshKeepsUnchangedRowsAndClearsInvalidResults()=>RunOnSta(()=>WithDashboard((_,s)=>
     {
         s.Db.ReplaceSdeData("test",[new(1,9,"蓝图","BP"),new(2,6,"物品","Item")],
@@ -445,7 +1465,14 @@ public sealed partial class DashboardRefreshTests
         var skills=Field<DataGrid>(view,"_skillsGrid");
         var old=grid.ItemsSource;
         var levels=skills.ItemsSource;
-        Assert.Single(grid.Items.Cast<object>());
+        var material=Assert.Single(grid.Items.Cast<object>());
+        var loader=material.GetType().GetProperty("IconLoader",BindingFlags.Instance|BindingFlags.NonPublic)!;
+        var original=loader.GetValue(material);
+        Func<int,System.Windows.Media.Imaging.BitmapImage?> fail=_=>throw new InvalidOperationException("Row names must not load icons");
+        loader.SetValue(material,fail);
+        try { Assert.Equal("材料，需求 4，原料",material.ToString()); }
+        finally { loader.SetValue(material,original); }
+        Assert.Equal("SDE 未列技能要求",Assert.Single(skills.Items.Cast<object>()).ToString());
         grid.SelectedIndex=0;
         view.RefreshData();
         Assert.Same(old,grid.ItemsSource);
@@ -462,6 +1489,76 @@ public sealed partial class DashboardRefreshTests
         Assert.False(Field<Button>(view,"_btnCopyMultibuy").IsEnabled);
         Assert.False(Field<Button>(view,"_btnAddPlan").IsEnabled);
         return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public Task BlueprintMaterialsKeepIconsAndQuantitiesAfterScrollAndScale()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        int[] ids=[34,35,36,37,38,39,40,..Enumerable.Range(600,40)];
+        s.Db.ReplaceSdeData("test",[new(1,9,"蓝图","BP"),new(2,6,"物品","Item")],
+            [new(10,1,"图纸甲","A",1,1,true,null),new(11,1,"图纸乙","B",1,1,true,null),
+             new(22,2,"成品","Output",1,1,true,1),new(3380,2,"工业理论","Industry",1,1,true,null),
+             ..ids.Select(id=>new SdeTypeRecord(id,2,$"材料{id}",$"Item{id}",1,1,true,1))],[],[]);
+        s.IndustryStore.ReplaceSdeIndustryData([new(10,"manufacturing",60,10),new(11,"manufacturing",60,10)],
+            [..ids.Select(id=>new SdeActivityMaterialRow(10,"manufacturing",id,id)),new(11,"manufacturing",35,4)],
+            [new(10,"manufacturing",22,1,null),new(11,"manufacturing",22,1,null)],
+            [new(10,"manufacturing",3380,2),new(11,"manufacturing",3380,3)],[]);
+        var view=new BlueprintCalcView(s,new Host());
+        var grid=Field<DataGrid>(view,"_materialsGrid");
+        var skills=Field<DataGrid>(view,"_skillsGrid");
+        var window=new Window{Content=view,Width=1420,Height=860,Opacity=0,ShowActivated=false,ShowInTaskbar=false};
+        try
+        {
+            window.Resources.MergedDictionaries.Add(new ResourceDictionary
+            {
+                Source=new Uri("/EveDealer.Desktop;component/Themes/LightTheme.xaml",UriKind.Relative)
+            });
+            view.RefreshData();
+            window.Show();
+            async Task Check(int index,int quantity=0)
+            {
+                var item=grid.Items[index];
+                grid.ScrollIntoView(item,grid.Columns[0]);
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                var row=Assert.IsType<DataGridRow>(grid.ItemContainerGenerator.ContainerFromItem(item));
+                var name=Assert.IsType<TextBlock>(grid.Columns[1].GetCellContent(row)).Text;
+                int id=int.Parse(name["材料".Length..]);
+                Assert.Contains(id,ids);
+                Assert.Equal($"材料{id}",name);
+                var icon=grid.Columns[0].GetCellContent(row);
+                var image=Assert.IsType<Image>(System.Windows.Media.VisualTreeHelper.GetChild(icon,0));
+                Assert.Same(s.GetIconImage(id),image.Source);
+                if(id is >=34 and <=40)Assert.NotNull(image.Source);
+                var required=quantity==0?id:quantity;
+                Assert.Equal(required.ToString("N0"),Assert.IsType<TextBlock>(grid.Columns[3].GetCellContent(row)).Text);
+                Assert.Equal($"材料{id}，需求 {required:N0}，原料",item.ToString());
+            }
+            view.UseBlueprint(10,"手工",0,0,null);
+            Assert.Equal(ids.Length,grid.Items.Count);
+            Assert.Equal("工业理论 Lv.2 / 未选角色",Assert.Single(skills.Items.Cast<object>()).ToString());
+            foreach(double zoom in new[]{1d,1.25,1.5})
+            {
+                view.LayoutTransform=new System.Windows.Media.ScaleTransform(zoom,zoom);
+                window.UpdateLayout();
+                foreach(int i in new[]{0,46,23,0})await Check(i);
+                Assert.True(VirtualizingPanel.GetIsVirtualizing(grid));
+                Assert.Null(grid.ItemContainerGenerator.ContainerFromIndex(46));
+                Assert.Equal("工业理论 Lv.2 / 未选角色",Assert.Single(skills.Items.Cast<object>()).ToString());
+            }
+            var order=System.ComponentModel.ListSortDirection.Ascending;
+            grid.Items.SortDescriptions.Add(new("Name",order));
+            grid.Columns[1].SortDirection=order;
+            grid.SelectedIndex=0;
+            Assert.Equal("材料34",grid.Columns[1].OnCopyingCellClipboardContent(grid.SelectedItem));
+            view.UseBlueprint(11,"拷贝",0,0,3);
+            Assert.Null(grid.SelectedItem);
+            Assert.Empty(grid.SelectedCells);
+            Assert.Equal(order,grid.Columns[1].SortDirection);
+            Assert.Equal("工业理论 Lv.3 / 未选角色",Assert.Single(skills.Items.Cast<object>()).ToString());
+            Assert.Equal("材料35，需求 12，原料",Assert.Single(grid.Items.Cast<object>()).ToString());
+            await Check(0,12);
+        }
+        finally{window.Close();}
     }));
 
     [Fact]
@@ -501,6 +1598,117 @@ public sealed partial class DashboardRefreshTests
         cmd.ExecuteNonQuery();
         view.RefreshData();
         Assert.Contains("暂不计算利润",detail.Text);
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public Task PlanetFilterKeepsOrderAndSelectionAcrossRepricedNavigation()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        SeedPlanetProducts(s,12);
+        var shell=new MainWindow(s){SuppressStartupAutomation=true,Opacity=0,ShowInTaskbar=false,ShowActivated=false};
+        try
+        {
+            shell.Resources.MergedDictionaries.Add(new ResourceDictionary
+            {
+                Source=new Uri("/EveDealer.Desktop;component/Themes/LightTheme.xaml",UriKind.Relative)
+            });
+            shell.Show();
+            shell.NavigateToImmediate("planets");
+            var page=Assert.IsType<PlanetsView>(shell.PageHost.Content);
+            var tabs=(TabControl)ItemsControl.ItemsControlFromItemContainer((TabItem)Field<PilotDataView>(page,"_colonies").Parent);
+            tabs.SelectedIndex=1;
+            var query=Field<TextBox>(page,"_planSearchBox");
+            var grid=Field<DataGrid>(page,"_planGrid");
+            var detail=Field<TextBox>(page,"_planDetailBox");
+            query.Text="Product0";
+            const System.ComponentModel.ListSortDirection order=System.ComponentModel.ListSortDirection.Descending;
+            grid.Items.SortDescriptions.Add(new("TargetName",order));
+            grid.Columns[1].SortDirection=order;
+            grid.SelectedIndex=4;
+            shell.UpdateLayout();
+            Assert.Contains("暂不计算利润",detail.Text);
+            foreach(var reprice in new[]{false,true})
+            {
+                shell.NavigateToImmediate("蓝图计算");
+                shell.NavigateToImmediate("refining");
+                if(reprice)s.ExtendedStore.UpsertCustomPrice(1005,"产物05",1000);
+                shell.NavigateToImmediate("planets");
+                shell.UpdateLayout();
+                Assert.Same(page,shell.PageHost.Content);
+                Assert.Equal("Product0",query.Text);
+                Assert.Equal(10,grid.Items.Count);
+                Assert.Equal("产物05",grid.SelectedItem.ToString());
+                Assert.Equal(reprice,detail.Text.Contains("利润/小时 34,200.00"));
+                Assert.Equal("产物09",grid.Items[0].ToString());
+                Assert.Equal(4,grid.SelectedIndex);
+                Assert.Equal(order,Assert.Single(grid.Items.SortDescriptions).Direction);
+                Assert.Equal(order,grid.Columns[1].SortDirection);
+                Assert.Equal(11,grid.SelectedCells.Count);
+                Assert.All(grid.SelectedCells,c=>Assert.Same(grid.SelectedItem,c.Item));
+                Assert.Equal("产物05",grid.Columns[1].OnCopyingCellClipboardContent(grid.SelectedItem));
+            }
+        }
+        finally{shell.Close();}
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public Task PlanetFilterRepricesAfterBrowsingAllPlans()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        SeedPlanetProducts(s,128);
+        var view=new PlanetsView(s,new Host());
+        var details=Field<TextBox>(view,"_planDetailBox");
+        var query=Field<TextBox>(view,"_planSearchBox");
+        var grid=Field<DataGrid>(view,"_planGrid");
+        view.RefreshData();
+        Assert.Equal(128,grid.Items.Count);
+        for(int i=0;i<grid.Items.Count;i++)
+        {
+            grid.SelectedIndex=i;
+            Assert.Contains($"目标：{grid.SelectedItem}（",details.Text);
+        }
+        query.Text="产物000";
+        Assert.Contains("暂不计算利润",details.Text);
+        query.Text="无匹配";
+        s.ExtendedStore.UpsertCustomPrice(1000,"产物000",1000);
+        view.RefreshData();
+        Assert.Empty(details.Text);
+        query.Text="Product000";
+        Assert.Contains("利润/小时 34,200.00",details.Text);
+        Field<TextBox>(view,"_salesTaxBox").Text="2";
+        Assert.Empty(grid.Items);
+        Assert.Contains("请重新计算",details.Text);
+        view.RefreshData();
+        Assert.Contains("销售税 2.000%",details.Text);
+        Assert.DoesNotContain("34,200.00",details.Text);
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public Task PlanetSwitchRepricesAutomaticFeesAndKeepsManualOverride()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        File.WriteAllText(Path.Combine(s.Config.DataDirectory,"settings-prefs.json"),"""{"AutomaticFees":true}""");
+        s.ExtendedStore.ReplaceSdeExtendedData([
+            new(1,"水","Water",1800,20,20,"""[{"type_id":10,"quantity":3000}]""","[]")
+        ],[],[]);
+        s.ExtendedStore.UpsertCustomPrice(20,"水",1000);
+        s.Characters.ReplaceSkills(2,[new(2,16622,5,5,0),new(2,3446,5,5,0)]);
+        var host=new Host{ActiveCharacterId=1};
+        var view=new PlanetsView(s,host);
+        var detail=Field<TextBox>(view,"_planDetailBox");
+        view.RefreshData();
+        Assert.Contains("销售税 7.500%",detail.Text);
+        Assert.Contains("利润/小时 34,200.00",detail.Text);
+        host.ActiveCharacterId=2;
+        view.SelectActive();
+        Assert.Contains("销售税 3.375%",detail.Text);
+        Assert.Contains("中介费 1.500%",detail.Text);
+        Assert.Contains("利润/小时 36,450.00",detail.Text);
+        Field<TextBox>(view,"_salesTaxBox").Text="2";
+        view.RefreshData();
+        host.ActiveCharacterId=1;
+        view.SelectActive();
+        Assert.Contains("销售税 2.000%",detail.Text);
         return Task.CompletedTask;
     }));
 
@@ -889,6 +2097,15 @@ public sealed partial class DashboardRefreshTests
         Run();
         Assert.NotNull(Value("TeCost"));
         Assert.Contains("TE 手工指数",summary.Text);
+        File.WriteAllText(Path.Combine(s.Config.DataDirectory,"settings-prefs.json"),"""{"IncludeJobTax":false}""");
+        Run();
+        Assert.Equal("0",Box("_sccTaxBox").Text);
+        Assert.Equal("0",Box("_facTaxBox").Text);
+        Box("_sccTaxBox").Text="1";
+        File.WriteAllText(Path.Combine(s.Config.DataDirectory,"settings-prefs.json"),"""{"JobTaxRate":"0.02"}""");
+        Run();
+        Assert.Equal("1",Box("_sccTaxBox").Text);
+        Assert.Equal("0",Box("_facTaxBox").Text);
         return Task.CompletedTask;
     }));
 
@@ -1386,6 +2603,64 @@ public sealed partial class DashboardRefreshTests
     }));
 
     [Fact]
+    public Task IndustryCostSearchSuggestsRegionsAndKeepsSystemAndSecurityFilters()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        s.IndustryStore.ReplaceCostIndices([new(30000142,"manufacturing",.05),new(30000144,"manufacturing",.04),
+            new(30000162,"manufacturing",.03),new(30000240,"manufacturing",.02),new(30002187,"manufacturing",.01)]);
+        var view=new UniverseView(s,false);
+        var search=Field<TextBox>(view,"search");
+        var grid=Field<DataGrid>(view,"table");
+        var filter=Field<ComboBox>(view,"filter");
+        var chooser=Field<Dealer.SystemSuggestions>(view,"suggestions");
+        await view.Load(false);
+        Assert.Equal(5,grid.Items.Count);
+        foreach(var query in new[]{"伏尔","THE fOrge","10000002","  forge  "})
+        {
+            search.Text=query;
+            Assert.Equal(3,grid.Items.Count);
+        }
+        search.Text="the for";
+        var hits=await chooser.Find(search.Text,CancellationToken.None);
+        var first=hits.First();
+        Assert.Equal("伏尔戈",first.Value);
+        Assert.Contains("星域",first.Detail);
+        Assert.Contains("The Forge",first.Caption);
+        Assert.Single(hits,x=>x.Value=="伏尔戈");
+        chooser.Show(Dealer.SystemSuggestions.Current(search.Text,0,false),hits);
+        Assert.True(chooser.Handle(Key.Down));
+        Assert.True(chooser.Handle(Key.Enter));
+        Assert.Equal("伏尔戈",search.Text);
+        Assert.Equal(3,grid.Items.Count);
+        filter.SelectedIndex=2;
+        Assert.Single(grid.Items.Cast<object>());
+        Assert.Contains("马伊拉",grid.SelectedItem?.ToString());
+        filter.SelectedIndex=3;
+        Assert.Equal(2,grid.Items.Count);
+        search.Text="静寂谷";
+        Assert.Empty(grid.Items);
+        Assert.Null(grid.SelectedItem);
+        Assert.Empty(Field<System.Windows.Controls.Canvas>(view,"chart").Children);
+        filter.SelectedIndex=1;
+        Assert.Single(grid.Items.Cast<object>());
+        Assert.Contains("4-HWWF",grid.SelectedItem?.ToString());
+        Assert.Equal("静寂谷",(await chooser.Find("10000003",CancellationToken.None)).First().Value);
+        search.Text="vale of";
+        Assert.Single(grid.Items.Cast<object>());
+        filter.SelectedIndex=0;
+        foreach(var query in new[]{"吉他","JitA","30000142"})
+        {
+            search.Text=query;
+            Assert.Single(grid.Items.Cast<object>());
+            Assert.Contains("吉他",grid.SelectedItem?.ToString());
+            Assert.Contains(await chooser.Find(query,CancellationToken.None),x=>x.Value=="吉他");
+        }
+        search.Clear();
+        Assert.Equal(5,grid.Items.Count);
+        Assert.DoesNotContain(await chooser.Find("",CancellationToken.None),x=>x.Value=="伏尔戈");
+    }));
+
+
+    [Fact]
     public Task IndustryIndexAndBlueprintHandoffUseLocalInputs()=>RunOnSta(async ()=>
     {
         var dir=Directory.CreateTempSubdirectory();
@@ -1499,6 +2774,76 @@ public sealed partial class DashboardRefreshTests
     });
 
     [Fact]
+    public Task TableWidthRestoreTracksTheColumnNotItsCaption()=>RunOnSta(()=>
+    {
+        var grid=new DataGrid {IsReadOnly=true};
+        var first=new DataGridTextColumn{Header="数量",Width=84};
+        var second=new DataGridTextColumn{Header="数量",Width=140};
+        var icon=new DataGridTemplateColumn{Width=32};
+        var hidden=new DataGridTextColumn{Header="内部",Width=60,Visibility=Visibility.Collapsed};
+        foreach(var c in new DataGridColumn[]{first,second,icon,hidden})grid.Columns.Add(c);
+        var menu=App.TableMenu(grid);
+        menu.RaiseEvent(new RoutedEventArgs(ContextMenu.OpenedEvent));
+        void Click(int index)=>Assert.IsType<MenuItem>(menu.Items[index]).RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+        Click(2);
+        Assert.True(first.Width.IsAuto && second.Width.IsAuto && icon.Width.IsAuto);
+        Assert.Equal(new DataGridLength(60),hidden.Width);
+        first.Header="总数";
+        second.DisplayIndex=0;
+        Click(2);
+        Click(3);
+        Assert.Equal(new DataGridLength(84),first.Width);
+        Assert.Equal(new DataGridLength(140),second.Width);
+        Assert.Equal(new DataGridLength(32),icon.Width);
+        first.Width=new DataGridLength(2,DataGridLengthUnitType.Star);
+        Click(2);
+        Click(3);
+        Assert.Equal(new DataGridLength(2,DataGridLengthUnitType.Star),first.Width);
+        return Task.CompletedTask;
+    });
+
+    [Fact]
+    public Task HoldingsClearsRowsWhenScopeOrCacheIsUnavailable()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        s.Characters.ReplaceBlueprints(7,"character",[new(7,"character",102,691,101,"Cargo",-2,20,10,3)]);
+        var page=new HoldingsView(s,new Host());
+        var grid=Field<DataGrid>(page,"_grid");
+        var box=Field<ComboBox>(page,"_ownerFilterCombo");
+        async Task Reload()
+        {
+            page.RefreshData();
+            await WaitUntil(()=>!Field<bool>(page,"_isLoading"),"读取蓝图");
+        }
+        await Reload();
+        Assert.Single(grid.Items.Cast<object>());
+        box.SelectedIndex=-1;
+        Assert.Empty(grid.Items);
+        box.SelectedIndex=0;
+        Assert.Single(grid.Items.Cast<object>());
+        grid.SelectedIndex=0;
+        using var db=new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={s.Db.DbPath};Pooling=False");
+        db.Open();
+        using var cmd=db.CreateCommand();
+        cmd.CommandText="ALTER TABLE blueprints RENAME TO unavailable_blueprints";
+        cmd.ExecuteNonQuery();
+        try
+        {
+            await Reload();
+            Assert.Empty(grid.Items);
+            Assert.Null(grid.SelectedItem);
+            Assert.Contains("失败",Field<TextBlock>(page,"_statusText").Text);
+            Assert.DoesNotContain("SQLite",Field<TextBlock>(page,"_statusText").Text);
+        }
+        finally
+        {
+            cmd.CommandText="ALTER TABLE unavailable_blueprints RENAME TO blueprints";
+            cmd.ExecuteNonQuery();
+        }
+        await Reload();
+        Assert.Single(grid.Items.Cast<object>());
+    }));
+
+    [Fact]
     public Task LibraryRestoresRowsAfterEmptyFiltersAndClearsStaleLocations()=>RunOnSta(()=>WithDashboard((_,s)=>
     {
         var library = new BlueprintLibraryView(s,new Host());
@@ -1597,9 +2942,14 @@ public sealed partial class DashboardRefreshTests
                     var view=Assert.IsAssignableFrom<UserControl>(shell.PageHost.Content);
                     Assert.True(seen.Add(view));
                     Assert.Equal(route switch{"工业系数" or "主权"=>typeof(UniverseView),"战场复盘"=>typeof(BattleView),_=>typeof(CombatView)},view.GetType());
-                    view.Measure(new Size(1280,800));
-                    view.Arrange(new Rect(0,0,1280,800));
-                    Assert.True(view.IsArrangeValid);
+                    foreach(double scale in new[]{1.0,1.25,1.5})
+                    {
+                        view.LayoutTransform=new System.Windows.Media.ScaleTransform(scale,scale);
+                        view.Measure(new Size(1280,800));
+                        view.Arrange(new Rect(0,0,1280,800));
+                        Assert.True(view.IsArrangeValid);
+                        Assert.True(view.ActualWidth>0 && view.ActualHeight>0);
+                    }
                 }
                 var battle=Assert.IsType<BattleView>(shell.PageHost.Content);
                 var sides=new BattleSides(1,Guid.NewGuid(),new(),[],[],["a","b","c","d","e","f"]);
@@ -1944,17 +3294,17 @@ public sealed partial class DashboardRefreshTests
     }
 
     [Fact]
-    public void FreshAndLegacyConfigsDefaultToLightWithoutOverwritingDark()
+    public void LegacyDarkConfigRetainsOtherPreferencesAndSavesOnlyLight()
     {
         var dir=Directory.CreateTempSubdirectory();
         try
         {
             string file=Path.Combine(dir.FullName,"config.json");
-            Assert.False(AppConfig.Load(file).DarkTheme);
-            File.WriteAllText(file,"{}");
-            Assert.False(AppConfig.Load(file).DarkTheme);
-            new AppConfig{DarkTheme=true}.Save(file);
-            Assert.True(AppConfig.Load(file).DarkTheme);
+            File.WriteAllText(file,"""{"DarkTheme":true,"CompactRows":true}""");
+            var config = AppConfig.Load(file);
+            Assert.True(config.CompactRows);
+            config.Save(file);
+            Assert.DoesNotContain("DarkTheme",File.ReadAllText(file));
         }
         finally {dir.Delete(true);}
     }
@@ -2266,7 +3616,10 @@ public sealed partial class DashboardRefreshTests
         var config = new AppConfig();
         using var client = new MaoshaPort.Auth.EveSsoClient(EveDealer.Core.Auth.SsoAuthService.Options(
             config.ResolveClientId(),config.ResolveCallbackUrl(),AppConfig.LoginScopes));
-        Assert.Equal(33,client.RequestedScopes.Count);
+        Assert.Equal(35,client.RequestedScopes.Count);
+        Assert.Single(client.RequestedScopes,s=>s=="esi-search.search_structures.v1");
+        Assert.Single(client.RequestedScopes,s=>s=="esi-universe.read_structures.v1");
+        Assert.Single(client.RequestedScopes,s=>s=="esi-killmails.read_killmails.v1");
         Assert.Equal(AppConfig.LoginScopes.Append("publicData").Order(),client.RequestedScopes.Order());
     }
 
@@ -2392,7 +3745,7 @@ public sealed partial class DashboardRefreshTests
         var settings=new SettingsView(s,new Host());
         settings.RefreshStats();
         var row=Assert.Single(Field<DataGrid>(settings,"_charGrid").Items.Cast<SettingsView.CharRow>());
-        Assert.Equal("缺 31 项",row.MissingScopes);
+        Assert.Equal($"缺 {AppConfig.LoginScopes.Count-1} 项",row.MissingScopes);
         Assert.Equal("2 项",row.ScopeSummary);
         Assert.Equal("publicData esi-assets.read_assets.v1",s.Db.GetToken(101)!.Scopes);
         return Task.CompletedTask;
@@ -2402,7 +3755,7 @@ public sealed partial class DashboardRefreshTests
     public void UnifiedLoginMatchesRegisteredBusinessScopes()
     {
         var scopes=AppConfig.LoginScopes;
-        Assert.Equal(32,scopes.Count);
+        Assert.Equal(34,scopes.Count);
         Assert.Empty(AppConfig.AuditScopes(scopes));
                 var registered=MaoshaPort.Auth.EveSsoDefaults.EnabledScopes.Except(["publicData"]).Concat([
                     "esi-characters.read_fatigue.v1", "esi-characters.read_loyalty.v1", "esi-clones.read_clones.v1",
@@ -2611,6 +3964,33 @@ public sealed partial class DashboardRefreshTests
             Assert.Empty(Field<IReadOnlyList<TradeOpportunity>>(view,"_allRows"));
         }
         finally {window.Close();}
+    }));
+
+    [Fact]
+    public Task ProfitRankingRepricesOnFacilityTaxChange()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        var path=Path.Combine(s.Config.DataDirectory,"settings-prefs.json");
+        File.WriteAllText(path,"""{"JobTaxRate":"0.0125","AlphaCloneTax":"0.0025","SccSurcharge":"0.04"}""");
+        s.Db.ReplaceSdeData("test",[new(1,9,"蓝图","BP"),new(2,6,"物品","Item")],
+            [new(10,1,"蓝图","BP",1,1,true,1),new(22,2,"产品","Output",1,1,true,1),new(34,2,"材料","Input",1,1,true,1)],[],[]);
+        s.IndustryStore.ReplaceSdeIndustryData([new(10,"manufacturing",60,1)],
+            [new(10,"manufacturing",34,10)],[new(10,"manufacturing",22,2,null)],[],[]);
+        s.IndustryStore.ReplaceCostIndices([new(30000142,"manufacturing",.04)]);
+        s.Db.ReplaceGlobalPrices([new(34,100,6)]);
+        s.Db.ReplaceHubOrders(10000002,1,[new(10000002,1,34,false,6,10,1),new(10000002,2,22,false,100,20,1)]);
+        var view=new ProfitRankView(s,new Host());
+        async Task<double> Scan()
+        {
+            view.RefreshData();
+            await WaitUntil(()=>Field<Button>(view,"_scanButton").IsEnabled,"利润排行重新核算");
+            return Assert.Single(Field<IReadOnlyList<ProfitRankRow>>(view,"_rawRows")).TotalCost;
+        }
+        Assert.Equal(155,await Scan(),6);
+        File.WriteAllText(path,"""{"JobTaxRate":"0.0225","AlphaCloneTax":"0.0025","SccSurcharge":"0.04"}""");
+        Assert.Equal(165,await Scan(),6);
+        Assert.Contains("设施税 2.25%",Field<TextBlock>(view,"_footerText").Text);
+        using var ctx=new ContractsView.AnalysisContext(s,10000002);
+        Assert.Contains("设施税 2.25%",ctx.CostNote);
     }));
 
     [Fact]
@@ -3352,6 +4732,42 @@ public sealed partial class DashboardRefreshTests
     });
 
     [Fact]
+    public Task WorkspaceSearchSelectsTextAndDoesNotRunWhenSuggestionsHandleEnter()=>RunOnSta(()=>
+    {
+        var box=new TextBox {Text="合金"};
+        var page=new UserControl {Content=box};
+        var window=new Window {Content=page,Opacity=0,ShowActivated=false,ShowInTaskbar=false};
+        int runs=0;
+        BusinessWorkspace.BindSearch(page,box,()=>runs++);
+        try
+        {
+            window.Show();
+            Assert.True(ApplicationCommands.Find.CanExecute(null,page));
+            ApplicationCommands.Find.Execute(null,page);
+            Assert.Equal("合金",box.SelectedText);
+            Assert.Equal(0,runs);
+            void Press(Key key,bool accepted=false)
+            {
+                var args=new KeyEventArgs(Keyboard.PrimaryDevice,PresentationSource.FromVisual(box),0,key)
+                    {RoutedEvent=Keyboard.KeyDownEvent,Handled=accepted};
+                box.RaiseEvent(args);
+                Assert.True(args.Handled);
+            }
+            Press(Key.Enter,true);
+            Assert.Equal(0,runs);
+            Press(Key.Enter);
+            Assert.Equal(1,runs);
+            Press(Key.Escape);
+            Assert.Equal(2,runs);
+            Assert.Empty(box.Text);
+            box.IsEnabled=false;
+            Assert.False(ApplicationCommands.Find.CanExecute(null,page));
+        }
+        finally{window.Close();}
+        return Task.CompletedTask;
+    });
+
+    [Fact]
     public Task BackgroundFloatCoalescesSnapshotsAndReloadsOnceOnReattach()=>RunOnSta(async ()=>
     {
         var dir=Directory.CreateTempSubdirectory();
@@ -3642,7 +5058,17 @@ public sealed partial class DashboardRefreshTests
             var view = new DashboardView(services, new Host());
             await body(view, services);
         }
-        finally { Directory.Delete(folder, true); }
+        finally
+        {
+            // Allow background readers to release the isolated SQLite file after window close.
+            for(int retry=0;;retry++)
+                try{Directory.Delete(folder,true);break;}
+                catch(IOException) when(retry<20){
+                    await Task.Delay(100);
+                    // A reader can finish after Dispose and return its handle to the test pool.
+                    Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+                }
+        }
     }
 
     [Fact]

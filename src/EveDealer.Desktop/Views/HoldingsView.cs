@@ -28,7 +28,7 @@ public sealed class HoldingsView : UserControl
     private readonly ComboBox _kindFilterCombo = new() { Width = 112, Margin = new Thickness(0, 0, 6, 0) };
     private readonly Button _btnFilter = new() { Content = "筛选", Margin = new Thickness(0, 0, 6, 0) };
     private readonly Button _btnReload = new() { Content = "重读缓存", Margin = new Thickness(0, 0, 6, 0) };
-    private readonly Button _btnPlan = new() { Content = "加入生产规划" };
+    private readonly Button _btnPlan = new() { Content = "加入生产规划", IsEnabled = false };
 
     private readonly Button _btnPrev = new() { Content = "上一页", Margin = new Thickness(0, 0, 6, 0) };
     private readonly Button _btnNext = new() { Content = "下一页", Margin = new Thickness(0, 0, 10, 0) };
@@ -39,7 +39,7 @@ public sealed class HoldingsView : UserControl
     };
 
     private readonly DataGrid _grid = new() { IsReadOnly = true, AutoGenerateColumns = false, Visibility = Visibility.Collapsed };
-    private readonly Button _btnCopyPlace = new() { Content = "复制位置", Margin = new Thickness(0, 0, 10, 0) };
+    private readonly Button _btnCopyPlace = new() { Content = "复制位置", IsEnabled = false, Margin = new Thickness(0, 0, 10, 0) };
     private readonly TextBlock _statusText = new()
     {
         VerticalAlignment = VerticalAlignment.Center,
@@ -47,7 +47,7 @@ public sealed class HoldingsView : UserControl
         Text = "数据来自本地 ESI 缓存。如需更新请先刷新角色数据，再重读缓存。"
     };
 
-    private List<BlueprintHoldingRow> _allRows = [];
+    private List<BlueprintHoldingRow>? _allRows = [];
     private List<BlueprintHoldingRow> _viewRows = [];
     private int _page;
     private string? _sortKey;
@@ -103,7 +103,17 @@ public sealed class HoldingsView : UserControl
         _ = ReloadAsync();
     }
 
-    internal void SelectActive()=>ScopeOption.Bind(_ownerFilterCombo,_services,_host.ActiveCharacterId);
+    internal void SelectActive()
+    {
+        try { ScopeOption.Bind(_ownerFilterCombo,_services,_host.ActiveCharacterId); }
+        catch (Exception ex)
+        {
+            if(_isLoading)_reloadPending=true;
+            ReadFailed(ex);
+            return;
+        }
+        if(_allRows==null && !_isLoading)RefreshData();
+    }
 
     private void InitFilters()
     {
@@ -225,12 +235,8 @@ public sealed class HoldingsView : UserControl
     private void WireEvents()
     {
         Dealer.SystemSuggestions.Attach(_queryBox,_services.Portal.Systems,accepted:ApplyFilter,mixed:true);
-        _queryBox.KeyDown += (_, e) =>
-        {
-            if (e.Key == Key.Enter)
-                ApplyFilter();
-        };
-        _ownerFilterCombo.SelectionChanged += (_, _) => { if (_allRows.Count > 0) ApplyFilter(); };
+        BusinessWorkspace.BindSearch(this, _queryBox, ApplyFilter);
+        _ownerFilterCombo.SelectionChanged += (_, _) => ApplyFilter();
         _kindFilterCombo.SelectionChanged += (_, _) => ApplyFilter();
         _btnFilter.Click += (_, _) => ApplyFilter();
         _btnReload.Click += (_, _) => RefreshData();
@@ -241,22 +247,14 @@ public sealed class HoldingsView : UserControl
         _grid.SelectionChanged += (_,_) =>
         {
             var row = _grid.SelectedItem as BlueprintHoldingRow;
+            _btnCopyPlace.IsEnabled = _btnPlan.IsEnabled = row != null;
+            if(_allRows==null)return;
             _statusText.Text = row?.Place ?? "选择物品查看完整位置。";
             _statusText.ToolTip = row?.PlaceDetails;
         };
 
         _grid.MouseDoubleClick += (_, _) => SendToPlan();
         _grid.Sorting += OnGridSorting;
-
-        KeyDown += (_, e) =>
-        {
-            if (e.Key == Key.F && (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control)
-            {
-                _queryBox.Focus();
-                _queryBox.SelectAll();
-                e.Handled = true;
-            }
-        };
     }
 
     private void OnGridLoadingRow(object? sender, DataGridRowEventArgs e)
@@ -309,11 +307,10 @@ public sealed class HoldingsView : UserControl
             _allRows = rows;
             ApplyFilter();
             _grid.Visibility = rows.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
-            _statusText.Text = "数据来自本地 ESI 缓存。如需更新请先刷新角色数据，再重读缓存。";
         }
         catch (Exception ex)
         {
-            _statusText.Text = $"读取蓝图缓存失败：{ex.Message}";
+            ReadFailed(ex);
         }
         finally
         {
@@ -327,16 +324,34 @@ public sealed class HoldingsView : UserControl
         }
     }
 
+    private void ReadFailed(Exception ex)
+    {
+        _allRows=null;
+        _viewRows=[];
+        ShowPage(0);
+        _grid.Visibility=Visibility.Collapsed;
+        _statusText.ToolTip=null;
+        _statusText.Text=$"读取蓝图缓存失败：{PublicIntel.DisplayError(ex)}";
+    }
+
     private void ApplyFilter()
     {
+        if(_allRows==null)return;
         var query = _queryBox.Text.Trim();
         var owner = _ownerFilterCombo.SelectedItem as ScopeOption;
-        var ownerMode=owner?.OwnerType;
+        if(owner==null)
+        {
+            _viewRows=[];
+            ShowPage(0);
+            _statusText.Text="请选择归属";
+            return;
+        }
+        var ownerMode=owner.OwnerType;
         var kindMode = (_kindFilterCombo.SelectedItem as FilterOption)?.Key ?? "全部";
 
         _viewRows = _allRows.Where(r =>
         {
-            if(owner?.OwnerId is long id && r.OwnerId!=id)return false;
+            if(owner.OwnerId is long id && r.OwnerId!=id)return false;
             if (ownerMode == "character" && !IsCharacterOwner(r.OwnerType))
                 return false;
             if (ownerMode == "corporation" && !IsCorporationOwner(r.OwnerType))
@@ -364,6 +379,7 @@ public sealed class HoldingsView : UserControl
             ApplySort();
 
         ShowPage(0);
+        _statusText.Text = "数据来自本地 ESI 缓存。如需更新请先刷新角色数据，再重读缓存。";
     }
 
     private void ApplySort()
@@ -415,7 +431,11 @@ public sealed class HoldingsView : UserControl
         _btnPrev.IsEnabled = _page > 0;
         _btnNext.IsEnabled = _page < lastPage && _viewRows.Count > 0;
 
-        if (_viewRows.Count == 0)
+        if (_allRows == null || _ownerFilterCombo.SelectedItem == null)
+        {
+            _summaryText.Text = _allRows == null ? "暂时无法读取，请重读缓存" : "请选择归属";
+        }
+        else if (_viewRows.Count == 0)
         {
             _summaryText.Text = "没有匹配记录，请检查筛选条件和 ESI 同步状态";
         }
@@ -430,6 +450,7 @@ public sealed class HoldingsView : UserControl
 
     private void CopySelectedPlace()
     {
+        if(_allRows==null)return;
         if (_grid.SelectedItem is not BlueprintHoldingRow row)
         {
             _statusText.Text = "请先在表格中选择一张蓝图。";
@@ -443,12 +464,13 @@ public sealed class HoldingsView : UserControl
         }
         catch (Exception ex)
         {
-            _statusText.Text = $"复制失败：{ex.Message}";
+            _statusText.Text = $"复制失败：{PublicIntel.DisplayError(ex)}";
         }
     }
 
     private void SendToPlan()
     {
+        if(_allRows==null)return;
         if (_grid.SelectedItem is not BlueprintHoldingRow row)
         {
             _statusText.Text = "请选择一张蓝图";

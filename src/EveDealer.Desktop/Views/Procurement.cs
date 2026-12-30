@@ -190,7 +190,10 @@ internal sealed class Procurement
         if(compare)Summary+=$"　分站逐档 吉他 {Money(jita)} / 艾玛 {Money(amarr)}";
         QuoteSummary=Summary;
         if(products.Count==0)return;
-        Summary+=$"\n设置价源试算 {Money(reference)}　库存价值 {Money(heldValue)}　工单 {Money(jobs)}　运费 {Money(freight)}　现金需求 {Money(cash)}";
+        Summary+=$"\n净采购按整单预算（设置价源试算 {Money(reference)}）　安装费 {Money(jobs)}　运费 {Money(freight)}　现金需求 {Money(cash)}"+
+            $"　库存价值 {Money(heldValue)}　总投入 {Money(full)}";
+        var units=products.Count==1?products.Values.Single():0;
+        if(units>0 && Valid(full))Summary+=$"　产出 {units:N0} 件 · 单件成本 {Money(full/units)} ISK";
         if(instant)Summary+=" · 成品逐档即时出售，手工价优先";
         if(!Valid(jobs))risks.Add("指数或调整价待核，请检查价格时效");
         if(!Valid(heldValue))risks.Add("库存价值未知");
@@ -199,6 +202,6 @@ internal sealed class Procurement
         if(risks.Count>0)
             Summary+="\n暂停正式利润及采购建议 · "+string.Join(" · ",risks);
         else
-            Summary+=$"\n净收入 {Money(net)}（已扣销售费 {Money(sales*rate)}）　总投入 {Money(full)}　正式利润 {Money(profit)}　ROI {(full>0?Money(profit/full*100)+"%":"—")}　每槽时 {Money(seconds>0?profit/seconds*3600:null)}　保本销售额 {Money(full/(1-rate))}";
+            Summary+=$"\n净收入 {Money(net)}（已扣销售费 {Money(sales*rate)}）　正式利润 {Money(profit)}　ROI {(full>0?Money(profit/full*100)+"%":"—")}　每槽时 {Money(seconds>0?profit/seconds*3600:null)}　保本销售额 {Money(full/(1-rate))}";
     }
 }

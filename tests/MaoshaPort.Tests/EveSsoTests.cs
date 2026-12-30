@@ -36,8 +36,8 @@ internal static class EveSsoTests
     {
         AssertEx.Equal("974ee42083934a099d9d11bc720a24cb", EveSsoDefaults.ClientId);
         AssertEx.Equal("https://localhost:8001/sso/callback/", EveSsoDefaults.RedirectUri);
-        AssertEx.Equal(22, EveSsoDefaults.EnabledScopes.Count);
-        AssertEx.Equal(22, EveSsoDefaults.EnabledScopes.Distinct().Count());
+        AssertEx.Equal(24, EveSsoDefaults.EnabledScopes.Count);
+        AssertEx.Equal(24, EveSsoDefaults.EnabledScopes.Distinct().Count());
         AssertEx.Equal("publicData", EveSsoDefaults.EnabledScopes[0]);
         AssertEx.Equal("esi-industry.read_corporation_mining.v1", EveSsoDefaults.EnabledScopes[^1]);
         AssertEx.True(EveSsoDefaults.EnabledScopes.Contains("esi-markets.structure_markets.v1"));
@@ -50,7 +50,7 @@ internal static class EveSsoTests
             AssertEx.Equal(EveSsoDefaults.ClientId, options.ClientId);
             AssertEx.Equal(EveSsoDefaults.RedirectUri, options.RedirectUri.AbsoluteUri);
             AssertEx.Equal("unit-test-secret", options.ClientSecret);
-            AssertEx.Equal(22, options.Scopes.Count);
+            AssertEx.Equal(24, options.Scopes.Count);
             Environment.SetEnvironmentVariable(variable, null);
             AssertEx.Throws<InvalidOperationException>(() => EveSsoOptions.FromEnvironment(variable));
         }

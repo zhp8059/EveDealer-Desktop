@@ -191,7 +191,7 @@ public sealed class TradeEngine
             var hasHist = hist.TryGetValue(tid, out var h);
             bool known=historyFreshness!.TryGetValue(tid,out var source) && source.Fetched>0 &&
                 source.Fetched<=now && source.Expires>source.Fetched;
-            bool current=known && source.Expires>now;
+            bool current=MarketFreshness.HistoryCurrent(source.Fetched,source.Expires,now);
             double? daily = hasHist ? h.DailyVolume : current ? 0 : null;
             double? avg30 = hasHist ? h.WeightedAvg : null;
 
@@ -284,13 +284,12 @@ public sealed class TradeEngine
             }
 
             var notes = new List<string>();
-            long itemValidUntil=validUntil;
+            // Both modes use history for the abnormal-price check. Unknown history has no loading window.
+            long itemValidUntil=known ? Math.Min(validUntil,source.Expires-1) : 0;
             if(preview) notes.Add("单件试算·待核验");
             else if(p.ListingMode)
             {
-                // Quote deadlines are inclusive, the history expiry is the first invalid second.
-                itemValidUntil=Math.Min(validUntil,historyFreshness![tid].Expires-1);
-                if(!legacyListing && historyFreshness[tid].Expires<=now)notes.Add("历史过期·仅回放");
+                if(!legacyListing && !current)notes.Add("历史过期·仅回放");
                 notes.Add("挂单估算");
             }
             if (!synchronized) notes.Add("两站不同步");
@@ -298,8 +297,7 @@ public sealed class TradeEngine
             if (abnormal && !legacyListing) notes.Add("异常价");
             if (!p.ListingMode)
             {
-                if (!daily.HasValue) notes.Add("缺历史");
-                else if (!current) notes.Add(known ? "历史过期" : "历史未核验");
+                if (!current) notes.Add(known ? "历史过期·不装货" : hasHist ? "历史未核验·不装货" : "缺历史·不装货");
                 else if (daily==0) notes.Add("近30天无成交");
             }
 

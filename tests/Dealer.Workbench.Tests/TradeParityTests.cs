@@ -211,8 +211,8 @@ internal sealed class TradeParityReport
             var a = Assert.Single(main.Opportunities); var b = Assert.Single(wb.Deals);
             Near(3, a.Quantity, "budget main qty"); Near(30, a.TotalCost, "budget main cost"); Near(30, a.NetProfit, "budget main net"); Near(100, a.RoiPercent, "budget main ROI"); Near(10, a.ProfitPerM3, "budget main density"); Near(3, a.TotalVolume, "budget main space");
             Same(b, 3, 30, 30, 100, 10, 3, "budget workbench");
-            Assert.Null(a.DailyVolume); Assert.Null(a.EstimatedDays); Assert.Equal("缺历史", a.Note); Assert.Null(b.Daily); Assert.Null(b.SellDays); Assert.Equal("缺成交历史", b.Note);
-            lines.Add(new("即时成交", "预算不足且无历史：买10×10，卖20×10，现金35，货舱10，体积1，税费0", MainResult(main), WorkbenchResult(wb), "同为预算约束的3件部分成交；缺历史不阻止即时成交，仅提示文案不同（缺历史/缺成交历史），预计天数均不可用"));
+            Assert.Null(a.DailyVolume); Assert.Null(a.EstimatedDays); Assert.Equal("缺历史·不装货", a.Note); Assert.False(a.CanLoad(DateTimeOffset.UtcNow.ToUnixTimeSeconds())); Assert.Null(b.Daily); Assert.Null(b.SellDays); Assert.Equal("缺成交历史", b.Note);
+            lines.Add(new("即时成交", "预算不足且无历史：买10×10，卖20×10，现金35，货舱10，体积1，税费0", MainResult(main), WorkbenchResult(wb), "两端均可按预算撮合 3 件，预计天数未知。主程序会将缺历史商品排除在装货清单外。"));
         }
 
         var cargo = new SyntheticMarketCase("货舱不足", [ordinary],
@@ -312,7 +312,7 @@ internal sealed class TradeParityReport
         {
             var p = MainParams(8105.40m, 100, 0.5m, 0, 1m); var main = m.MainScan(p); var wb = m.WorkbenchScan(new Limits(8105.40m, 100, 0.5m, 0, 1m));
             var a = Assert.Single(main.Opportunities); var b = Assert.Single(wb.Deals);
-            Assert.Equal(15, a.Quantity); Near(8105.40, a.TotalCost, "precision main cost"); Near(461.40075, a.NetProfit, "precision main net"); Assert.Equal("缺历史", a.Note);
+            Assert.Equal(15, a.Quantity); Near(8105.40, a.TotalCost, "precision main cost"); Near(461.40075, a.NetProfit, "precision main net"); Assert.Equal("缺历史·不装货", a.Note); Assert.False(a.CanLoad(DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
             Same(b, 15, 8105.40, 461.40075, 461.40075 / 8105.40 * 100, 461.40075 / 60, 60, "precision workbench"); Assert.Equal("缺成交历史", b.Note);
             lines.Add(new("即时成交", "数值精度边界·少装一件：物品体积4，起点卖536.36×50、min_volume4；终点买573.99×100；现金8105.40，货舱100 m³，税0.5%，滑点0，运费1 ISK/m³，无历史", MainResult(main), WorkbenchResult(wb), "每件含运费 540.36，预算 8105.40，两端均成交 15 件。"));
         }

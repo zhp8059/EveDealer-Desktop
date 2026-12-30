@@ -4,7 +4,7 @@ public sealed record BattleSides(int Version,Guid Snapshot,Dictionary<string,int
     Dictionary<string,int> Manual,Dictionary<long,int> Overrides,string[] Labels)
 {
     public int Side(Loss loss) => Overrides.TryGetValue(loss.Id,out int side)?side:Side(loss.Victim.Org);
-    public int Side(string org) => Manual.GetValueOrDefault(org,Auto.GetValueOrDefault(org));
+    public int Side(string org) => org.StartsWith("联盟 #",StringComparison.Ordinal) ? Manual.GetValueOrDefault(org,Auto.GetValueOrDefault(org)) : 0;
     public void Check(Guid id)
     {
         if(Version!=1 || Snapshot!=id || Auto==null || Manual==null || Overrides==null || Labels is not {Length:6} || Labels.Any(x=>string.IsNullOrWhiteSpace(x) || x.Length>18)

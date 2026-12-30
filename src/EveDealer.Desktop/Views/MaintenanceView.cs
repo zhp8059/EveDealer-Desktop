@@ -559,30 +559,29 @@ public sealed class MaintenanceView : UserControl
 
         var payload = new Dictionary<string, object?>
         {
-            ["dark_ui"] = _services.Config.DarkTheme,
             ["origin_region"] = _services.Config.DefaultOriginRegion,
             ["destination_region"] = _services.Config.DefaultDestinationRegion
         };
         File.WriteAllText(
             dlg.FileName,
             JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true }));
-        _statsLabel.Text = "已导出主题、起点和终点星域，不含角色及授权";
+        _statsLabel.Text = "已导出起点和终点星域，不含角色及授权";
     }
 
-    internal static (bool Dark, int Origin, int Destination) ReadPreferences(string json, AppConfig config)
+    internal static (int Origin, int Destination) ReadPreferences(string json, AppConfig config)
     {
         using var doc = JsonDocument.Parse(json);
         if (doc.RootElement.ValueKind != JsonValueKind.Object)
             throw new InvalidDataException("不支持的偏好文件");
 
-        var next = (Dark: config.DarkTheme, Origin: config.DefaultOriginRegion, Destination: config.DefaultDestinationRegion);
+        var next = (Origin: config.DefaultOriginRegion, Destination: config.DefaultDestinationRegion);
         var seen = new HashSet<string>();
         foreach (var prop in doc.RootElement.EnumerateObject())
         {
             if (prop.Name is "route_watch" or "favorite_ids" or "dash_hidden" or "dash_days" or "dash_chart") continue;
             if (!seen.Add(prop.Name)) throw new InvalidDataException($"重复偏好项 {prop.Name}");
             if (prop.Name == "dark_ui" && prop.Value.ValueKind is JsonValueKind.True or JsonValueKind.False)
-                next.Dark = prop.Value.GetBoolean();
+                continue;
             else if (prop.Name is "origin_region" or "destination_region" && prop.Value.ValueKind == JsonValueKind.Number &&
                      prop.Value.TryGetInt32(out var id) && AppConfig.Hubs.ContainsKey(id))
             {
@@ -591,7 +590,7 @@ public sealed class MaintenanceView : UserControl
             }
             else throw new InvalidDataException($"不支持的偏好项或值 {prop.Name}");
         }
-        if (seen.Count == 0) throw new InvalidDataException("文件中没有可导入的主题或星域。");
+        if (!seen.Contains("origin_region") && !seen.Contains("destination_region")) throw new InvalidDataException("文件中没有可导入的星域。");
         return next;
     }
 
@@ -603,19 +602,18 @@ public sealed class MaintenanceView : UserControl
         {
             var config = _services.Config;
             var next = ReadPreferences(File.ReadAllText(dlg.FileName), config);
-            if (MessageBox.Show("只导入主题、起点和终点星域，忽略旧版工作台专用项。确认覆盖？", "导入偏好",
+            if (MessageBox.Show("只导入起点和终点星域，忽略旧版工作台专用项。确认覆盖？", "导入偏好",
                     MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes)
                 return;
 
-            var previous = (config.DarkTheme, config.DefaultOriginRegion, config.DefaultDestinationRegion);
-            (config.DarkTheme, config.DefaultOriginRegion, config.DefaultDestinationRegion) = next;
+            var previous = (config.DefaultOriginRegion, config.DefaultDestinationRegion);
+            (config.DefaultOriginRegion, config.DefaultDestinationRegion) = next;
             try { config.Save(_services.ConfigPath); }
             catch
             {
-                (config.DarkTheme, config.DefaultOriginRegion, config.DefaultDestinationRegion) = previous;
+                (config.DefaultOriginRegion, config.DefaultDestinationRegion) = previous;
                 throw;
             }
-            if (previous.DarkTheme != config.DarkTheme) ((App)Application.Current).ApplyTheme(config.DarkTheme);
             _statsLabel.Text = "已导入偏好，星域设置在重启后生效。";
         }
         catch (Exception ex)

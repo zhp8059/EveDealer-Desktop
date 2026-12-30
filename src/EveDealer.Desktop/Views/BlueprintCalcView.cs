@@ -152,12 +152,17 @@ public sealed class BlueprintCalcView : UserControl
     {
         internal Func<int,BitmapImage?>? IconLoader {get;init;}
         public BitmapImage? Icon=>IconLoader?.Invoke(TypeId);
+        // UI Automation requests the row name. The generated record text would also evaluate Icon.
+        public override string ToString() => $"{Name}，需求 {RequiredQty:N0}，{SourceLabel}";
     }
 
     private sealed record SkillRowVm(
         int SkillId,
         string SkillName,
-        string LevelText);
+        string LevelText)
+    {
+        public override string ToString() => LevelText == "-" ? SkillName : $"{SkillName} {LevelText}";
+    }
 
     internal void RefreshFees()=>SettingsView.SetFees(_services,_host,_salesTaxBox,_brokerFeeBox,false);
 
@@ -176,6 +181,8 @@ public sealed class BlueprintCalcView : UserControl
         BuildMaterialsGridColumns();
         BuildSkillsGridColumns();
         BusinessWorkspace.UseFlatRows(_materialsGrid);
+        // Each realized material row can load an icon. Limit off-screen work on long bills.
+        VirtualizingPanel.SetCacheLength(_materialsGrid, new VirtualizationCacheLength(0, 0.25));
         BusinessWorkspace.UseFlatRows(_skillsGrid);
         var cell = PilotHubView.CenteredCell();
         foreach (var column in _materialsGrid.Columns.Concat(_skillsGrid.Columns).OfType<DataGridTextColumn>())
@@ -223,15 +230,16 @@ public sealed class BlueprintCalcView : UserControl
         product.SelectionChanged+=(_,_)=>ClearResult();
     }
 
-    private void ClearResult()
+    private void ClearResult(string title = "参数已更改，请重新计算", string fees = "", string footer = "")
     {
         _lastResult=null;
-        _materialsGrid.ItemsSource=_skillsGrid.ItemsSource=null;
+        if (_materialsGrid.Items.Count != 0) BusinessWorkspace.RefreshRows<MaterialRowVm>(_materialsGrid, [], row => row.TypeId);
+        if (_skillsGrid.Items.Count != 0) BusinessWorkspace.RefreshRows<SkillRowVm>(_skillsGrid, [], row => row.SkillId);
         copyNet.IsEnabled=_btnCopyMultibuy.IsEnabled=_btnAddPlan.IsEnabled=false;
         ResetSummaryDisplay();
-        _calcTitle.Text="参数已更改，请重新计算";
-        _feeInfoText.Text="";
-        _footerText.Text="";
+        _calcTitle.Text=title;
+        _feeInfoText.Text=fees;
+        _footerText.Text=footer;
     }
 
     internal void UseBlueprint(int typeId,string source,int me,int te,int? copyRuns)
@@ -242,8 +250,7 @@ public sealed class BlueprintCalcView : UserControl
         if(_blueprintCombo.SelectedItem is not BlueprintOption bp || bp.BlueprintTypeId!=typeId)
         {
             _blueprintCombo.SelectedIndex=-1;
-            ClearResult();
-            _calcTitle.Text=$"#{typeId} 缺少制造或反应配方";
+            ClearResult($"#{typeId} 缺少制造或反应配方");
             return;
         }
         _meBox.Text=me.ToString();
@@ -262,15 +269,8 @@ public sealed class BlueprintCalcView : UserControl
         if (reload && _services.IndustryStore.CountBlueprints() == 0)
         {
             _blueprintCombo.ItemsSource = null;
-            _lastResult = null;
-            _materialsGrid.ItemsSource = null;
-            _skillsGrid.ItemsSource = null;
-            copyNet.IsEnabled = _btnCopyMultibuy.IsEnabled = false;
-            _btnAddPlan.IsEnabled = false;
-            ResetSummaryDisplay();
-            _calcTitle.Text = "本地尚无蓝图 SDE 数据，请先在「设置」页导入 SDE 数据";
-            _feeInfoText.Text = "费用构成：缺少蓝图配方数据";
-            _footerText.Text = "蓝图计算：未检测到 SDE 蓝图数据";
+            ClearResult("本地尚无蓝图 SDE 数据，请先在「设置」页导入 SDE 数据",
+                "费用构成：缺少蓝图配方数据", "蓝图计算：未检测到 SDE 蓝图数据");
             return;
         }
 
@@ -337,6 +337,7 @@ public sealed class BlueprintCalcView : UserControl
         // 第一行：蓝图搜索、下拉选择、活动类型、价格星域
         var row1 = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
         row1.Children.Add(Lbl("搜索蓝图 "));
+        BusinessWorkspace.BindSearch(this, _searchBox);
         _searchBox.KeyDown += (_, e) =>
         {
             if (e.Key == Key.Enter)
@@ -462,7 +463,7 @@ public sealed class BlueprintCalcView : UserControl
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
                 var token = await PilotDataView.Token(_services, id, PilotReads.Resource.Standings, timeout.Token);
                 var standings = await new PilotReads(_services.Esi).Standings(id, token, timeout.Token);
-                if (_host.ActiveCharacterId != id || !IsLoaded) return;
+                if (_host.ActiveCharacterId != id || !IsVisible) return;
                 var level = skills.FirstOrDefault(x => x.SkillId == 3446)?.ActiveLevel ?? 0;
                 _salesTaxBox.Text=MarketFees.Npc(skills.FirstOrDefault(x=>x.SkillId==16622)?.ActiveLevel??0,level).Sales.ToString("G",CultureInfo.InvariantCulture);
                 _brokerFeeBox.Text = PilotReads.JitaRate(standings, level).ToString("0.####", CultureInfo.InvariantCulture);
@@ -533,7 +534,7 @@ public sealed class BlueprintCalcView : UserControl
     {
         var iconCol = new DataGridTemplateColumn { Header = "", Width = 34, CanUserSort = false };
         var imgFactory = new FrameworkElementFactory(typeof(Image));
-        imgFactory.SetBinding(Image.SourceProperty, new Binding(nameof(MaterialRowVm.Icon)));
+        imgFactory.SetBinding(Image.SourceProperty, new Binding(nameof(MaterialRowVm.Icon)) { Mode = BindingMode.OneTime });
         imgFactory.SetValue(FrameworkElement.WidthProperty, 22.0);
         imgFactory.SetValue(FrameworkElement.HeightProperty, 22.0);
         imgFactory.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
@@ -545,7 +546,7 @@ public sealed class BlueprintCalcView : UserControl
         _materialsGrid.Columns.Add(new DataGridTextColumn
         {
             Header = "材料",
-            Binding = new Binding(nameof(MaterialRowVm.Name)),
+            Binding = new Binding(nameof(MaterialRowVm.Name)) { Mode = BindingMode.OneTime },
             Width = new DataGridLength(1, DataGridLengthUnitType.Star),
             MinWidth = 170
         });
@@ -557,7 +558,7 @@ public sealed class BlueprintCalcView : UserControl
         _materialsGrid.Columns.Add(new DataGridTextColumn
         {
             Header = "来源",
-            Binding = new Binding(nameof(MaterialRowVm.SourceLabel)),
+            Binding = new Binding(nameof(MaterialRowVm.SourceLabel)) { Mode = BindingMode.OneTime },
             Width = 68
         });
     }
@@ -567,13 +568,13 @@ public sealed class BlueprintCalcView : UserControl
         _skillsGrid.Columns.Add(new DataGridTextColumn
         {
             Header = "技能", MinWidth = 105,
-            Binding = new Binding(nameof(SkillRowVm.SkillName)),
+            Binding = new Binding(nameof(SkillRowVm.SkillName)) { Mode = BindingMode.OneTime },
             Width = new DataGridLength(1, DataGridLengthUnitType.Star)
         });
         _skillsGrid.Columns.Add(new DataGridTextColumn
         {
             Header = "要求 / 当前角色",
-            Binding = new Binding(nameof(SkillRowVm.LevelText)),
+            Binding = new Binding(nameof(SkillRowVm.LevelText)) { Mode = BindingMode.OneTime },
             Width = 156
         });
     }
@@ -612,9 +613,7 @@ public sealed class BlueprintCalcView : UserControl
         if (results.Count == 0)
         {
             _actionHint.Text = string.IsNullOrEmpty(query) ? "未找到蓝图" : $"未找到匹配「{query}」的蓝图";
-            ClearResult();
-            _calcTitle.Text=_actionHint.Text;
-            _footerText.Text = $"蓝图计算：搜索「{query}」无结果";
+            ClearResult(_actionHint.Text, footer: $"蓝图计算：搜索「{query}」无结果");
             return;
         }
 
@@ -668,14 +667,19 @@ public sealed class BlueprintCalcView : UserControl
         var timeBonus=Percent(_timeBonusBox);
         var costIndex=Percent(_costIndexBox);
         var bonus=Percent(_systemBonusBox);
+        var pilot=_host.ActiveCharacterId;
+        var prefs=SettingsView.Calculation(_services,pilot);
+        SettingsView.SetJobRate(_facilityTaxBox,prefs.Facility);
+        SettingsView.SetJobRate(_sccTaxBox,prefs.Scc);
         var facilityTax=Percent(_facilityTaxBox);
         var sccTax=Percent(_sccTaxBox);
         var salesTax=Percent(_salesTaxBox);
+        var alpha=prefs.Alpha;
         var brokerFee=Percent(_brokerFeeBox);
         if(new[]{matBonus,timeBonus,costIndex,bonus,facilityTax,sccTax,salesTax,brokerFee}.Any(v=>!double.IsFinite(v)||v<0||v>100)
-            || matBonus>=100 || timeBonus>=100 || salesTax+brokerFee>=100 || facilityTax>10 || facilityTax+sccTax>=100)
+            || matBonus>=100 || timeBonus>=100 || salesTax+brokerFee>=100 || facilityTax>10 || facilityTax+sccTax+alpha>=100)
         {
-            _actionHint.Text="设施税最高 10%，费率合计、材料和时间加成须低于 100%";
+            _actionHint.Text="设施税最高 10%，设施税、SCC 和 Alpha 合计须低于 100%，请核对销售费率及材料、时间加成。";
             return false;
         }
 
@@ -688,12 +692,11 @@ public sealed class BlueprintCalcView : UserControl
         {
             _actionHint.Text="原料和产品价格比例应大于 0 且不超过 1,000%。";return false;
         }
-        var pilot=_host.ActiveCharacterId;
         var permitted=pilot.HasValue && _services.Db.ListPilots(true).Any(p=>p.CharacterId==pilot &&
             p.Scopes.Split(' ').Contains("esi-skills.read_skills.v1"));
         var levels=permitted?_services.Characters.GetSkills(pilot).ToDictionary(x=>x.SkillId,x=>x.ActiveLevel):null;
-        var prefs=SettingsView.Calculation(_services,_host.ActiveCharacterId);
-        var alpha=prefs.Alpha;
+        if (levels is { Count: 0 } && !_services.Characters.SnapshotTimes().ContainsKey((pilot!.Value, "skills")))
+            levels = null;
         if(activity=="reaction" && _tatara.IsChecked==true)timeBonus=100-(100-timeBonus)*.75;
         var index=_costIndexBox.Tag as IndustryIndex;
         if(index!=null)
@@ -721,16 +724,9 @@ public sealed class BlueprintCalcView : UserControl
 
         if (res is null)
         {
-            _lastResult = null;
-            _materialsGrid.ItemsSource = null;
-            _skillsGrid.ItemsSource = null;
-            copyNet.IsEnabled = _btnCopyMultibuy.IsEnabled = false;
-            _btnAddPlan.IsEnabled = false;
-            ResetSummaryDisplay();
             var actText = activity.Equals("reaction", StringComparison.OrdinalIgnoreCase) ? "反应" : "制造";
-            _calcTitle.Text = $"「{bp.Name}」不支持「{actText}」活动，请切换活动类型";
-            _feeInfoText.Text = "费用构成：无可用配方";
-            _footerText.Text = $"蓝图计算：{bp.Name} 在当前活动下无配方";
+            ClearResult($"「{bp.Name}」不支持「{actText}」活动，请切换活动类型",
+                "费用构成：无可用配方", $"蓝图计算：{bp.Name} 在当前活动下无配方");
             return false;
         }
 
@@ -742,51 +738,50 @@ public sealed class BlueprintCalcView : UserControl
         var actLabel = res.Activity.Equals("reaction", StringComparison.OrdinalIgnoreCase) ? "反应" : "制造";
         _calcTitle.Text = $"{res.ProductName} ×{res.ProductQuantity:N0}  ←  {res.BlueprintName}（{actLabel} · ME {res.Me} / TE {res.Te} / {res.Runs} 流程）";
 
-        // 费用构成明细
-        var sysFee = res.Eiv * (costIndex / 100.0)*(1-bonus/100);
-        var facFee = res.Eiv * (facilityTax / 100.0);
-        var sccFee = res.Eiv * (sccTax / 100.0);
-        _feeInfoText.Text =
-            $"{(index?.Label??"手工指数")} · {(res.HasAdjustedPrices?"调整价":"调整价缺失或过期，按材料单价参考")} EIV {FormatIsk(res.Eiv)}  |  " +
-            $"系统费用({costIndex:0.######}% 减免 {bonus:G}%) {FormatIsk(sysFee)}  |  " +
-            $"设施税({facilityTax:0.##}%) {FormatIsk(facFee)}  |  " +
-            $"SCC({sccTax:0.##}%) {FormatIsk(sccFee)}  |  " +
-            $"Alpha {alpha:G}% · 安装费合计 {FormatIsk(res.InstallFee)} · 单价试算，采购预算见规划";
-
-        // 汇总 KPI
         var unitCost = res.ProductQuantity > 0 ? res.TotalCost / res.ProductQuantity : 0;
+        var feeText=(index?.Label??"手工指数")+" · "+
+            (res.HasAdjustedPrices?$"未减免材料 EIV {FormatIsk(res.Eiv)}":"调整价缺失或过期");
+        if(res.InstallationKnown)
+        {
+            var sysFee=res.Eiv*(costIndex/100)*(1-bonus/100);
+            feeText+=$" · 星系费 {costIndex:0.########}%（减免 {bonus:G}%）{sysFee:N2}"+
+                $" · 设施税 {facilityTax:G}% {res.Eiv*(facilityTax/100):N2} · SCC {sccTax:G}% {res.Eiv*(sccTax/100):N2}"+
+                $" · Alpha {alpha:G}% {res.Eiv*(alpha/100):N2} · 安装费合计 {FormatIsk(res.InstallFee)}";
+            if(res.MaterialsPriced)
+                feeText+=$"\n单价试算（ISK）　材料 {res.MaterialCost:N2} + 安装费 {res.InstallFee:N2} = {res.TotalCost:N2} · 单件成本 {res.TotalCost:N2}"+
+                    $" ÷ {res.ProductQuantity:N0} 件 = {unitCost:N2} / 件 · 采购预算见生产规划";
+        }
+        else feeText+=" · 安装费待核，请核对星系指数和调整价";
+
         var totalVol = res.Materials.Sum(m => m.TotalVolume);
 
-        _valMatCost.Text = FormatIskShort(res.MaterialCost);
-        _valInstallFee.Text = FormatIskShort(res.InstallFee);
-        _valTotalCost.Text = FormatIskShort(res.TotalCost);
-        _valUnitCost.Text = FormatIskShort(unitCost);
+        var missingCost = !res.MaterialsPriced ? "缺价" : !res.InstallationKnown ? "待核" : null;
+        _valMatCost.Text = res.MaterialsPriced ? FormatIskShort(res.MaterialCost) : "缺价";
+        _valInstallFee.Text = res.InstallationKnown ? FormatIskShort(res.InstallFee) : "待核";
+        _valTotalCost.Text = missingCost ?? FormatIskShort(res.TotalCost);
+        _valUnitCost.Text = missingCost ?? FormatIskShort(unitCost);
         _valUnitPrice.Text = res.UnitProductPrice > 0 ? FormatIskShort(res.UnitProductPrice) : "无行情";
-        _valGrossRev.Text = FormatIskShort(res.GrossRevenue);
-        _valNetRev.Text = FormatIskShort(res.NetRevenue);
-        _valProfit.Text = FormatSignedIskShort(res.Profit);
-        _valRoi.Text = $"{res.RoiPercent:+0.00;-0.00;0.00}%";
-        _valIskPerHour.Text = FormatSignedIskShort(res.IskPerHour);
+        _valGrossRev.Text = res.UnitProductPrice > 0 ? FormatIskShort(res.GrossRevenue) : "—";
+        _valNetRev.Text = res.UnitProductPrice > 0 ? FormatIskShort(res.NetRevenue) : "—";
+        _valProfit.Text = res.CanEstimateProfit ? FormatSignedIskShort(res.Profit) : "—";
+        _valRoi.Text = res.CanEstimateProfit ? $"{res.RoiPercent:+0.00;-0.00;0.00}%" : "—";
+        _valIskPerHour.Text = res.CanEstimateProfit ? FormatSignedIskShort(res.IskPerHour) : "—";
         _valTime.Text = FormatDuration(res.TimeSeconds);
         _valVolume.Text = $"{totalVol:N2} m³";
 
-        if(!res.InstallationKnown)_valInstallFee.Text=_valTotalCost.Text=_valUnitCost.Text="待核";
-        if(!res.MaterialsPriced)
-        {
-            _valMatCost.Text=_valTotalCost.Text=_valUnitCost.Text="缺价";
-            if(!res.InstallationKnown)_valInstallFee.Text="待核";
-            _feeInfoText.Text=(index?.Label??"手工指数")+" · 缺价材料 · "+string.Join("、",res.Materials.Where(m=>m.UnitPrice<=0).Select(m=>m.Name));
-        }
+        if (!res.MaterialsPriced)
+            feeText+=" · 缺价材料 · "+string.Join("、",res.Materials.Where(m=>m.UnitPrice<=0).Select(m=>m.Name));
         if((IndustryEngine.Pricing)product.SelectedIndex==IndustryEngine.Pricing.Buy)
-            _feeInfoText.Text+=res.UnitProductPrice>0?" · 成品即时出售按逐档均价，手工价优先":" · 成品买盘不足或报价无效";
-        if(res.UnitProductPrice<=0) _valGrossRev.Text=_valNetRev.Text="—";
-        if(!res.CanEstimateProfit) _valProfit.Text=_valRoi.Text=_valIskPerHour.Text="—";
+            feeText+=res.UnitProductPrice>0?" · 成品即时出售按逐档均价，手工价优先":" · 成品买盘不足或报价无效";
+        _feeInfoText.Text = feeText;
+
         var profitBrushKey = res.Profit >= 0 ? "PositiveBrush" : "DangerBrush";
         _valProfit.SetResourceReference(TextBlock.ForegroundProperty, profitBrushKey);
         _valRoi.SetResourceReference(TextBlock.ForegroundProperty, profitBrushKey);
         _valIskPerHour.SetResourceReference(TextBlock.ForegroundProperty, profitBrushKey);
 
         // 材料清单
+        Func<int, BitmapImage?> loadIcon = _services.GetIconImage;
         var matRows = res.Materials.Select(m => new MaterialRowVm(
             m.TypeId,
             m.Name,
@@ -795,22 +790,20 @@ public sealed class BlueprintCalcView : UserControl
             m.UnitPrice>0?m.UnitPrice:null,
             m.UnitPrice>0?m.TotalCost:null,
             m.TotalVolume,
-            m.HasBlueprint ? "可自制" : "原料"){IconLoader=_services.GetIconImage}).ToList();
-        if (_materialsGrid.ItemsSource is not List<MaterialRowVm> oldMaterials || !oldMaterials.SequenceEqual(matRows))
-            _materialsGrid.ItemsSource = matRows;
+            m.HasBlueprint ? "可自制" : "原料") { IconLoader = loadIcon }).ToList();
+        BusinessWorkspace.RefreshRows(_materialsGrid, matRows, row => row.TypeId);
 
         // 所需技能
-        string Active(int id)=>pilot==null?"未选角色":levels==null?"无技能权限":
+        string Active(int id)=>pilot==null?"未选角色":!permitted?"无技能权限":levels==null?"技能未同步":
             levels.TryGetValue(id,out var level)?$"缓存 Lv.{level}":"无记录";
         var skillRows = res.Skills.Count > 0
             ? res.Skills.Select(s => new SkillRowVm(s.SkillId, s.SkillName, $"Lv.{s.RequiredLevel} / {Active(s.SkillId)}")).ToList()
             : [new SkillRowVm(0, "SDE 未列技能要求", "-")];
-        if (_skillsGrid.ItemsSource is not List<SkillRowVm> oldSkills || !oldSkills.SequenceEqual(skillRows))
-            _skillsGrid.ItemsSource = skillRows;
+        BusinessWorkspace.RefreshRows(_skillsGrid, skillRows, row => row.SkillId);
 
         var hubName = (_regionCombo.SelectedItem as HubInfo)?.ShortName ?? "吉他";
         _actionHint.Text = "";
-        _footerText.Text = $"{(activity=="reaction"?"反应仅报价，需低安、零安或虫洞的在线反应设施 · ":"")}{(levels==null?"未计角色技能":"有效技能快照")} · 参数来自{_parameterSource} · {(_copyRuns.HasValue?$"拷贝上限 {_copyRuns} · ":"")}SDE {_services.Db.GetSdeMeta("build_number","未知")} · {res.ProductName}（{res.Materials.Count} 种材料，{res.Skills.Count} 项技能，计价星域：{hubName}）";
+        _footerText.Text = $"{(activity=="reaction"?"反应仅报价，需低安、零安或虫洞的在线反应设施 · ":"")}{(levels==null?"未计角色技能":"按缓存技能计算")} · 参数来自{_parameterSource} · {(_copyRuns.HasValue?$"拷贝上限 {_copyRuns} · ":"")}SDE {_services.Db.GetSdeMeta("build_number","未知")} · {res.ProductName}（{res.Materials.Count} 种材料，{res.Skills.Count} 项技能，计价星域：{hubName}）";
         return true;
     }
 
@@ -930,7 +923,7 @@ public sealed class BlueprintCalcView : UserControl
             Note: $"产物：{_lastResult.ProductName} ×{_lastResult.ProductQuantity:N0}");
 
         var id = _services.IndustryStore.AddProductionPlan(item);
-        _actionHint.Text = $"已加入生产规划（#{id}：{_lastResult.BlueprintName} ×{_lastResult.Runs} 流程）";
+        _actionHint.Text = $"已加入生产规划（#{id} · {_lastResult.BlueprintName} ×{_lastResult.Runs} 流程）。规划按设置重新计费，启用星系费用时使用吉他指数。";
     }
 
     private readonly CheckBox _tatara=new(){Content="反应·Tatara 工时 ×0.75",ToolTip="手动时间加成请勿重复计入此建筑加成"};
@@ -940,8 +933,8 @@ public sealed class BlueprintCalcView : UserControl
         SettingsView.SetFees(_services,_host,_salesTaxBox,_brokerFeeBox);
         materials.SelectedIndex=p.PriceIndex(p.MaterialPriceSource);
         product.SelectedIndex=p.PriceIndex(p.ProductPriceSource);
-        _facilityTaxBox.Text=p.Facility.ToString("G",CultureInfo.InvariantCulture);
-        _sccTaxBox.Text=p.Scc.ToString("G",CultureInfo.InvariantCulture);
+        SettingsView.SetJobRate(_facilityTaxBox,p.Facility,reset:true);
+        SettingsView.SetJobRate(_sccTaxBox,p.Scc,reset:true);
         DefaultIndex(p);
     }
 
@@ -1046,7 +1039,7 @@ public sealed class BlueprintCalcView : UserControl
         return new DataGridTextColumn
         {
             Header = header,
-            Binding = new Binding(bindingPath) { StringFormat = format },
+            Binding = new Binding(bindingPath) { Mode = BindingMode.OneTime, StringFormat = format },
             Width = width
         };
     }

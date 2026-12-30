@@ -12,19 +12,19 @@ namespace EveDealer.Desktop.Tests;
 
 public sealed class BattleComparisonTests
 {
-    static BattleSides Sides()=>new(1,Guid.Empty,new(){["联盟 #101"]=1,["军团 #22"]=2},[],[],
+    static BattleSides Sides()=>new(1,Guid.Empty,new(){["联盟 #101"]=1,["联盟 #102"]=2},[],[],
         ["未分类","第一方","第二方","第三方","第四方","第五方"]);
 
     static Loss[] Records()
     {
         var t=DateTimeOffset.UnixEpoch;
         var a=new Pilot(1,11,101,100,80);
-        var b=new Pilot(2,22,0,200,40);
+        var b=new Pilot(2,22,102,200,40);
         return [
             new(1,"",t,42,300,a,null,[b,new(0,0,0,0,40)]),
             new(2,"",t.AddSeconds(20),42,600,b,null,[a with {Ship=101}]),
             new(3,"",t.AddSeconds(30),42,100,a,null,[b]),
-            new(4,"",t.AddMinutes(2),42,1000,new(0,22,0,300,80),null,[a])
+            new(4,"",t.AddMinutes(2),42,1000,new(0,22,102,300,80),null,[a])
         ];
     }
 
@@ -72,7 +72,7 @@ public sealed class BattleComparisonTests
         Assert.Equal("已知 80",BattleComparison.Output(report.Teams[1]));
         Assert.Equal("未知",BattleComparison.Output(report.Fleet[(1,100)]));
         events[0]=events[0] with {Victim=events[0].Victim with {DamageKnown=false},
-            Attackers=[new(2,22,0,200,0,DamageKnown:false)]};
+            Attackers=[new(2,22,102,200,0,DamageKnown:false)]};
         report=Read(sides,events);
         Assert.False(report.Teams[2].UnknownTarget);
         Assert.Equal("已知 40",BattleComparison.Output(report.Teams[2]));
@@ -139,11 +139,12 @@ public sealed class BattleComparisonTests
         board.Locate.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         Assert.Equal(2,board.Target!.Id);
         board.Composition.IsChecked=true;
-        board.LeftGroup.SelectedIndex=2;
+        Assert.Equal(2,board.LeftGroup.Items.Count);
+        board.LeftGroup.SelectedIndex=1;
         Assert.Equal("联盟甲",Left(0).Name);
         Assert.Equal("联盟 #101",Left(1).Org);
-        Assert.Equal("阿甲",Left(2).Name);
-        Assert.Equal(100,Left(2).ShipId);
+        Assert.Equal("阿甲",Left(1).Name);
+        Assert.Equal(100,Left(1).ShipId);
         board.Damage.IsChecked=true;
         board.LeftSide.SelectedIndex=1;
         Assert.Equal(0,board.RightSide.SelectedIndex);

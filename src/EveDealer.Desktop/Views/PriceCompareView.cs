@@ -157,6 +157,7 @@ public sealed class PriceCompareView : UserControl
         _historySummary.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
         _footerText.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
 
+        BusinessWorkspace.BindSearch(this, _queryBox);
         _queryBox.KeyDown += (_, e) =>
         {
             if (e.Key == Key.Enter) _ = QueryOrderbookAsync();
@@ -527,18 +528,20 @@ public sealed class PriceCompareView : UserControl
         }
         // 显示本地缓存的近 30 天历史（如果有）
         var defaultReg = MarketSyncService.HistoryRegion(_services.Config.DefaultOriginRegion,row.TypeId);
-        var cachedHistory = _services.Db.GetTypeHistory(defaultReg,row.TypeId,out var fetched);
+        var cachedHistory = _services.Db.GetTypeHistory(defaultReg,row.TypeId,out var fetched,out var current);
         if (cachedHistory.Count > 0)
         {
             var hubName = defaultReg==19000001?"伊甸币全球市场":AppConfig.Hubs.TryGetValue(defaultReg, out var h) ? h.ShortName : $"星域 {defaultReg}";
+            var state=MarketFreshness.Daily(fetched,now);
+            if(!current && state==QuoteState.Current)state=QuoteState.Reference;
             var sum30 = TradeEngine.SummarizeHistory(cachedHistory).FirstOrDefault(s => s.Days == 30);
             var avgStr = sum30 is {WeightedAveragePrice:>0} ? sum30.WeightedAveragePrice.ToString("N2", CultureInfo.InvariantCulture) : "—";
             var volStr = sum30 is not null ? ProductAnalysisService.FormatCompact(sum30.DailyAverageVolume) : "—";
-            _historySummary.Text = $"历史（{hubName}）· {MarketFreshness.Label(MarketFreshness.Daily(fetched,now),fetched)} · 近30天有 {sum30?.RecordedDays??0} 天记录 · 30 天加权均价 {avgStr} ISK · 完整 UTC 日均 {sum30?.TotalVolume/30.0:N1} · 记录日均 {volStr}";
+            _historySummary.Text = $"历史（{hubName}）· {MarketFreshness.Label(state,fetched)} · 近30天有 {sum30?.RecordedDays??0} 天记录 · 30 天加权均价 {avgStr} ISK · 完整 UTC 日均 {sum30?.TotalVolume/30.0:N1} · 记录日均 {volStr}";
         }
         else
         {
-            _historySummary.Text = "近 30 天历史：本地暂无缓存，可点击「近 30 天历史」从 ESI 拉取。";
+            _historySummary.Text = current ? "已核对，暂无成交记录" : "本地暂无有效历史，可点击「近 30 天历史」从 ESI 拉取。";
         }
     }
 

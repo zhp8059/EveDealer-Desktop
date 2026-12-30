@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <R28Root Condition="'$(R28Root)'==''">$(MSBuildThisFileDirectory)../../R28</R28Root>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Tranquility.Modules.csproj" />
+    <ProjectReference Include="$(R28Root)/src/EveDealer.Desktop/EveDealer.Desktop.csproj" />
+  </ItemGroup>
+</Project>

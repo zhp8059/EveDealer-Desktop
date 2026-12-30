@@ -1034,11 +1034,11 @@ public sealed class DealerDb : IDisposable
         tx.Commit();
     }
 
-    public Dictionary<int, (long Fetched, long Expires)> LoadMarketHistoryFreshness(int regionId)
+    public Dictionary<int, (long Fetched, long Expires)> LoadMarketHistoryFreshness(int regionId,IReadOnlyList<int>? types=null)
     {
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
-        return HistoryFreshness(cmd,regionId);
+        return HistoryFreshness(cmd,regionId,types==null?null:System.Text.Json.JsonSerializer.Serialize(types));
     }
 
     static string HistoryTypeFilter(SqliteCommand cmd,string? ids)
@@ -1307,35 +1307,38 @@ public sealed class DealerDb : IDisposable
     public IReadOnlyList<MarketHistoryRow> GetTypeHistory(int regionId, int typeId)=>GetTypeHistory(regionId,typeId,out _);
 
     public IReadOnlyList<MarketHistoryRow> GetTypeHistory(int regionId,int typeId,out long fetched)
+        =>GetTypeHistory(regionId,typeId,out fetched,out _);
+
+    public IReadOnlyList<MarketHistoryRow> GetTypeHistory(int regionId,int typeId,out long fetched,out bool current)
     {
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
+        // Keep the sync stamp and rows in one snapshot, including a confirmed empty response.
         cmd.CommandText = """
-            SELECT region_id, type_id, date, average, highest, lowest, order_count, volume,
-                   (SELECT fetched FROM market_history_sync WHERE region_id=$reg AND type_id=$tid)
-            FROM market_history
-            WHERE region_id = $reg AND type_id = $tid
-            ORDER BY date DESC;
+            SELECT h.date, h.average, h.highest, h.lowest, h.order_count, h.volume, s.fetched, s.expires
+            FROM (SELECT $reg AS region_id, $tid AS type_id)
+            LEFT JOIN market_history_sync AS s USING(region_id, type_id)
+            LEFT JOIN market_history AS h USING(region_id, type_id)
+            ORDER BY h.date DESC;
             """;
         cmd.Parameters.AddWithValue("$reg", regionId);
         cmd.Parameters.AddWithValue("$tid", typeId);
         using var r = cmd.ExecuteReader();
         var list = new List<MarketHistoryRow>();
         fetched=0;
+        current=false;
         while (r.Read())
         {
-            if(list.Count==0 && !r.IsDBNull(8))fetched=r.GetInt64(8);
-            list.Add(new MarketHistoryRow(
-                r.GetInt32(0), r.GetInt32(1), r.GetString(2),
-                r.GetDouble(3), r.GetDouble(4), r.GetDouble(5),
-                r.GetInt64(6), r.GetInt64(7)));
+            if(list.Count==0 && !r.IsDBNull(6))
+            {
+                fetched=r.GetInt64(6);
+                current=Services.MarketFreshness.HistoryCurrent(fetched,r.GetInt64(7),DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            }
+            if(r.IsDBNull(0))break;
+            list.Add(new MarketHistoryRow(regionId,typeId,r.GetString(0),
+                r.GetDouble(1),r.GetDouble(2),r.GetDouble(3),r.GetInt64(4),r.GetInt64(5)));
         }
-        if(list.Count==0)
-        {
-            r.Close();
-            cmd.CommandText="SELECT fetched FROM market_history_sync WHERE region_id=$reg AND type_id=$tid AND fetched<=unixepoch() AND expires>unixepoch()";
-            fetched=Convert.ToInt64(cmd.ExecuteScalar());
-        }
+        if(list.Count==0 && !current)fetched=0;
         return list;
     }
 

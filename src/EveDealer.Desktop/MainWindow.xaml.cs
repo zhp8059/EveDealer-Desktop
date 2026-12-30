@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using MaoshaPort.Auth;
 using System.IO;
 using System.Windows;
@@ -29,6 +30,7 @@ public interface IHostNavigator
 public partial class MainWindow : Window, IHostNavigator
 {
     private readonly DesktopServices _services;
+    internal ContentControl PageHost;
     private readonly Dictionary<string, UserControl> _viewCache = new(StringComparer.Ordinal);
     private readonly HashSet<string> _loadedRoutes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Action> _pendingPilot = new(StringComparer.Ordinal);
@@ -54,13 +56,15 @@ public partial class MainWindow : Window, IHostNavigator
     {
         _services = services;
         InitializeComponent();
+        Width=Math.Min(Width,SystemParameters.WorkArea.Width);
+        Height=Math.Min(Height,SystemParameters.WorkArea.Height);
+        PageHost = DefaultHost;
         LoginButton.ToolTip = AppConfig.LoginNotice;
         ItemsView.AttachSuggestions(GlobalSearchBox,services,ExecuteGlobalSearch);
         TaskSelector.ItemsSource = _operations;
         SizeChanged += (_, args) => FitWindow(args.NewSize);
 
         if (services.RestoreStatus is string status) TaskLabel.Text = status;
-        DarkThemeCheck.IsChecked = _services.Config.DarkTheme;
         CompactRowsCheck.IsChecked = _services.Config.CompactRows;
         RefreshCharactersDropdown();
         observations.Tick+=SampleIntel;
@@ -80,9 +84,11 @@ public partial class MainWindow : Window, IHostNavigator
         Loaded += async (_, _) =>
         {
             if(SuppressStartupAutomation){RefreshDbStatus();return;}
+            if(ActiveCharacterId!=null)ApplyIntelAccess(new(null,true));
             await StartAfterUpdateAsync(ReleaseUpdate.Check,release=>UpdateAsync(false,release),async ()=>
             {
                 CheckIntel();
+                _=RestoreMonitors();
                 if(!await TryRunStartupMarketSyncAsync())RefreshDbStatus();
             });
         };
@@ -117,6 +123,7 @@ public partial class MainWindow : Window, IHostNavigator
     internal void ShowStar(long id)
     {
         const string key="星图与跳跃";
+        if(HiddenIntel(key)){StatusText.Text="当前登录状态下战况情报不可用";return;}
         NavigateToImmediate(key);
         if(_viewCache.GetValueOrDefault(key) is PortalView portal)portal.FocusStar(id);
     }
@@ -128,6 +135,7 @@ public partial class MainWindow : Window, IHostNavigator
     protected override void OnClosed(EventArgs e)
     {
         _closing = true;
+        CloseTools();
         observations.Stop();
         _updateCheck.Cancel();
         _membership?.Cancel();
@@ -163,7 +171,7 @@ public partial class MainWindow : Window, IHostNavigator
             panel.Children.Remove(page);
             _floating.Remove(key);
             if(_pendingViews.Remove(key))_loadedRoutes.Remove(route);
-            if (_closing) return;
+            if (_closing || changingTools) return;
             NavigateTo(page is AppraisalView tabs ? tabs.SelectedRoute : route);
             if (WindowState == WindowState.Minimized) WindowState=WindowState.Normal;
             Activate();
@@ -174,6 +182,7 @@ public partial class MainWindow : Window, IHostNavigator
         panel.Children.Add(page);
         window.Content=panel;
         window.PreviewKeyDown+=(_,args)=>{
+            if (TryFind(page,args)) return;
             if(args.Key==Key.D && Keyboard.Modifiers==(ModifierKeys.Control|ModifierKeys.Shift))
             {args.Handled=true;if (!args.IsRepeat) window.Close();}
         };
@@ -229,11 +238,14 @@ public partial class MainWindow : Window, IHostNavigator
 
     internal void ClearPilotPages()
     {
+        CloseTools();
         if(_viewCache.GetValueOrDefault("pilot-hub") is PilotHubView hub)hub.ClearPrivatePages();
     }
 
     private void CharacterChanged()
     {
+        CloseTools();
+        _=RestoreMonitors();
         foreach (var (route, view) in _viewCache.ToArray())
         {
             Action? select = view switch
@@ -300,11 +312,6 @@ public partial class MainWindow : Window, IHostNavigator
         ((App)Application.Current).ApplyRowDensity(CompactRowsCheck.IsChecked == true);
     }
 
-    private void OnThemeCheckChanged(object sender, RoutedEventArgs e)
-    {
-        if (_isInitializing) return;
-        ((App)Application.Current).ApplyTheme(DarkThemeCheck.IsChecked == true);
-    }
 
     bool narrow, shortWindow;
 
@@ -380,6 +387,15 @@ public partial class MainWindow : Window, IHostNavigator
         }
     }
 
+    private static bool TryFind(object? content, KeyEventArgs e)
+    {
+        if (e.Key != Key.F || Keyboard.Modifiers != ModifierKeys.Control ||
+            content is not UserControl page || !ApplicationCommands.Find.CanExecute(null, page)) return false;
+        ApplicationCommands.Find.Execute(null, page);
+        e.Handled = true;
+        return true;
+    }
+
     private void OnWindowKeyDown(object sender, KeyEventArgs e)
     {
         if (_awaitingUpdate) return;
@@ -394,6 +410,10 @@ public partial class MainWindow : Window, IHostNavigator
             ShowNavigation(false);
             MenuButton.Focus();
             e.Handled = true;
+        }
+        else if (TryFind(PageHost.Content, e))
+        {
+            if (narrow) ShowNavigation(false);
         }
         else if(e.Key==Key.L && Keyboard.Modifiers==ModifierKeys.Control)
         {
@@ -431,6 +451,82 @@ public partial class MainWindow : Window, IHostNavigator
         _loadedRoutes.Add("物品");
         SelectNavByTag("物品");
         NavigateTo("物品");
+    }
+
+    // Observe existing timers only during the offline window check. Do not wake inactive views.
+    internal sealed class IdleActivity : IDisposable
+    {
+        readonly MainWindow window;
+        readonly DataGrid? grid;
+        readonly DispatcherTimer[] timers;
+        public int Layouts { get; private set; }
+        public int LoadedRows { get; private set; }
+        public int UnloadedRows { get; private set; }
+        public int Ticks { get; private set; }
+
+        public IdleActivity(MainWindow window, DataGrid? grid)
+        {
+            this.window=window;
+            this.grid=grid;
+            const System.Reflection.BindingFlags flags=System.Reflection.BindingFlags.Instance |
+                System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
+            timers=window._viewCache.Values.Cast<object>().Append(window)
+                .SelectMany(view=>view.GetType().GetFields(flags)
+                    .Where(f=>f.FieldType==typeof(DispatcherTimer)).Select(f=>f.GetValue(view)))
+                .OfType<DispatcherTimer>().Distinct().ToArray();
+            window.Closed+=OnClosed;
+            foreach(var timer in timers)timer.Tick+=Tick;
+            window.LayoutUpdated+=Layout;
+            if(grid==null)return;
+            grid.LoadingRow+=LoadRow;
+            grid.UnloadingRow+=UnloadRow;
+        }
+
+        // GetCurrentThread returns a pseudo-handle valid only for the calling thread.
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+        static extern nint GetCurrentThread();
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true)]
+        static extern bool GetThreadTimes(nint thread,out long created,out long exited,out long kernel,out long user);
+
+        public TimeSpan UiCpuTime()
+        {
+            window.Dispatcher.VerifyAccess();
+            if(!GetThreadTimes(GetCurrentThread(),out _,out _,out var kernel,out var user))
+                throw new System.ComponentModel.Win32Exception();
+            return TimeSpan.FromTicks(kernel+user);
+        }
+
+        void OnClosed(object? sender,EventArgs e)=>Dispose();
+        void Tick(object? sender,EventArgs e)=>Ticks++;
+        long? layoutOrigin;
+        public List<long> LayoutOffsetsMs { get; } = new();
+        void Layout(object? sender,EventArgs e)
+        {
+            Layouts++;
+            if(layoutOrigin is long origin)
+                LayoutOffsetsMs.Add((long)Stopwatch.GetElapsedTime(origin).TotalMilliseconds);
+        }
+        void LoadRow(object? sender,DataGridRowEventArgs e)=>LoadedRows++;
+        void UnloadRow(object? sender,DataGridRowEventArgs e)=>UnloadedRows++;
+        public void Reset(long? origin=null)
+        {
+            Layouts=LoadedRows=UnloadedRows=Ticks=0;
+            layoutOrigin=origin;
+            LayoutOffsetsMs.Clear();
+        }
+        public override string ToString()=>
+            $"layouts={Layouts} rowLoads={LoadedRows} rowUnloads={UnloadedRows} ticks={Ticks} timers={timers.Length} enabled={timers.Count(t=>t.IsEnabled)} rows={grid?.Items.Count??0}";
+
+        public void Dispose()
+        {
+            window.Closed-=OnClosed;
+            foreach(var timer in timers)timer.Tick-=Tick;
+            window.LayoutUpdated-=Layout;
+            if(grid==null)return;
+            grid.LoadingRow-=LoadRow;
+            grid.UnloadingRow-=UnloadRow;
+        }
     }
 
     internal async Task<int> VerifyFirstGlobalSearchAsync(string query)
@@ -491,6 +587,9 @@ public partial class MainWindow : Window, IHostNavigator
     }
 
     private async void OnLoginEve(object sender, RoutedEventArgs e) => await LoginEveAsync(this);
+
+    internal string[] PilotScopes() => (_services.Db.ListPilots(signedInOnly:true)
+        .FirstOrDefault(p=>p.CharacterId==ActiveCharacterId).Scopes??"").Split(' ',StringSplitOptions.RemoveEmptyEntries);
 
     internal Task LoginEveAsync(Window owner)
     {
@@ -607,6 +706,28 @@ public partial class MainWindow : Window, IHostNavigator
         NavigateTo(routeKey, recordHistory: true, selectTreeItem: true, immediate: true);
     }
 
+    private void SelectPageHost(string route)
+    {
+        var next = WindowKey(route) switch
+        {
+            "蓝图计算" => BlueprintHost,
+            "appraisal" => AppraisalHost,
+            "planets" => PlanetHost,
+            _ => DefaultHost
+        };
+        if (next == PageHost) return;
+        // Keep the three calculator layouts only while switching between them.
+        // Colony requests rely on Unloaded for cancellation.
+        if (next == DefaultHost)
+            BlueprintHost.Content = AppraisalHost.Content = PlanetHost.Content = null;
+        else if (PageHost == DefaultHost || PageHost.Content is PlanetsView { ShowingColonies: true })
+            PageHost.Content = null;
+        PageHost.Visibility = Visibility.Collapsed;
+        PageHost = next;
+        PageHost.Visibility = Visibility.Visible;
+        if (next.Content is BlueprintCalcView calc) calc.RefreshFees();
+    }
+
     private void NavigateTo(string routeKey, bool recordHistory, bool selectTreeItem = true, bool immediate = false)
     {
         if(routeKey=="pilot-contracts")
@@ -616,7 +737,7 @@ public partial class MainWindow : Window, IHostNavigator
             return;
         }
         if (routeKey=="character-profile")routeKey="pilot-hub";
-        if (Restricted(routeKey) && !IntelVisible){SelectNavByTag(_currentRoute??"home");return;}
+        if (HiddenIntel(routeKey)){SelectNavByTag(_currentRoute??"home");return;}
         if (_floating.TryGetValue(WindowKey(routeKey), out var floating))
         {
             if (routeKey is "refining" or "smelting" or "appraisal" && _viewCache["appraisal"] is AppraisalView tabs)
@@ -634,6 +755,7 @@ public partial class MainWindow : Window, IHostNavigator
         if(_currentRoute is {} old && old!=routeKey && !_floating.ContainsKey(old) && _pendingViews.Remove(old))
             _loadedRoutes.Remove(old);
         _currentRoute = routeKey;
+        SelectPageHost(routeKey);
 
         var version = ++_navVersion;
         var needsRefresh = immediate || !_loadedRoutes.Contains(routeKey);
@@ -659,6 +781,10 @@ public partial class MainWindow : Window, IHostNavigator
 
         switch (routeKey)
         {
+            case string key when key.StartsWith("tq/", StringComparison.Ordinal):
+                PageHost.Content = ToolPage(key);
+                StatusText.Text = "测试功能 · " + toolModules[key].Title;
+                break;
             case "战场复盘":
                 PageHost.Content = GetOrCreateView(routeKey, () => new BattleView(_services));
                 StatusText.Text = "战况情报 · 战场复盘";

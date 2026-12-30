@@ -585,7 +585,7 @@ public sealed class CharacterSyncService
         var divisionScope=PilotReads.Required(PilotReads.Resource.Divisions);
         var groups = _chars.ListCharacters().Where(c=>c.CorporationId>0 &&
             (!corporationId.HasValue || c.CorporationId==corporationId)).GroupBy(c=>c.CorporationId);
-        int updated=0, skipped=0, count=0, missingNames=0;
+        int updated=0, skipped=0, unauthorized=0, count=0, missingNames=0;
         string? failure=null;
         string? paused=null;
         var options=new ParallelOptions {MaxDegreeOfParallelism=2,CancellationToken=ct};
@@ -593,8 +593,10 @@ public sealed class CharacterSyncService
         {
             if(Volatile.Read(ref paused)!=null)return;
             ct.ThrowIfCancellationRequested();
+            var readers=group.Where(c=>pilots.TryGetValue(c.CharacterId,out var scopes) && scopes.Contains(CorporationRead.Assets.Scope)).ToArray();
+            if(readers.Length==0) { Interlocked.Increment(ref unauthorized); return; }
             var done=false;
-            foreach (var pilot in group.Where(c=>pilots.TryGetValue(c.CharacterId,out var scopes) && scopes.Contains("esi-assets.read_corporation_assets.v1")))
+            foreach (var pilot in readers)
             {
                 try
                 {
@@ -643,6 +645,7 @@ public sealed class CharacterSyncService
         if(paused!=null)return $"已刷新 {updated} 个军团 · ESI 限流，{paused}已暂停。";
         if (updated==0) throw new InvalidOperationException(failure ?? "该范围没有已授权军团资产的角色，请检查角色授权及军团归属。");
         return $"已刷新 {updated} 个军团 · 库存 {count} 条" +
+            (unauthorized>0 ? $" · 未授权跳过 {unauthorized} 个军团" : "") +
             (missingNames>0 ? $" · {missingNames} 个军团分区名未更新" : "") +
             (skipped>0 ? $" · {skipped} 个未刷新，{failure ?? "缺少军团资产授权"}" : "");
     }

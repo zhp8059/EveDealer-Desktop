@@ -117,6 +117,9 @@ public sealed class EsiClient : IEsiClient
         string? bearerToken=null,int maxRetries=2,CancellationToken ct=default)
         => SendAsync(path,query,null,bearerToken,maxRetries,ct);
 
+    internal Task<EsiResponse> GetWithRetryProgressAsync(string path, Dictionary<string,string> query, Action onRetry, CancellationToken ct)
+        => SendAsync(path,query,null,null,2,ct,onRetry:onRetry);
+
     public async Task<EsiResponse> PostAsync(string path,object payload,Dictionary<string,string>? query=null,
         string? bearerToken=null,int maxRetries=2,CancellationToken ct=default)
         => await SendAsync(path,query,JsonSerializer.Serialize(payload),bearerToken,maxRetries,ct);
@@ -173,7 +176,7 @@ public sealed class EsiClient : IEsiClient
         =>SendAsync(path,query,null,token,2,ct,dated:true);
 
     async Task<EsiResponse> SendAsync(string path,Dictionary<string,string>? query,string? json,
-        string? bearerToken,int maxRetries,CancellationToken ct,bool dated=false)
+        string? bearerToken,int maxRetries,CancellationToken ct,bool dated=false,Action? onRetry=null)
     {
         var url=BuildUrl(path,query,dated);
         path=path.Trim('/');
@@ -189,6 +192,7 @@ public sealed class EsiClient : IEsiClient
                 if(json!=null)req.Content=new StringContent(json,System.Text.Encoding.UTF8,"application/json");
                 if(!string.IsNullOrWhiteSpace(bearerToken))
                     req.Headers.Authorization=new AuthenticationHeaderValue("Bearer",bearerToken);
+                if(attempt>0)onRetry?.Invoke();
                 using var resp=await _http.SendAsync(req,HttpCompletionOption.ResponseContentRead,ct).ConfigureAwait(false);
                 var body=await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
                 CheckMaintenance(resp.StatusCode,body);

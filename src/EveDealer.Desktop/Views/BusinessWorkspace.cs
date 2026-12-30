@@ -9,6 +9,62 @@ namespace EveDealer.Desktop.Views;
 
 internal sealed class BusinessWorkspace : DockPanel
 {
+    internal static void BindSearch(UserControl page, TextBox input, Action? apply = null, Action? clear = null)
+    {
+        System.Windows.Automation.AutomationProperties.SetAcceleratorKey(input, "Ctrl+F");
+        page.CommandBindings.Add(new CommandBinding(ApplicationCommands.Find, (_, e) =>
+        {
+            input.Focus();
+            input.SelectAll();
+            e.Handled = true;
+        }, (_, e) => { e.CanExecute = input.IsVisible && input.IsEnabled; e.Handled = true; }));
+        if (apply == null && clear == null) return;
+
+        // Suggestions get first choice of Enter and Escape in PreviewKeyDown.
+        input.KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Enter && apply != null) apply();
+            else if (e.Key == Key.Escape)
+            {
+                if (clear != null) clear();
+                else { input.Clear(); apply!(); }
+            }
+            else return;
+            e.Handled = true;
+        };
+    }
+
+    internal static void RefreshRows<T>(DataGrid grid, List<T> rows, Func<T, int> key) where T : class
+    {
+        var selected = grid.SelectedItem as T;
+        var source = grid.ItemsSource as List<T>;
+        if (source != null && source.SequenceEqual(rows)) return;
+        if (source != null && grid.Items.SortDescriptions.Count != 0)
+        {
+            // Refresh the sorted view once, without clearing and reapplying its sort descriptors.
+            source.Clear();
+            source.AddRange(rows);
+            CollectionViewSource.GetDefaultView(source).Refresh();
+        }
+        else
+            SetSortedSource(grid, rows);
+        if (selected != null)
+            grid.SelectedItem = rows.FirstOrDefault(row => key(row) == key(selected));
+    }
+
+    internal static void SetSortedSource(DataGrid grid, System.Collections.IEnumerable source)
+    {
+        // WPF clears sorting when replacing the items source.
+        var sorts = grid.Items.SortDescriptions.ToArray();
+        grid.ItemsSource = source;
+        foreach (var sort in sorts)
+        {
+            grid.Items.SortDescriptions.Add(sort);
+            if (grid.Columns.FirstOrDefault(c => c.SortMemberPath == sort.PropertyName) is { } column)
+                column.SortDirection = sort.Direction;
+        }
+    }
+
     // These read-only lists have neither row headers nor expandable details.
     internal static void UseFlatRows(DataGrid grid)
     {
@@ -104,6 +160,8 @@ internal sealed class BusinessWorkspace : DockPanel
             links.Children.Add(link);
         }
         count.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+        count.TextTrimming = TextTrimming.CharacterEllipsis;
+        count.SetBinding(ToolTipProperty, new Binding("Text") { Source = count });
         actions.Children.Add(count);
         actions.Children.Add(columns);
         actions.Children.Add(links);
@@ -116,7 +174,7 @@ internal sealed class BusinessWorkspace : DockPanel
         header.Children.Add(section);
         var label = new TextBlock
         {
-            Text = title,
+            Text = title, ToolTip = title,
             FontSize = 19,
             FontWeight = FontWeights.SemiBold,
             VerticalAlignment = VerticalAlignment.Center,
@@ -142,6 +200,7 @@ internal sealed class BusinessWorkspace : DockPanel
             bool horizontal = w < width || (vertical && w < width + 18);
             bounds.Width = Math.Max(width, w - (vertical ? 18 : 0));
             bounds.Height = Math.Max(height, h - (horizontal ? 18 : 0));
+            count.MaxWidth = Math.Clamp(w * .30, 80, 320);
             links.Visibility = w >= 850 ? Visibility.Visible : Visibility.Collapsed;
             section.Visibility = w >= 550 ? Visibility.Visible : Visibility.Collapsed;
         };

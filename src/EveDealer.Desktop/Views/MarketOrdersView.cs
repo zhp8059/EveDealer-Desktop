@@ -178,6 +178,7 @@ internal sealed partial class MarketOrdersView : UserControl
 
         region.Items.Add(new Choice(Forge,"伏尔戈"));region.Items.Add(new Choice(Vale,"静寂谷"));region.SelectedIndex=0;
         ShowItem(34);
+        BusinessWorkspace.BindSearch(this, search);
         ItemsView.AttachSuggestions(search,s,()=>Search(false),()=>search.Text!=itemName);
         search.KeyDown+=(_,e)=>{if(e.Key==Key.Enter){e.Handled=true;Search(false);}};
         read.Click+=(_,_)=>Search(true);
@@ -277,16 +278,21 @@ internal sealed partial class MarketOrdersView : UserControl
             icon.Source=s.GetIconImage(item);
             if(prices)
             {
-                var data=s.Db.GetTypeHistory(area,item,out var stamp);
+                var data=s.Db.GetTypeHistory(area,item,out _,out var current);
                 bool failed=false;
-                if(!local && (force || stamp==0))
+                if(!local && (force || !current))
                 {
                     try{data=await s.MarketSync.SyncHistoryAsync(area,item,ct);}
                     catch(Exception)when(!ct.IsCancellationRequested){failed=true;}
                 }
                 ct.ThrowIfCancellationRequested();
                 history.ItemsSource=data.OrderByDescending(x=>x.Date).ToList();
-                quoteNote.Text=(failed?"更新失败，保留上次历史  ·  ":"")+ $"每日成交记录 {data.Count:N0} 条";
+                if(failed)
+                    quoteNote.Text=data.Count>0?$"更新失败，保留上次历史 {data.Count:N0} 条，仅供参考":"更新失败，暂无成交记录可显示，请重试。";
+                else if(local && !current)
+                    quoteNote.Text=data.Count>0?$"历史已过期或时间异常，保留 {data.Count:N0} 条，点击刷新市场":"暂无有效历史，点击刷新市场";
+                else
+                    quoteNote.Text=data.Count>0?$"每日成交记录 {data.Count:N0} 条":"已核对，暂无成交记录";
                 return;
             }
             map??=new StarmapIndex((await s.Portal.Atlas()).Map);

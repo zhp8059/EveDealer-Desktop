@@ -2,10 +2,11 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:desktop="clr-namespace:EveDealer.Desktop"
-        Title="{Binding Source={x:Static desktop:App.VersionLabel}, StringFormat='EVE 工具集 · {0}'}"
-        Width="1320" Height="840"
-        MinWidth="980" MinHeight="640"
+        Title="{Binding Source={x:Static desktop:App.VersionLabel}, StringFormat='EVE Dealer · 宁静整合版 · {0}'}"
+        Width="1450" Height="925"
+        FontFamily="Microsoft YaHei UI, Segoe UI" FontSize="13" MinWidth="980" MinHeight="640"
         WindowStartupLocation="CenterScreen"
+        Foreground="{DynamicResource TextPrimaryBrush}"
         Background="{DynamicResource AppBgBrush}"
         PreviewKeyDown="OnWindowKeyDown">
     <Window.Icon><CroppedBitmap Source="brand-light.png" SourceRect="171,244,268,268"/></Window.Icon>
@@ -17,7 +18,8 @@
             <RowDefinition Height="28"/>
         </Grid.RowDefinitions>
 
-        <Border x:Name="TopBar" Background="{DynamicResource AppBgBrush}" BorderBrush="{DynamicResource BorderBrushMain}" BorderThickness="0,0,0,1" Padding="14,4">
+        <Border x:Name="TopBar" BorderBrush="{DynamicResource BorderBrushMain}" BorderThickness="0,0,0,1" Padding="14,4">
+            <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,0"><GradientStop Color="#FFFFFF" Offset="0"/><GradientStop Color="#EAF3FF" Offset="0.58"/><GradientStop Color="#F1EFFF" Offset="1"/></LinearGradientBrush></Border.Background>
             <DockPanel>
                 <StackPanel x:Name="NavTools" VerticalAlignment="Center" Visibility="Collapsed" Orientation="Horizontal" Margin="0,0,10,0">
                     <Button x:Name="MenuButton" Content="☰  导航" Click="ToggleNavigation" ToolTip="展开或收起导航    Ctrl+B"/>
@@ -27,11 +29,6 @@
                     <Image.Style>
                         <Style TargetType="Image">
                             <Setter Property="Source"><Setter.Value><CroppedBitmap Source="brand-light.png" SourceRect="177,244,988,268"/></Setter.Value></Setter>
-                            <Style.Triggers>
-                                <DataTrigger Binding="{Binding IsChecked, ElementName=DarkThemeCheck}" Value="True">
-                                    <Setter Property="Source"><Setter.Value><CroppedBitmap Source="brand-dark.png" SourceRect="177,244,988,268"/></Setter.Value></Setter>
-                                </DataTrigger>
-                            </Style.Triggers>
                         </Style>
                     </Image.Style>
                 </Image>
@@ -51,7 +48,7 @@
                         </TextBlock.Style>
                     </TextBlock>
                 <TextBox x:Name="GlobalSearchBox" VerticalAlignment="Center" Padding="32,5,6,5" Margin="2,0,0,0"
-                         ToolTip="Ctrl+L 搜索物品 · Alt+← 返回 · Alt+Home 驾驶舱" KeyDown="OnGlobalSearchKeyDown"/>
+                         ToolTip="Ctrl+F 页内搜索 · Ctrl+L 搜索物品 · Alt+← 返回 · Alt+Home 驾驶舱" KeyDown="OnGlobalSearchKeyDown"/>
                 </Grid>
             </DockPanel>
         </Border>
@@ -66,7 +63,7 @@
             <Border x:Name="NavShade" Grid.ColumnSpan="2" Panel.ZIndex="1" Visibility="Collapsed"
                     Background="#54000000" MouseLeftButtonDown="ToggleNavigation"/>
             <DockPanel x:Name="Navigation" Grid.ColumnSpan="2" HorizontalAlignment="Left" Width="210"
-                       Panel.ZIndex="2" Background="{DynamicResource AppBgBrush}" LastChildFill="True">
+                       Panel.ZIndex="2" Background="White" LastChildFill="True">
 
                 <StackPanel DockPanel.Dock="Bottom" Margin="0,10,0,0">
                     <UniformGrid Columns="2" Margin="0,0,0,10">
@@ -75,9 +72,7 @@
                     </UniformGrid>
                     <WrapPanel><CheckBox x:Name="CompactRowsCheck" Content="紧凑" DockPanel.Dock="Right" Margin="10,0,0,0"
                           VerticalAlignment="Center" ToolTip="主窗与浮窗的只读表格采用更紧凑行高；关闭恢复各表原始行高。" Checked="OnCompactRowsChanged" Unchecked="OnCompactRowsChanged"/>
-                <CheckBox x:Name="DarkThemeCheck" Content="深色" DockPanel.Dock="Right" Margin="10,0,0,0"
-                          VerticalAlignment="Center" Checked="OnThemeCheckChanged" Unchecked="OnThemeCheckChanged"/>
-                <TextBlock Text="{x:Static desktop:App.VersionLabel}" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center"
+                <TextBlock Text="{Binding Source={x:Static desktop:App.VersionLabel}, StringFormat='{}{0} · TQ9'}" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center"
                            DockPanel.Dock="Right" Margin="10,0,0,0"/></WrapPanel>
                 </StackPanel>
                 <Border>
@@ -89,7 +84,7 @@
                               ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                         <TreeViewItem Header="综合驾驶舱" Tag="home" Style="{DynamicResource NavTopLeafItemStyle}"/>
 
-                        <TreeViewItem Header="战况情报" ItemContainerStyle="{DynamicResource NavTreeItemStyle}" Uid="&#xE7B3;" IsExpanded="True">
+                        <TreeViewItem Header="战况情报" ItemContainerStyle="{DynamicResource NavTreeItemStyle}" Uid="&#xE7B3;" IsExpanded="False">
                             <TreeViewItem Header="定向扫描" Tag="定向扫描"/>
                             <TreeViewItem Header="萨沙入侵" Tag="萨沙入侵"/>
                             <TreeViewItem Header="势力战争" Tag="势力战争"/><TreeViewItem Header="叛乱战役" Tag="叛乱"/>
@@ -107,7 +102,7 @@
                             <TreeViewItem Header="我的蓝图库" Tag="blueprint-library"/>
                             <TreeViewItem Header="蓝图实物明细" Tag="instances"/>
                             <TreeViewItem Header="研究模拟" Tag="研究模拟"/>
-                            <TreeViewItem Header="生产规划" Tag="生产规划"/>
+                            <TreeViewItem Header="生产规划 · 经典" Tag="生产规划"/>
                             <TreeViewItem Header="批量采购" Tag="batch"/>
                             <TreeViewItem Header="工业任务" Tag="工业项目"/>
                             <TreeViewItem Header="精炼配矿" Tag="refining"/>
@@ -143,6 +138,16 @@
                             <TreeViewItem Header="军团总监" Tag="corp-director"/>
                         </TreeViewItem>
 
+                        <TreeViewItem Header="测试功能" ItemContainerStyle="{DynamicResource NavTreeItemStyle}" Uid="&#xE8A9;" IsExpanded="True">
+                            <TreeViewItem Header="行星规划" Tag="tq/planetary"/>
+                            <TreeViewItem Header="精炼" Tag="tq/refining"/>
+                            <TreeViewItem Header="虫洞查询" Tag="tq/wormholes"/>
+                            <TreeViewItem Header="公开合同" Tag="tq/contracts"/>
+                            <TreeViewItem Header="快捷估价" Tag="tq/appraisal"/>
+                            <TreeViewItem Header="行情" Tag="tq/market"/>
+                            <TreeViewItem Header="生产规划" Tag="tq/industry_plan"/>
+                        </TreeViewItem>
+
                         <TreeViewItem Header="设置与维护" ItemContainerStyle="{DynamicResource NavTreeItemStyle}" Uid="&#xE713;" IsExpanded="False">
                             <TreeViewItem Header="备份与维护" Tag="maintenance"/>
                             <TreeViewItem Header="设置" Tag="设置"/>
@@ -153,8 +158,13 @@
             </DockPanel>
 
             <!-- 右侧主工作区 -->
-            <Border Grid.Column="1" Background="{DynamicResource PanelBgBrush}" BorderBrush="{DynamicResource BorderBrushMain}" BorderThickness="0" Padding="8">
-                <ContentControl x:Name="PageHost"/>
+            <Border Grid.Column="1" Background="{DynamicResource PanelBgBrush}" BorderBrush="{DynamicResource BorderBrushMain}" Margin="8,7,1,1" CornerRadius="8" BorderThickness="1" Padding="8">
+                <Grid>
+                    <ContentControl x:Name="DefaultHost"/>
+                    <ContentControl x:Name="BlueprintHost" Visibility="Collapsed"/>
+                    <ContentControl x:Name="AppraisalHost" Visibility="Collapsed"/>
+                    <ContentControl x:Name="PlanetHost" Visibility="Collapsed"/>
+                </Grid>
             </Border>
         </Grid>
 

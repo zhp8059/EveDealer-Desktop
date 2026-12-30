@@ -3,13 +3,22 @@
  Title="EVE 工具集   ·   交易与工业工作台 0.9.70" Width="1240" Height="780" MinWidth="670" MinHeight="450"
  WindowStartupLocation="CenterScreen" FontFamily="Microsoft YaHei UI" FontSize="14" Background="{DynamicResource B0B1220}" Foreground="{DynamicResource BE5EDF7}">
  <Window.Resources>
+  <SolidColorBrush x:Key="B0B1220" Color="#F3F7FD"/>
+  <SolidColorBrush x:Key="BE5EDF7" Color="#16314C"/>
+  <SolidColorBrush x:Key="B101B2D" Color="#FFFFFF"/>
+  <SolidColorBrush x:Key="BF2F7FF" Color="#112842"/>
+  <SolidColorBrush x:Key="B152238" Color="#FFFFFF"/>
+  <SolidColorBrush x:Key="B9CAFC5" Color="#53677C"/>
+  <SolidColorBrush x:Key="B56D6BE" Color="#00755D"/>
+  <SolidColorBrush x:Key="BF0B44C" Color="#874800"/>
+  <SolidColorBrush x:Key="B142338" Color="#F6F9FE"/>
   <Style TargetType="Button">
-   <Setter Property="Background" Value="#194B72"/><Setter Property="Foreground" Value="White"/>
+   <Setter Property="Background" Value="#1556CC"/><Setter Property="Foreground" Value="White"/>
    <Setter Property="Padding" Value="16,8"/><Setter Property="Margin" Value="0,4,8,4"/>
    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
     <Border Background="{TemplateBinding Background}" CornerRadius="5" Padding="{TemplateBinding Padding}"><ContentPresenter HorizontalAlignment="Center"/></Border>
     <ControlTemplate.Triggers>
-     <Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#216A98"/></Trigger>
+     <Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#1244AC"/></Trigger>
      <Trigger Property="IsPressed" Value="True"><Setter Property="Opacity" Value=".75"/></Trigger>
      <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value=".45"/></Trigger>
     </ControlTemplate.Triggers>
@@ -17,12 +26,12 @@
   </Style>
   <Style TargetType="TextBox">
    <Setter Property="Background" Value="{DynamicResource B101B2D}"/><Setter Property="Foreground" Value="{DynamicResource BF2F7FF}"/>
-   <Setter Property="BorderBrush" Value="#355373"/><Setter Property="CaretBrush" Value="{DynamicResource BE5EDF7}"/>
+   <Setter Property="BorderBrush" Value="#CCD8E7"/><Setter Property="CaretBrush" Value="{DynamicResource BE5EDF7}"/>
    <Setter Property="Padding" Value="9,6"/><Setter Property="Margin" Value="0,4,12,4"/>
   </Style>
   <Style TargetType="p:DataGridColumnHeader">
    <Setter Property="HorizontalContentAlignment" Value="Center"/><Setter Property="VerticalContentAlignment" Value="Center"/>
-   <Setter Property="Background" Value="#1E3652"/><Setter Property="Foreground" Value="#B9D8F3"/>
+   <Setter Property="Background" Value="#EFF5FC"/><Setter Property="Foreground" Value="#395676"/>
    <Setter Property="Padding" Value="10,9"/><Setter Property="BorderThickness" Value="0"/>
   </Style>
   <Style TargetType="DataGridCell"><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="DataGridCell">
@@ -43,7 +52,7 @@
    <Button x:Name="SdeDetails" Content="SDE 记录" Click="ShowSdeDetails" Visibility="Collapsed" ToolTip="查看本次打开工作台后最近一次静态库导入的构建、重试与备份记录"/>
    <TextBlock x:Name="SyncLabel" MaxHeight="40" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text,RelativeSource={RelativeSource Self}}" VerticalAlignment="Center" Foreground="{DynamicResource B56D6BE}" TextWrapping="Wrap"/>
   </DockPanel>
-  <ProgressBar DockPanel.Dock="Bottom" IsIndeterminate="{Binding IsActive, RelativeSource={RelativeSource AncestorType=Window}}" Height="4" x:Name="Busy" Foreground="#44C8DC" Visibility="Collapsed"/>
+  <ProgressBar DockPanel.Dock="Bottom" IsIndeterminate="{Binding IsActive, RelativeSource={RelativeSource AncestorType=Window}}" Height="4" x:Name="Busy" Foreground="#1461E5" Visibility="Collapsed"/>
   <ScrollViewer DockPanel.Dock="Top" x:Name="NavScroll" VerticalScrollBarVisibility="Auto"><WrapPanel>
    <Button Content="导入 SDE" x:Name="ImportZip" IsEnabled="{Binding IsEnabled, ElementName=Refresh}" Click="ImportSde"/>
    <Button x:Name="Home" Content="工作台" Click="Switch"/>
@@ -64,7 +73,6 @@
    <Button x:Name="OperationsButton" Content="军团与物流" Click="ShowOperations"/>
    <Button Content="角色管理" x:Name="CharactersButton" Click="ShowCharacters"/>
    <Button Content="备份与恢复" Click="BackupWindow"/>
-   <Button Content="切换主题" Click="Theme"/>
    <Button Content="紧凑行高" x:Name="Density" Click="ResizeRows"/>
    <TextBlock Text="搜索   Ctrl+F" VerticalAlignment="Center" Foreground="{DynamicResource B9CAFC5}" Margin="12,0"/>
   </WrapPanel></ScrollViewer>
@@ -93,7 +101,7 @@
       <ComboBoxItem Content="装货 · 回报率优先"/>
       <ComboBoxItem Content="装货 · 边际净利/m³" ToolTip="按下一档新增净利润除以新增体积逐档选择，不保证全局最优"/>
      </ComboBox>
-     <Button Content="计算机会" x:Name="Calculate" Click="Run" Background="#176CA9"/>
+     <Button Content="计算机会" x:Name="Calculate" Click="Run" Background="#1556CC"/>
      <Button Content="取消" x:Name="Stop" Click="Cancel" IsEnabled="False"/>
     </WrapPanel>
     <WrapPanel Margin="0,8,0,0">

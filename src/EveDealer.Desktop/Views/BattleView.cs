@@ -16,7 +16,6 @@ internal sealed class BattleView:UserControl
 {
     readonly DesktopServices services;
     readonly string folder;
-    readonly TextBox reportLink=new(){Width=348,ToolTip="支持 br.evetools.org/br/…、br.scers.cn/s/…、warbeacon.net/br/report/…"};
     readonly Button reports=new(){Content="战斗报表",IsEnabled=false,ToolTip="按当前星系、筛选和游标统计伤害、人员和编成"};
     readonly CheckBox plane=new(){Content="XZ 网格",IsChecked=BattlePlot.DefaultShowPlane,VerticalAlignment=VerticalAlignment.Center,
         ToolTip="XZ 参考面与 XYZ 三轴使用同一动态间距，右上角显示实际格距。聚焦后以选中损失点为原点。"};
@@ -30,7 +29,7 @@ internal sealed class BattleView:UserControl
     readonly ComboBox heat=new(){ItemsSource=new[]{"损失数量","损失估值"},SelectedIndex=0,Width=100,Visibility=Visibility.Collapsed};
     readonly ComboBox faction=new(){Width=108,Visibility=Visibility.Collapsed,ToolTip="按受损方筛选"};
     readonly ComboBox saved=new(){Width=372,DisplayMemberPath="Label"};
-    readonly ComboBox source=new(){ItemsSource=new[]{"本地 KB 文件","ESI 战争 ID","启用 zKillboard"},SelectedIndex=0,Width=146};
+    readonly ComboBox source=new(){ItemsSource=new[]{"本地 KB 文件","ESI 战争 ID"},SelectedIndex=0,Width=146};
     readonly TextBox war=new(){Width=90,Visibility=Visibility.Collapsed};
     readonly TextBox systems=new(){Width=165,Text="吉他",ToolTip="中英文全名或 ID，逗号分隔，最多 16 个"};
     readonly TextBox start=new(){Width=147};
@@ -45,7 +44,7 @@ internal sealed class BattleView:UserControl
     readonly ComboBox segment=new(){Width=200,DisplayMemberPath="Label",Visibility=Visibility.Collapsed,
         ToolTip="3D 每段最长 48 小时（UTC）。多星系汇总和星图热度可查看全部日期。"};
     readonly WrapPanel speeds=new(){HorizontalAlignment=HorizontalAlignment.Center};
-    readonly TextBox filter=new(){Width=124,ToolTip="按舰船、船型、受害者、军团或联盟筛选"};
+    readonly TextBox filter=new(){Width=124,ToolTip="按舰船、船型、受害者或联盟筛选"};
     readonly TextBlock stamp=new(){VerticalAlignment=VerticalAlignment.Center,MinWidth=160};
     readonly Slider slider=new(){Minimum=0,Maximum=1,IsMoveToPointEnabled=true,VerticalAlignment=VerticalAlignment.Center};
     readonly TextBlock details=new(){TextWrapping=TextWrapping.Wrap,Margin=new Thickness(4)};
@@ -71,7 +70,7 @@ internal sealed class BattleView:UserControl
     readonly DispatcherTimer searchDelay=new(DispatcherPriority.Background){Interval=TimeSpan.FromMilliseconds(180)};
     readonly Stopwatch elapsed=new();
     readonly Button play=new(){Content="播放"};
-    readonly Expander panel=new(){IsExpanded=true,Header="导入战报链接 / KB / ESI · UTC 起止时间，含起点不含终点"};
+    readonly Expander panel=new(){IsExpanded=true,Header="本地导入 / CCP ESI · UTC 起止时间，含起点不含终点"};
     record FileRow(string Label,string Path);
     internal record ReplaySegment(BattleScope Scope)
     {
@@ -132,11 +131,7 @@ internal sealed class BattleView:UserControl
         head.Children.Add(reports);
         reports.Click+=async (_,_)=>await OpenReports();
         Dock(head);
-        System.Windows.Automation.AutomationProperties.SetName(reportLink,"EVE Tools、SCERS 或 WarBeacon 公开战报链接");
         System.Windows.Automation.AutomationProperties.SetName(slider,"UTC 时间轴");
-        var links=new WrapPanel{Margin=new Thickness(0,3,0,3),Children={
-            Label("战报链接"),reportLink,ActionButton("从链接导入",async (_,_)=>await RunCore(true,reportLink.Text)),
-            Label("EVE Tools / SCERS / WarBeacon · 导入时对应站点可见公开编号和 IP。")}};
         void Range(int days)
         {
             var to=DateTime.UtcNow;
@@ -149,12 +144,11 @@ internal sealed class BattleView:UserControl
         {
             war.Visibility=source.SelectedIndex==1?Visibility.Visible:Visibility.Collapsed;
             info.Text=source.SelectedIndex switch{
-                2=>"手动导入会将星系 ID、年月和页码发送给 zKillboard，该网站可见 IP。详情来自 CCP ESI。最近约 5 分钟可能未收录。",
                 1=>"输入战争 ID。只读取该战争的公开 ESI 邮件，无市场估值。最多 10,000 条候选。",
                 _=>"选择本地 KB JSON 数组，含 killmail_id、killmail_time、solar_system_id 和 zkb.hash。仅向 CCP 核对详情。"};
         }
         source.SelectionChanged+=(_,_)=>Explain();Explain();
-        panel.Content=new StackPanel{Children={links,new WrapPanel{Children={source,war,Label("星系"),systems,Label("从"),start,Label("至"),end,
+        panel.Content=new StackPanel{Children={new WrapPanel{Children={source,war,Label("星系"),systems,Label("从"),start,Label("至"),end,
             ActionButton("近 48 小时",(_,_)=>Range(2)),ActionButton("近 30 天",(_,_)=>Range(30)),ActionButton("导入",async (_,_)=>await Run(true))}},info}};
         Dock(panel);
         start.ToolTip=end.ToolTip="默认 UTC，也可输入 2026-12-21 18:30 +08:00 或 ISO 8601 时间";
@@ -421,9 +415,7 @@ internal sealed class BattleView:UserControl
         catch(Exception e){status.Text=e.Message;}
     }
 
-    Task Run(bool import)=>RunCore(import,null);
-
-    async Task RunCore(bool import,string? link)
+    async Task Run(bool import)
     {
         if(running!=null)return;
         Pause();
@@ -442,23 +434,15 @@ internal sealed class BattleView:UserControl
             var progress=new Progress<string>(text=>{if(running==cts)status.Text=text;});
             BattleSnapshot snapshot;
             string path;
-            EveToolsReport? report=null;
             if(import)
             {
-                if(link!=null)
-                {
-                    status.Text="读取公开战报…";
-                    report=await Task.Run(()=>EveToolsReport.Fetch(link,token,progress,data),token);
-                    if(report.Scope.Systems.Any(id=>!atlas.Map.Systems.Any(s=>s.Id==id)))
-                        throw new InvalidDataException("战报星系在本地星图中不存在，请先更新 SDE。");
-                }
-                var ids=report?.Scope.Systems??systems.Text.Split(Dealer.SystemSuggestions.Separators.ToCharArray(),StringSplitOptions.RemoveEmptyEntries|StringSplitOptions.TrimEntries)
+                var ids=systems.Text.Split(Dealer.SystemSuggestions.Separators.ToCharArray(),StringSplitOptions.RemoveEmptyEntries|StringSplitOptions.TrimEntries)
                     .Select(key=>checked((int)(IndustrySystemPicker.Match(atlas.Map.Systems,key)?.Id??throw new ArgumentException("无法匹配星系 "+key))))
                     .Distinct().Order().ToArray();
-                var scope=report?.Scope??new BattleScope(ids,ParseUtc(start.Text),ParseUtc(end.Text));
+                var scope=new BattleScope(ids,ParseUtc(start.Text),ParseUtc(end.Text));
                 scope.Check();
                 string? input=null;
-                int selection=report==null?source.SelectedIndex:3;
+                int selection=source.SelectedIndex;
                 if(selection==0)
                 {
                     var open=new Microsoft.Win32.OpenFileDialog{Filter="KB 索引 (*.json)|*.json"};
@@ -466,9 +450,8 @@ internal sealed class BattleView:UserControl
                     input=open.FileName;
                 }
                 long.TryParse(war.Text,out long warId);
-                using var online=selection==2?new KillboardIndex():null;
                 status.Text="读取索引…";
-                snapshot=await Task.Run(()=>new BattleImport(services.Esi).Import(scope,input,warId,data,progress,token,online,report),token);
+                snapshot=await Task.Run(()=>new BattleImport(services.Esi).Import(scope,input,warId,data,progress,token),token);
                 path=partial=Path.Combine(folder,snapshot.Id.ToString("N"));
                 Directory.CreateDirectory(path);
                 status.Text="读取公开名称与船型图标…";
@@ -481,7 +464,7 @@ internal sealed class BattleView:UserControl
                 if(snapshot.Id.ToString("N")!=Path.GetFileName(path))throw new InvalidDataException("快照编号不匹配");
             }
             var configPath=Path.Combine(path,"sides.gz");
-            var sides=await Task.Run(()=>File.Exists(configPath)?BattleSnapshot.Read<BattleSides>(configPath,token):report?.Group(snapshot)??BattleSides.Infer(snapshot),token);
+            var sides=await Task.Run(()=>File.Exists(configPath)?BattleSnapshot.Read<BattleSides>(configPath,token):BattleSides.Infer(snapshot),token);
             sides.Check(snapshot.Id);
             var loading=Task.Run(()=>BattleAssets.Ships(services,snapshot,path,import,token),token);
             var geography=Task.Run(()=>(new StarmapIndex(atlas.Map),
@@ -556,7 +539,7 @@ internal sealed class BattleView:UserControl
         var p=k.Victim;
         var s=plot!.Sides;
         return $"{plot.Stars[k.SystemId].Name.Resolve()} · {k.Time:MM-dd HH:mm:ss} UTC · {s.Labels[s.Side(k)]}\n{Ship(k)} (#{p.Ship}) · {PilotName(p.Character)}\n"+
-            $"{PilotName(p.Corporation)} / {PilotName(p.Alliance)}\n{(k.Value is {} v?$"{v:N2} ISK":"估值未知")} · {k.Attackers.Length} 名攻击者"+
+            $"{(p.Alliance>0?PilotName(p.Alliance):"无联盟")}\n{(k.Value is {} v?$"{v:N2} ISK":"估值未知")} · {k.Attackers.Length} 名攻击者"+
             (k.Position==null?" · 缺坐标":"")+(plot.Mode==0?$" · 吨位 {plot.Marker(p.Ship).Name}":plot.Images.ContainsKey(p.Ship)?"":" · 图标缺失")+
             (s.Overrides.ContainsKey(k.Id)?" · 本条已改派":"");
     }
@@ -884,7 +867,7 @@ internal sealed class BattleView:UserControl
                 for(int i=0;i<6;i++)
                 {
                     var group=rows.Where(o=>next.Side(o.Key)==i).ToArray();
-                    headers[i].Text=$"{next.Labels[i]}  ·  {group.Length:N0} 组织  /  {group.Sum(o=>o.Count):N0} 人";
+                    headers[i].Text=$"{next.Labels[i]}  ·  {group.Length:N0} 联盟  /  {group.Sum(o=>o.Count):N0} 人";
                     groups[i].ItemsSource=group;
                 }
                 if(selected!=null)groups[next.Side(selected.Key)].SelectedItem=selected;
@@ -902,7 +885,7 @@ internal sealed class BattleView:UserControl
                 var directory=Current;
                 var stop=new CancellationTokenSource();
                 window.Closed+=(_,_)=>{stop.Cancel();stop.Dispose();};
-                var repair=new Button{Margin=new Thickness(2),ToolTip="从 CCP 图像服务补取缺失的联盟和军团图标，保存到本次快照。每批最多 32 个，关闭窗口即停止。"};
+                var repair=new Button{Margin=new Thickness(2),ToolTip="从 CCP 图像服务补取缺失的联盟图标，保存到本次快照。每批最多 32 个，关闭窗口即停止。"};
                 void Caption()
                 {
                     repair.IsEnabled=pending.Count>0;
@@ -940,7 +923,7 @@ internal sealed class BattleView:UserControl
                 repair.Click+=async (_,_)=>await FillMissing();
                 tools.Children.Add(repair);
             }
-            var help=Label((services.Config.OfflineImages?"图像离线模式。":"打开时从 CCP 自动补齐图标。")+"联盟优先，未加入联盟的按军团归类。括号内为参战人数。左右移动后点击保存，单条改派优先。");
+            var help=Label((services.Config.OfflineImages?"图像离线模式。":"打开时从 CCP 自动补齐图标。")+"只按联盟划分。无联盟的战损默认未分组。括号内为参战人数。左右移动后点击保存，单条改派优先。");
             DockPanel.SetDock(help,Dock.Top);root.Children.Add(help);
         }
         if(!single){DockPanel.SetDock(assignment,Dock.Top);root.Children.Add(assignment);}

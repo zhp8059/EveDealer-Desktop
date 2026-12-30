@@ -73,9 +73,9 @@ internal sealed class BattleReportWindow:Window
             图标ID=x.Value.Ships.Count>0?x.Value.Ships.Min():0,图标=images.GetValueOrDefault(x.Value.Ships.Count>0?x.Value.Ships.Min():0),
             势力=string.Join(" / ",x.Value.Sides.Order().Select(Side)),
             输出=Out(x.Value),承伤=In(x.Value),参与击毁=x.Value.Participations,最后一击=Finals(x.Value),损失=x.Value.Losses,
-            已知估值=Known(x.Value),已估=x.Value.Priced,军团=OwnerName(x.Value.Corporation),
+            已知估值=Known(x.Value),已估=x.Value.Priced,
             联盟=OwnerName(x.Value.Alliance),首次=x.Value.First.UtcDateTime,末次=x.Value.Last.UtcDateTime,角色ID=x.Key}),
-            "按角色 ID 去重，含受害者及攻击者。参与击毁按不同邮件计。组织取最后一次记录。无角色 ID 的条目不计入人数。");
+            "按角色 ID 去重，含受害者及攻击者。参与击毁按不同邮件计。联盟取最后一次记录。无角色 ID 的条目不计入人数。");
         var denominators=report.Fleet.GroupBy(x=>x.Key.Side).ToDictionary(g=>g.Key,g=>g.Sum(x=>(long)x.Value.Pilots.Count));
         Add("舰队编成",report.Fleet.OrderBy(x=>x.Key.Side).ThenByDescending(x=>x.Value.Pilots.Count).Select(x=>new{
             势力=Side(x.Key.Side),图标ID=x.Key.Ship,图标=images.GetValueOrDefault(x.Key.Ship),舰船=Ship(x.Key.Ship),人数=x.Value.Pilots.Count,编成占比=denominators[x.Key.Side]>0?(decimal?)x.Value.Pilots.Count/denominators[x.Key.Side]:null,
@@ -151,7 +151,7 @@ internal sealed class BattleReportWindow:Window
             style.Setters.Add(new Setter(ToolTipProperty,new Binding("Text"){RelativeSource=RelativeSource.Self}));
             grid.Columns.Add(new DataGridTextColumn{Header=path switch{"已知估值"=>"已知估值 ISK","首次" or "末次"=>path+" UTC",_=>path},
                 Binding=new Binding(path){StringFormat=format,TargetNullValue="—"},SortMemberPath=path,ElementStyle=style,
-                Width=path switch{"舰船"=>205,"角色" or "军团" or "联盟" or "已知估值"=>151,
+                Width=path switch{"舰船"=>205,"角色" or "联盟" or "已知估值"=>151,
                     "首次" or "末次"=>125,"输出" or "承伤" or "角色ID"=>110,"人数" or "已估" or "损失"=>68,_=>91}});
         }
         var tab=new TabItem{Header=title,Content=grid};
@@ -191,7 +191,7 @@ internal sealed class BattleReportWindow:Window
         {
             Board.Render(key);
             count.Text="筛选仅影响明细 · 时间线仅同秒并排";
-            note.ToolTip=note.Text="效率为对方损失占两方总损失的比例。参战人数按角色去重，编成按最后记录的组织归类。无角色 ID 的攻击见伤害统计。";
+            note.ToolTip=note.Text="效率为对方损失占两方总损失的比例。参战人数按角色去重，编成按最后记录的联盟归类。无角色 ID 的攻击见伤害统计。";
             return;
         }
         var (grid,help,materialize)=pages[tab];

@@ -152,7 +152,7 @@ internal sealed partial class PortalView : UserControl
         };
         Ships.SelectionChanged += (_,_) => { UpdateRange(); RefreshJump(); };
         Jdc.SelectionChanged += (_,_) => { UpdateRange(); RefreshJump(); };
-        Jfc.SelectionChanged += (_,_) => RefreshJump();
+        Jfc.SelectionChanged += (_,_) => { UpdateRange(); RefreshJump(); };
         JumpOptions.IsVisibleChanged+=(_,_)=>RefreshJump(reuse:true);
         Hops.SelectionChanged+=(_,_)=>{
             if(Hops.SelectedValue is long id && map!.SystemsById.TryGetValue(id,out var star))Inspect(star,true);
@@ -160,13 +160,21 @@ internal sealed partial class PortalView : UserControl
         UpdateRange();
         Modes.SelectionChanged += (_,e) =>
         {
+            GateOptions.Visibility=Modes.SelectedIndex==1?Visibility.Visible:Visibility.Collapsed;
+            BridgeLayer.IsEnabled=Modes.SelectedIndex!=2;
+            if(Modes.SelectedIndex==2 && UseBridges.IsChecked==true){UseBridges.IsChecked=false;Changed();}
+            Course.Visibility=Visibility.Collapsed;
+            ++change;
             UpdateRange();
             Browse.Visibility = Modes.SelectedIndex == 0 ? Visibility.Visible : Visibility.Collapsed;
             Planner.Visibility = Modes.SelectedIndex == 0 ? Visibility.Collapsed : Visibility.Visible;
             JumpOptions.Visibility = ShowRange.Visibility = Modes.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
             Prefer.Visibility = Plan.Visibility = Modes.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
             if (Modes.SelectedIndex == 1 && gatePath.Count > 0)
+            {
                 ShowPath(gatePath, gateCaption);
+                if(legs.Count==gatePath.Count-1)DirectionsFor(gatePath,gateCaption,i=>legs[i].Zone==0?"星门":$"跳桥 {legs[i].Cost:0.##} TJ");
+            }
             else
             {
                 Results.Visibility = Visibility.Collapsed;
@@ -184,7 +192,7 @@ internal sealed partial class PortalView : UserControl
             Dealer.SystemSuggestions.Attach(box,api.Systems,multiple:box==Waypoints || box==Avoid,includeRegion:true);
         FindStar.Click += (_,_) => Search();
         Query.KeyDown += (_,e) => { if(e.Key == Key.Enter) Search(); };
-        ResetMap.Click += (_,_) => { Camera.RenderTransform = Transform.Identity; ClearSelection(); gatePath=[]; Draw([]); Results.Visibility = Visibility.Collapsed; status.Text = ""; RefreshJump(); };
+        ResetMap.Click += (_,_) => { Camera.RenderTransform = Transform.Identity; ClearSelection(); gatePath=[]; legs=[]; Course.Visibility=Visibility.Collapsed; Draw([]); Results.Visibility = Visibility.Collapsed; status.Text = ""; RefreshJump(); };
         RefreshMap.Click += async (_,_) => await Request(RefreshMap, "重读 SDE",async ct=>ApplyAtlas(await api.Atlas(true).WaitAsync(ct)));
         Plan.Click += async (_,_) => await Request(Plan, "计算路线", Calculate);
         foreach(var option in new[]{Spatial,Flat,Security,Region})
@@ -214,6 +222,7 @@ internal sealed partial class PortalView : UserControl
             else MapArea.Children.Add(Inspector);
         };
         BindCamera();
+        RouteControls();
         Loaded += async (_,_) =>
         {
             if (Services.PublicIntel.Testing) return;
@@ -252,17 +261,19 @@ internal sealed partial class PortalView : UserControl
 
     private void UpdateRange()
     {
+        PaintLayers();
         Reach.Source = null;
-        if(Ships.SelectedValue is not JumpShip ship) return;
+        FreighterSkill.Visibility=Ships.SelectedValue is JumpShip hull && StarmapAnalyzer.IsJumpFreighter(hull)?Visibility.Visible:Visibility.Collapsed;
+        if(Ships.SelectedValue is not JumpShip ship){RangeText.Text="";return;}
         var range = StarmapAnalyzer.GetDisplayedRangeLy(ship,Jdc.SelectedIndex);
-        RangeText.Text = $"射程 {range:F2} ly · {ship.FuelPerLy:0} {ship.FuelName.Resolve()}/ly";
+        RangeText.Text = $"射程 {range:F2} ly · {LocalNavigation.FuelForDistance(ship,1,Math.Max(0,Jfc.SelectedIndex),Math.Max(0,Jf.SelectedIndex)):0.##} {ship.FuelName.Resolve()}/ly";
         if(Modes.SelectedIndex != 2 || ShowRange.IsChecked != true || layer == null || map == null) return;
         long start;
         try { start = Resolve(Start.Text); }
         catch(InvalidDataException) { RangeText.Text += " · 请核对起点"; return; }
         var origin=map.SystemsById[start];
         var scene = new DrawingGroup();
-        var pen = new Pen(Brushes.Aqua,0.85);
+        var pen = new Pen(new SolidColorBrush(Color.FromArgb(110,112,221,212)),0.52/RouteScale);
         int count = 0;
         using(var dc = scene.Open())
         {
@@ -273,7 +284,7 @@ internal sealed partial class PortalView : UserControl
                 {
                     if(id!=start && LocalNavigation.Distance(origin,map.SystemsById[id])<=range)
                     {
-                        Circle(path,p,2.4);
+                        Circle(path,p,Math.Clamp(1.45*RouteScale,2.2,3.1)/RouteScale);
                         count++;
                     }
                 }
@@ -350,6 +361,9 @@ internal sealed partial class PortalView : UserControl
 
     private void ClearGatePath()
     {
+        ++change;
+        if(Modes.SelectedIndex==1) Course.Visibility=Visibility.Collapsed;
+        legs=[];
         if(gatePath.Count==0)return;
         gatePath=[];
         if(Modes.SelectedIndex!=1)return;
@@ -363,15 +377,43 @@ internal sealed partial class PortalView : UserControl
     {
         if(map==null) ApplyAtlas(await api.Atlas().WaitAsync(ct));
         var index=map!;
-        var inputs=(Start.Text,End.Text,Waypoints.Text,Avoid.Text,Prefer.SelectedIndex);
-        var from = Resolve(Start.Text);
-        var to = Resolve(End.Text);
-        var via = ListIds(Waypoints);
-        var avoid = ListIds(Avoid);
+        var from=Resolve(Start.Text);
+        var to=Resolve(End.Text);
+        var via=ListIds(Waypoints);
+        var avoid=ListIds(Avoid);
         var prefer=(string)((ComboBoxItem)Prefer.SelectedItem).Tag;
-        var gates=await Task.Run(()=>LocalNavigation.Gates(index,from,to,via,avoid,prefer,ct),ct);
-        if (index != map || Modes.SelectedIndex!=1 || inputs!=(Start.Text,End.Text,Waypoints.Text,Avoid.Text,Prefer.SelectedIndex)) return;
-        ShowPath(gates,$"本地星门路线 · {gates.Count-1} 跳 · 通行条件未验证");
+        if(AvoidHot.IsChecked==true)
+        {
+            if(!Fresh)throw new InvalidDataException("请先刷新击毁数据，再计算避开路线。");
+            int limit=(int)Dealer.TQ.Ui.CountOf(KillLimit,1,int.MaxValue);
+            avoid=avoid.Concat(kills.Where(x=>x.Value>=limit).Select(x=>x.Key)).Distinct().ToArray();
+        }
+        if(Modes.SelectedIndex!=1)return;
+        var enabled=UseBridges.IsChecked==true && UseBridges.IsEnabled;
+        var links=enabled?Links():[];
+        var hub=Capital.Text.Trim()==""?(long?)null:Resolve(Capital.Text);
+        var cost=1m;
+        if(links.Length>0){
+            if(GateHull.SelectedItem is not Hull h)throw new InvalidDataException("请选择有过桥耗电值的船型。");
+            cost=h.Cost;
+        }
+        var count=(int)Dealer.TQ.Ui.CountOf(ShipCount,1,10000);
+        var power=PercentNow;
+        var wait=CanWait.IsChecked==true;
+        var stamp=++change;
+        var path=await Task.Run(()=>Ansiblex.Route(index,from,to,via,avoid,prefer,links,hub,cost,count,power,wait,ct),ct);
+        if(change!=stamp || index!=map || Modes.SelectedIndex!=1)return;
+        legs=path;
+        long[] ids=[from,..path.Select(x=>x.To)];
+        var used=path.Count(x=>x.Zone>0);
+        var caption=$"{path.Count} 跳 · 跳桥 {used} · {path.Sum(x=>x.Cost):0.##} TJ · 等 {path.Sum(x=>x.Wait):0.##} 分";
+        if(enabled && links.Length==0)caption+="\n暂无可用跳桥，仅走星门，请检查授权或读取联盟跳桥";
+        if(used>0 && path.Any(x=>x.Zone>0 && !bridges.Any(b=>b.A==x.From||b.B==x.From)))caption+="\n含 ESI 推断跳桥，通行状态待核对";
+        if(links.Length>0 && hub==null)caption+="\n首都未知，按 5 区估计";
+        ShowPath(ids,caption+"\n权限、燃料和实际电量请在游戏内核对");
+        DirectionsFor(ids,caption+$"\n低安 / 零安 {ids.Skip(1).Count(x=>map!.SystemsById[x].Security<.45)} · 上小时已知舰损 "+(Fresh?ids.Where(kills.ContainsKey).Sum(x=>kills[x]).ToString():"—"),i=>{
+            var leg=path[i];return leg.Zone==0?"星门":$"桥 {leg.Zone} 区 {leg.Cost:0.##} TJ 等 {leg.Wait:0.#} 分";
+        });
     }
 
     private long[] ListIds(TextBox box)=>box.Text.Split(Dealer.SystemSuggestions.Separators.ToCharArray(),
@@ -381,10 +423,11 @@ internal sealed partial class PortalView : UserControl
     private async void RefreshJump(bool reuse=false)
     {
         pendingJump?.Cancel();
+        if(Modes.SelectedIndex==2)Course.Visibility=Visibility.Collapsed;
         JumpReport.Visibility=Visibility.Collapsed;
         if (!reuse)
         {
-            jumpPath=[];
+            jumpPath=[];plannedHops=[];
             Hops.ItemsSource=null;
         }
         if (Modes.SelectedIndex!=2) return;
@@ -394,6 +437,7 @@ internal sealed partial class PortalView : UserControl
         {
             Draw(jumpPath);
             JumpReport.Visibility=Visibility.Visible;
+            ShowJumpSummary();
             return;
         }
         if(map is not {} index || Ships.SelectedValue is not JumpShip ship)return;
@@ -404,26 +448,30 @@ internal sealed partial class PortalView : UserControl
             await Task.Delay(300,work.Token);
             if(string.IsNullOrWhiteSpace(Start.Text) || string.IsNullOrWhiteSpace(End.Text))return;
             var query=new JumpRouteQuery {From=Resolve(Start.Text),To=Resolve(End.Text),Waypoints=ListIds(Waypoints),
-                Avoid=ListIds(Avoid),Ship=ship.TypeId,Jdc=Jdc.SelectedIndex,Jfc=Jfc.SelectedIndex};
+                Avoid=ListIds(Avoid),Ship=ship.TypeId,Jdc=Jdc.SelectedIndex,Jfc=Jfc.SelectedIndex,Jf=StarmapAnalyzer.IsJumpFreighter(ship)?Jf.SelectedIndex:0,UseGates=MixGates.IsChecked==true,
+                Fatigue=TimerValue(Fatigue,300),Cooldown=TimerValue(Cooldown,30)};
             var path=await Task.Run(()=>LocalNavigation.Jump(index,ship,query,work.Token),work.Token);
             if(work.IsCancellationRequested || index!=map)return;
             Camera.RenderTransform=Transform.Identity;
             jumpPath=StarmapAnalyzer.GetJumpRouteSystemIds(path);
+            plannedHops=path.Hops.ToArray();
             Draw(jumpPath);
             HopCount.Text=$"{path.Hops.Count} 跳";
             HopCost.Text=$"{path.TotalLy:F2} ly · {path.TotalFuel:N0} {ship.FuelName.Resolve()}";
-            HopTime.Text=$"估算 · 初始无疲劳及冷却，跳货 V，燃料逐跳向上取整，诱导及通行条件未验证\n抵达 {path.WaitMinutes:F1} 分 · 可再跳 {path.WaitMinutes+path.Hops[^1].CooldownMinutes:F1} 分";
-            JumpInfo.ToolTip=$"初始无冷却和疲劳，疲劳距离系数 {ship.FatigueMultiplier:P0}。每跳冷却结束后立即出发。抵达和可再跳均从首跳计时，后者包含末跳冷却。\n悬停逐跳明细可查看起跳前剩余疲劳。\n燃料按每跳实际距离向上取整，跳货技能按 V 级。未验证诱导与通行条件。";
+            var skill=StarmapAnalyzer.IsJumpFreighter(ship)?$" · 战略货舰操作 {query.Jf} 级":"";
+            HopTime.Text=$"星门 {path.Hops.Count(h=>h.Gate)} 次{skill}，燃料逐跳向上取整，诱导及通行条件未验证\n抵达 {path.WaitMinutes:F1} 分 · 可再跳 {path.WaitMinutes+path.Hops[^1].CooldownMinutes:F1} 分";
+            JumpInfo.ToolTip=$"起始冷却 {query.Cooldown} 分、疲劳 {query.Fatigue} 分，疲劳距离系数 {ship.FatigueMultiplier:P0}。每跳冷却结束后立即出发。抵达和可再跳均从首跳计时，后者包含末跳冷却。\n悬停逐跳明细可查看起跳前剩余疲劳。\n燃料按每跳实际距离向上取整{skill}。未验证诱导与通行条件。";
             Hops.ItemsSource=path.Hops.Select(h=>
             {
                 var star=index.SystemsById[h.To];
                 return new { h.To, Security=star.Security.ToString("F1"), Name=star.Name.Resolve(),
-                    Ly=h.DistanceLy.ToString("F2"),Fuel=h.Fuel.ToString("N0"),Cooldown=h.CooldownMinutes.ToString("F1"),
+                    Ly=h.DistanceLy.ToString("F2"),Fuel=h.Gate?"星门":h.Fuel.ToString("N0"),Cooldown=h.CooldownMinutes.ToString("F1"),
                     Fatigue=StarmapAnalyzer.FormatFatigue(h.FatigueMinutes),
                     Detail=$"{index.SystemsById[h.From].Name.Resolve()} → {star.Name.Resolve()} · {index.RegionName(star.RegionId)}\n"+
                         $"累计抵达 {h.ArrivalMinutes:F2} 分 · 本跳冷却 {h.CooldownMinutes:F2} 分\n"+
                         $"起跳前剩余疲劳 {h.FatigueBeforeMinutes:F2} 分 → 跳后 {h.FatigueMinutes:F2} 分" };
             }).ToArray();
+            ShowJumpSummary();
             HopCount.Visibility=HopCost.Visibility=JumpInfo.Visibility=Hops.Visibility=HopHeaders.Visibility=Visibility.Visible;
             JumpReport.Visibility=Visibility.Visible;
         }
@@ -438,6 +486,19 @@ internal sealed partial class PortalView : UserControl
         finally { if(pendingJump==work)pendingJump=null; }
     }
 
+    void ShowJumpSummary()
+    {
+        if(map==null || plannedHops.Length==0)return;
+        var end=plannedHops[^1];
+        var direct=LocalNavigation.Distance(map.SystemsById[plannedHops[0].From],map.SystemsById[end.To]);
+        var summary=$"直线 {direct:0.##} ly · {HopCost.Text}\n途中等待 {end.ArrivalMinutes:F1} 分 · 抵达疲劳 {end.FatigueMinutes:F1} 分\n抵达后冷却 {end.CooldownMinutes:F1} 分";
+        DirectionsFor(jumpPath,summary,i=>{
+            var hop=plannedHops[i];
+            return hop.Gate?"星门":$"跳跃 {hop.DistanceLy:F2} ly · {hop.Fuel:N0}\n冷却 {hop.CooldownMinutes:F1} 分 · 疲劳 {hop.FatigueMinutes:F1} 分";
+        });
+    }
+    static int TimerValue(TextBox box,int max)=>int.TryParse(box.Text,out var value)&&value>=0&&value<=max?value:throw new InvalidDataException($"请输入 0 到 {max} 的整分钟");
+    private JumpHop[] plannedHops=[];
     private void ClearSelection()
     {
         selected = null;
@@ -450,6 +511,8 @@ internal sealed partial class PortalView : UserControl
         selected = star;
         StarTitle.Text = star.Name.Resolve();
         StarInfo.Text = $"{star.Name.En}  ·  {star.Id}\n安等   {star.Security:F3}\n星座   {map!.ConstellationName(star.Id)}\n星域   {map.RegionName(star.RegionId)}";
+        if(Fresh)StarInfo.Text+="\n上小时舰损   "+(kills.TryGetValue(star.Id,out var k)?k.ToString():"未知");
+        if(CapitalId is long cap)StarInfo.Text+=$"\n首都 {LocalNavigation.Distance(map!.SystemsById[cap],star):F2} ly · {TargetZone(star.Id)} 区";
         Inspector.Visibility = Visibility.Visible;
         if (Inspector.Parent == Controls) Inspector.BringIntoView();
         Neighbours.Children.Clear();
@@ -462,12 +525,19 @@ internal sealed partial class PortalView : UserControl
         PositionMarker(star,focus);
     }
 
+    private void SizeMarker()
+    {
+        var unit=1/RouteScale;
+        Marker.RenderTransform=new ScaleTransform(unit,unit);
+    }
+
     private void PositionMarker(StarSystem star,bool focus)
     {
         Marker.Visibility = Visibility.Collapsed;
         if(layer == null || !layer.Points.TryGetValue(star.Id,out var p)) return;
-        Canvas.SetLeft(Marker,p.X-8);
-        Canvas.SetTop(Marker,p.Y-8);
+        Canvas.SetLeft(Marker,p.X-Marker.Width/2);
+        Canvas.SetTop(Marker,p.Y-Marker.Height/2);
+        SizeMarker();
         Marker.Visibility = Visibility.Visible;
         if(!focus) return;
         Camera.RenderTransform = Transform.Identity;
@@ -476,6 +546,7 @@ internal sealed partial class PortalView : UserControl
         var m = Matrix.Identity;
         m.Translate(Viewport.ActualWidth/2-pt.X,Viewport.ActualHeight/2-pt.Y);
         Camera.RenderTransform = new MatrixTransform(m);
+        Draw(currentPath);
     }
 
     private bool framePending, showingPreview;
@@ -592,7 +663,7 @@ internal sealed partial class PortalView : UserControl
         }
         foreach (var pair in map.Data.Jumps)
             if (pair.Count>=2 && points.TryGetValue(pair[0],out var a) && points.TryGetValue(pair[1],out var b))
-                Line(a,b,unchecked((int)0xff344559));
+                Line(a,b,unchecked((int)0xff324860));
         int left=size,top=size,right=0,bottom=0;
         foreach (var (id,p) in points)
         {
@@ -605,9 +676,17 @@ internal sealed partial class PortalView : UserControl
         }
         for (int i=1;i<currentPath.Count;i++)
             if (points.TryGetValue(currentPath[i-1],out var from) && points.TryGetValue(currentPath[i],out var to))
-                Line(from,to,unchecked((int)0xffffd700));
-        // Edges lie inside the star bounds. Include the old area to erase the previous frame.
-        var current = new Rect(left-2,top-2,right-left+5,bottom-top+5);
+            {
+                if(!IsJump(i) && !IsBridge(i)){Line(from,to,unchecked((int)0xff87cefa));continue;}
+                var prev=from;
+                for(int k=1;k<=12;k++){
+                    var p=ArcPoint(from,to,k/12d);
+                    Line(prev,p,IsBridge(i)?unchecked((int)0xff00ff7f):unchecked((int)0xffffd700));
+                    prev=p;
+                }
+            }
+        // An arc rises at most 11 canvas units above the segment. The projection leaves 29 units at all edges.
+        var current = new Rect(left-9,top-9,right-left+19,bottom-top+19);
         var area = Rect.Union(previousPixels,current);
         var dirty = new Int32Rect((int)area.X,(int)area.Y,(int)area.Width,(int)area.Height);
         preview.WritePixels(dirty,pixels,size*4,dirty.X,dirty.Y);
@@ -617,8 +696,9 @@ internal sealed partial class PortalView : UserControl
             RenderOptions.SetBitmapScalingMode(plot,BitmapScalingMode.LowQuality);
             plot.Source = preview;
         }
-        showingPreview = true;
+        if(!showingPreview){showingPreview=true;AnimateRoute();}
         if (releaseBuffers.IsEnabled) releaseBuffers.Stop();
+        MapInk.Visibility=Visibility.Hidden;
         Reach.Visibility = Visibility.Hidden;
         if (selected != null) PositionMarker(selected,false);
     }
@@ -630,6 +710,8 @@ internal sealed partial class PortalView : UserControl
     private void BindCamera()
     {
         releaseBuffers.Tick += (_,_) => ReleasePreview();
+        Viewport.SizeChanged+=(_,_)=>{if(layer!=null && !showingPreview){Draw(currentPath);if(Reach.Source!=null)UpdateRange();}};
+        IsVisibleChanged+=(_,_)=>AnimateRoute();
         Viewport.MouseWheel += (_,e) =>
         {
             if (Viewport.IsMouseCaptured) { e.Handled = true; return; }
@@ -638,6 +720,8 @@ internal sealed partial class PortalView : UserControl
             var factor = Math.Clamp(m.M11*(e.Delta>0?1.25:0.8),0.5,18)/m.M11;
             m.ScaleAt(factor,factor,at.X,at.Y);
             Camera.RenderTransform = new MatrixTransform(m);
+            Draw(currentPath);
+            if(Reach.Source!=null)UpdateRange();
             e.Handled = true;
         };
         Point down = default;
@@ -716,6 +800,9 @@ internal sealed partial class PortalView : UserControl
         };
         Unloaded += (_,_) =>
         {
+            if(routeWindow!=null)routeWindow.StateChanged-=AnimateRoute;
+            routeWindow=null;
+            RouteLight.Data=RouteWake.Data=null;AnimateRoute();
             gesture = null;
             rotationAnchor = null;
             if (Viewport.IsMouseCaptured) Viewport.ReleaseMouseCapture();
@@ -726,7 +813,10 @@ internal sealed partial class PortalView : UserControl
         };
         Loaded += (_,_) =>
         {
+            routeWindow=Window.GetWindow(this);
+            if(routeWindow!=null)routeWindow.StateChanged+=AnimateRoute;
             if (plot.Source == null && layer != null && Spatial.IsChecked == true) FinishRotation();
+            else if(layer!=null && currentPath.Count>0)Draw(currentPath);
         };
     }
 
@@ -740,6 +830,7 @@ internal sealed partial class PortalView : UserControl
         StopRotation();
         layer = LayerSnapshot(next)();
         map = next;
+        if(IsLoaded)BindPilot();
         foreach(var box in new[]{Start,End})
             if(!box.IsKeyboardFocusWithin && MatchSystem(next,box.Text) is {} star)
                 box.Text=SystemLabel(next,star);
@@ -774,7 +865,7 @@ internal sealed partial class PortalView : UserControl
     }
 
     private sealed record StarLayer(DrawingImage Image, Dictionary<long, Point> Points, Dictionary<long,int> Colors,
-        (long Id, MapPosition V)[] Scene, bool Flat, IGrouping<string,long>[] Tints, IGrouping<long,long>[] Regions);
+        (long Id, MapPosition V)[] Scene, bool Flat, IGrouping<string,long>[] Tints, IGrouping<long,long>[] Regions, long[]? WarSystems, StreamGeometry Edges);
 
     private void Rebuild()
     {
@@ -795,7 +886,7 @@ internal sealed partial class PortalView : UserControl
         foreach (var s in stars.SystemsById.Values)
         {
             if (flat ? s.Position2d is not { Length: >= 2 } : s.Position is not { Length: >= 3 }) continue;
-            var v = StarmapIndex.ToScenePosition(s,flat);
+            var v = StarmapIndex.ToScenePosition(s,flat && s.Position.Length<3);
             if (!double.IsFinite(v.X) || !double.IsFinite(v.Y) || !double.IsFinite(v.Z)) continue;
             bounds.Union(new Point(v.X,v.Z));
             minY = Math.Min(minY,v.Y);
@@ -855,17 +946,40 @@ internal sealed partial class PortalView : UserControl
                     edges.BeginFigure(a,false,false);
                     edges.LineTo(b,true,false);
                 }
-        var fw = warData != null ? StarmapAnalyzer.BuildFwOverlay(stars,warData) : null;
-        var raid = raidData != null ? StarmapAnalyzer.BuildIncursionOverlay(stars,raidData) : null;
+        var fw = style == null && warData != null ? StarmapAnalyzer.BuildFwOverlay(stars,warData) : null;
+        var raid = style == null && raidData != null ? StarmapAnalyzer.BuildIncursionOverlay(stars,raidData) : null;
+        var warSystems = style?.WarSystems ?? fw?.Systems.Keys.ToArray();
         var tints=style?.Tints ?? points.Keys.GroupBy(id=>StarmapAnalyzer.GetPointColor(
             stars.SystemsById[id],mode,fw,incursionOverlay:raid)).ToArray();
         var regions=style?.Regions ?? points.Keys.GroupBy(id=>stars.SystemsById[id].RegionId)
             .OrderByDescending(g=>g.Count()).ToArray();
+        var image=StarImage(gates,points,tints,warSystems,style==null?colors:null,1);
+        return new StarLayer(image, points, colors, positions, flat,tints,regions,warSystems,gates);
+    }
+
+    StarLayer? scaledLayer;
+    double scaledZoom;
+    DrawingImage? scaledStars;
+    DrawingImage BackgroundStars(StarLayer stars)
+    {
+        double zoom=RouteScale;
+        if(zoom<=1.05){scaledLayer=null;scaledStars=null;return stars.Image;}
+        if(scaledLayer!=stars || scaledStars==null || Math.Abs(zoom-scaledZoom)>.001){
+            scaledLayer=stars;scaledZoom=zoom;
+            scaledStars=StarImage(stars.Edges,stars.Points,stars.Tints,stars.WarSystems,null,zoom);
+        }
+        return scaledStars;
+    }
+
+    static DrawingImage StarImage(StreamGeometry gates, Dictionary<long,Point> points,IGrouping<string,long>[] tints,
+        long[]? warSystems,Dictionary<long,int>? colors,double zoom)
+    {
+        double radius=Math.Min(2.15,1.16+.30*Math.Log2(zoom))/zoom;
         var scene = new DrawingGroup();
         using (var dc = scene.Open())
         {
             dc.DrawRectangle(Brushes.Transparent,null,new Rect(0,0,800,800));
-            dc.DrawGeometry(null,new Pen(new SolidColorBrush(Color.FromRgb(52,69,89)),0.65),gates);
+            dc.DrawGeometry(null,new Pen(new SolidColorBrush(Color.FromRgb(48,69,89)),.58/zoom),gates);
             // One WPF drawing per color. Nonzero winding keeps overlapping stars filled.
             foreach(var group in tints)
             {
@@ -875,43 +989,38 @@ internal sealed partial class PortalView : UserControl
                 using(var path=dots.Open())
                     foreach(var id in group)
                     {
-                        if(style==null)colors[id]=argb;
-                        Circle(path,points[id],1.32);
+                        if(colors!=null)colors[id]=argb;
+                        var p=points[id];
+                        if(zoom<3)Circle(path,p,radius);
+                        else{
+                            path.BeginFigure(new(p.X,p.Y-radius),true,true);
+                            path.LineTo(new(p.X+radius,p.Y),true,false);
+                            path.LineTo(new(p.X,p.Y+radius),true,false);
+                            path.LineTo(new(p.X-radius,p.Y),true,false);
+                        }
                     }
                 dc.DrawGeometry(new SolidColorBrush(c),null,dots);
             }
-            if(fw!=null)
+            if(warSystems != null)
             {
                 var rings = new StreamGeometry();
                 using(var path=rings.Open())
-                    foreach(var id in fw.Systems.Keys)
-                        if(points.TryGetValue(id,out var p)) Circle(path,p,2.6);
-                dc.DrawGeometry(null,new Pen(Brushes.DeepSkyBlue,0.7),rings);
-            }
-            var labels = new List<Rect>();
-            var backdrop = new SolidColorBrush(Color.FromArgb(170,9,14,22));
-            var type = new Typeface("Microsoft YaHei UI");
-            foreach(var group in regions)
-            {
-                var name = stars.RegionName(group.Key);
-                if(name.Length==0) continue;
-                var label = new FormattedText(name,System.Globalization.CultureInfo.CurrentCulture,FlowDirection.LeftToRight,
-                    type,14,Brushes.LightSteelBlue,1);
-                var area = new Rect(group.Average(id=>points[id].X)-label.Width/2,group.Average(id=>points[id].Y)-10,label.Width+4,19);
-                if(labels.Any(area.IntersectsWith) || area.Left<0 || area.Right>800) continue;
-                labels.Add(area);
-                dc.DrawRectangle(backdrop,null,area);
-                dc.DrawText(label,area.TopLeft);
+                    foreach(var id in warSystems)
+                        if(points.TryGetValue(id,out var p)) Circle(path,p,2.6*radius);
+                dc.DrawGeometry(null,new Pen(Brushes.DeepSkyBlue,0.7/zoom),rings);
             }
         }
         var image = new DrawingImage(scene);
         image.Freeze();
-        return new StarLayer(image, points, colors, positions, flat,tints,regions);
+        return image;
     }
 
     private void Draw(IReadOnlyList<long> routeIds)
     {
         currentPath = routeIds;
+        if(Marker.Visibility==Visibility.Visible)SizeMarker();
+        if(layer==null || routeIds.Count<2){RouteLight.Data=RouteWake.Data=null;AnimateRoute();}
+        PaintLayers();
         if (layer == null)
         {
             plot.Source = null;
@@ -925,31 +1034,24 @@ internal sealed partial class PortalView : UserControl
             PreviewRotation();
             return;
         }
+        var backdrop=BackgroundStars(layer);
         if (routeIds.Count == 0)
         {
-            plot.Source = layer.Image;
+            plot.Source = backdrop;
         }
         else
         {
             var scene = new DrawingGroup();
             using (var dc = scene.Open())
             {
-                dc.DrawDrawing(layer.Image.Drawing);
-                var pen = new Pen(Brushes.Gold, 1.3);
-                Point? last = null;
-                foreach (var id in routeIds)
-                {
-                    if (!layer.Points.TryGetValue(id, out var here)) { last = null; continue; }
-                    if (last.HasValue) dc.DrawLine(pen, last.Value, here);
-                    dc.DrawEllipse(Brushes.Gold, null, here, 2.2, 2.2);
-                    last = here;
-                }
+                dc.DrawDrawing(backdrop.Drawing);
+                PlotCourse(dc,routeIds);
             }
             var image = new DrawingImage(scene);
             image.Freeze();
             plot.Source = image;
         }
-        plot.ToolTip = "金色路线 · 3D 模式右键拖动旋转，单击右键转动 30°";
+        plot.ToolTip = "金色弧线为跳跃，绿色弧线为跳桥，浅蓝直线为星门，亮点沿航向移动 · 3D 模式右键拖动旋转，单击右键转动 30°";
         plot.Visibility = Visibility.Visible;
     }
 
@@ -993,31 +1095,41 @@ internal sealed partial class PortalView : UserControl
                 if (plot.Source is not DrawingImage { Drawing: DrawingGroup overlay } ||
                     overlay.Children.Count < 2 || overlay.Children[0] != original.Image.Drawing)
                     throw new InvalidDataException("未复用底图或路线缺失");
+                step("星图 · 清除与恢复路线");
                 Draw([]);
                 if (plot.Source != original.Image) throw new InvalidDataException("路线未清除");
                 Draw(gates.Systems);
                 Origin.Text = $"CCP SDE · {data.BuildNumber}";
+                step("星图 · 读取战况样本");
                 warData = Sample<FwSystemsResponse>("fw_systems");
                 raidData = Sample<IncursionSystemsResponse>("incursion_systems");
                 War.IsChecked = Raid.IsChecked = true;
+                step("星图 · 切换着色与投影");
                 Spatial.IsChecked = Region.IsChecked = true;
                 if(layer == null || currentPath.Count!=gates.Systems.Count) throw new InvalidDataException("图层切换失败");
+                step("星图 · 旋转预览");
                 Inspect(map!.SystemsById[30000142],false);
                 var oldPoint = layer.Points[30000142];
                 yaw += 0.4;
                 PreviewRotation();
                 var rotated = layer.Points[30000142];
                 if (!Camera.RenderTransform.Value.IsIdentity || layer.Points.Values.Any(p => (p-new Point(400,400)).Length>371.001) ||
-                    oldPoint == rotated || plot.Source != preview || Math.Abs(Canvas.GetLeft(Marker)+8-rotated.X)>0.01)
+                    oldPoint == rotated || plot.Source != preview || Math.Abs(Canvas.GetLeft(Marker)+Marker.Width/2-rotated.X)>0.01)
                     throw new InvalidDataException("旋转预览或标记异常");
                 Draw(gates.Systems);
                 if(plot.Source!=preview) throw new InvalidDataException("旋转中切换路线回退旧底图");
-                var detail = Task.Run(LayerSnapshot(map)).GetAwaiter().GetResult();
+                step("星图 · 旋转后重绘");
+                var detail = Task.Run(LayerSnapshot(map,true)).GetAwaiter().GetResult();
+                if (layer.WarSystems is not { Length: > 0 } || detail?.WarSystems != layer.WarSystems || detail.Tints != layer.Tints)
+                    throw new InvalidDataException("旋转后未复用战况与着色");
                 if (detail?.Points[30000142] != rotated || !detail.Image.IsFrozen)
                     throw new InvalidDataException("旋转后底图投影不一致");
+                step("星图 · 恢复默认图层");
                 yaw = 0;
                 War.IsChecked = Raid.IsChecked = false;
                 Flat.IsChecked = Security.IsChecked = true;
+                if (layer?.WarSystems != null) throw new InvalidDataException("关闭势力战争后仍保留旧标记");
+                step("星图 · 搜索与跳跃范围");
                 Query.Text = "Jita";
                 Search();
                 if(Resolve("吉他") != 30000142 || grid.Items.Count == 0) throw new InvalidDataException("星系搜索失败");

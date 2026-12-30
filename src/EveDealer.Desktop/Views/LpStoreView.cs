@@ -175,6 +175,7 @@ public sealed partial class LpStoreView : UserControl
         Unloaded+=(_,_)=>_history?.Cancel();
         _lpCapCheck.Click+=(_,_)=>ApplyFilters();
         _lpCapBox.TextChanged+=(_,_)=>{if(_lpCapCheck.IsChecked==true)ApplyFilters();};
+        BusinessWorkspace.BindSearch(this, _offerSearchBox, clear: _offerSearchBox.Clear);
         _offerSearchBox.TextChanged+=(_,_)=>ApplyFilters();
         foreach(var (button,box,mode) in new[]{(SellToBuy,_outputModeCombo,"buy"),(SellToSell,_outputModeCombo,"sell"),
             (CostBuy,_requiredModeCombo,"buy"),(CostSell,_requiredModeCombo,"sell")})

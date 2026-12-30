@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <EnableDefaultPageItems>false</EnableDefaultPageItems>
+    <CheckForOverflowUnderflow>true</CheckForOverflowUnderflow>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Core/*.cs" />
+    <Compile Include="Views/*.cs" Condition="'$(OnlyModule)'==''" />
+    <Compile Include="Views/$(OnlyModule).cs" Condition="'$(OnlyModule)'!='' and Exists('Views/$(OnlyModule).cs')" />
+    <Compile Include="Modules/*.cs" Condition="'$(OnlyModule)'==''" />
+    <Compile Include="Modules/$(OnlyModule).cs" Condition="'$(OnlyModule)'!=''" />
+    <Compile Include="Modules/Factories.cs;Modules/Picker.cs" Condition="'$(OnlyModule)'=='IndustryPlan'" />
+    <EmbeddedResource Include="Core/Theme.xaml" LogicalName="tq.theme" />
+    <EmbeddedResource Include="Data/catalog.json.gz" LogicalName="tq.catalog" />
+  </ItemGroup>
+</Project>

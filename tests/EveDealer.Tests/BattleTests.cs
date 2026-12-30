@@ -108,7 +108,7 @@ public class BattleTests
     [Fact]
     public void SideLimitsOverridesAtomicStorageAndCursor()
     {
-        Pilot Pilot(int i)=>new(i,i,0,587,2);
+        Pilot Pilot(int i)=>new(i,i,100+i,587,2);
         var kills=(from i in Enumerable.Range(1,6) from j in Enumerable.Range(i+1,6-i)
             select new Loss(i*100+j,Hash,Start,1,null,Pilot(i),null,[Pilot(j)])).ToArray();
         var data=new BattleSnapshot(1,Guid.NewGuid(),Scope,"测试",kills,0,[],[]);
@@ -243,10 +243,14 @@ public class BattleTests
         Assert.Equal(12.5m,loss.Value);
         Assert.Equal(Start,result.Scope.From);
         Assert.Equal(Start.AddMinutes(1),result.Scope.To);
-        var withOrgs=result with{Kills=[loss with{Victim=new(1,5,100,587,33),Attackers=[new(2,101,0,621,33)]}]};
+        var withOrgs=result with{Kills=[loss with{Victim=new(1,5,100,587,33),Attackers=[new(2,101,0,621,33),new(3,200,101,621,0)]}]};
         var sides=report.Group(withOrgs);
         Assert.Equal(1,sides.Side(withOrgs.Kills[0]));
-        Assert.Equal(2,sides.Side("军团 #101"));
+        Assert.Equal(2,sides.Side("联盟 #101"));
+        Assert.DoesNotContain("军团 #101",sides.Manual.Keys);
+        sides.Manual["军团 #101"]=2;
+        Assert.Equal(0,sides.Side("军团 #101"));
+        Assert.Equal("",withOrgs.Kills[0].Attackers[0].Org);
     }
 
     [Fact]
@@ -262,8 +266,8 @@ public class BattleTests
     [Fact]
     public void DamagePilotAndCompositionReconcileWithoutCountingShipsAsCharacters()
     {
-        Pilot target=new(1,201,0,587,80);
-        Pilot shooter=new(2,202,0,621,45,true);
+        Pilot target=new(1,201,101,587,80);
+        Pilot shooter=new(2,202,102,621,45,true);
         Loss a=new(1,Hash,Start,1,100,target,null,[shooter,shooter with{Damage=5,FinalBlow=false},new(0,0,0,0,30,false)]);
         Loss b=new(2,Hash,Start.AddMinutes(2),1,null,target with{Character=0,Damage=50},null,[shooter with{Ship=638,Damage=50}]);
         var sides=new BattleSides(1,Guid.NewGuid(),[],new(){{target.Org,1},{shooter.Org,2}},new(){{2,3}},["?","A","B","C","D","E"]);

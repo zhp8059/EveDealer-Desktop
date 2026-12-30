@@ -180,8 +180,306 @@ public sealed partial class DashboardRefreshTests
             Assert.Contains("A8A-JN / Observer",text);
             Assert.Contains("Miner Pilot",text);
             Assert.DoesNotContain("/universe/structures/1000000000002/",api.Paths);
+
+            requests=api.Paths.Count;
+            s.Db.SaveToken(s.Db.GetToken(2)! with {Scopes="publicData"});
+            view.RefreshData();
+            viewers.SelectedIndex=1;
+            foreach(var name in new[]{"_facilityGrid","_jobGrid","_structureGrid","_miningExtractionGrid","_miningObserverGrid"})
+                Assert.Empty(Field<DataGrid>(view,name).Items.Cast<object>());
+            Assert.Empty(Field<TextBox>(view,"_structureDetailBox").Text);
+            Assert.Empty(Field<TextBox>(view,"_miningDetailBox").Text);
+            var metrics=Field<Panel>(view,"_metrics");
+            Assert.Equal(4,metrics.Children.Count);
+            Assert.All(metrics.Children.Cast<FrameworkElement>(),card=>Assert.Contains("未授权",card.ToolTip?.ToString()));
+            viewers.SelectedIndex=0;
+            Assert.Equal(91,Field<DataGrid>(view,"_jobGrid").Items.Count);
+            Assert.Equal(2,Field<DataGrid>(view,"_structureGrid").Items.Count);
+            Assert.Single(Field<DataGrid>(view,"_miningExtractionGrid").Items.Cast<object>());
+            s.Db.DeleteToken(1);
+            await WaitUntil(()=>Field<DataGrid>(view,"_jobGrid").Items.Count==0,"移除读取角色授权");
+            Assert.Empty(Field<DataGrid>(view,"_structureGrid").Items.Cast<object>());
+            Assert.Empty(Field<DataGrid>(view,"_miningExtractionGrid").Items.Cast<object>());
+            Assert.All(metrics.Children.Cast<FrameworkElement>(),card=>Assert.Contains("未授权",card.ToolTip?.ToString()));
+            Assert.Equal(requests,api.Paths.Count);
         }
         finally{window.Close();}
+    }));
+
+    [Fact]
+    public Task InventoryRefreshUsesChosenOwnersAndOnlyTheirAssets()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        var api=IsolateModules(s,3);
+        s.Db.SaveToken(s.Db.GetToken(3)! with {Scopes="publicData"});
+        s.Characters.UpsertCharacter(new(3,"P3",998,"Other",0,0,"[]",0,0,1));
+        s.Characters.ReplaceAssets(998,"corporation",[new(998,"corporation",71,34,55,"station","CorpSAG1",4,false,false)]);
+        s.Characters.ReplaceAssets(3,"character",[new(3,"character",61,34,55,"station","Hangar",7,false,false)]);
+        var host=new Host{ActiveCharacterId=1};
+        var view=new InventoryView(s,host);
+        view.RefreshData();
+        var button=Field<Button>(view,"_refreshEsiButton");
+        var box=Field<ComboBox>(view,"_scopeCombo");
+        async Task Check(string key,params string[] expected)
+        {
+            box.SelectedItem=box.Items.Cast<ScopeOption>().Single(x=>x.Key==key);
+            api.Paths.Clear();
+            await PressRefresh(button);
+            Assert.Equal(expected.Order(),api.Paths.Order());
+        }
+        const string a="/characters/1/assets/", b="/characters/2/assets/", c="/corporations/999/assets/", d="/corporations/999/divisions/";
+        await Check("char:2",b);
+        await Check("character",a,b);
+        await Check("corporation",c,d);
+        await Check("all",a,b,c,d);
+        Assert.Equal(7,Assert.Single(s.Characters.GetAssets(3,"character")).Quantity);
+        Assert.DoesNotContain((3L,"assets.failed"),s.Characters.SnapshotTimes().Keys);
+        Assert.DoesNotContain((998L,"corp.assets.failed"),s.Characters.SnapshotTimes().Keys);
+        Assert.Equal(4,Assert.Single(s.Characters.GetAssets(998,"corporation")).Quantity);
+        s.Characters.ReplaceAssets(2,"character",[new(2,"character",62,34,55,"station","Hangar",13,false,false)]);
+        api.Override=req=>{
+            var response=new HttpResponseMessage(HttpStatusCode.OK){Content=new StringContent(
+                req.RequestUri!.AbsolutePath.EndsWith("/2/assets/") ? "[" : "[]")};
+            response.Headers.Add("X-Pages","1");
+            return response;
+        };
+        await Check("character",a,b);
+        var (rows,stamps)=s.Characters.GetAssetSnapshot(null,"character");
+        Assert.Equal(13,rows.Single(r=>r.OwnerId==2).Quantity);
+        Assert.True(stamps.Single(r=>r.OwnerId==2).Failed);
+        Assert.False(stamps.Single(r=>r.OwnerId==1).Failed);
+        api.Override=null;
+        await Check("char:2",b);
+        var recovered=s.Characters.GetAssetSnapshot(2,"character");
+        Assert.Empty(recovered.Rows);
+        Assert.False(Assert.Single(recovered.Stamps).Failed);
+    }));
+
+    [Theory]
+    [InlineData("industry_jobs",true)]
+    [InlineData("assets",true)]
+    [InlineData("blueprints",true)]
+    [InlineData("inventory",true)]
+    [InlineData("industry_jobs",false)]
+    [InlineData("assets",false)]
+    [InlineData("blueprints",false)]
+    [InlineData("inventory",false)]
+    public Task ScopeFailureClearsStaleDetailsAndRecoversAfterRetry(string module,bool switching)=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        var api=IsolateModules(s,2);
+        s.Characters.ReplaceIndustryJobs(1,"character",[new(1,"character",1,1,1,1,1,1,100,500,2,12345,"active",600,
+            DateTimeOffset.UtcNow.ToString("O"),DateTimeOffset.UtcNow.AddMinutes(6).ToString("O"))]);
+        s.Characters.ReplaceAssets(1,"character",[new(1,"character",11,34,55,"station","Hangar",17,false,false)]);
+        s.Characters.ReplaceBlueprints(1,"character",[new(1,"character",12,691,55,"Hangar",-2,20,10,3)]);
+        var host=new Host{ActiveCharacterId=1};
+        UserControl page=module switch {
+            "assets"=>new AssetsLocationView(s,host),
+            "blueprints"=>new HoldingsView(s,host),
+            "inventory"=>new InventoryView(s,host),
+            _=>new IndustryJobsView(s,host)
+        };
+        bool local=page is AssetsLocationView or HoldingsView;
+        var grid=Field<DataGrid>(page,"_grid");
+        var scope=Field<ComboBox>(page,local?"_ownerFilterCombo":"_scopeCombo");
+        var status=Field<TextBlock>(page,local?"_statusText":"_hintText");
+        async Task Read(bool change)
+        {
+            switch(page)
+            {
+                case AssetsLocationView p: if(change)p.SelectActive();else p.RefreshData();break;
+                case HoldingsView p: if(change)p.SelectActive();else p.RefreshData();break;
+                case InventoryView p: if(change)p.SelectActive();else p.RefreshData();break;
+                case IndustryJobsView p: if(change)p.SelectActive();else p.RefreshData();break;
+            }
+            if(local)await WaitUntil(()=>!Field<bool>(page,"_isLoading"),module);
+        }
+        await Read(false);
+        Assert.Single(grid.Items.Cast<object>());
+        grid.SelectedIndex=0;
+        void CheckActions(bool enabled)
+        {
+            if(local)Assert.Equal(enabled,Field<Button>(page,"_btnCopyPlace").IsEnabled);
+            if(page is HoldingsView)Assert.Equal(enabled,Field<Button>(page,"_btnPlan").IsEnabled);
+        }
+        CheckActions(true);
+        using var db=new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={s.Db.DbPath};Pooling=False");
+        db.Open();
+        using var cmd=db.CreateCommand();
+        var table=switching?"characters":module=="inventory"?"assets":module;
+        cmd.CommandText=$"ALTER TABLE {table} RENAME TO unavailable";
+        cmd.ExecuteNonQuery();
+        try
+        {
+            if(switching)host.ActiveCharacterId=2;
+            await Read(switching);
+            Assert.Empty(grid.Items);
+            Assert.Null(grid.SelectedItem);
+            CheckActions(false);
+            if(switching)Assert.Empty(scope.Items);
+            if(page is IndustryJobsView)
+            {
+                foreach(var key in new[]{"_summaryCostText","_summaryCountText","_summaryActivityText","_summaryEndText"})
+                    Assert.Empty(Field<TextBlock>(page,key).Text);
+                Field<ComboBox>(page,"_statusCombo").SelectedIndex=1;
+            }
+            if(local)
+            {
+                Assert.Null(status.ToolTip);
+                Field<Button>(page,"_btnFilter").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert.DoesNotContain("没有匹配",Field<TextBlock>(page,"_summaryText").Text);
+            }
+            if(page is InventoryView)Assert.Empty(Field<DataGrid>(page,"_parts").Items);
+            Assert.Contains("失败",status.Text);
+            Assert.DoesNotContain("SQLite",status.Text);
+        }
+        finally
+        {
+            cmd.CommandText=$"ALTER TABLE unavailable RENAME TO {table}";
+            cmd.ExecuteNonQuery();
+        }
+        await Read(false);
+        Assert.Equal(switching?"char:2":"char:1",Assert.IsType<ScopeOption>(scope.SelectedItem).Key);
+        Assert.DoesNotContain("失败",status.Text);
+        Assert.Equal(switching?0:1,grid.Items.Count);
+        host.ActiveCharacterId=1;
+        await Read(true);
+        Assert.Single(grid.Items.Cast<object>());
+        grid.SelectedIndex=0;
+        CheckActions(true);
+        Assert.Empty(api.Paths);
+    }));
+
+    [Fact]
+    public Task ScopeSwitchDuringReadsKeepsOnlyLastPilot()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        var api=IsolateModules(s,2);
+        foreach(int id in new[]{1,2})
+        {
+            s.Characters.ReplaceAssets(id,"character",[new(id,"character",id+10,34,55,"station","Hangar",10*id,false,false)]);
+            s.Characters.ReplaceBlueprints(id,"character",[new(id,"character",id+20,691,55,"Hangar",-2,20,10,3)]);
+        }
+        var host=new Host{ActiveCharacterId=1};
+        var inv=new InventoryView(s,host);
+        var loc=new AssetsLocationView(s,host);
+        var bp=new HoldingsView(s,host);
+        var gate=Field<System.Threading.SemaphoreSlim>(inv,"_inventoryGate");
+        await gate.WaitAsync();
+        try
+        {
+            inv.RefreshData();
+            loc.RefreshData();
+            bp.RefreshData();
+            foreach(int id in new[]{2,1,2})
+            {
+                host.ActiveCharacterId=id;
+                inv.SelectActive();
+                loc.SelectActive();
+                bp.SelectActive();
+            }
+            loc.RefreshData();
+            bp.RefreshData();
+        }
+        finally{gate.Release();}
+        await WaitUntil(()=>!Field<bool>(loc,"_isLoading") && !Field<bool>(bp,"_isLoading") &&
+            Field<string?>(inv,"_loadedScope")=="char:2","切换归属后等待最后一次读取");
+        Assert.Equal(20,Assert.Single(Field<DataGrid>(inv,"_grid").Items.Cast<InventoryView.InventoryRowVm>()).Quantity);
+        Assert.Equal(2,Assert.Single(Field<DataGrid>(loc,"_grid").Items.Cast<AssetsLocationView.AssetLocationRow>()).OwnerId);
+        Assert.Equal(2,Assert.Single(Field<DataGrid>(bp,"_grid").Items.Cast<HoldingsView.BlueprintHoldingRow>()).OwnerId);
+        Assert.Empty(api.Paths);
+    }));
+
+    [Fact]
+    public Task IndustryMissingScopeDoesNotKeepTotals()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        var page=new IndustryJobsView(s,new Host());
+        page.RefreshData();
+        var scope=Field<ComboBox>(page,"_scopeCombo");
+        var cost=Field<TextBlock>(page,"_summaryCostText");
+        Assert.NotEmpty(cost.Text);
+        scope.SelectedIndex=-1;
+        Assert.Empty(cost.Text);
+        Assert.Contains("请选择归属",Field<TextBlock>(page,"_hintText").Text);
+        scope.SelectedIndex=0;
+        Assert.NotEmpty(cost.Text);
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public Task JobRefreshDoesNotReadOtherPilotModules()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        var api=IsolateModules(s,2);
+        var jobs=new IndustryJobsView(s,new Host{ActiveCharacterId=1});
+        jobs.RefreshData();
+        var box=Field<ComboBox>(jobs,"_scopeCombo");
+        var button=Field<Button>(jobs,"_refreshEsiButton");
+        box.SelectedItem=box.Items.Cast<ScopeOption>().Single(x=>x.Key=="char:2");
+        await PressRefresh(button);
+        Assert.Equal("/characters/2/industry/jobs/",Assert.Single(api.Paths));
+        api.Paths.Clear();
+        box.SelectedItem=box.Items.Cast<ScopeOption>().Single(x=>x.Key=="character");
+        await PressRefresh(button);
+        Assert.Equal(new[]{"/characters/1/industry/jobs/","/characters/2/industry/jobs/"},api.Paths.Order());
+    }));
+
+    [Fact]
+    public Task AssetStatusKeysIncludeOwnerKindAndNeverBorrowTheOtherSnapshot()=>RunOnSta(()=>WithDashboard((_,s)=>
+    {
+        s.Characters.ReplaceAssets(11,"character",[new(11,"character",21,34,55,"station","Hangar",2,false,false)]);
+        s.Characters.ReplaceAssets(11,"corporation",[new(11,"corporation",22,34,55,"station","CorpSAG1",5,false,false)]);
+        s.Characters.MarkAssetFailure(11);
+        var (rows,stamps)=s.Characters.GetAssetSnapshot(11);
+        Assert.Equal(2,stamps.Count);
+        Assert.Equal(7,rows.Sum(r=>r.Quantity));
+        Assert.True(stamps.Single(r=>r.Kind=="character").Failed);
+        Assert.False(stamps.Single(r=>r.Kind=="corporation").Failed);
+        var corp=s.Characters.GetAssetSnapshot(11,"corporation");
+        Assert.Equal(5,Assert.Single(corp.Rows).Quantity);
+        Assert.Equal("corporation",Assert.Single(corp.Stamps).Kind);
+        return Task.CompletedTask;
+    }));
+
+    [Fact]
+    public Task AssetViewsShareOwnerTimesAndDistinguishRetainedStockFromEmpty()=>RunOnSta(()=>WithDashboard(async (_,s)=>
+    {
+        var api=IsolateModules(s,2);
+        s.Characters.ReplaceAssets(1,"character",[new(1,"character",11,34,55,"station","Hangar",17,false,false)]);
+        s.Characters.MarkAssetFailure(1,true);
+        s.Characters.ReplaceAssets(2,"character",[]);
+        s.Characters.ReplaceAssets(999,"corporation",[new(999,"corporation",12,34,56,"station","CorpSAG1",6,false,false)],incomplete:true);
+        var host=new Host{ActiveCharacterId=1};
+        var inv=new InventoryView(s,host);
+        var loc=new AssetsLocationView(s,host);
+        inv.RefreshData();
+        loc.RefreshData();
+        await WaitUntil(()=>!Field<bool>(loc,"_isLoading"),"读取位置");
+        void Check(string status,long amount)
+        {
+            Assert.Contains(status,Field<TextBlock>(inv,"_hintText").Text);
+            Assert.Contains(status,Field<TextBlock>(loc,"_statusText").Text);
+            Assert.Equal(amount,Field<DataGrid>(inv,"_grid").Items.Cast<InventoryView.InventoryRowVm>().Sum(r=>r.Quantity));
+            Assert.Equal(amount,Field<DataGrid>(loc,"_grid").Items.Cast<AssetsLocationView.AssetLocationRow>().Sum(r=>r.Quantity));
+        }
+        Check("上次取消",17);
+        var rowGrid=Field<DataGrid>(loc,"_grid");
+        rowGrid.SelectedIndex=0;
+        Assert.Contains(((AssetsLocationView.AssetLocationRow)rowGrid.SelectedItem).Place,Field<TextBlock>(loc,"_statusText").Text);
+        Check("上次取消",17);
+        rowGrid.SelectedIndex=-1;
+        Check("上次取消",17);
+        foreach(var box in new[]{Field<ComboBox>(inv,"_scopeCombo"),Field<ComboBox>(loc,"_ownerFilterCombo")})
+            box.SelectedIndex=-1;
+        Check("请选择归属",0);
+        host.ActiveCharacterId=2;
+        inv.SelectActive();
+        loc.SelectActive();
+        Check("库存快照",0);
+        Assert.DoesNotContain("取消",Field<TextBlock>(loc,"_statusText").Text);
+        foreach(var key in new[]{"corp:999","all"})
+        {
+            foreach(var box in new[]{Field<ComboBox>(inv,"_scopeCombo"),Field<ComboBox>(loc,"_ownerFilterCombo")})
+                box.SelectedItem=box.Items.Cast<ScopeOption>().Single(x=>x.Key==key);
+            Check("不完整",key=="all"?23:6);
+        }
+        Assert.Empty(api.Paths);
     }));
 
     [Fact]

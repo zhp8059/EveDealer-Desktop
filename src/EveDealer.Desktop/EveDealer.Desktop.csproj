@@ -10,8 +10,8 @@
     <RootNamespace>EveDealer.Desktop</RootNamespace>
     <AssemblyName>EveDealer.Desktop</AssemblyName>
     <ApplicationIcon>app.ico</ApplicationIcon>
-    <Version>3.7.6</Version>
-    <FileVersion>3.7.6.4</FileVersion>
+    <Version>3.8.0-R29</Version>
+    <FileVersion>3.8.0.29</FileVersion>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <StartupObject>EveDealer.Desktop.Program</StartupObject>
     <TieredCompilation>true</TieredCompilation>
@@ -32,12 +32,13 @@
     <EmbeddedResource Include="Brackets/*.png" LogicalName="Brackets.%(Filename)%(Extension)" />
     <Resource Include="app.ico" />
     <Resource Include="brand-light.png" />
-    <Resource Include="brand-dark.png" />
   </ItemGroup>
 
   <ItemGroup>
     <InternalsVisibleTo Include="EveDealer.Desktop.Tests" />
+    <ProjectReference Include="../Tranquility/Tranquility.Modules.csproj" />
     <ProjectReference Include="../EveDealer.Core/EveDealer.Core.csproj" />
     <ProjectReference Include="../Dealer.Workbench/Dealer.csproj" />
   </ItemGroup>
 </Project>
+

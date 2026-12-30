@@ -13,7 +13,6 @@ public sealed class AppConfig
     public string CallbackUrl { get; set; } = "";
     public string UserAgent { get; set; } = "eve-dealer-csharp/3.1 (+https://developers.eveonline.com/)";
     public string DataDirectory { get; set; } = "data";
-    public bool DarkTheme { get; set; } = false;
     public bool CompactRows { get; set; } = false;
     public bool OfflineImages { get; set; }
     public int DefaultOriginRegion { get; set; } = 10000002;      // Jita
@@ -36,6 +35,8 @@ public sealed class AppConfig
         "esi-characters.read_blueprints.v1",
         "esi-assets.read_assets.v1",
         "esi-universe.read_structures.v1",
+        "esi-search.search_structures.v1",
+        "esi-killmails.read_killmails.v1",
         "esi-characters.read_corporation_roles.v1",
         "esi-skills.read_skills.v1",
         "esi-location.read_location.v1",
@@ -51,7 +52,7 @@ public sealed class AppConfig
         "esi-corporations.read_divisions.v1"
     ];
 
-    public const string LoginNotice = "统一申请 32 项业务权限及公共项 publicData，含邮件正文、个人和军团钱包、行星管理。应用仅读取数据，军团数据还需对应职位。";
+    public const string LoginNotice = "统一申请 34 项业务权限及公共项 publicData，含建筑搜索、建筑详情、个人击毁报告、邮件正文、个人和军团钱包、行星管理。应用仅读取数据，军团数据还需对应职位。";
     public static readonly IReadOnlyList<string> LoginScopes =
     [
         .. CharacterScopes, "esi-wallet.read_character_wallet.v1", "esi-planets.manage_planets.v1",

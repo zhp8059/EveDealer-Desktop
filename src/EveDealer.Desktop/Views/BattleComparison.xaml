@@ -34,7 +34,7 @@
      </Grid.ColumnDefinitions>
      <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
       <local:BattleThumb Id="{Binding PilotId}" Width="26" Height="26" Margin="2,0" AutomationProperties.Name="角色头像"/>
-      <local:BattleThumb Id="{Binding ShipId}" Ship="True" Preview="{Binding Icon}" Width="26" Height="26" Margin="1,0" AutomationProperties.Name="舰船或组织图标"/>
+      <local:BattleThumb Id="{Binding ShipId}" Ship="True" Preview="{Binding Icon}" Width="26" Height="26" Margin="1,0" AutomationProperties.Name="舰船或联盟图标"/>
      </StackPanel>
      <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="4,0,0,0">
       <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>

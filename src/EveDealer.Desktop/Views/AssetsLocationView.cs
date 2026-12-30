@@ -32,7 +32,7 @@ public sealed class AssetsLocationView : UserControl
     };
 
     private readonly DataGrid _grid = new() { IsReadOnly = true, AutoGenerateColumns = false };
-    private readonly Button _btnCopyPlace = new() { Content = "复制位置", Margin = new Thickness(0, 0, 10, 0) };
+    private readonly Button _btnCopyPlace = new() { Content = "复制位置", IsEnabled = false, Margin = new Thickness(0, 0, 10, 0) };
     private readonly TextBlock _statusText = new()
     {
         VerticalAlignment = VerticalAlignment.Center,
@@ -40,7 +40,8 @@ public sealed class AssetsLocationView : UserControl
         Text = "数据来自本地 ESI 缓存。如需更新请先刷新角色数据，再重读缓存。"
     };
 
-    private List<AssetLocationRow> _allRows = [];
+    private List<EveDealer.Core.Storage.CharacterStore.AssetStamp> _stamps = [];
+    private List<AssetLocationRow>? _allRows = [];
     private List<AssetLocationRow> _viewRows = [];
     private int _page;
     private long _totalQty;
@@ -76,7 +77,7 @@ public sealed class AssetsLocationView : UserControl
 
         Loaded += (_, _) =>
         {
-            if (_allRows.Count == 0 && !_isLoading)
+            if (_allRows is not { Count: > 0 } && !_isLoading)
                 RefreshData();
         };
     }
@@ -86,7 +87,17 @@ public sealed class AssetsLocationView : UserControl
         _ = ReloadAsync();
     }
 
-    internal void SelectActive()=>ScopeOption.Bind(_ownerFilterCombo,_services,_host.ActiveCharacterId);
+    internal void SelectActive()
+    {
+        try { ScopeOption.Bind(_ownerFilterCombo,_services,_host.ActiveCharacterId); }
+        catch (Exception ex)
+        {
+            if(_isLoading)_reloadPending=true;
+            ReadFailed(ex);
+            return;
+        }
+        if(_allRows==null && !_isLoading)RefreshData();
+    }
 
     private void InitFilters()
     {
@@ -194,11 +205,7 @@ public sealed class AssetsLocationView : UserControl
 
     private void WireEvents()
     {
-        _queryBox.KeyDown += (_, e) =>
-        {
-            if (e.Key == Key.Enter)
-                ApplyFilter();
-        };
+        BusinessWorkspace.BindSearch(this, _queryBox, ApplyFilter);
         _ownerFilterCombo.SelectionChanged += (_, _) => ApplyFilter();
         _btnFilter.Click += (_, _) => ApplyFilter();
         _btnReload.Click += (_, _) => RefreshData();
@@ -207,22 +214,11 @@ public sealed class AssetsLocationView : UserControl
         _btnCopyPlace.Click += (_, _) => CopySelectedPlace();
         _grid.SelectionChanged += (_,_) =>
         {
-            var row = _grid.SelectedItem as AssetLocationRow;
-            _statusText.Text = row?.Place ?? "选择物品查看完整位置。";
-            _statusText.ToolTip = row?.PlaceDetails;
+            _btnCopyPlace.IsEnabled = _grid.SelectedItem is AssetLocationRow;
+            ShowStatus();
         };
 
         _grid.Sorting += OnGridSorting;
-
-        KeyDown += (_, e) =>
-        {
-            if (e.Key == Key.F && (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control)
-            {
-                _queryBox.Focus();
-                _queryBox.SelectAll();
-                e.Handled = true;
-            }
-        };
     }
 
     private void OnGridSorting(object? sender, DataGridSortingEventArgs e)
@@ -256,16 +252,16 @@ public sealed class AssetsLocationView : UserControl
 
         try
         {
-            var rows = await Task.Run(LoadAssetLocations);
+            var (rows,stamps) = await Task.Run(LoadAssetLocations);
             if (_reloadPending) return;
             ScopeOption.Bind(_ownerFilterCombo, _services, _host.ActiveCharacterId, keepSelection: true);
             _allRows = rows;
+            _stamps = stamps;
             ApplyFilter();
-            _statusText.Text = "数据来自本地 ESI 缓存。如需更新请先刷新角色数据，再重读缓存。";
         }
         catch (Exception ex)
         {
-            _statusText.Text = $"读取资产缓存失败：{ex.Message}";
+            ReadFailed(ex);
         }
         finally
         {
@@ -279,16 +275,47 @@ public sealed class AssetsLocationView : UserControl
         }
     }
 
+    private void ReadFailed(Exception ex)
+    {
+        _allRows=null;
+        _stamps=[];
+        _viewRows=[];
+        _totalQty=0;
+        ShowPage(0);
+        _statusText.ToolTip=null;
+        _statusText.Text=$"读取资产缓存失败：{PublicIntel.DisplayError(ex)}";
+    }
+
+    private void ShowStatus()
+    {
+        if(_allRows==null)return;
+        var row = _grid.SelectedItem as AssetLocationRow;
+        _statusText.ToolTip = row?.PlaceDetails;
+        _statusText.Text = _ownerFilterCombo.SelectedItem is ScopeOption owner
+            ? owner.AssetStatus(_stamps)+" · "+(row?.Place ?? "可在库存页按范围刷新")
+            : "请选择归属";
+    }
+
     private void ApplyFilter()
     {
+        if(_allRows==null)return;
         var query = _queryBox.Text.Trim();
         var owner = _ownerFilterCombo.SelectedItem as ScopeOption;
-        var ownerMode=owner?.OwnerType;
+        if(owner==null)
+        {
+            _viewRows=[];
+            _totalQty=0;
+            ShowPage(0);
+            _statusText.Text="请选择归属";
+            return;
+        }
+
+        var ownerMode=owner.OwnerType;
 
         bool numeric=query.Any(char.IsDigit) && query.All(char.IsDigit);
-        _viewRows = query.Length==0 && ownerMode==null && owner?.OwnerId==null ? _allRows : _allRows.Where(r =>
+        _viewRows = query.Length==0 && ownerMode==null && owner.OwnerId==null ? _allRows : _allRows.Where(r =>
         {
-            if(owner?.OwnerId is long id && r.OwnerId!=id)return false;
+            if(owner.OwnerId is long id && r.OwnerId!=id)return false;
             if (ownerMode == "character" && !IsCharacterOwner(r.OwnerType))
                 return false;
             if (ownerMode == "corporation" && !IsCorporationOwner(r.OwnerType))
@@ -312,6 +339,7 @@ public sealed class AssetsLocationView : UserControl
             ApplySort();
 
         ShowPage(0);
+        ShowStatus();
     }
 
     private void ApplySort()
@@ -351,7 +379,11 @@ public sealed class AssetsLocationView : UserControl
         _btnPrev.IsEnabled = _page > 0;
         _btnNext.IsEnabled = _page < lastPage && _viewRows.Count > 0;
 
-        if (_viewRows.Count == 0)
+        if (_allRows == null || _ownerFilterCombo.SelectedItem == null)
+        {
+            _summaryText.Text = _allRows == null ? "暂时无法读取，请重读缓存" : "请选择归属";
+        }
+        else if (_viewRows.Count == 0)
         {
             _summaryText.Text = "没有匹配记录，请检查筛选条件和 ESI 同步状态";
         }
@@ -363,6 +395,7 @@ public sealed class AssetsLocationView : UserControl
 
     private void CopySelectedPlace()
     {
+        if(_allRows==null)return;
         if (_grid.SelectedItem is not AssetLocationRow row)
         {
             _statusText.Text = "请先在表格中选择一条资产记录。";
@@ -376,15 +409,15 @@ public sealed class AssetsLocationView : UserControl
         }
         catch (Exception ex)
         {
-            _statusText.Text = $"复制失败：{ex.Message}";
+            _statusText.Text = $"复制失败：{PublicIntel.DisplayError(ex)}";
         }
     }
 
-    private List<AssetLocationRow> LoadAssetLocations()
+    private (List<AssetLocationRow> Rows,List<EveDealer.Core.Storage.CharacterStore.AssetStamp> Stamps) LoadAssetLocations()
     {
-        var assets = _services.Characters.GetAssets();
+        var (assets,stamps) = _services.Characters.GetAssetSnapshot();
         if (assets.Count == 0)
-            return [];
+            return ([],stamps);
 
         var characters = _services.Characters.ListCharacters();
         var owners = BuildOwnerMap(characters);
@@ -415,7 +448,7 @@ public sealed class AssetsLocationView : UserControl
             });
         }
 
-        return result;
+        return (result,stamps);
     }
 
     private static Dictionary<(string OwnerType, long OwnerId), string> BuildOwnerMap(IReadOnlyList<CharacterProfileRecord> characters)

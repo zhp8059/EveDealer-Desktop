@@ -304,9 +304,14 @@ public sealed class FormulaR4Tests : IDisposable
         Assert.Contains("共 24.00，缺 1",row.Issue);
         Assert.Contains("缺 3",Order(hub:A).Summary);
         Assert.Contains("暂停",shortOrder.Summary);
+        Assert.DoesNotContain("单件成本",shortOrder.Summary);
         Assert.Equal("三钛合金 4",Assert.Single(shortOrder.Multibuy()));
         Seed(2);
         var valid=Order();
+        var bundle=new Procurement(app,null,J,new Dictionary<int,long>{{34,4}},new Dictionary<int,long>(),
+            new Dictionary<int,long>{{22,2},{34,1}},5,0,3600,at:Now);
+        Assert.Contains("总投入 45.00",bundle.Summary);
+        Assert.DoesNotContain("单件成本",bundle.Summary);
         Assert.Contains("整单预算 40.00",valid.Summary);
         Assert.Contains("现金需求 45.00",valid.Summary);
         Assert.Contains("正式利润 25.00",valid.Summary);

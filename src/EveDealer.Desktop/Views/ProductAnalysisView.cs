@@ -119,6 +119,7 @@ public sealed class ProductAnalysisView : UserControl
         r2.Children.Add(Lbl("  上限 ")); r2.Children.Add(_limitBox);
         r2.Children.Add(_onlyDataCheck);
         r2.Children.Add(_excludeBpCheck);
+        BusinessWorkspace.BindSearch(this, _searchBox);
         _searchBox.KeyDown += (_, e) => { if (e.Key == System.Windows.Input.Key.Enter) _ = CalculateAsync(); };
         BusinessWorkspace.PairFields(r2);
         topStack.Children.Add(r2);

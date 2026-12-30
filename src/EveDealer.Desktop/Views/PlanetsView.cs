@@ -1,3 +1,5 @@
+using System.Collections.ObjectModel;
+using System.Collections.Specialized;
 using System.Globalization;
 using System.IO;
 using System.Text;
@@ -23,10 +25,11 @@ public sealed class PlanetsView : UserControl
     private readonly IHostNavigator _feeHost;
     private readonly DesktopServices _services;
     private readonly PilotDataView _colonies;
+    internal bool ShowingColonies => _colonies.Parent is TabItem { IsSelected: true };
     internal void SelectActive()
     {
         _colonies.EnsurePilot();
-        RefreshFees();
+        RefreshData();
     }
 
     private void RefreshFees()
@@ -135,6 +138,9 @@ public sealed class PlanetsView : UserControl
     private readonly Dictionary<int, HashSet<int>> _usedBy = new();
     private Dictionary<int,(string Name,double Average,double Adjusted)> _items = new();
     private List<PlanetPlan> _plans = [];
+    private (PlanRowVm? Row, string Text) _lastDetail;
+    private (int Version, int Region, int From, int To, PlanetSettings Settings)? _planKey;
+    private (int Id, string Name, double Input, double Output)[] _planData = [];
     private bool _hasData;
     private int _recipeVersion=-1;
     private bool _suppressEvents;
@@ -149,7 +155,7 @@ public sealed class PlanetsView : UserControl
         Margin = new Thickness(12, 0, 0, 0),
         FontSize = 12
     };
-    private readonly DataGrid _chainListGrid = new() { RowHeight = 26 };
+    private readonly PlanetGrid _chainListGrid = new() { RowHeight = 26 };
     private readonly TextBlock _chainTitleText = new()
     {
         Text = "请选择产物查看加工链",
@@ -198,10 +204,11 @@ public sealed class PlanetsView : UserControl
         Margin = new Thickness(10, 0, 0, 0),
         FontSize = 12
     };
-    private readonly DataGrid _planGrid = new() { RowHeight = 26 };
+    private readonly PlanetGrid _planGrid = new() { RowHeight = 26 };
     private readonly TextBox _planDetailBox = new()
     {
         IsReadOnly = true,
+        IsUndoEnabled = false,
         TextWrapping = TextWrapping.Wrap,
         AcceptsReturn = true,
         VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
@@ -243,7 +250,14 @@ public sealed class PlanetsView : UserControl
         BusinessWorkspace.UseFlatRows(_chainListGrid);
         VirtualizingPanel.SetCacheLength(_chainListGrid, new VirtualizationCacheLength(0, 0.25));
         BusinessWorkspace.UseFlatRows(_planGrid);
+        VirtualizingPanel.SetCacheLength(_planGrid, new VirtualizationCacheLength(0, 0.25));
         ConfigurePlanRowStyle();
+        // Switching tabs unloads the grid even though the page still owns its rows.
+        Unloaded += (_, _) =>
+        {
+            _chainListGrid.ClearSpareRows();
+            _planGrid.ClearSpareRows();
+        };
         ApplySettingsToUi(LoadSettings());
 
         var root = new Grid { Margin = new Thickness(4) };
@@ -265,10 +279,10 @@ public sealed class PlanetsView : UserControl
 
     public void RefreshData()
     {
-        RefreshFees();
-        UpdateRegionHint();
         try
         {
+            RefreshFees();
+            UpdateRegionHint();
             var version=_services.Db.SdeVersion;
             if(_hasData && version==_recipeVersion)
             {
@@ -285,10 +299,9 @@ public sealed class PlanetsView : UserControl
                 _byOutput.Clear();
                 _recipes.Clear();
                 _usedBy.Clear();
-                _plans = [];
+                ClearPlans();
                 _chainListGrid.ItemsSource = null;
                 _chainTree.Items.Clear();
-                _planGrid.ItemsSource = null;
                 _chainCountText.Text = "共 0 个产物";
                 _planCountText.Text = "共 0 个方案";
                 _chainTitleText.Text = "未导入行星配方数据";
@@ -301,14 +314,14 @@ public sealed class PlanetsView : UserControl
             LoadSchematics(rows);
             _recipeVersion=version;
             _hasData = true;
-            RefreshChainList();
+            RefreshChainList(reload: true);
             Recalculate(save: false, showValidationDialog: false);
         }
         catch (Exception ex)
         {
             _hasData = false;
-            _plans.Clear();
-            _chainListGrid.ItemsSource = _planGrid.ItemsSource = null;
+            ClearPlans();
+            _chainListGrid.ItemsSource = null;
             _chainTree.Items.Clear();
             _chainCountText.Text = _planCountText.Text = "—";
             _chainTitleText.Text = "无法加载行星配方";
@@ -350,6 +363,42 @@ public sealed class PlanetsView : UserControl
         _suppressEvents = false;
     }
 
+    private void BindProductSearch(TextBox input, Action filter, Action apply)
+    {
+        bool composing = false, pending = false;
+        void FinishComposition()
+        {
+            composing = false;
+            if (!pending) return;
+            pending = false;
+            filter();
+        }
+
+        // Don't drop a selected product while the IME is still composing its name.
+        TextCompositionManager.AddPreviewTextInputStartHandler(input, (_, e) =>
+        {
+            if (e.TextComposition.AutoComplete == TextCompositionAutoComplete.Off) composing = true;
+        });
+        input.AddHandler(TextCompositionManager.TextInputEvent,
+            new TextCompositionEventHandler((_, _) => FinishComposition()), handledEventsToo: true);
+        input.LostKeyboardFocus += (_, _) => FinishComposition();
+        input.TextChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            if (composing) pending = true;
+            else filter();
+        };
+        input.KeyDown += (_, e) =>
+        {
+            if (composing) return;
+            if (e.Key == Key.Enter) apply();
+            else if (e.Key == Key.Escape && Keyboard.Modifiers == ModifierKeys.None && input.Text.Length > 0)
+                input.Clear();
+            else return;
+            e.Handled = true;
+        };
+    }
+
     private UIElement BuildChainTab()
     {
         var grid = new Grid { Margin = new Thickness(6) };
@@ -358,18 +407,9 @@ public sealed class PlanetsView : UserControl
 
         var top = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
         top.Children.Add(Lbl("搜索物品 "));
-        _chainSearchBox.KeyDown += (_, e) =>
-        {
-            if (e.Key == Key.Enter)
-            {
-                RefreshChainList();
-                e.Handled = true;
-            }
-        };
-        _chainSearchBox.TextChanged += (_, _) =>
-        {
-            if (!_suppressEvents && _hasData) RefreshChainList();
-        };
+        BindProductSearch(_chainSearchBox,
+            () => { if (_hasData) RefreshChainList(); },
+            () => RefreshChainList());
         top.Children.Add(_chainSearchBox);
 
         top.Children.Add(Lbl("  层级 "));
@@ -507,9 +547,8 @@ public sealed class PlanetsView : UserControl
 
         void InvalidatePlans(object sender, RoutedEventArgs e)
         {
-            if (_suppressEvents || _plans.Count == 0) return;
-            _plans.Clear();
-            _planGrid.ItemsSource = null;
+            if (_suppressEvents || _planGrid.ItemsSource == null) return;
+            ClearPlans();
             _planCountText.Text = "参数已修改";
             _planDetailBox.Text = "请重新计算加工方案。";
         }
@@ -536,18 +575,9 @@ public sealed class PlanetsView : UserControl
         row3.Children.Add(Lbl("  到 "));
         row3.Children.Add(_tierToBox);
         row3.Children.Add(Lbl("  搜索物品 "));
-        _planSearchBox.KeyDown += (_, e) =>
-        {
-            if (e.Key == Key.Enter)
-            {
-                Recalculate(save: false, showValidationDialog: true);
-                e.Handled = true;
-            }
-        };
-        _planSearchBox.TextChanged += (_, _) =>
-        {
-            if (!_suppressEvents && _planGrid.ItemsSource != null) FilterPlans();
-        };
+        BindProductSearch(_planSearchBox,
+            () => { if (_planGrid.ItemsSource != null) FilterPlans(); },
+            () => Recalculate(save: false, showValidationDialog: true));
         row3.Children.Add(_planSearchBox);
 
         var btnPlanFilter = new Button { Content = "筛选", Margin = new Thickness(6, 0, 0, 0) };
@@ -625,7 +655,7 @@ public sealed class PlanetsView : UserControl
         var lossTrigger = new MultiDataTrigger();
         lossTrigger.Conditions.Add(new Condition
         {
-            Binding = new Binding(nameof(PlanRowVm.IsLoss)),
+            Binding = new Binding(nameof(PlanRowVm.IsLoss)) { Mode = BindingMode.OneTime },
             Value = true
         });
         lossTrigger.Conditions.Add(new Condition
@@ -645,7 +675,8 @@ public sealed class PlanetsView : UserControl
 
     private DataGridTextColumn MakeTextColumn(string header, string bindingPath, double width) => new()
     {
-        Header = header, Width = width, Binding = new Binding(bindingPath), ElementStyle = _cell
+        // Rows are immutable. Rebinding a recycled cell reads the new row once.
+        Header = header, Width = width, Binding = new Binding(bindingPath) { Mode = BindingMode.OneTime }, ElementStyle = _cell
     };
 
     private static TextBlock Lbl(string text) => new()
@@ -970,89 +1001,46 @@ public sealed class PlanetsView : UserControl
             rec.Tier = TierOf(rec.OutputTypeId, visiting);
     }
 
-    private List<PlanetSchematic> FilterSchematics(string query, int? tierFrom, int? tierTo)
-    {
-        var q = (query ?? "").Trim().ToLowerInvariant();
-        var list = new List<PlanetSchematic>();
-        foreach (var rec in _recipes)
-        {
-            if (tierFrom.HasValue && rec.Tier < tierFrom.Value) continue;
-            if (tierTo.HasValue && rec.Tier > tierTo.Value) continue;
-            if (!string.IsNullOrEmpty(q))
-            {
-                var itemName = ResolveName(rec.OutputTypeId);
-                var hay = $"{itemName} {rec.Name} {rec.NameEn}".ToLowerInvariant();
-                if (!hay.Contains(q, StringComparison.Ordinal))
-                    continue;
-            }
-            list.Add(rec);
-        }
+    private IOrderedEnumerable<PlanetSchematic> OrderedSchematics() =>
+        _recipes.OrderBy(rec => rec.Tier)
+            .ThenBy(rec => ResolveName(rec.OutputTypeId, rec.Name), StringComparer.CurrentCulture);
 
-        list.Sort((a, b) =>
-        {
-            var c = a.Tier.CompareTo(b.Tier);
-            if (c != 0) return c;
-            return string.Compare(
-                ResolveName(a.OutputTypeId, a.Name),
-                ResolveName(b.OutputTypeId, b.Name),
-                StringComparison.CurrentCulture);
-        });
-        return list;
-    }
-
-    // ------------------------------------------------------------------
-    // Tab 1: 加工链
-    // ------------------------------------------------------------------
-    private void RefreshChainList()
+    private void RefreshChainList(bool reload = false)
     {
         if (!_hasData) return;
-
-        var selectedType = (_chainListGrid.SelectedItem as ChainRowVm)?.TypeId;
         var tier = (_chainTierBox.SelectedItem as TierOption)?.Tier;
-        var rows = FilterSchematics(_chainSearchBox.Text, tier, tier);
-
-        var vms = rows.Select(rec => new ChainRowVm(
+        var query = _chainSearchBox.Text.Trim();
+        var previous = _chainListGrid.SelectedItem;
+        var rows = reload ? OrderedSchematics().Select(rec => new ChainRowVm(
             rec.OutputTypeId,
             $"P{rec.Tier}",
             ResolveName(rec.OutputTypeId, rec.Name),
             rec.CycleTime.ToString(CultureInfo.InvariantCulture),
-            rec.OutputQuantity.ToString(CultureInfo.InvariantCulture))).ToList();
+            rec.OutputQuantity.ToString(CultureInfo.InvariantCulture),
+            $"{ResolveName(rec.OutputTypeId)} {rec.Name} {rec.NameEn}")).ToList() : null;
 
-        _suppressEvents = true;
-        try
+        bool Matches(object item)
         {
-            _chainListGrid.ItemsSource = vms;
-            _chainCountText.Text = $"共 {vms.Count} 个产物";
-
-            var match = selectedType.HasValue ? vms.FirstOrDefault(v => v.TypeId == selectedType.Value) : null;
-            if (match is not null)
-                _chainListGrid.SelectedItem = match;
-            else if (vms.Count > 0)
-                _chainListGrid.SelectedIndex = 0;
-        }
-        finally
-        {
-            _suppressEvents = false;
+            var row = (ChainRowVm)item;
+            return (!tier.HasValue || _byOutput[row.TypeId].Tier == tier) &&
+                row.SearchText.Contains(query, StringComparison.OrdinalIgnoreCase);
         }
 
-        if (vms.Count > 0)
-        {
+        FilterRows(_chainListGrid, rows, tier == null && query.Length == 0 ? null : Matches, row => row.TypeId);
+        _chainCountText.Text = $"共 {_chainListGrid.Items.Count} 个产物";
+        if (reload || previous == null || !ReferenceEquals(previous, _chainListGrid.SelectedItem))
             ShowChainRecipe();
-        }
-        else
-        {
-            _chainTitleText.Text = "没有匹配的产物";
-            _chainUsageText.Text = "";
-            _chainTree.Items.Clear();
-            _statusText.Text = "没有匹配的行星产物。";
-        }
     }
 
     private void ShowChainRecipe()
     {
         _chainTree.Items.Clear();
         if (!_hasData || _chainListGrid.SelectedItem is not ChainRowVm selected)
+        {
+            _chainTitleText.Text = _chainListGrid.Items.Count == 0 ? "没有匹配的产物" : "请选择产物查看加工链";
+            _chainUsageText.Text = "";
             return;
+        }
 
         var node = BuildRecipeTree(selected.TypeId, 0, new HashSet<int>());
         var label = node.IsRecipe ? $"P{node.Tier}" : "P0";
@@ -1267,19 +1255,28 @@ public sealed class PlanetsView : UserControl
         // One common price snapshot and one margin per recipe for all targets.
         var inputs = _byOutput.Keys.ToDictionary(id => id, id => InputPrice(Price(id, settings.InputMode), settings.InputMode, settings.BrokerFee));
         var outputs = _byOutput.Keys.ToDictionary(id => id, id => OutputPrice(Price(id, settings.OutputMode), settings.OutputMode, settings.SalesTax, settings.BrokerFee));
-        var margins = new Dictionary<int,double?>();
-        foreach (var item in _recipes)
+        // Compare effective prices after freshness checks, including names of raw materials.
+        var key = (_recipeVersion, region, tierFrom, tierTo, settings);
+        var data = _byOutput.Keys.Union(_usedBy.Keys)
+            .Select(id => (id, _items.GetValueOrDefault(id).Name, inputs.GetValueOrDefault(id), outputs.GetValueOrDefault(id))).ToArray();
+        if (_planGrid.ItemsSource == null || _planKey != key || !_planData.SequenceEqual(data))
         {
-            double income = outputs[item.OutputTypeId] * item.OutputQuantity - Customs(item.Tier,item.OutputQuantity,settings.ExportTax);
-            double cost = item.Inputs.Sum(x => _byOutput.TryGetValue(x.TypeId,out var input)
-                    ? inputs[x.TypeId]*x.Quantity+Customs(input.Tier,x.Quantity,settings.ImportTax) : 0);
-            bool known = outputs[item.OutputTypeId]>0 && item.Inputs.All(x => !inputs.TryGetValue(x.TypeId, out var price) || price > 0);
-            margins[item.OutputTypeId] = known && cost > 0 ? (income - cost) / cost : null;
+            var margins = new Dictionary<int,double?>();
+            foreach (var item in _recipes)
+            {
+                double income = outputs[item.OutputTypeId] * item.OutputQuantity - Customs(item.Tier,item.OutputQuantity,settings.ExportTax);
+                double cost = item.Inputs.Sum(x => _byOutput.TryGetValue(x.TypeId,out var input)
+                        ? inputs[x.TypeId]*x.Quantity+Customs(input.Tier,x.Quantity,settings.ImportTax) : 0);
+                bool known = outputs[item.OutputTypeId]>0 && item.Inputs.All(x => !inputs.TryGetValue(x.TypeId, out var price) || price > 0);
+                margins[item.OutputTypeId] = known && cost > 0 ? (income - cost) / cost : null;
+            }
+            _plans = OrderedSchematics().Where(rec => rec.Tier >= tierFrom && rec.Tier <= tierTo)
+                .Select(rec => BuildPlan(rec, settings, inputs, outputs, margins))
+                .OrderByDescending(p => p.Priced).ThenByDescending(p => p.ProfitDay).ToList();
+            RenderPlans();
+            _planKey = key;
+            _planData = data;
         }
-        _plans = FilterSchematics("", tierFrom, tierTo)
-            .Select(rec => BuildPlan(rec, settings, inputs, outputs, margins))
-            .OrderByDescending(p => p.Priced).ThenByDescending(p => p.ProfitDay).ToList();
-        RenderPlans();
         _statusText.Text = $"已核算 {_plans.Count} 个加工方案，缺价 {_plans.Count(x => !x.Priced)} 个。";
     }
 
@@ -1473,8 +1470,17 @@ public sealed class PlanetsView : UserControl
                 revenue * settings.Hours));
     }
 
+    private void ClearPlans()
+    {
+        _plans.Clear();
+        _planData = [];
+        _lastDetail = default;
+        _planGrid.ItemsSource = null;
+    }
+
     private void RenderPlans()
     {
+        _lastDetail = default;
         var vms = _plans.Select(plan =>
         {
             var fit = !plan.MinCcSkill.HasValue
@@ -1504,7 +1510,7 @@ public sealed class PlanetsView : UserControl
 
     private void FilterPlans(List<PlanRowVm>? rows = null)
     {
-        var selectedType = (_planGrid.SelectedItem as PlanRowVm)?.TypeId;
+        var previous = _planGrid.SelectedItem;
         var query = _planSearchBox.Text.Trim();
         bool Matches(object item)
         {
@@ -1514,37 +1520,145 @@ public sealed class PlanetsView : UserControl
                 _byOutput[row.TypeId].NameEn.Contains(query, StringComparison.OrdinalIgnoreCase);
         }
 
+        FilterRows(_planGrid, rows, query.Length == 0 ? null : Matches, row => row.TypeId);
+        _planCountText.Text = $"共 {_planGrid.Items.Count} 个方案";
+        if (rows != null || !ReferenceEquals(previous, _planGrid.SelectedItem))
+            ShowPlanDetail();
+    }
+
+    private sealed class PlanetRows<T>(List<T> all) : ObservableCollection<T> where T : class
+    {
+        public bool Filter(Predicate<object>? matches, T? selected = null, bool sorted = false)
+        {
+            var next = matches == null ? all : all.FindAll(matches);
+            if (this.SequenceEqual(next, ReferenceEqualityComparer.Instance)) return false;
+
+            // One change can be reported without resetting the sorted collection view.
+            if (Count == 1 && next.Count == 0) { RemoveAt(0); return true; }
+            if (Count == 0 && next.Count == 1) { Add(next[0]); return true; }
+            if (next.Count == 0) { Clear(); return true; }
+
+            // Keep visible rows in the default order. Sorting makes large per-row updates expensive.
+            const int maxEdits = 16;
+            var keep = selected != null && next.Count > 0 && (!sorted || Math.Abs(Count - next.Count) <= maxEdits)
+                ? new HashSet<T>(next, ReferenceEqualityComparer.Instance) : null;
+            // A retained selection already accounts for one common row in both lists.
+            if (selected != null && keep != null && keep.Contains(selected) &&
+                (!sorted || Count + next.Count - 2 <= maxEdits ||
+                 Count + next.Count - 2 * this.Count(keep.Contains) <= maxEdits))
+            {
+                for (int i = Count - 1; i >= 0; i--)
+                    if (!keep.Contains(this[i])) RemoveAt(i);
+                for (int i = 0; i < next.Count; i++)
+                    if (i == Count || !ReferenceEquals(this[i], next[i])) Insert(i, next[i]);
+            }
+            else
+            {
+                Items.Clear();
+                foreach (var row in next) Items.Add(row);
+                OnPropertyChanged(new(nameof(Count)));
+                OnPropertyChanged(new("Item[]"));
+                OnCollectionChanged(new(NotifyCollectionChangedAction.Reset));
+            }
+            return true;
+        }
+    }
+
+    // A filter reset discards even the visible rows. Leave scrolling to WPF's own recycler.
+    private sealed class PlanetGrid : DataGrid
+    {
+        private readonly Stack<DataGridRow> _spare = new();
+        private bool _filtering;
+        private object? _selectionBeforeFilter;
+
+        public PlanetGrid()
+        {
+            SetResourceReference(StyleProperty, typeof(DataGrid));
+            AutoGenerateColumns = false;
+            IsReadOnly = true;
+        }
+
+        public void ClearSpareRows() => _spare.Clear();
+
+        public bool ApplyFilter<T>(List<T>? rows, Predicate<object>? matches) where T : class
+        {
+            if (rows != null)
+            {
+                var source = new PlanetRows<T>(rows);
+                source.Filter(matches);
+                BusinessWorkspace.SetSortedSource(this, new ListCollectionView(source));
+                return true;
+            }
+            _filtering = true;
+            _selectionBeforeFilter = SelectedItem;
+            var view = (ListCollectionView)ItemsSource;
+            try { return ((PlanetRows<T>)view.SourceCollection).Filter(matches, SelectedItem as T, view.SortDescriptions.Count > 0); }
+            finally { _filtering = false; _selectionBeforeFilter = null; }
+        }
+
+        protected override void OnSelectedCellsChanged(SelectedCellsChangedEventArgs e)
+        {
+            // Reset can report the same selected row as removed and added at different indices.
+            if (_selectionBeforeFilter != null && ReferenceEquals(_selectionBeforeFilter, SelectedItem) &&
+                SelectionMode == DataGridSelectionMode.Single && SelectionUnit == DataGridSelectionUnit.FullRow &&
+                e.AddedCells.Count == Columns.Count && e.RemovedCells.Count == Columns.Count) return;
+            base.OnSelectedCellsChanged(e);
+        }
+
+        protected override void OnItemsSourceChanged(System.Collections.IEnumerable oldValue, System.Collections.IEnumerable newValue)
+        {
+            ClearSpareRows();
+            base.OnItemsSourceChanged(oldValue, newValue);
+        }
+
+        protected override void ClearContainerForItemOverride(DependencyObject element, object item)
+        {
+            base.ClearContainerForItemOverride(element, item);
+            if (_filtering && _spare.Count < 32 && element is DataGridRow { IsKeyboardFocusWithin: false } row)
+                _spare.Push(row);
+        }
+
+        protected override DependencyObject GetContainerForItemOverride()
+        {
+            while (_spare.TryPop(out var row))
+                if (row.Parent == null && VisualTreeHelper.GetParent(row) == null) return row;
+            return base.GetContainerForItemOverride();
+        }
+    }
+
+    private void FilterRows<T>(PlanetGrid grid, List<T>? rows, Predicate<object>? matches, Func<T, int> typeId) where T : class
+    {
+        var previous = grid.SelectedItem as T;
         _suppressEvents = true;
         try
         {
-            var view = rows == null ? (ListCollectionView)_planGrid.ItemsSource : new ListCollectionView(rows);
-            view.Filter = query.Length == 0 ? null : Matches;
-            if (rows != null) _planGrid.ItemsSource = view;
-            var items = _planGrid.Items;
-            _planCountText.Text = $"共 {items.Count} 个方案";
-
-            var match = selectedType.HasValue ? items.Cast<PlanRowVm>().FirstOrDefault(v => v.TypeId == selectedType) : null;
-            if (match != null)
-                _planGrid.SelectedItem = match;
-            else if (items.Count > 0)
-                _planGrid.SelectedIndex = 0;
+            if (!grid.ApplyFilter(rows, matches)) return;
+            if (rows == null && previous != null && ReferenceEquals(previous, grid.SelectedItem)) return;
+            if (grid.Items.Count == 0) { grid.SelectedItem = null; return; }
+            var match = previous == null ? null : grid.Items.Cast<T>().FirstOrDefault(row => typeId(row) == typeId(previous));
+            grid.SelectedItem = match ?? grid.Items[0];
         }
         finally
         {
             _suppressEvents = false;
         }
-
-        if (_planGrid.Items.Count > 0)
-            ShowPlanDetail();
-        else
-            _planDetailBox.Text = "";
     }
 
     private void ShowPlanDetail()
     {
         if (_planGrid.SelectedItem is not PlanRowVm row)
+        {
+            _planDetailBox.Text = string.Empty;
             return;
-        var plan = row.Plan;
+        }
+        // A filter can hide and restore the same row. Repricing creates a new one.
+        if (!ReferenceEquals(row, _lastDetail.Row))
+            _lastDetail = (row, FormatPlanDetail(row.Plan, row.FacilitiesText));
+        _planDetailBox.Text = _lastDetail.Text;
+    }
+
+    private static string FormatPlanDetail(PlanetPlan plan, string facilities)
+    {
         var o = plan.Output;
         var targetFacName = FacilitySpecs.TryGetValue(plan.TargetFacilityKind, out var spec)
             ? spec.Name
@@ -1555,7 +1669,7 @@ public sealed class PlanetsView : UserControl
                 ? $"需 L{plan.MinCcSkill.Value}"
                 : "需多星";
 
-        var sb = new StringBuilder();
+        var sb = new StringBuilder(576);
         sb.AppendLine($"目标：{plan.TargetName}（P{plan.TargetTier}） ｜ 目标工厂：{targetFacName}×{FmtQty(plan.TargetFactories)} ｜ 周期 {plan.CycleTime} 秒 ｜ 产出 {FmtQty(plan.OutputPerHour)}/小时");
         sb.AppendLine($"价格：进口={ModeLabel(plan.InputMode)}，出口={ModeLabel(plan.OutputMode)} ｜ 销售税 {plan.SalesTax * 100:0.000}% ｜ 中介费 {plan.BrokerFee * 100:0.000}% ｜ 进口关税 {plan.ImportTax * 100:0.000}% ｜ 出口关税 {plan.ExportTax * 100:0.000}%");
         sb.AppendLine($"指挥中心技能 {plan.CcSkill} ｜ 最低生产层级 P{plan.MinTier} ｜ 优化：{(plan.Optimize ? "是" : "否")} ｜ 小时数 {plan.Hours}");
@@ -1565,7 +1679,7 @@ public sealed class PlanetsView : UserControl
             sb.AppendLine($"财务：进口成本 {FmtIsk(plan.ImportCost)} ｜ 出口收入 {FmtIsk(plan.Revenue)} ｜ 利润/小时 {FmtIsk(plan.ProfitHour)} ｜ 利润/天 {FmtIsk(plan.ProfitDay)} ｜ 利润率 {(plan.Margin.HasValue ? FmtPct(plan.Margin.Value) : "-")}");
             sb.AppendLine($"按 {plan.Hours} 小时：进口成本 {FmtIsk(plan.ImportCost * plan.Hours)} ｜ 出口收入 {FmtIsk(plan.Revenue * plan.Hours)} ｜ 利润 {FmtIsk(plan.ProfitPeriod)}");
         }
-        sb.AppendLine($"设施：{FormatFacilitySummary(plan)} ｜ PG {FmtQty(plan.PgNeed)}/{FmtQty(plan.PgCap)}，CPU {FmtQty(plan.CpuNeed)}/{FmtQty(plan.CpuCap)} ｜ 单星：{fitText}");
+        sb.AppendLine($"设施：{facilities} ｜ PG {FmtQty(plan.PgNeed)}/{FmtQty(plan.PgCap)}，CPU {FmtQty(plan.CpuNeed)}/{FmtQty(plan.CpuCap)} ｜ 单星：{fitText}");
 
         foreach (var note in plan.Notes)
             sb.AppendLine($"提示：{note}");
@@ -1591,7 +1705,7 @@ public sealed class PlanetsView : UserControl
         sb.Append($"出口成品（{plan.Hours} 小时）：{o.Name} ×{FmtQty(o.QuantityPeriod)}（{FmtQty(o.QuantityPerHour)}/小时）");
         sb.Append(o.UnitPrice <= 0 ? " ｜ 缺价" : $" ｜ 扣市场税费后单价 {FmtIsk(o.UnitPrice)} ｜ 出口税 {FmtIsk(o.ExportTaxPeriod)} ｜ 净收入 {FmtIsk(o.RevenuePeriod)}");
 
-        _planDetailBox.Text = sb.ToString();
+        return sb.ToString();
     }
 
     private void CopyImports()
@@ -1742,7 +1856,7 @@ public sealed class PlanetsView : UserControl
         public List<RecipeTreeNode> Inputs { get; } = [];
     }
 
-    private sealed class PlanetSettings
+    private sealed record PlanetSettings
     {
         public string InputMode { get; set; } = "buy";
         public string OutputMode { get; set; } = "sell";
@@ -1806,7 +1920,11 @@ public sealed class PlanetsView : UserControl
         string TierText,
         string Name,
         string CycleTimeText,
-        string OutputQtyText);
+        string OutputQtyText,
+        string SearchText)
+    {
+        public override string ToString() => Name;
+    }
 
     private sealed record PlanRowVm(
         int TypeId,
@@ -1822,5 +1940,8 @@ public sealed class PlanetsView : UserControl
         string MarginText,
         string FitText,
         bool IsLoss,
-        PlanetPlan Plan);
+        PlanetPlan Plan)
+    {
+        public override string ToString() => TargetName;
+    }
 }

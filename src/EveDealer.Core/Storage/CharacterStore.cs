@@ -624,7 +624,46 @@ public sealed partial class CharacterStore
     public IReadOnlyList<AssetRow> GetAssets(long? ownerId = null, string? ownerType = null, bool containersOnly = false)
     {
         using var conn = _db.OpenConnection();
+        return ReadAssets(conn,null,ownerId,ownerType,containersOnly);
+    }
+
+    public sealed record AssetStamp(long OwnerId,string Kind,long Updated,bool Failed,bool Cancelled,bool Incomplete);
+
+    // Read quantities and their sync status in one SQLite snapshot, including successful empty results.
+    public (IReadOnlyList<AssetRow> Rows,List<AssetStamp> Stamps) GetAssetSnapshot(long? ownerId=null,string? ownerType=null)
+    {
+        using var conn=_db.OpenConnection();
+        using var tx=conn.BeginTransaction(deferred:true);
+        var rows=ReadAssets(conn,tx,ownerId,ownerType,false);
+        using var cmd=conn.CreateCommand();
+        cmd.Transaction=tx;
+        cmd.CommandText="""
+            WITH times AS (
+                SELECT pilot, CASE WHEN module LIKE 'corp.%' THEN 'corporation' ELSE 'character' END kind,
+                    max(CASE WHEN module IN ('assets','corp.assets') THEN stamp ELSE 0 END) updated,
+                    max(module IN ('assets.failed','corp.assets.failed')) failed,
+                    max(module='assets.cancelled') cancelled
+                FROM snapshot_times
+                WHERE module IN ('assets','corp.assets','assets.failed','assets.cancelled','corp.assets.failed')
+                    AND ($id IS NULL OR pilot=$id)
+                GROUP BY pilot,2
+            )
+            SELECT t.pilot,t.kind,t.updated,t.failed,t.cancelled,coalesce(r.incomplete,0)
+            FROM times t LEFT JOIN stock_receipts r ON r.owner=t.pilot AND r.kind=t.kind
+            WHERE $kind IS NULL OR t.kind=$kind
+            """;
+        cmd.Parameters.AddWithValue("$id",(object?)ownerId??DBNull.Value);
+        cmd.Parameters.AddWithValue("$kind",(object?)ownerType??DBNull.Value);
+        var stamps=new List<AssetStamp>();
+        using var r=cmd.ExecuteReader();
+        while(r.Read())stamps.Add(new(r.GetInt64(0),r.GetString(1),r.GetInt64(2),r.GetBoolean(3),r.GetBoolean(4),r.GetBoolean(5)));
+        return (rows,stamps);
+    }
+
+    private static IReadOnlyList<AssetRow> ReadAssets(SqliteConnection conn,SqliteTransaction? tx,long? ownerId,string? ownerType,bool containersOnly)
+    {
         using var cmd = conn.CreateCommand();
+        cmd.Transaction=tx;
         var sql = """
             SELECT owner_id,NULLIF(owner_type,'character'),item_id,type_id,a.location_id,
                    NULLIF(a.location_type,'station'),NULLIF(a.location_flag,'Hangar'),

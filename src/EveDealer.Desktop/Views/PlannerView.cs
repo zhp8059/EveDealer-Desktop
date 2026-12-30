@@ -184,6 +184,7 @@ public sealed class PlannerView : UserControl
 
         bar.Children.Add(MakeLabel("目标产品"));
         _targetQueryBox.Margin = new Thickness(4, 0, 0, 2);
+        BusinessWorkspace.BindSearch(this, _targetQueryBox);
         _targetQueryBox.KeyDown += (_, e) =>
         {
             if (e.Key == Key.Enter) SearchPlanTargets();
@@ -941,7 +942,7 @@ public sealed class PlannerView : UserControl
 
         var header = isBatchAggregate
             ? $"批次汇总（{plans.Count} 个计划）"
-            : $"计划：{plans[0].ProductName} × {plans[0].Runs:N0}（ME {plans[0].Me} / TE {plans[0].Te} · 层数 {plans[0].MaxDepth}）";
+            : $"计划：{plans[0].ProductName} × {plans[0].Runs:N0} 流程（ME {plans[0].Me} / TE {plans[0].Te} · 层数 {plans[0].MaxDepth}）";
 
         _summaryText.Text=header+$" · {totalTimeSeconds/3600:F1} h · 未计运费，跨站需搬运\n"+order.Summary+
             "\n"+string.Join(" · ",notes.Distinct().TakeLast(3));
@@ -1062,7 +1063,8 @@ internal sealed class ProductionQuote
     }
 
     public string Description=>"子件按蓝图库，未登记按 0/0，无设施加成 · "+
-        (prefs.IncludeJobCost?string.Join(" · ",indices.Values.Select(a=>a.Label)):"不计星系费用")+
+        (prefs.IncludeJobCost?"按吉他指数 "+string.Join(" · ",indices.Values.Select(a=>a.Label)):"不计星系费用")+
+        " · "+prefs.JobTaxLabel+
         (indices.ContainsKey("reaction")?" · 反应仅报价，需另核安等与设施":"");
 
     public static Dictionary<int,(double Price,string Source)> Prices(DesktopServices app,long? pilot,int region,

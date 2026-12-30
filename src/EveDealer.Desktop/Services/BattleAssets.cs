@@ -23,7 +23,7 @@ internal static class BattleAssets
             ct.ThrowIfCancellationRequested();
             foreach(var p in loss.Attackers.Append(loss.Victim))
             {
-                Add(p.Character);Add(p.Corporation);Add(p.Alliance);
+                Add(p.Character);Add(p.Alliance);
                 if(ids.Count==10000)break;
             }
             if(ids.Count==10000)break;
@@ -53,7 +53,7 @@ internal static class BattleAssets
     internal sealed record Organization(long Id,bool Alliance,string Key,int Count,string Text)
     {
         public ImageSource? Logo {get;set;}
-        public string Initial=>Logo!=null?"":Alliance?"盟":"团";
+        public string Initial=>Logo!=null?"":"盟";
     }
 
     internal static Organization[] Organizations(BattleSnapshot snapshot)
@@ -230,9 +230,9 @@ internal static class BattleAssets
     }
 
     internal static Task LoadLogos(Organization[] entries,string path,bool online,CancellationToken ct)=>
-        Parallel.ForEachAsync(entries,new ParallelOptions{CancellationToken=ct,MaxDegreeOfParallelism=2},async (org,token)=>
+        Parallel.ForEachAsync(entries.Where(org=>org.Alliance),new ParallelOptions{CancellationToken=ct,MaxDegreeOfParallelism=2},async (org,token)=>
         {
-            org.Logo??=await Cache.Get(path,org.Id,org.Alliance?"alliances":"corporations",online,token);
+            org.Logo??=await Cache.Get(path,org.Id,"alliances",online,token);
         });
 
     internal static async Task<(Dictionary<int,string> Names,Dictionary<int,ImageSource> Icons,Dictionary<int,int> Groups,Organization[] Organizations)> Ships(

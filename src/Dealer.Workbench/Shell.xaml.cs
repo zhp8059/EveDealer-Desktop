@@ -84,7 +84,6 @@ public partial class Shell : Window
             { Query.Focus(); Query.SelectAll(); e.Handled = true; }
         };
         Closed += (_,_) => {scan?.Cancel(); syncing?.Cancel();};
-        ApplyTheme(false);
         Switch(Home,new());
     }
 
@@ -228,16 +227,6 @@ public partial class Shell : Window
         }
     }
 
-    bool light;
-    void ApplyTheme(bool useLight)
-    {
-        light=useLight;
-        string[] dark=["0B1220","E5EDF7","101B2D","F2F7FF","152238","9CAFC5","56D6BE","F0B44C","142338"];
-        string[] day=["EDF3FA","172E49","FFFFFF","112842","FFFFFF","445D79","006C5A","874800","F0F5FA"];
-        for(int i=0;i<dark.Length;i++)
-            Resources["B"+dark[i]]=new System.Windows.Media.BrushConverter().ConvertFromString("#"+(light?day[i]:dark[i]));
-    }
-    void Theme(object sender,RoutedEventArgs e)=>ApplyTheme(!light);
     void ResizeRows(object sender,RoutedEventArgs e)
     {
         Table.RowHeight=Table.RowHeight==38?30:38;
@@ -350,7 +339,7 @@ public partial class Shell : Window
         if (file.ShowDialog(this)==true) await LoadData(file.FileName);
     }
 
-    internal async Task LoadData(string? file)
+    internal async Task LoadData(string? file, bool throwOnError = false)
     {
         Refresh.IsEnabled = OpenButton.IsEnabled = Calculate.IsEnabled = false;
         Busy.Visibility = Visibility.Visible;
@@ -362,7 +351,7 @@ public partial class Shell : Window
             else {localItems=items;DescribeSources();}
             InvalidateDeals();
         }
-        catch (Exception ex) { SyncLabel.Text = "打开失败，仍使用之前的数据。 " + ex.Message; }
+        catch (Exception ex) when (!throwOnError) { SyncLabel.Text = "打开失败，仍使用之前的数据。 " + ex.Message; }
         finally { Busy.Visibility = Visibility.Collapsed; Refresh.IsEnabled = OpenButton.IsEnabled = Calculate.IsEnabled = true; }
     }
 

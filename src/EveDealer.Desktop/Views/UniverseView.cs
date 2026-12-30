@@ -59,9 +59,19 @@ internal sealed class UniverseView : UserControl
         var bar=new WrapPanel();
         Top(bar);
         bar.Children.Add(new TextBlock{Text=sovereignty?"主权":"工业系数",FontSize=20,FontWeight=FontWeights.Bold,Margin=new Thickness(0,0,16,0)});
-        bar.Children.Add(new TextBlock{Text=sovereignty?"星系 / 联盟":"搜索星系",VerticalAlignment=VerticalAlignment.Center});
+        var label=sovereignty?"星系 / 联盟":"星系 / 星域";
+        bar.Children.Add(new TextBlock{Text=label,VerticalAlignment=VerticalAlignment.Center});
+        System.Windows.Automation.AutomationProperties.SetName(search,"搜索"+label);
         bar.Children.Add(search);
-        Dealer.SystemSuggestions.Attach(search,services.Portal.Systems,enabled:()=>!sovereignty||party.SelectedIndex<=0,mixed:true);
+        if(sovereignty)
+            Dealer.SystemSuggestions.Attach(search,services.Portal.Systems,enabled:()=>party.SelectedIndex<=0,mixed:true);
+        else
+        {
+            search.Width=225;
+            search.ToolTip="输入星系或星域的中文名、英文名或 ID，可按方向键选择联想项，回车确认。";
+            suggestions=new Dealer.SystemSuggestions(search,services.Portal.Systems,false,null,null,mixed:true,
+                items:RegionCandidates,listName:"星系和星域候选");
+        }
         filter.ItemsSource=sovereignty?new[]{"全部","增强","变更"}:new[]{"全部","00","低安","高安"};
         filter.SelectedIndex=0;
         filter.ToolTip=sovereignty?"主权状态":"安全等级 · 00 为零安，低安大于 0 且小于 0.45，高安从 0.45 起";
@@ -216,12 +226,42 @@ internal sealed class UniverseView : UserControl
         return new(id,star==null?"—":map.RegionName(star.RegionId),map.ConstellationName(id),name,LogisticsHop.SecurityZone(star?.Security));
     }
 
+    readonly Dealer.SystemSuggestions? suggestions;
+
+    IEnumerable<StarRegion> MatchingRegions(string query)
+    {
+        if(map==null || query.Length==0)return [];
+        return map.RegionsById.Values.Where(r=>r.Name.Resolve().Contains(query,StringComparison.OrdinalIgnoreCase) ||
+            r.Name.En?.Contains(query,StringComparison.OrdinalIgnoreCase)==true || r.Id.ToString().StartsWith(query,StringComparison.Ordinal));
+    }
+
+    static bool ExactRegion(StarRegion r,string query)=>r.Name.Resolve().Equals(query,StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(r.Name.En,query,StringComparison.OrdinalIgnoreCase) || r.Id.ToString()==query;
+
+    Dealer.SystemSuggestions.Candidate[] RegionCandidates(string query)
+    {
+        const StringComparison cmp=StringComparison.OrdinalIgnoreCase;
+        return MatchingRegions(query)
+            .OrderByDescending(r=>ExactRegion(r,query))
+            .ThenByDescending(r=>r.Name.Resolve().StartsWith(query,cmp) || r.Name.En?.StartsWith(query,cmp)==true)
+            .ThenBy(r=>r.Id).Take(8).Select(r=>{
+                var name=r.Name.Resolve();
+                if(name.Length==0)name=r.Id.ToString();
+                var caption=string.IsNullOrEmpty(r.Name.En)||r.Name.En==name?name:$"{name}   {r.Name.En}";
+                return new Dealer.SystemSuggestions.Candidate(caption,$"星域 · {r.Id}",name);
+            }).ToArray();
+    }
+
     void Filter()
     {
         if(table.ItemsSource==null)return;
         string query=search.Text.Trim();
         string? selected=filter.SelectedIndex<=0?null:(string)filter.SelectedItem;
         if(selected=="00")selected="零安";
+        // Resolve the region only once per keystroke, before filtering thousands of systems.
+        var regions=sovereignty ? Array.Empty<StarRegion>() : MatchingRegions(query).ToArray();
+        var exact=regions.FirstOrDefault(r=>ExactRegion(r,query));
+        var regionIds=regions.Select(r=>r.Id).ToHashSet();
         table.Items.Filter=item=>{
             var claim=item as ClaimRow;
             var p=claim?.Place??((Cost)item).Place;
@@ -231,9 +271,13 @@ internal sealed class UniverseView : UserControl
                 return (selected==null || selected==claim.Kind) &&
                     (party.SelectedIndex==1?claim.To:claim.From).Contains(query,StringComparison.OrdinalIgnoreCase);
             }
-            return (selected==null || (sovereignty?claim?.Kind:p.Zone)==selected) &&
-                (query.Length==0 || $"{p.System} {p.Constellation} {p.Region} {p.Id} {claim?.From} {claim?.To}".Contains(query,StringComparison.OrdinalIgnoreCase)
-                 || map!.SystemsById.GetValueOrDefault(p.Id)?.Name.En?.Contains(query,StringComparison.OrdinalIgnoreCase)==true);
+            if(selected!=null && (sovereignty?claim?.Kind:p.Zone)!=selected)return false;
+            if(query.Length==0)return true;
+            var star=map!.SystemsById.GetValueOrDefault(p.Id);
+            if(exact!=null)return star?.RegionId==exact.Id;
+            if(star!=null && regionIds.Contains(star.RegionId))return true;
+            return $"{p.System} {p.Constellation} {p.Region} {p.Id} {claim?.From} {claim?.To}".Contains(query,StringComparison.OrdinalIgnoreCase)
+                || star?.Name.En?.Contains(query,StringComparison.OrdinalIgnoreCase)==true;
         };
         if(!sovereignty)
         {

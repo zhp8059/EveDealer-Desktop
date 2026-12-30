@@ -71,6 +71,8 @@ internal sealed class ResultPair : DockPanel
             option.Checked += Show;
             choices.Children.Add(option);
         }
+        // Give the second pane its own cell before the first measure. SizeChanged handles compact layouts.
+        both.IsChecked = true;
         SizeChanged += (_, args) =>
         {
             if (!automatic) return;

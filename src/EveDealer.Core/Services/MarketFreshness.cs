@@ -19,6 +19,9 @@ public static class MarketFreshness
         return age<=normal ? QuoteState.Current : age<=limit ? QuoteState.Reference : QuoteState.Expired;
     }
 
+    public static bool HistoryCurrent(long fetched,long expires,long now)=>
+        fetched>0 && fetched<=now && now<expires;
+
     public static bool CanReuseHistory(long fetched,long expires,DateTimeOffset now)=>
         now.ToUnixTimeSeconds()<expires && Daily(fetched,now.ToUnixTimeSeconds())==QuoteState.Current &&
         DateTimeOffset.FromUnixTimeSeconds(fetched).UtcDateTime.Date==now.UtcDateTime.Date;

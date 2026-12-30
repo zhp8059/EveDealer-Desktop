@@ -116,6 +116,29 @@ public sealed class WorkbenchAutomaticSyncTests
         return completion.Task;
     }
 
+    [Fact]
+    public Task CatalogFailureKeepsRowsAndReportsOriginalErrorToSelfTest() => RunOnSta(async () =>
+    {
+        var shell = new Dealer.Shell();
+        var empty = Path.GetTempFileName();
+        try
+        {
+            await shell.LoadData(null, throwOnError: true);
+            var rows = shell.Table.ItemsSource;
+            Assert.True(shell.Table.Items.Count > 50000);
+            await shell.LoadData(empty);
+            Assert.StartsWith("打开失败", shell.SyncStatus);
+            Assert.Same(rows, shell.Table.ItemsSource);
+
+            var error = await Assert.ThrowsAsync<Microsoft.Data.Sqlite.SqliteException>(
+                () => shell.LoadData(empty, throwOnError: true));
+            Assert.Contains(error.Message, shell.SyncStatus);
+            Assert.Same(rows, shell.Table.ItemsSource);
+            Assert.True(shell.OpenButton.IsEnabled && shell.Refresh.IsEnabled && shell.Calculate.IsEnabled);
+        }
+        finally { shell.Close(); File.Delete(empty); }
+    });
+
     static async Task WaitUntil(Func<bool> condition, string what)
     {
         var deadline = DateTime.UtcNow.AddSeconds(15);

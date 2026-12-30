@@ -266,7 +266,7 @@ public sealed class EveToolsReport
         var sides=BattleSides.Infer(snapshot);
         foreach(var p in snapshot.Kills.SelectMany(x=>x.Attackers.Append(x.Victim)))
         {
-            if(Teams.TryGetValue(p.Alliance,out var side) || Teams.TryGetValue(p.Corporation,out side))
+            if(p.Alliance>0 && Teams.TryGetValue(p.Alliance,out var side))
                 sides.Manual[p.Org]=side;
         }
         return sides;

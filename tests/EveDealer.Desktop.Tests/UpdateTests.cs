@@ -51,11 +51,11 @@ public class UpdateTests
     {
         var config = new AppConfig();
         var next = MaintenanceView.ReadPreferences("""{"dark_ui":true,"dash_days":30,"origin_region":10000042}""",config);
-        Assert.Equal((true,10000042,10000043),next);
+        Assert.Equal((10000042,10000043),next);
         foreach (var invalid in new[] { """{"dark_ui":true,"origin_region":"bad"}""", """{"destination_region":0}""",
             """{"dark_ui":true,"dark_ui":false}""", """{"dash_days":30}""", """{"ClientId":"bad"}""" })
             Assert.Throws<InvalidDataException>(()=>MaintenanceView.ReadPreferences(invalid,config));
-        Assert.False(config.DarkTheme);
+        Assert.Throws<InvalidDataException>(()=>MaintenanceView.ReadPreferences("""{"dark_ui":true}""",config));
         Assert.Equal(10000002,config.DefaultOriginRegion);
     }
 
@@ -236,9 +236,8 @@ public class UpdateTests
         Task<MainWindow.Affiliation[]> Lookup(long[] batch)
         {
             calls++;
-            return Task.FromResult<MainWindow.Affiliation[]>([
-                new(88,98598862,99003581), new(1,98598862),new(2,1,99003581),
-                new(3,98598862,99003581),new(24,98598862,99003581),new(4,98598862,99003581)]);
+            return Task.FromResult<MainWindow.Affiliation[]>([new(88,1354830081),
+                ..batch.OrderBy(x=>x==4?100:x).Select(x=>new MainWindow.Affiliation(x,x is 2 or 3 or 4 or 24?99003581:0))]);
         }
         Task<bool> Login(long id)
         {
@@ -246,26 +245,52 @@ public class UpdateTests
             if(id==3)throw new InvalidDataException("expired");
             return Task.FromResult(id==24);
         }
-        Assert.Equal(24L,await MainWindow.FindIntelMember(pilots,Lookup,Login,default));
+        Assert.Equal(new MainWindow.IntelDecision(24L,false),await MainWindow.FindIntelMember(pilots,Lookup,Login,default));
         Assert.Equal(1,calls);
-        Assert.Equal(new long[]{3,24},validated);
-        Assert.Null(await MainWindow.FindIntelMember(pilots[..23],Lookup,Login,default));
-        Assert.Null(await MainWindow.FindIntelMember([],Lookup,Login,default));
+        Assert.Equal(new long[]{2,3,24},validated);
+        Assert.Equal(default,await MainWindow.FindIntelMember(pilots[..23],Lookup,Login,default));
+        Assert.Equal(default,await MainWindow.FindIntelMember([],Lookup,Login,default));
         Assert.Equal(2,calls);
         await Assert.ThrowsAnyAsync<OperationCanceledException>(()=>MainWindow.FindIntelMember(pilots,Lookup,Login,new CancellationToken(true)));
         Assert.Equal(2,calls);
     }
 
+    [Theory]
+    [InlineData(1354830081L)]
+    [InlineData(1900696668L)]
+    public async Task IntelDenyAppliesAcrossAllSignedInBatches(long denied)
+    {
+        var roster=Enumerable.Range(1,1001).Select(x=>(long)x).ToArray();
+        int calls=0,checks=0;
+        Task<MainWindow.Affiliation[]> Lookup(long[] batch)
+        {
+            calls++;
+            return Task.FromResult(batch.Select(id=>new MainWindow.Affiliation(id,id==1001?denied:id==1?99003581:0)).ToArray());
+        }
+        Task<bool> Check(long id){checks++;return Task.FromResult(true);}
+        var stop=await MainWindow.FindIntelMember(roster,Lookup,Check,default);
+        Assert.True(stop.Blocked);Assert.Null(stop.Pilot);Assert.Equal(2,calls);Assert.Equal(0,checks);
+        Assert.Equal(stop,await MainWindow.FindIntelMember([1001,1],Lookup,Check,default));
+        Assert.Equal(stop,await MainWindow.FindIntelMember([1,1001],Lookup,Check,default));
+        Assert.Equal(new MainWindow.IntelDecision(1,false),await MainWindow.FindIntelMember([1,2],Lookup,Check,default));
+        await Assert.ThrowsAsync<InvalidDataException>(()=>MainWindow.FindIntelMember([1,2],_=>Lookup([1]),Check,default));
+    }
+
     [Fact]
-    public void HistoryAndMembershipRespectLocalTimeAndBothIds()
+    public void HistoryAndMembershipRespectLocalTimeAndAllianceOnly()
     {
         const string time="2026-12-20T20:50:01Z";
         Assert.Equal(DateTimeOffset.Parse(time).ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"),OverviewView.TodoTime(time));
-        Assert.True(MainWindow.IntelMember(98598862,99003581));
-        Assert.False(MainWindow.IntelMember(98598862,1));
-        Assert.False(MainWindow.IntelMember(1,99003581));
+        var member=System.Text.Json.JsonSerializer.Deserialize<MainWindow.Affiliation>(
+            """{"character_id":2,"corporation_id":1,"alliance_id":99003581}""")!;
+        Assert.True(MainWindow.IntelMember(member.alliance_id));
+        Assert.False(MainWindow.IntelMember(1));
+        Assert.False(MainWindow.IntelMember(0));
         var full=AppConfig.LoginScopes;
-        Assert.Equal(32,full.Distinct().Count());
+        Assert.Equal(34,full.Distinct().Count());
+        Assert.Contains("esi-killmails.read_killmails.v1",AppConfig.CharacterScopes);
+        Assert.Contains("esi-search.search_structures.v1",AppConfig.CharacterScopes);
+        Assert.Contains("esi-universe.read_structures.v1",AppConfig.CharacterScopes);
         Assert.Empty(AppConfig.AuditScopes(full));
         Assert.Single(AppConfig.AuditScopes(["esi-mail.send_mail.v1"]));
         Assert.All(Enum.GetValues<PilotReads.Resource>(),r=>Assert.Contains(PilotReads.Required(r),full));

@@ -494,7 +494,7 @@ internal static class Checks
                 var sampleLogins=new Dictionary<long,LoginIdentity>{{42,partialLogin},{43,otherLogin with {Expiry=DateTime.UtcNow.AddMinutes(-1)}}};
                 var loginView=w.BuildLoginWindow(sampleLogins);
                 var loginPanel=(Controls.StackPanel)((Controls.ScrollViewer)loginView.Content).Content;
-                Require(loginPanel.Children.OfType<Controls.TextBlock>().Any(x=>x.Text.Contains("32 项业务权限") && x.Text.Contains("邮件正文")),"unified scopes");
+                Require(loginPanel.Children.OfType<Controls.TextBlock>().Any(x=>x.Text.Contains("34 项业务权限") && x.Text.Contains("个人击毁报告") && x.Text.Contains("建筑搜索") && x.Text.Contains("邮件正文")),"unified scopes");
                 loginPanel.Children.OfType<Controls.ComboBox>().Single().SelectedIndex=1;
                 Require(loginPanel.Children.OfType<Controls.TextBlock>().Any(x=>x.Text.Contains("已到期，请重新登录")) &&
                     loginPanel.Children.OfType<Controls.Button>().Any(x=>Equals(x.Content,"前往 EVE 官网管理授权")),"expired identity guidance");
@@ -1581,8 +1581,15 @@ internal static class Checks
                     scheduling.Close();
                     inventory.Close();
                 }
-                await w.LoadData(null);
-                Require(w.Table.Items.Count>50000 && Icons.Get(1002)!=null,"catalog/icons");
+                Stage("catalog load");
+                await w.LoadData(null, throwOnError: true);
+                int catalogRows = w.Table.Items.Count;
+                Stage($"catalog rows={catalogRows}");
+                Require(catalogRows > 50000, $"catalog rows={catalogRows}, expected > 50000");
+                Stage("icon 1002 decode");
+                var catalogIcon = Icons.Get(1002) ?? throw new InvalidDataException("icon 1002 missing");
+                Stage($"icon 1002 size={catalogIcon.PixelWidth}x{catalogIcon.PixelHeight}");
+                Require(catalogIcon.PixelWidth > 0 && catalogIcon.PixelHeight > 0, "icon 1002 empty");
                 Require(w.Overview.IsVisible && w.Total.Text!="","overview");
                 w.Density.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
                 Require(w.Table.RowHeight==30,"density");
@@ -1597,10 +1604,10 @@ internal static class Checks
                     Stage("SKIP legacy snapshot (no database supplied)");
                 else
                 {
-                    await w.LoadData(args[1]);
+                    await w.LoadData(args[1], throwOnError: true);
                     w.UsePublicCache();
                     Require(w.ChooseLegacy()==args[1],"preserve legacy on public sync");
-                    await w.LoadData(args[1]);
+                    await w.LoadData(args[1], throwOnError: true);
                     var oldSource=w.SourceLabel.Text;
                     string brokenArchive=Path.GetTempFileName();
                     try { await w.Synchronize(false,brokenArchive); }

@@ -101,7 +101,7 @@ internal partial class BattleComparison : UserControl
     {
         selected=e;
         Locate.IsEnabled=e?.Event!=null;
-        Reassign.Content=e?.Org!=null?"改派所选组织":"势力划分";
+        Reassign.Content=e?.Org!=null?"改派所选联盟":"势力划分";
         Detail.Text=e?.Tip??(Timeline.IsChecked==true?"按 UTC 秒排序，仅同秒并排 · 双击战损定位 3D，左右键切换同秒记录。":
             Summary.IsChecked==true?"两栏同步滚动 · 损失只列有战损的舰型，伤害只列有攻击记录的舰型，参战列出全部。":
             "两栏同步滚动 · 点击左右记录查看详情 · 红底表示有战损 · 缺价时不计算效率。");
@@ -119,7 +119,7 @@ internal partial class BattleComparison : UserControl
         changing=true;
         foreach(var group in new[]{LeftGroup,RightGroup})
         {
-            group.ItemsSource=Composition.IsChecked==true?new[]{"联盟","军团","成员"}:new[]{"舰型","舰船组"};
+            group.ItemsSource=Composition.IsChecked==true?new[]{"联盟","成员"}:new[]{"舰型","舰船组"};
             group.SelectedIndex=0;
             bool show=Summary.IsChecked==true||Composition.IsChecked==true;
             group.Visibility=show && available.Length>(group==LeftGroup?0:1)?Visibility.Visible:Visibility.Collapsed;
@@ -184,7 +184,7 @@ internal partial class BattleComparison : UserControl
         var members=report.Members.Where(p=>p.Key.Side==side);
         if(Composition.IsChecked==true)
         {
-            var filtered=members.Where(p=>query.Length==0 || Match($"{Owner(p.Key.Character)} {p.Key.Character} {Owner(p.Value.Corporation)} {Owner(p.Value.Alliance)}"));
+            var filtered=members.Where(p=>query.Length==0 || Match($"{Owner(p.Key.Character)} {p.Key.Character} {Owner(p.Value.Alliance)}"));
             foreach(var alliance in filtered.GroupBy(p=>p.Value.Alliance).OrderByDescending(g=>g.Count()))
             {
                 long aid=alliance.Key;
@@ -193,16 +193,8 @@ internal partial class BattleComparison : UserControl
                 yield return new(name,"联盟",$"{alliance.Count():N0} 人",$"{share:P1}",logos.GetValueOrDefault(aid),
                     aid>0?$"{name} · 联盟 #{aid}":name,share,Org:aid>0?$"联盟 #{aid}":null);
                 if(group<1)continue;
-                foreach(var corp in alliance.GroupBy(p=>p.Value.Corporation).OrderByDescending(g=>g.Count()))
-                {
-                    long cid=corp.Key;
-                    var corpShare=(decimal)corp.Count()/team.Pilots.Count;
-                    yield return new(Owner(cid),"军团",$"{corp.Count():N0} 人",$"{corpShare:P1}",logos.GetValueOrDefault(cid),
-                        $"{name} / {Owner(cid)} · 军团 #{cid}",corpShare,Depth:1,Org:aid>0?$"联盟 #{aid}":cid>0?$"军团 #{cid}":null);
-                    if(group<2)continue;
-                    foreach(var (k,r) in corp.OrderByDescending(p=>p.Value.Dealt))
-                        yield return Pilot(k.Character,r,2);
-                }
+                foreach(var (k,r) in alliance.OrderByDescending(p=>p.Value.Dealt))
+                    yield return Pilot(k.Character,r,1);
             }
             yield break;
         }
@@ -217,15 +209,15 @@ internal partial class BattleComparison : UserControl
         {
             int type=r.Ships.Count==0?0:r.Ships.Min();
             var ship=type>0?string.Join("、",r.Ships.Order().Select(Ship)):Ship(0);
-            var owner=r.Alliance>0?r.Alliance:r.Corporation;
+            var owner=r.Alliance;
             string loss=Value(r);
             string damageText=Output(r);
-            string tip=$"{Owner(id)} #{id} · {Owner(r.Alliance)} / {Owner(r.Corporation)} · {ship} · 输出 {damageText} · 承伤 {Taken(r)} · 参与 {r.Participations} · 损失 {r.Losses} 条，{loss} ISK";
+            string tip=$"{Owner(id)} #{id} · {Owner(r.Alliance)} · {ship} · 输出 {damageText} · 承伤 {Taken(r)} · 参与 {r.Participations} · 损失 {r.Losses} 条，{loss} ISK";
             string subtitle=ship+(owner>0?$" · {Owner(owner)}":"");
             return new(Owner(id),subtitle,byDamage?damageText+" 输出":r.Losses==0?"无战损":loss+" ISK",
                 byDamage?$"{Percent(r,team)} · 参与 {r.Participations}":$"输出 {damageText} · 参与 {r.Participations}",
                 icons.GetValueOrDefault(type),tip,
-                Share(r,team,byDamage),r.Losses>0,depth,Org:owner>0?r.Alliance>0?$"联盟 #{owner}":$"军团 #{owner}":null,
+                Share(r,team,byDamage),r.Losses>0,depth,Org:owner>0?$"联盟 #{owner}":null,
                 PilotId:id,ShipId:type);
         }
     }
@@ -255,7 +247,7 @@ internal partial class BattleComparison : UserControl
             }
             var p=k.Victim;
             string ship=Ship(p.Ship),system=stars.GetValueOrDefault(k.SystemId)??$"#{k.SystemId}";
-            string who=p.Character>0?Owner(p.Character):Owner(p.Corporation);
+            string who=p.Character>0?Owner(p.Character):Owner(p.Alliance);
             string amount=k.Value?.ToString("N0")??"未知";
             var utc=k.Time.UtcDateTime;
             string tip=$"{utc:yyyy-MM-dd HH:mm:ss} UTC · {system} #{k.SystemId} · {who} · {ship} · {amount} ISK · 承伤 {(p.DamageKnown?p.Damage.ToString("N0"):"未知")} · 邮件 #{k.Id}";
